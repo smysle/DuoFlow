@@ -295,6 +295,57 @@ final class DuoPostureTests: XCTestCase {
         )
     }
 
+    func testBookSpreadPaginatorNoOrphanNextButtonAndEndOfBookMarker() throws {
+        let sampleParagraphs = (1...24).map { idx in
+            "第\(idx)段：这是一段用于校验中文分页排版密度的正文测试段落，确保每一页都能充分利用底部空间而不会产生大段空白或孤立按钮页。"
+        }
+        let withNextJSON: [String: Any] = [
+            "bookId": "b1",
+            "bookTitle": "测试书",
+            "itemId": "ch1",
+            "title": "第1章 开始",
+            "index": 0,
+            "total": 10,
+            "prevId": "",
+            "nextId": "ch2",
+            "paragraphs": sampleParagraphs,
+            "paragraph": 0,
+            "locked": false,
+            "notice": "",
+        ]
+        let withNextData = try JSONSerialization.data(withJSONObject: withNextJSON)
+        let withNextChapter = try JSONDecoder().decode(ReadChapter.self, from: withNextData)
+        let prefs = ReaderPreferences(fontSize: 19, lineSpacing: 10, marginPreset: 1, darkPaper: true)
+
+        let pagesWithNext = BookSpreadPaginator.paginate(
+            chapter: withNextChapter,
+            columnWidth: 410,
+            columnHeight: 603,
+            preferences: prefs
+        )
+        XCTAssertGreaterThanOrEqual(pagesWithNext.count, 2)
+        // Must NOT emit a bulky chapterEnd button block when nextId exists so next chapter bridges cleanly.
+        let hasAnyChapterEnd = pagesWithNext.contains { slice in
+            slice.blocks.contains { if case .chapterEnd = $0 { return true }; return false }
+        }
+        XCTAssertFalse(hasAnyChapterEnd)
+
+        var finalJSON = withNextJSON
+        finalJSON["nextId"] = ""
+        let finalData = try JSONSerialization.data(withJSONObject: finalJSON)
+        let finalChapter = try JSONDecoder().decode(ReadChapter.self, from: finalData)
+        let finalPages = BookSpreadPaginator.paginate(
+            chapter: finalChapter,
+            columnWidth: 410,
+            columnHeight: 603,
+            preferences: prefs
+        )
+        XCTAssertTrue(
+            finalPages.last?.blocks.contains(.chapterEnd(hasNext: false)) == true,
+            "Final chapter without nextId should display end-of-book marker"
+        )
+    }
+
     func testGridColumnsRespectsSafeAreaInsetsViaContentSize() {
         let fullWidth = DuoLayoutMetrics.resolve(
             hingeStatus: .fullyOpen,

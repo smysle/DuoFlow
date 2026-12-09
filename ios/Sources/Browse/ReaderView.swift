@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 import UIKit
 
@@ -157,7 +158,7 @@ public enum BookSpreadPaginator {
     ) -> [ReaderPageSlice] {
         if isCancelled() { return [] }
         let safeWidth = max(120, columnWidth)
-        let safeHeight = max(180, columnHeight - 12)
+        let safeHeight = max(180, columnHeight - 4)
         let fontSize = max(14, min(32, preferences.fontSize))
         let lineSpacing = max(4, preferences.lineSpacing)
         let paragraphSpacing = fontSize * 0.55
@@ -165,10 +166,7 @@ public enum BookSpreadPaginator {
         let bodyFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
         let titleFont = UIFont.systemFont(ofSize: fontSize + 6, weight: .bold)
         let noticeFont = UIFont.systemFont(ofSize: max(13, fontSize - 3), weight: .regular)
-        let bodyAttrs = textAttributes(font: bodyFont, lineSpacing: lineSpacing)
-        let titleAttrs = textAttributes(font: titleFont, lineSpacing: lineSpacing * 0.75)
-        let noticeAttrs = textAttributes(font: noticeFont, lineSpacing: 4)
-        let singleLineHeight = measureTextHeight("汉", width: safeWidth, attributes: bodyAttrs)
+        let singleLineHeight = measureTextHeight("汉", width: safeWidth, font: bodyFont, lineSpacing: lineSpacing)
 
         var pages: [ReaderPageSlice] = []
         var currentBlocks: [ReaderPageBlock] = []
@@ -198,19 +196,19 @@ public enum BookSpreadPaginator {
             lastParagraphCharOffset = 0
         }
 
-        // Chapter header block — use full measured height without artificially capping it.
+        // Chapter header block — use exact measured height matching SwiftUI header layout.
         let headerTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let headerNotice = chapter.notice.trimmingCharacters(in: .whitespacesAndNewlines)
         if !headerTitle.isEmpty || !headerNotice.isEmpty {
-            var headerHeight: CGFloat = 14
+            var headerHeight: CGFloat = 12
             if !headerTitle.isEmpty {
-                headerHeight += measureTextHeight(headerTitle, width: safeWidth, attributes: titleAttrs)
+                headerHeight += measureTextHeight(headerTitle, width: safeWidth, font: titleFont, lineSpacing: lineSpacing * 0.75)
             }
             if !headerTitle.isEmpty && !headerNotice.isEmpty {
                 headerHeight += 10
             }
             if !headerNotice.isEmpty {
-                headerHeight += measureTextHeight(headerNotice, width: max(80, safeWidth - 20), attributes: noticeAttrs) + 18
+                headerHeight += measureTextHeight(headerNotice, width: max(80, safeWidth - 20), font: noticeFont, lineSpacing: 4) + 16
             }
             currentBlocks.append(.chapterHeader(title: headerTitle, notice: headerNotice))
             currentY = headerHeight
@@ -239,7 +237,7 @@ public enum BookSpreadPaginator {
                 let indented = (sliceIndex == 0)
                 let renderText = indented ? ("\u{3000}\u{3000}" + remaining) : String(remaining)
                 let gapBefore: CGFloat = currentBlocks.isEmpty ? 0 : paragraphSpacing
-                let textHeight = measureTextHeight(renderText, width: safeWidth, attributes: bodyAttrs)
+                let textHeight = measureTextHeight(renderText, width: safeWidth, font: bodyFont, lineSpacing: lineSpacing)
 
                 if currentY + gapBefore + textHeight <= safeHeight {
                     let blockStart = charOffset
@@ -269,7 +267,8 @@ public enum BookSpreadPaginator {
                         indented: indented,
                         width: safeWidth,
                         maxHeight: maxHeight,
-                        attributes: bodyAttrs,
+                        font: bodyFont,
+                        lineSpacing: lineSpacing,
                         isCancelled: isCancelled
                     )
                     if isCancelled() { return [] }
@@ -342,13 +341,16 @@ public enum BookSpreadPaginator {
 
         if isCancelled() { return [] }
 
-        // Chapter end marker / transition button
-        let endBlockHeight: CGFloat = chapter.nextId.isEmpty ? 42 : 56
-        let endGapBefore: CGFloat = currentBlocks.isEmpty ? 0 : paragraphSpacing
-        if !currentBlocks.isEmpty && currentY + endGapBefore + endBlockHeight > safeHeight {
-            flushPage()
+        // Only emit an explicit end-of-book footer when no next chapter exists; otherwise
+        // chapters flow seamlessly into the next chapter without spawning an orphan button page.
+        if chapter.nextId.isEmpty {
+            let endBlockHeight: CGFloat = 36
+            let endGapBefore: CGFloat = currentBlocks.isEmpty ? 0 : paragraphSpacing
+            if !currentBlocks.isEmpty && currentY + endGapBefore + endBlockHeight > safeHeight {
+                flushPage()
+            }
+            currentBlocks.append(.chapterEnd(hasNext: false))
         }
-        currentBlocks.append(.chapterEnd(hasNext: !chapter.nextId.isEmpty))
         flushPage()
 
         if pages.isEmpty {
@@ -402,28 +404,40 @@ public enum BookSpreadPaginator {
         return max(0, pages.count - 1)
     }
 
-    private static func textAttributes(font: UIFont, lineSpacing: CGFloat) -> [NSAttributedString.Key: Any] {
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = lineSpacing
-        style.lineBreakMode = .byWordWrapping
-        return [
-            .font: font,
-            .paragraphStyle: style,
-        ]
-    }
-
+    /// Measures exact paragraph height matching SwiftUI `Text(...).font(.system(size:)).lineSpacing(lineSpacing)`:
+    /// CoreText computes true PingFang/SF line heights with zero trailing lineSpacing, then adds `(lines - 1) * lineSpacing`.
     private static func measureTextHeight(
         _ text: String,
         width: CGFloat,
-        attributes: [NSAttributedString.Key: Any]
+        font: UIFont,
+        lineSpacing: CGFloat
     ) -> CGFloat {
-        let rect = (text as NSString).boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attributes,
-            context: nil
+        guard !text.isEmpty else { return ceil(font.lineHeight) }
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 0
+        style.lineBreakMode = .byWordWrapping
+        let attrStr = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .paragraphStyle: style,
+            ]
         )
-        return ceil(rect.height * 1.06) + 2
+        let framesetter = CTFramesetterCreateWithAttributedString(attrStr as CFAttributedString)
+        let constraint = CGSize(width: width, height: 100_000)
+        var fitRange = CFRange(location: 0, length: 0)
+        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            nil,
+            constraint,
+            &fitRange
+        )
+        let pathHeight = max(suggested.height + font.lineHeight * 2, 100)
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: pathHeight), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        let lineCount = max(1, CFArrayGetCount(CTFrameGetLines(frame)))
+        return ceil(suggested.height) + CGFloat(lineCount - 1) * lineSpacing + 0.5
     }
 
     private static func maxFittingPrefix(
@@ -432,7 +446,8 @@ public enum BookSpreadPaginator {
         indented: Bool,
         width: CGFloat,
         maxHeight: CGFloat,
-        attributes: [NSAttributedString.Key: Any],
+        font: UIFont,
+        lineSpacing: CGFloat,
         isCancelled: () -> Bool
     ) -> (endIndex: String.Index, charCount: Int) {
         guard totalCharCount > 0 else { return (text.startIndex, 0) }
@@ -447,7 +462,7 @@ public enum BookSpreadPaginator {
             let mid = (low + high) / 2
             let midIndex = text.index(text.startIndex, offsetBy: mid)
             let candidate = indented ? (prefixStr + text[..<midIndex]) : String(text[..<midIndex])
-            let h = measureTextHeight(candidate, width: width, attributes: attributes)
+            let h = measureTextHeight(candidate, width: width, font: font, lineSpacing: lineSpacing)
             if h <= maxHeight {
                 bestCount = mid
                 bestIndex = midIndex
@@ -522,12 +537,22 @@ private struct ReaderScrollRatioPreferenceKey: PreferenceKey {
     }
 }
 
+private struct ReaderVisibleScrollAnchor: Equatable {
+    let chapterOrder: Int
+    let itemId: String
+    let paragraphIndex: Int
+}
+
 private struct ReaderVisibleParagraphsPreferenceKey: PreferenceKey {
-    static let defaultValue: Int? = nil
-    static func reduce(value: inout Int?, nextValue: () -> Int?) {
+    static let defaultValue: ReaderVisibleScrollAnchor? = nil
+    static func reduce(value: inout ReaderVisibleScrollAnchor?, nextValue: () -> ReaderVisibleScrollAnchor?) {
         guard let next = nextValue() else { return }
         if let current = value {
-            value = min(current, next)
+            if next.chapterOrder < current.chapterOrder ||
+                (next.chapterOrder == current.chapterOrder && next.paragraphIndex < current.paragraphIndex)
+            {
+                value = next
+            }
         } else {
             value = next
         }
@@ -597,6 +622,8 @@ public struct ReaderView: View {
     @State private var useScrollModeInFolded: Bool
     @State private var chapter: ReadChapter?
     @State private var prefetchedNext: ReadChapter?
+    @State private var scrollChapters: [ReadChapter] = []
+    @State private var isAppendingScrollChapter: Bool = false
     @State private var isLoading: Bool = true
     @State private var error: ErrorDetail?
     @State private var pendingTargetItemId: String = ""
@@ -612,12 +639,21 @@ public struct ReaderView: View {
     @State private var pages: [ReaderPageSlice] = []
     @State private var pagesChapterId: String = ""
     @State private var lastLayoutSignature: String = ""
+    @State private var nextPages: [ReaderPageSlice] = []
+    @State private var nextPagesChapterId: String = ""
+    @State private var nextPagesLayoutSignature: String = ""
+    @State private var lastColumnWidth: CGFloat = 0
+    @State private var lastAvailableHeight: CGFloat = 0
+    @State private var lastColumnLayoutKey: String = ""
     @State private var showMenu: Bool = false
     @State private var saveTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var paginationTask: Task<Void, Never>?
     @State private var paginationGeneration: Int = 0
+    @State private var nextPaginationTask: Task<Void, Never>?
+    @State private var nextPaginationGeneration: Int = 0
     @State private var chapterTurnTask: Task<Void, Never>?
+    @State private var scrollAppendTask: Task<Void, Never>?
 
     public init(
         book: MediaCard,
@@ -650,16 +686,22 @@ public struct ReaderView: View {
         postureStore.effectiveMetrics
     }
 
-    private var isSpreadMode: Bool {
+    private var canUseSpreadMode: Bool {
         metrics.supportsBookSpread
     }
 
-    private var usesHorizontalCreaseLayout: Bool {
-        !isSpreadMode && (metrics.isTabletop || metrics.hasHorizontalCrease)
+    private var isSpreadMode: Bool {
+        canUseSpreadMode && !useScrollModeInFolded
+    }
+
+    /// Only half-folded Tabletop flex stand uses the top-text / bottom-deck split;
+    /// flat 180° Unfolded Portrait (669×951) gets the full vertical canvas.
+    private var usesTabletopLayout: Bool {
+        metrics.isTabletop
     }
 
     private var isContinuousScrollActive: Bool {
-        useScrollModeInFolded && !isSpreadMode
+        useScrollModeInFolded
     }
 
     private var paperColor: Color {
@@ -696,12 +738,27 @@ public struct ReaderView: View {
         return pagesChapterId == chapter.itemId && !pages.isEmpty
     }
 
+    private var nextChapterBridgeReady: Bool {
+        guard let chapter,
+              !chapter.nextId.isEmpty,
+              let next = prefetchedNext,
+              next.itemId == chapter.nextId,
+              !next.locked,
+              nextPagesChapterId == next.itemId,
+              nextPagesLayoutSignature == lastColumnLayoutKey,
+              !nextPages.isEmpty
+        else {
+            return false
+        }
+        return true
+    }
+
     private var totalSpreads: Int {
         max(1, (pages.count + 1) / 2)
     }
 
-    private var currentSpreadIndex: Int {
-        min(totalSpreads - 1, max(0, currentPageIndex / 2))
+    private var currentSpreadDisplayNumber: Int {
+        min(totalSpreads, max(1, (currentPageIndex / 2) + 1))
     }
 
     private var typographySignature: String {
@@ -723,10 +780,10 @@ public struct ReaderView: View {
                 } else if let error, chapter == nil {
                     errorCanvas(error)
                 } else if let chapter {
-                    if isSpreadMode {
-                        bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
-                    } else if usesHorizontalCreaseLayout {
+                    if usesTabletopLayout {
                         horizontalCreaseReadingCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
+                    } else if isSpreadMode {
+                        bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
                     } else if useScrollModeInFolded {
                         foldedScrollCanvas(chapter: chapter, viewportSize: geo.size)
                     } else {
@@ -781,19 +838,20 @@ public struct ReaderView: View {
             }
             .onChange(of: useScrollModeInFolded) { wasScroll, isScroll in
                 Self.savePreferences(preferences, useScrollModeInFolded: isScroll)
-                if wasScroll && !isScroll && !isSpreadMode {
+                if wasScroll && !isScroll {
                     syncPageIndexFromScrollAndRepaginate(viewportSize: geo.size, originInRoot: originInRoot)
-                } else if isScroll && !isSpreadMode {
+                } else if isScroll {
                     paginationTask?.cancel()
                     paginationTask = nil
+                    nextPaginationTask?.cancel()
+                    nextPaginationTask = nil
+                    if let ch = chapter, !scrollChapters.contains(where: { $0.itemId == ch.itemId }) {
+                        scrollChapters = [ch]
+                    }
                 }
             }
-            .onChange(of: isSpreadMode) { wasSpread, nowSpread in
-                if !wasSpread && nowSpread && useScrollModeInFolded {
-                    syncPageIndexFromScrollAndRepaginate(viewportSize: geo.size, originInRoot: originInRoot)
-                } else {
-                    schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
-                }
+            .onChange(of: isSpreadMode) { _, _ in
+                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
             }
             .onAppear {
                 schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
@@ -816,8 +874,12 @@ public struct ReaderView: View {
             prefetchTask = nil
             paginationTask?.cancel()
             paginationTask = nil
+            nextPaginationTask?.cancel()
+            nextPaginationTask = nil
             chapterTurnTask?.cancel()
             chapterTurnTask = nil
+            scrollAppendTask?.cancel()
+            scrollAppendTask = nil
             flushSaveProgressDetached()
         }
     }
@@ -832,10 +894,20 @@ public struct ReaderView: View {
             preferences: preferences
         )
         let ready = pagesReadyForCurrentChapter
-        let leftIdx = currentSpreadIndex * 2
+        let leftIdx = ready ? min(max(0, currentPageIndex), max(0, pages.count - 1)) : 0
         let rightIdx = leftIdx + 1
         let leftSlice: ReaderPageSlice? = (ready && leftIdx < pages.count) ? pages[leftIdx] : nil
         let rightSlice: ReaderPageSlice? = (ready && rightIdx < pages.count) ? pages[rightIdx] : nil
+        let bridgedNext: ReadChapter? = (ready && rightSlice == nil && !(chapter.locked && chapter.paragraphs.isEmpty) && nextChapterBridgeReady)
+            ? prefetchedNext
+            : nil
+        let bridgedNextFirstSlice: ReaderPageSlice? = bridgedNext != nil ? nextPages.first : nil
+        let isWaitingForNextBridge = ready
+            && rightSlice == nil
+            && bridgedNext == nil
+            && !(chapter.locked && chapter.paragraphs.isEmpty)
+            && !chapter.nextId.isEmpty
+            && (prefetchedNext == nil || (prefetchedNext?.itemId == chapter.nextId && prefetchedNext?.locked != true))
 
         return HStack(spacing: 0) {
             // Left Book Page
@@ -861,7 +933,7 @@ public struct ReaderView: View {
 
                 spreadFooter(
                     leadingText: "第 \(chapter.index + 1)/\(max(chapter.total, chapter.index + 1)) 章",
-                    trailingText: ready ? "第 \(leftIdx + 1) 页" : "排版中…"
+                    trailingText: ready ? "第 \(leftIdx + 1)/\(max(1, pages.count)) 页" : "排版中…"
                 )
                 .padding(.leading, spreadGeo.outerPadding)
                 .padding(.trailing, spreadGeo.innerSpinePadding)
@@ -871,10 +943,10 @@ public struct ReaderView: View {
             // Hinge Crease / Book Spine Gutter (Strictly text-free!)
             bookSpineGutter(width: spreadGeo.creaseWidth)
 
-            // Right Book Page
+            // Right Book Page — seamlessly shows Next Chapter Page 1 when current chapter ends on Left!
             VStack(alignment: .leading, spacing: 0) {
                 spreadTopHeader(
-                    text: chapter.title,
+                    text: bridgedNext?.title ?? chapter.title,
                     alignment: .trailing
                 )
                 .padding(.leading, spreadGeo.innerSpinePadding)
@@ -886,8 +958,19 @@ public struct ReaderView: View {
                     } else if let rightSlice {
                         pageSliceContent(slice: rightSlice, chapter: chapter, suppressChapterEnd: false)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if let nextCh = bridgedNext, let nextFirst = bridgedNextFirstSlice {
+                        pageSliceContent(slice: nextFirst, chapter: nextCh, suppressChapterEnd: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     } else if chapter.locked && chapter.paragraphs.isEmpty {
                         Color.clear
+                    } else if isWaitingForNextBridge {
+                        VStack(spacing: 10) {
+                            ProgressView().tint(accentColor)
+                            Text("正在衔接下一章…")
+                                .font(.caption)
+                                .foregroundStyle(secondaryInkColor)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         blankTrailingPageColophon(chapter: chapter)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -899,10 +982,19 @@ public struct ReaderView: View {
                 .clipped()
 
                 spreadFooter(
-                    leadingText: ready ? "跨页 \(currentSpreadIndex + 1)/\(totalSpreads)" : "排版中…",
-                    trailingText: ready
-                        ? (rightSlice != nil ? "第 \(rightIdx + 1)/\(max(1, pages.count)) 页" : "共 \(max(1, pages.count)) 页")
-                        : ""
+                    leadingText: {
+                        if let nextCh = bridgedNext {
+                            return "第 \(nextCh.index + 1)/\(max(nextCh.total, nextCh.index + 1)) 章"
+                        }
+                        return ready ? "跨页 \(currentSpreadDisplayNumber)/\(totalSpreads)" : "排版中…"
+                    }(),
+                    trailingText: {
+                        if bridgedNext != nil {
+                            return "第 1/\(max(1, nextPages.count)) 页"
+                        }
+                        if !ready { return "" }
+                        return rightSlice != nil ? "第 \(rightIdx + 1)/\(max(1, pages.count)) 页" : "共 \(max(1, pages.count)) 页"
+                    }()
                 )
                 .padding(.leading, spreadGeo.innerSpinePadding)
                 .padding(.trailing, spreadGeo.outerPadding)
@@ -1159,7 +1251,9 @@ public struct ReaderView: View {
     }
 
     private func foldedScrollCanvas(chapter: ReadChapter, viewportSize: CGSize) -> some View {
-        let scrollViewportHeight = max(1, viewportSize.height - 70)
+        let scrollViewportHeight = max(1, viewportSize.height - 58)
+        let activeList = scrollChapters.isEmpty ? [chapter] : scrollChapters
+        let horizontalInset = canUseSpreadMode ? max(preferences.horizontalPadding, (viewportSize.width - 720) * 0.5) : preferences.horizontalPadding
 
         return VStack(alignment: .leading, spacing: 0) {
             spreadTopHeader(
@@ -1168,66 +1262,99 @@ public struct ReaderView: View {
                     .joined(separator: " · "),
                 alignment: .leading
             )
-            .padding(.horizontal, preferences.horizontalPadding)
+            .padding(.horizontal, horizontalInset)
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: preferences.fontSize * 0.55) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(chapter.title)
-                                .font(.system(size: preferences.fontSize + 6, weight: .bold))
-                                .foregroundStyle(inkColor)
-                                .lineSpacing(preferences.lineSpacing * 0.75)
-
-                            if !chapter.notice.isEmpty {
-                                noticeBox(chapter.notice)
+                        ForEach(Array(activeList.enumerated()), id: \.element.itemId) { chOrder, ch in
+                            if chOrder > 0 {
+                                Divider()
+                                    .overlay(inkColor.opacity(0.14))
+                                    .padding(.vertical, 18)
                             }
-                        }
-                        .padding(.top, 8)
-                        .padding(.bottom, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            toggleMenuOverlay()
-                        }
-                        .id("header")
 
-                        if chapter.locked && chapter.paragraphs.isEmpty {
-                            lockedChapterBanner(chapter: chapter)
-                        } else {
-                            ForEach(Array(chapter.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
-                                let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty {
-                                    Text("\u{3000}\u{3000}\(trimmed)")
-                                        .font(.system(size: preferences.fontSize))
-                                        .foregroundStyle(inkColor)
-                                        .lineSpacing(preferences.lineSpacing)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            toggleMenuOverlay()
-                                        }
-                                        .background(
-                                            GeometryReader { rowGeo in
-                                                let frame = rowGeo.frame(in: .named("readerScroll"))
-                                                let visible = frame.maxY > 12 && frame.minY < scrollViewportHeight
-                                                Color.clear.preference(
-                                                    key: ReaderVisibleParagraphsPreferenceKey.self,
-                                                    value: visible ? idx : nil
-                                                )
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(ch.title)
+                                    .font(.system(size: preferences.fontSize + 6, weight: .bold))
+                                    .foregroundStyle(inkColor)
+                                    .lineSpacing(preferences.lineSpacing * 0.75)
+
+                                if !ch.notice.isEmpty {
+                                    noticeBox(ch.notice)
+                                }
+                            }
+                            .padding(.top, chOrder == 0 ? 6 : 2)
+                            .padding(.bottom, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                toggleMenuOverlay()
+                            }
+                            .id("header::\(ch.itemId)")
+
+                            if ch.locked && ch.paragraphs.isEmpty {
+                                lockedChapterBanner(chapter: ch)
+                            } else {
+                                ForEach(Array(ch.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
+                                    let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !trimmed.isEmpty {
+                                        Text("\u{3000}\u{3000}\(trimmed)")
+                                            .font(.system(size: preferences.fontSize))
+                                            .foregroundStyle(inkColor)
+                                            .lineSpacing(preferences.lineSpacing)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                toggleMenuOverlay()
                                             }
-                                        )
-                                        .id(idx)
+                                            .background(
+                                                GeometryReader { rowGeo in
+                                                    let frame = rowGeo.frame(in: .named("readerScroll"))
+                                                    let visible = frame.maxY > 12 && frame.minY < scrollViewportHeight
+                                                    Color.clear.preference(
+                                                        key: ReaderVisibleParagraphsPreferenceKey.self,
+                                                        value: visible
+                                                            ? ReaderVisibleScrollAnchor(
+                                                                chapterOrder: chOrder,
+                                                                itemId: ch.itemId,
+                                                                paragraphIndex: idx
+                                                            )
+                                                            : nil
+                                                    )
+                                                }
+                                            )
+                                            .id("p::\(ch.itemId)::\(idx)")
+                                    }
                                 }
                             }
                         }
 
-                        chapterEndFooterControls(chapter: chapter)
-                            .padding(.vertical, 28)
-                            .id("chapter_end")
+                        if let lastCh = activeList.last {
+                            if isAppendingScrollChapter {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small).tint(accentColor)
+                                    Text("正在加载下一章…")
+                                        .font(.caption)
+                                        .foregroundStyle(secondaryInkColor)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                            } else if !lastCh.nextId.isEmpty && !lastCh.locked && activeList.count < 12 {
+                                Color.clear
+                                    .frame(height: 24)
+                                    .onAppear {
+                                        appendNextScrollChapterIfNeeded()
+                                    }
+                            } else {
+                                chapterEndFooterControls(chapter: lastCh)
+                                    .padding(.vertical, 24)
+                                    .id("chapter_end")
+                            }
+                        }
                     }
-                    .padding(.horizontal, preferences.horizontalPadding)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.vertical, 6)
                     .background(
                         GeometryReader { contentGeo in
                             let frame = contentGeo.frame(in: .named("readerScroll"))
@@ -1242,38 +1369,49 @@ public struct ReaderView: View {
                 .onPreferenceChange(ReaderScrollRatioPreferenceKey.self) { ratio in
                     scrollBox.progressRatio = ratio
                 }
-                .onPreferenceChange(ReaderVisibleParagraphsPreferenceKey.self) { topIdx in
-                    guard let topIdx, topIdx != currentParagraph else { return }
-                    currentParagraph = topIdx
-                    currentParagraphCharOffset = 0
-                    scheduleDebouncedSave()
+                .onPreferenceChange(ReaderVisibleParagraphsPreferenceKey.self) { anchor in
+                    guard let anchor else { return }
+                    if let visibleChapter = activeList.first(where: { $0.itemId == anchor.itemId }),
+                       self.chapter?.itemId != visibleChapter.itemId
+                    {
+                        self.chapter = visibleChapter
+                        self.currentParagraph = anchor.paragraphIndex
+                        self.currentParagraphCharOffset = 0
+                        scheduleDebouncedSave()
+                    } else if anchor.paragraphIndex != currentParagraph {
+                        currentParagraph = anchor.paragraphIndex
+                        currentParagraphCharOffset = 0
+                        scheduleDebouncedSave()
+                    }
                 }
                 .onAppear {
                     if pendingJumpToEnd {
                         proxy.scrollTo("chapter_end", anchor: .bottom)
                         pendingJumpToEnd = false
                     } else if currentParagraph > 0 {
-                        proxy.scrollTo(currentParagraph, anchor: .top)
+                        proxy.scrollTo("p::\(chapter.itemId)::\(currentParagraph)", anchor: .top)
                     }
                 }
-                .onChange(of: chapter.itemId) { _, _ in
+                .onChange(of: chapterAppliedGeneration) { _, _ in
                     scrollBox.progressRatio = 0
-                    if pendingJumpToEnd {
-                        proxy.scrollTo("chapter_end", anchor: .bottom)
-                        pendingJumpToEnd = false
-                    } else if currentParagraph > 0 {
-                        proxy.scrollTo(currentParagraph, anchor: .top)
-                    } else {
-                        proxy.scrollTo("header", anchor: .top)
+                    if let currentCh = self.chapter {
+                        if pendingJumpToEnd {
+                            proxy.scrollTo("chapter_end", anchor: .bottom)
+                            pendingJumpToEnd = false
+                        } else if currentParagraph > 0 {
+                            proxy.scrollTo("p::\(currentCh.itemId)::\(currentParagraph)", anchor: .top)
+                        } else {
+                            proxy.scrollTo("header::\(currentCh.itemId)", anchor: .top)
+                        }
                     }
                 }
             }
 
             spreadFooter(
                 leadingText: "第 \(chapter.index + 1)/\(max(chapter.total, chapter.index + 1)) 章",
-                trailingText: "滚动模式 · 点击正文打开菜单"
+                trailingText: "连续滚动 · 点击正文打开菜单"
             )
-            .padding(.horizontal, preferences.horizontalPadding)
+            .padding(.horizontal, horizontalInset)
         }
     }
 
@@ -1342,7 +1480,7 @@ public struct ReaderView: View {
                 }
             }
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 4)
     }
 
     private func noticeBox(_ notice: String) -> some View {
@@ -1413,8 +1551,8 @@ public struct ReaderView: View {
             .foregroundStyle(secondaryInkColor)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: alignment)
-            .frame(height: 30)
-            .padding(.top, 6)
+            .frame(height: 26)
+            .padding(.top, 4)
     }
 
     private func spreadFooter(leadingText: String, trailingText: String) -> some View {
@@ -1429,8 +1567,8 @@ public struct ReaderView: View {
                 .foregroundStyle(secondaryInkColor)
                 .lineLimit(1)
         }
-        .frame(height: 28)
-        .padding(.bottom, 6)
+        .frame(height: 24)
+        .padding(.bottom, 4)
     }
 
     // MARK: - Reader Menu Overlay
@@ -1639,45 +1777,28 @@ public struct ReaderView: View {
                         paperThemeButton(title: "日间米黄", dark: false)
                     }
 
-                    // Posture Spread Indicator / Folded Mode Toggle
+                    // Reading Layout Mode (Paginated Book Spread / Single Page vs Continuous Multi-Chapter Scroll)
                     HStack(spacing: 10) {
                         Text("排版")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
                             .frame(width: 48, alignment: .leading)
 
-                        if isSpreadMode {
-                            HStack(spacing: 6) {
-                                Image(systemName: "book.pages.fill")
-                                    .foregroundStyle(accentColor)
-                                Text("iPhone Duo 双页跨折痕摊开已启用")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(DuoTheme.textPrimary)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(accentColor.opacity(0.16))
-                            )
-                        } else {
-                            Button {
-                                useScrollModeInFolded = false
-                            } label: {
-                                Text("单页翻页")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: !useScrollModeInFolded, accent: accentColor))
-
-                            Button {
-                                useScrollModeInFolded = true
-                            } label: {
-                                Text("平滑滚动")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: useScrollModeInFolded, accent: accentColor))
+                        Button {
+                            useScrollModeInFolded = false
+                        } label: {
+                            Text(canUseSpreadMode ? "双页翻页" : "单页翻页")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(DuoPillButtonStyle(active: !useScrollModeInFolded, accent: accentColor))
+
+                        Button {
+                            useScrollModeInFolded = true
+                        } label: {
+                            Text("连续滚动")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: useScrollModeInFolded, accent: accentColor))
                     }
                 }
                 .padding(18)
@@ -1823,26 +1944,83 @@ public struct ReaderView: View {
         let step = isSpreadMode ? 2 : 1
 
         if delta > 0 {
-            let nextIndex = (isSpreadMode ? currentSpreadIndex * 2 : currentPageIndex) + step
+            let nextIndex = currentPageIndex + step
             if nextIndex < pages.count {
                 withAnimation(.easeOut(duration: 0.16)) {
                     currentPageIndex = nextIndex
                 }
                 syncParagraphFromCurrentPage()
             } else {
-                turnChapter(+1, atEnd: false)
+                let bridgedPage0 = isSpreadMode && (currentPageIndex + 1 == pages.count) && nextChapterBridgeReady
+                if nextChapterBridgeReady {
+                    promotePrefetchedNextChapter(startAtPage: bridgedPage0 ? 1 : 0)
+                } else {
+                    turnChapter(+1, atEnd: false)
+                }
             }
         } else if delta < 0 {
-            let prevIndex = (isSpreadMode ? currentSpreadIndex * 2 : currentPageIndex) - step
+            let prevIndex = currentPageIndex - step
             if prevIndex >= 0 {
                 withAnimation(.easeOut(duration: 0.16)) {
                     currentPageIndex = prevIndex
+                }
+                syncParagraphFromCurrentPage()
+            } else if isSpreadMode && currentPageIndex == 1 {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    currentPageIndex = 0
                 }
                 syncParagraphFromCurrentPage()
             } else {
                 turnChapter(-1, atEnd: true)
             }
         }
+    }
+
+    private func promotePrefetchedNextChapter(startAtPage: Int) {
+        guard let next = prefetchedNext, nextChapterBridgeReady else {
+            turnChapter(+1, atEnd: false)
+            return
+        }
+        let adoptedPages = nextPages
+        prefetchedNext = nil
+        nextPages = []
+        nextPagesChapterId = ""
+        nextPagesLayoutSignature = ""
+
+        // If the bridged right page was already the entire 1-page next chapter, advance straight to the following chapter.
+        if startAtPage >= adoptedPages.count && !next.nextId.isEmpty {
+            chapter = next
+            scrollChapters = [next]
+            pages = adoptedPages
+            pagesChapterId = next.itemId
+            currentPageIndex = 0
+            currentParagraph = 0
+            currentParagraphCharOffset = 0
+            turnChapter(+1, atEnd: false)
+            return
+        }
+
+        let targetIdx = min(max(0, startAtPage), max(0, adoptedPages.count - 1))
+        loadGeneration += 1
+        let gen = loadGeneration
+        chapter = next
+        scrollChapters = [next]
+        pages = adoptedPages
+        pagesChapterId = next.itemId
+        lastLayoutSignature = ""
+        isLoading = false
+        error = nil
+        pendingTargetItemId = next.itemId
+        pendingTargetAtEnd = false
+        pendingJumpToEnd = false
+        pendingScrollRatioForPageSync = nil
+        scrollBox.progressRatio = 0
+        currentPageIndex = targetIdx
+        let slice = adoptedPages[targetIdx]
+        currentParagraph = slice.firstParagraphIndex
+        currentParagraphCharOffset = slice.firstParagraphCharOffset
+        scheduleDebouncedSave()
+        startPrefetchNextChapter(for: next, generation: gen)
     }
 
     private func turnChapter(_ delta: Int, atEnd: Bool) {
@@ -1875,7 +2053,7 @@ public struct ReaderView: View {
         } else {
             creaseKey = "none"
         }
-        return "\(Int(size.width))x\(Int(size.height))|\(isSpreadMode)|\(usesHorizontalCreaseLayout)|\(creaseKey)|\(chapter?.itemId ?? "")|\(chapterAppliedGeneration)"
+        return "\(Int(size.width))x\(Int(size.height))|\(isSpreadMode)|\(usesTabletopLayout)|\(creaseKey)|\(chapter?.itemId ?? "")|\(chapterAppliedGeneration)"
     }
 
     private func fullLayoutSignature(size: CGSize, originInRoot: CGPoint) -> String {
@@ -1891,11 +2069,20 @@ public struct ReaderView: View {
     }
 
     private func syncPageIndexFromScrollAndRepaginate(viewportSize: CGSize, originInRoot: CGPoint) {
-        let ratio = effectiveScrollRatio()
+        let ratio: CGFloat? = scrollChapters.count <= 1 ? effectiveScrollRatio() : nil
         let sig = fullLayoutSignature(size: viewportSize, originInRoot: originInRoot)
         if sig == lastLayoutSignature && pagesReadyForCurrentChapter {
-            let lastIdx = max(0, pages.count - 1)
-            let targetIdx = min(lastIdx, max(0, Int((CGFloat(lastIdx) * ratio).rounded())))
+            let targetIdx: Int
+            if let ratio {
+                let lastIdx = max(0, pages.count - 1)
+                targetIdx = min(lastIdx, max(0, Int((CGFloat(lastIdx) * ratio).rounded())))
+            } else {
+                targetIdx = BookSpreadPaginator.pageIndex(
+                    forParagraph: currentParagraph,
+                    charOffset: currentParagraphCharOffset,
+                    in: pages
+                )
+            }
             currentPageIndex = isSpreadMode ? (targetIdx / 2) * 2 : targetIdx
             syncParagraphFromCurrentPage()
         } else {
@@ -1914,15 +2101,20 @@ public struct ReaderView: View {
         if isContinuousScrollActive {
             paginationTask?.cancel()
             paginationTask = nil
+            nextPaginationTask?.cancel()
+            nextPaginationTask = nil
             return
         }
 
         guard let chapter, viewportSize.width > 0, viewportSize.height > 0 else { return }
         let sig = fullLayoutSignature(size: viewportSize, originInRoot: originInRoot)
-        if sig == lastLayoutSignature && pagesReadyForCurrentChapter { return }
+        if sig == lastLayoutSignature && pagesReadyForCurrentChapter {
+            scheduleNextChapterPaginationIfNeeded()
+            return
+        }
 
         let effectiveHeight: CGFloat
-        if usesHorizontalCreaseLayout {
+        if usesTabletopLayout {
             let hGeo = ReaderHorizontalSplitGeometry.resolve(
                 containerSize: viewportSize,
                 originInRoot: originInRoot,
@@ -1932,7 +2124,8 @@ public struct ReaderView: View {
         } else {
             effectiveHeight = viewportSize.height
         }
-        let availableHeight = max(180, effectiveHeight - 96)
+        // Header (30) + Footer (28) + pageSliceContent vertical padding (8) = 66pt fixed chrome.
+        let availableHeight = max(180, effectiveHeight - 66)
 
         let columnWidth: CGFloat
         if isSpreadMode {
@@ -1945,6 +2138,19 @@ public struct ReaderView: View {
             columnWidth = spreadGeo.columnTextWidth
         } else {
             columnWidth = max(120, viewportSize.width - preferences.horizontalPadding * 2)
+        }
+
+        let colKey = "\(Int(columnWidth))x\(Int(availableHeight))|\(typographySignature)"
+        let colKeyChanged = (colKey != lastColumnLayoutKey)
+        lastColumnWidth = columnWidth
+        lastAvailableHeight = availableHeight
+        lastColumnLayoutKey = colKey
+
+        // If `chapter` was just promoted with pre-paginated slices matching the current geometry, keep them immediately!
+        if !colKeyChanged && pagesChapterId == chapter.itemId && !pages.isEmpty && lastLayoutSignature.isEmpty && !pendingJumpToEnd && pendingScrollRatioForPageSync == nil {
+            lastLayoutSignature = sig
+            scheduleNextChapterPaginationIfNeeded()
+            return
         }
 
         let chapterSnapshot = chapter
@@ -2004,6 +2210,59 @@ public struct ReaderView: View {
                 )
                 currentPageIndex = spreadModeSnapshot ? (matched / 2) * 2 : matched
             }
+
+            scheduleNextChapterPaginationIfNeeded()
+        }
+    }
+
+    private func scheduleNextChapterPaginationIfNeeded() {
+        guard !isContinuousScrollActive,
+              let currentCh = chapter,
+              !currentCh.nextId.isEmpty,
+              let next = prefetchedNext,
+              next.itemId == currentCh.nextId,
+              !next.locked,
+              !next.paragraphs.isEmpty,
+              lastColumnWidth > 0,
+              lastAvailableHeight > 0
+        else {
+            return
+        }
+
+        let colKey = lastColumnLayoutKey
+        if nextPagesChapterId == next.itemId && nextPagesLayoutSignature == colKey && !nextPages.isEmpty {
+            return
+        }
+
+        let width = lastColumnWidth
+        let height = lastAvailableHeight
+        let prefsSnapshot = preferences
+        nextPaginationTask?.cancel()
+        nextPaginationGeneration += 1
+        let gen = nextPaginationGeneration
+        let cancellationFlag = PaginationCancellationFlag()
+
+        nextPaginationTask = Task {
+            let computed = await withTaskCancellationHandler {
+                await Task.detached(priority: .utility) {
+                    BookSpreadPaginator.paginate(
+                        chapter: next,
+                        columnWidth: width,
+                        columnHeight: height,
+                        preferences: prefsSnapshot,
+                        isCancelled: { cancellationFlag.isCancelled }
+                    )
+                }.value
+            } onCancel: {
+                cancellationFlag.cancel()
+            }
+
+            guard !Task.isCancelled, !cancellationFlag.isCancelled, gen == nextPaginationGeneration else { return }
+            guard self.prefetchedNext?.itemId == next.itemId, self.lastColumnLayoutKey == colKey else { return }
+
+            nextPages = computed
+            nextPagesChapterId = next.itemId
+            nextPagesLayoutSignature = colKey
         }
     }
 
@@ -2027,6 +2286,11 @@ public struct ReaderView: View {
         prefetchTask = nil
         paginationTask?.cancel()
         paginationTask = nil
+        nextPaginationTask?.cancel()
+        nextPaginationTask = nil
+        scrollAppendTask?.cancel()
+        scrollAppendTask = nil
+        isAppendingScrollChapter = false
 
         if let existing = chapter, !itemId.isEmpty, existing.itemId != itemId {
             await flushSaveProgressImmediately()
@@ -2044,6 +2308,9 @@ public struct ReaderView: View {
         }
 
         prefetchedNext = nil
+        nextPages = []
+        nextPagesChapterId = ""
+        nextPagesLayoutSignature = ""
         isLoading = true
         error = nil
 
@@ -2069,8 +2336,12 @@ public struct ReaderView: View {
         pages = []
         pagesChapterId = ""
         lastLayoutSignature = ""
+        nextPages = []
+        nextPagesChapterId = ""
+        nextPagesLayoutSignature = ""
 
         chapter = loaded
+        scrollChapters = [loaded]
         chapterAppliedGeneration &+= 1
         isLoading = false
         error = nil
@@ -2084,7 +2355,10 @@ public struct ReaderView: View {
         currentPageIndex = 0
 
         await flushSaveProgressImmediately()
+        startPrefetchNextChapter(for: loaded, generation: generation)
+    }
 
+    private func startPrefetchNextChapter(for loaded: ReadChapter, generation: Int) {
         prefetchTask?.cancel()
         prefetchTask = nil
         guard !loaded.nextId.isEmpty else { return }
@@ -2094,8 +2368,54 @@ public struct ReaderView: View {
             guard !Task.isCancelled else { return }
             if let nextChapter = try? await client.readChapter(bookId: bookId, itemId: nextId),
                !Task.isCancelled,
-               generation == loadGeneration {
+               generation == loadGeneration
+            {
                 prefetchedNext = nextChapter
+                scheduleNextChapterPaginationIfNeeded()
+            }
+        }
+    }
+
+    private func appendNextScrollChapterIfNeeded() {
+        guard isContinuousScrollActive,
+              !isAppendingScrollChapter,
+              let lastCh = scrollChapters.last,
+              !lastCh.nextId.isEmpty,
+              !lastCh.locked,
+              scrollChapters.count < 12
+        else {
+            return
+        }
+
+        let targetId = lastCh.nextId
+        if scrollChapters.contains(where: { $0.itemId == targetId }) {
+            return
+        }
+
+        let gen = loadGeneration
+        if let cached = prefetchedNext, cached.itemId == targetId {
+            prefetchedNext = nil
+            scrollChapters.append(cached)
+            startPrefetchNextChapter(for: cached, generation: gen)
+            return
+        }
+
+        isAppendingScrollChapter = true
+        let bookId = lastCh.bookId.isEmpty ? book.id : lastCh.bookId
+        scrollAppendTask?.cancel()
+        scrollAppendTask = Task {
+            defer {
+                if gen == loadGeneration {
+                    isAppendingScrollChapter = false
+                }
+            }
+            if let fetched = try? await client.readChapter(bookId: bookId, itemId: targetId),
+               !Task.isCancelled,
+               gen == loadGeneration,
+               !scrollChapters.contains(where: { $0.itemId == fetched.itemId })
+            {
+                scrollChapters.append(fetched)
+                startPrefetchNextChapter(for: fetched, generation: gen)
             }
         }
     }

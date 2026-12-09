@@ -1863,7 +1863,12 @@ public struct LongPlayerStage: View {
         } else {
             controller.applySettings(effectiveSettings)
         }
-        if ((postureStore.effectiveMetrics.supportsSideBySide && selectedSideTab == .comments) ||
+        let splitShowsSecondary = DuoSplitGeometry.resolve(
+            metrics: postureStore.effectiveMetrics,
+            containerSize: postureStore.effectiveMetrics.containerSize,
+            splitRatio: 0.62
+        ).showsSecondary
+        if (((splitShowsSecondary && !postureStore.effectiveMetrics.isTabletop) && selectedSideTab == .comments) ||
             selectedFoldedTab == .comments) && (!isSameActiveSession || controller.comments.isEmpty)
         {
             await controller.loadComments(reset: true)

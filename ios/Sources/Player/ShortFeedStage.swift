@@ -2,8 +2,8 @@ import AVFoundation
 import SwiftUI
 
 /// Vertical short-video feed stage (Douyin / TikTok / Hongguo / vertical plugins) with iPhone Duo adaptive postures:
-/// - **Folded**: Full-bleed vertical swipe feed, long-press 2× boost, tap play/pause, auto-hiding screen lock, floating dock & sheets.
-/// - **Unfolded**: `DuoSplitContainer` with uninterrupted video on left and live 评论/选集/信息与画质 panel on right, plus real Full-Cinema mode.
+/// - **Folded**: Full-bleed vertical swipe feed, long-press 2× boost, single-tap HUD toggle, double-tap play/pause & ±10s seek, auto-hiding screen lock, floating dock & sheets.
+/// - **Unfolded**: `DuoSplitContainer` with uninterrupted video on left/top and live 评论/选集/信息与画质 panel on right/bottom, plus real Full-Cinema mode.
 /// - **Tabletop**: `DuoSplitContainer` with clean top video stage and scrollable bottom touch transport deck.
 public struct ShortFeedStage: View {
     public let cards: [MediaCard]
@@ -58,13 +58,18 @@ public struct ShortFeedStage: View {
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
     @State private var paginationTask: Task<Void, Never>?
-    @State private var cleanScreen: Bool = false
+    @State private var showHUD: Bool = true
     @State private var isFullCinema: Bool = false
     @State private var forceAspectFill: Bool? = nil
     @State private var sessionPreferredQuality: String? = nil
     @State private var lockState: PlayerTouchLock = .open
-    @State private var showLockControl: Bool = false
-    @State private var lockHideTask: Task<Void, Never>?
+    @State private var isScrubbing: Bool = false
+    @State private var hudHideTask: Task<Void, Never>?
+    @State private var gestureOverlay: PlayerGestureOverlayState?
+    @State private var gestureBadgeHideTask: Task<Void, Never>?
+    @State private var lastTapClock: CFTimeInterval = 0
+    @State private var lastTapLocation: CGPoint = .zero
+    @State private var preTapShowHUD: Bool = true
     @State private var selectedSideTab: SideTab = .comments
     @State private var activeSheet: ActiveSheet?
     @State private var suppressSwipeEnd: Bool = false
@@ -164,8 +169,9 @@ public struct ShortFeedStage: View {
             splitRatio: 0.56
         ).showsSecondary
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
+        let effectiveShowHUD = showHUD || controller.errorMessage != nil
         let isFullscreenActive = (canToggleFullCinema && isFullCinema)
-            || (!baseSplitShowsSecondary && !metrics.isTabletop && cleanScreen)
+            || (!baseSplitShowsSecondary && !metrics.isTabletop && !effectiveShowHUD)
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -214,6 +220,28 @@ public struct ShortFeedStage: View {
         }
         .onAppear {
             wireControllerCallbacks()
+            scheduleHUDAutoHide()
+        }
+        .onChange(of: controller.errorMessage) { _, err in
+            if err != nil {
+                hudHideTask?.cancel()
+                showHUD = true
+            }
+        }
+        .onChange(of: controller.isPlaying) { _, playing in
+            if !playing && !controller.isBuffering && !controller.isLoading {
+                hudHideTask?.cancel()
+                showHUD = true
+            } else if playing && showHUD {
+                scheduleHUDAutoHide()
+            }
+        }
+        .onChange(of: activeSheet?.id) { _, sheetId in
+            if sheetId != nil {
+                hudHideTask?.cancel()
+            } else if showHUD {
+                scheduleHUDAutoHide()
+            }
         }
         .onChange(of: canToggleFullCinema) { _, canToggle in
             if !canToggle && isFullCinema {
@@ -268,8 +296,10 @@ public struct ShortFeedStage: View {
             paginationTask?.cancel()
             paginationTask = nil
             isLoadingMoreCards = false
-            lockHideTask?.cancel()
-            lockHideTask = nil
+            hudHideTask?.cancel()
+            hudHideTask = nil
+            gestureBadgeHideTask?.cancel()
+            gestureBadgeHideTask = nil
             controller.setBoost2x(false)
             controller.onPlaybackEnded = nil
             controller.canAutoAdvanceNext = nil
@@ -289,8 +319,10 @@ public struct ShortFeedStage: View {
         isFullscreenActive: Bool
     ) -> some View {
         let isFolded = !canToggleFullCinema && !metrics.isTabletop
-        let showFloatingDock = isFolded && !cleanScreen && !lockState.isLocked
-        let showBottomControls = !metrics.isTabletop && !cleanScreen && !lockState.isLocked
+        let effectiveShowHUD = showHUD || controller.errorMessage != nil
+        let showFloatingDock = isFolded && effectiveShowHUD && !lockState.isLocked
+        let showBottomControls = !metrics.isTabletop && effectiveShowHUD && !lockState.isLocked
+        let showTopChrome = !lockState.isLocked && (effectiveShowHUD || metrics.isTabletop)
         let danmakuSupported = controller.session?.danmaku.supported ?? false
         let hasSubtitles = !(controller.session?.subtitles.isEmpty ?? true)
         let hasRoutes = (controller.session?.routes.count ?? 0) > 1
@@ -361,7 +393,7 @@ public struct ShortFeedStage: View {
 
                 // Touch gestures (disabled in Tabletop where bottom deck takes over, or when screen-locked).
                 if !metrics.isTabletop && !lockState.isLocked {
-                    gestureCatcherLayer
+                    gestureCatcherLayer(stageSize: geo.size)
                 }
 
                 // Paused center play button.
@@ -374,7 +406,7 @@ public struct ShortFeedStage: View {
                 {
                     Button {
                         controller.togglePlayPause()
-                        bumpLockControlVisibility()
+                        scheduleHUDAutoHide()
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 34))
@@ -395,6 +427,11 @@ public struct ShortFeedStage: View {
                     PlayerBoost2xBadge(topPadding: topSafePad + 44)
                 }
 
+                if let gestureOverlay {
+                    PlayerGestureOverlayBadge(state: gestureOverlay, accent: accent)
+                        .transition(.opacity)
+                }
+
                 if let errorMessage = controller.errorMessage {
                     PlayerErrorOverlay(
                         message: errorMessage,
@@ -409,17 +446,15 @@ public struct ShortFeedStage: View {
                     .padding(20)
                 }
 
-                // Top chrome bar (fits cleanly even on 374pt cover/split panes with zero overflow, single fullscreen button).
-                if !lockState.isLocked {
+                // Top chrome bar (hides cleanly on single tap just like LongPlayerStage; always reachable in Tabletop or on tap).
+                if showTopChrome {
                     VStack {
                         HStack(spacing: isCompactTopBar ? 2 : 4) {
                             closeCircleButton
-                            if !cleanScreen {
-                                indexCounterPill
-                            }
+                            indexCounterPill
                             Spacer(minLength: 4)
                             if !metrics.isTabletop {
-                                if danmakuSupported && !cleanScreen {
+                                if danmakuSupported {
                                     if isCompactTopBar {
                                         PlayerCircleIconButton(
                                             systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble",
@@ -427,10 +462,12 @@ public struct ShortFeedStage: View {
                                             accessibilityLabel: effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕"
                                         ) {
                                             toggleDanmaku()
+                                            scheduleHUDAutoHide()
                                         }
                                     } else {
                                         Button {
                                             toggleDanmaku()
+                                            scheduleHUDAutoHide()
                                         } label: {
                                             HStack(spacing: 4) {
                                                 Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
@@ -447,7 +484,7 @@ public struct ShortFeedStage: View {
                                     }
                                 }
 
-                                if hasSubtitles && !cleanScreen {
+                                if hasSubtitles {
                                     PlayerCircleIconButton(
                                         systemName: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
                                         foreground: effectiveSettings.subtitles ? accent : .white,
@@ -457,7 +494,7 @@ public struct ShortFeedStage: View {
                                     }
                                 }
 
-                                if controller.isPiPSupported && !cleanScreen {
+                                if controller.isPiPSupported {
                                     PlayerCircleIconButton(
                                         systemName: controller.isPiPActive ? "pip.exit" : "pip.enter",
                                         accessibilityLabel: "画中画"
@@ -475,12 +512,14 @@ public struct ShortFeedStage: View {
                                             withAnimation(.easeInOut(duration: 0.22)) {
                                                 isFullCinema.toggle()
                                             }
+                                            scheduleHUDAutoHide()
                                         }
                                     } else {
                                         Button {
                                             withAnimation(.easeInOut(duration: 0.22)) {
                                                 isFullCinema.toggle()
                                             }
+                                            scheduleHUDAutoHide()
                                         } label: {
                                             HStack(spacing: 5) {
                                                 Image(systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right")
@@ -496,21 +535,13 @@ public struct ShortFeedStage: View {
                                         .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                     }
                                 }
-
-                                PlayerCircleIconButton(
-                                    systemName: cleanScreen ? "eye.fill" : "eye.slash.fill",
-                                    accessibilityLabel: cleanScreen ? "退出清屏" : "清屏模式"
-                                ) {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        cleanScreen.toggle()
-                                    }
-                                }
                             }
                         }
                         .padding(.horizontal, 10)
                         .padding(.top, topSafePad)
                         Spacer()
                     }
+                    .transition(.opacity)
                 }
 
                 // Bottom metadata, floating right action dock (Folded), and scrub bar.
@@ -656,7 +687,18 @@ public struct ShortFeedStage: View {
                                 progressState: controller.progressState,
                                 accent: accent,
                                 compact: true,
-                                onSeek: { controller.seek(to: $0) }
+                                onSeek: {
+                                    controller.seek(to: $0)
+                                    scheduleHUDAutoHide()
+                                },
+                                onDraggingChanged: { dragging in
+                                    isScrubbing = dragging
+                                    if dragging {
+                                        hudHideTask?.cancel()
+                                    } else {
+                                        scheduleHUDAutoHide()
+                                    }
+                                }
                             )
                             .padding(.horizontal, 14)
                         }
@@ -670,14 +712,15 @@ public struct ShortFeedStage: View {
                         )
                         .allowsHitTesting(false)
                     )
+                    .transition(.opacity)
                 }
 
-                // Touch screen lock layer: hidden while playing unless paused, tapped, or actively locked.
+                // Touch screen lock layer: aligned with HUD visibility.
                 if !metrics.isTabletop {
                     PlayerTouchLockOverlay(
                         lock: $lockState,
-                        controlsVisible: !cleanScreen && (!controller.showsPauseControl || showLockControl),
-                        onUnlock: { bumpLockControlVisibility() }
+                        controlsVisible: effectiveShowHUD,
+                        onUnlock: { revealHUD() }
                     )
                     .padding(.leading, isFullscreenActive ? metrics.safeAreaInsets.leading : 0)
                 }
@@ -701,7 +744,12 @@ public struct ShortFeedStage: View {
         .buttonStyle(.plain)
     }
 
-    private var gestureCatcherLayer: some View {
+    private func gestureCatcherLayer(stageSize: CGSize) -> some View {
+        let tapGesture = SpatialTapGesture()
+            .onEnded { value in
+                handleSpatialTap(at: value.location, stageSize: stageSize)
+            }
+
         let boostGesture = LongPressGesture(minimumDuration: 0.34, maximumDistance: 18)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($isHoldBoosting) { value, state, _ in
@@ -745,24 +793,63 @@ public struct ShortFeedStage: View {
 
         return Color.clear
             .contentShape(Rectangle())
-            .onTapGesture {
-                let now = ProcessInfo.processInfo.systemUptime
-                guard !isHoldBoosting && (now - lastBoostEndedClock) > 0.25 else { return }
-                if cleanScreen {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        cleanScreen = false
-                    }
-                } else {
-                    controller.togglePlayPause()
-                }
-                bumpLockControlVisibility()
-            }
-            .gesture(swipeGesture)
+            .gesture(tapGesture)
+            .simultaneousGesture(swipeGesture)
             .simultaneousGesture(boostGesture)
     }
 
+    private func handleSpatialTap(at location: CGPoint, stageSize: CGSize) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !isHoldBoosting && !isSwipingVertically && (now - lastBoostEndedClock) > 0.25 else {
+            return
+        }
+        let deltaT = now - lastTapClock
+        let dist = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
+
+        if deltaT > 0 && deltaT <= 0.26 && dist < 64 {
+            // Double tap: restore pre-tap HUD visibility and run zone action (center play/pause, sides ±10s).
+            lastTapClock = 0
+            showHUD = preTapShowHUD
+            let width = max(stageSize.width, 1)
+            if !isLive && location.x < width * 0.30 {
+                controller.seekBy(-10)
+                showTransientGestureBadge(.seekStep(-10))
+                if showHUD {
+                    scheduleHUDAutoHide()
+                } else {
+                    hudHideTask?.cancel()
+                }
+            } else if !isLive && location.x > width * 0.70 {
+                controller.seekBy(10)
+                showTransientGestureBadge(.seekStep(10))
+                if showHUD {
+                    scheduleHUDAutoHide()
+                } else {
+                    hudHideTask?.cancel()
+                }
+            } else {
+                controller.togglePlayPause()
+                revealHUD()
+            }
+            return
+        }
+
+        // Single tap: instant HUD show/hide toggle with ZERO 300ms delay (standard video player UX).
+        preTapShowHUD = showHUD
+        lastTapClock = now
+        lastTapLocation = location
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showHUD.toggle()
+        }
+        if showHUD {
+            scheduleHUDAutoHide()
+        } else {
+            hudHideTask?.cancel()
+        }
+    }
+
     private func subtitleBottomPadding(isFolded: Bool, isTabletop: Bool) -> CGFloat {
-        if isTabletop || cleanScreen || lockState.isLocked {
+        if isTabletop || !showHUD || lockState.isLocked {
             return 16
         }
         return isFolded ? 154 : 88
@@ -1609,14 +1696,48 @@ public struct ShortFeedStage: View {
         return ""
     }
 
-    private func bumpLockControlVisibility() {
-        showLockControl = true
-        lockHideTask?.cancel()
-        lockHideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+    private func revealHUD() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showHUD = true
+        }
+        scheduleHUDAutoHide()
+    }
+
+    private func scheduleHUDAutoHide() {
+        hudHideTask?.cancel()
+        guard !isScrubbing,
+              activeSheet == nil,
+              controller.errorMessage == nil,
+              controller.showsPauseControl
+        else {
+            return
+        }
+        hudHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
             guard !Task.isCancelled else { return }
+            guard !isScrubbing,
+                  activeSheet == nil,
+                  controller.errorMessage == nil,
+                  controller.showsPauseControl
+            else {
+                return
+            }
             withAnimation(.easeInOut(duration: 0.22)) {
-                showLockControl = false
+                showHUD = false
+            }
+        }
+    }
+
+    private func showTransientGestureBadge(_ state: PlayerGestureOverlayState) {
+        gestureBadgeHideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.12)) {
+            gestureOverlay = state
+        }
+        gestureBadgeHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                gestureOverlay = nil
             }
         }
     }
@@ -1776,7 +1897,13 @@ public struct ShortFeedStage: View {
         } else {
             controller.applySettings(effectiveSettings)
         }
-        if postureStore.effectiveMetrics.supportsSideBySide
+        let splitShowsSecondary = DuoSplitGeometry.resolve(
+            metrics: postureStore.effectiveMetrics,
+            containerSize: postureStore.effectiveMetrics.containerSize,
+            splitRatio: 0.56
+        ).showsSecondary
+        if splitShowsSecondary
+            && !postureStore.effectiveMetrics.isTabletop
             && selectedSideTab == .comments
             && (!isSameActiveSession || controller.comments.isEmpty)
         {
