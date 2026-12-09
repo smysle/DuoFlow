@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--apply) MODE="apply"; shift ;;
 		--bump)  MODE="bump"; shift ;;
-		-h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,8p' "$0"; exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 done
@@ -58,8 +58,18 @@ fi
 
 # Upstream code pathspecs: keep Go module & desktop/TV paths aligned with upstream
 # while never clobbering DuoFlow docs, iOS app, or iOS scripts.
+BASE_FULL="$(git rev-parse "${BASE_SHA}^{commit}" 2>/dev/null || true)"
+HEAD_FULL="$(git rev-parse "${UPSTREAM_REMOTE}/main")"
+if [[ "$BASE_SHA" == "$HEAD_SHA" || ( -n "$BASE_FULL" && "$BASE_FULL" == "$HEAD_FULL" ) ]]; then
+	echo "==> Already up to date with $UPSTREAM_REMOTE/main ($HEAD_SHA)."
+	exit 0
+fi
+
+PATCH_FILE="$(mktemp "${TMPDIR:-/tmp}/duoflow-upstream.XXXXXX")"
+trap 'rm -f "$PATCH_FILE"' EXIT
+
 echo "==> Applying upstream code diff ($BASE_SHA..$UPSTREAM_REMOTE/main) with 3-way merge..."
-git diff "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
+git diff --binary "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
 	':(exclude)README.md' \
 	':(exclude)README.en.md' \
 	':(exclude)NOTICE' \
@@ -69,9 +79,23 @@ git diff "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
 	':(exclude)scripts/build-ios*.sh' \
 	':(exclude)scripts/sync-upstream.sh' \
 	':(exclude).upstream-sync' \
-| git apply --3way --index
+	> "$PATCH_FILE"
 
-echo "==> Upstream diff applied! Next steps:"
+if [[ ! -s "$PATCH_FILE" ]]; then
+	echo "==> No applicable upstream code changes in $BASE_SHA..$HEAD_SHA."
+	echo "    Run './scripts/sync-upstream.sh --bump' to advance .upstream-sync."
+	exit 0
+fi
+
+rc=0
+git apply --3way --index "$PATCH_FILE" || rc=$?
+
+if [[ "$rc" -ne 0 ]]; then
+	echo "==> Upstream diff applied with conflicts (exit $rc). Next steps:"
+else
+	echo "==> Upstream diff applied! Next steps:"
+fi
 echo "    1. Resolve any conflict markers if reported"
 echo "    2. Verify Go & iOS: go test -short . ./internal/... ./cmd/ioscore && ./scripts/build-ios.sh --test"
 echo "    3. Record synced commit: ./scripts/sync-upstream.sh --bump"
+exit "$rc"

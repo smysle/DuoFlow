@@ -144,7 +144,6 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
                 if !peerName.isEmpty { existing.name = peerName }
                 if !peerVersion.isEmpty { existing.version = peerVersion }
                 resolvedPeers[key] = existing
-                emitPeersLocked()
                 continue
             }
 
@@ -158,11 +157,16 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
             )
         }
 
-        // Remove vanished services
-        let staleKeys = Set(resolvedPeers.keys).subtracting(activeKeys)
+        // Remove vanished services and cancel any in-flight resolvers for them
+        let staleKeys = Set(resolvedPeers.keys)
+            .union(resolvers.keys)
+            .subtracting(activeKeys)
         for key in staleKeys {
             resolvedPeers.removeValue(forKey: key)
-            resolvers.removeValue(forKey: key)?.cancel()
+            if let conn = resolvers.removeValue(forKey: key) {
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+            }
         }
         emitPeersLocked()
     }
@@ -295,10 +299,10 @@ public struct CompanionPairView: View {
     public let client: any CoreClientProtocol
     public let status: CompanionStatus
     public let onCompanionChanged: () -> Void
-    public let isEmbedded: Bool
     public let accent: Color
+    public let onAccent: Color
     public let oledBlack: Bool
-    public let autoScanOnAppear: Bool
+    public let isActive: Bool
     public let onToast: ((String) -> Void)?
 
     @StateObject private var bonjourScanner = CompanionBonjourScanner()
@@ -330,19 +334,19 @@ public struct CompanionPairView: View {
         client: any CoreClientProtocol,
         status: CompanionStatus,
         onCompanionChanged: @escaping () -> Void,
-        isEmbedded: Bool = false,
         accent: Color = DuoTheme.accent,
+        onAccent: Color = DuoTheme.textPrimary,
         oledBlack: Bool = false,
-        autoScanOnAppear: Bool = true,
+        isActive: Bool = true,
         onToast: ((String) -> Void)? = nil
     ) {
         self.client = client
         self.status = status
         self.onCompanionChanged = onCompanionChanged
-        self.isEmbedded = isEmbedded
         self.accent = accent
+        self.onAccent = onAccent
         self.oledBlack = oledBlack
-        self.autoScanOnAppear = autoScanOnAppear
+        self.isActive = isActive
         self.onToast = onToast
     }
 
@@ -354,32 +358,21 @@ public struct CompanionPairView: View {
         Self.mergePeers(bonjour: bonjourScanner.peers, corePeers: goDiscoveredPeers)
     }
 
-    private var needsInitialManualScanPrompt: Bool {
-        !autoScanOnAppear
-            && !hasSearchedOnce
-            && !isGoDiscovering
-            && !bonjourScanner.isScanning
-            && mergedPeers.isEmpty
-            && !showManualEntry
-    }
-
     public var body: some View {
-        Group {
-            if isEmbedded {
-                contentStack
-            } else {
-                ScrollView {
-                    contentStack
-                        .padding(16)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .background(canvasBackground)
-            }
+        ScrollView {
+            contentStack
+                .padding(16)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .background(canvasBackground)
         .onAppear {
-            if autoScanOnAppear && !status.paired {
-                startCombinedDiscovery()
-            }
+            syncDiscoveryLifecycle()
+        }
+        .onChange(of: isActive) { _, _ in
+            syncDiscoveryLifecycle()
+        }
+        .onChange(of: status.paired) { _, _ in
+            syncDiscoveryLifecycle()
         }
         .onDisappear {
             stopDiscovery()
@@ -413,15 +406,13 @@ public struct CompanionPairView: View {
                 }
                 .padding(12)
                 .background(
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(feedbackIsError ? DuoTheme.danger.opacity(0.16) : DuoTheme.ok.opacity(0.14))
                 )
             }
 
             if let target = pairingTarget {
                 pinEntryCard(for: target)
-            } else if needsInitialManualScanPrompt {
-                manualScanPromptCard
             } else {
                 discoveryControls
                 if showManualEntry {
@@ -432,41 +423,11 @@ public struct CompanionPairView: View {
         }
     }
 
-    private var manualScanPromptCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("点击下方按钮扫描同一 Wi-Fi 下的桌面端或 NAS 客厅伴侣，也可直接手动输入 IP 地址。")
-                .font(.caption)
-                .foregroundStyle(DuoTheme.textSecondary)
-
-            HStack(spacing: 10) {
-                Button {
-                    showManualEntry = false
-                    startCombinedDiscovery()
-                } label: {
-                    Label("扫描局域网伴侣", systemImage: "dot.radiowaves.left.and.right")
-                }
-                .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-
-                Button {
-                    manualError = ""
-                    showManualEntry = true
-                } label: {
-                    Label("手动输入地址", systemImage: "keyboard")
-                }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surfaceElevated.opacity(0.55)))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
-    }
-
     private var pairedStatusCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Circle()
-                    .fill(status.online ? DuoTheme.ok : (status.paired ? Color.orange : DuoTheme.textTertiary))
+                    .fill(status.online ? DuoTheme.ok : (status.paired ? DuoTheme.warning : DuoTheme.textTertiary))
                     .frame(width: 12, height: 12)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -492,12 +453,12 @@ public struct CompanionPairView: View {
                 if status.paired {
                     Text(status.online ? "在线" : "离线")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(status.online ? DuoTheme.ok : .orange)
+                        .foregroundStyle(status.online ? DuoTheme.ok : DuoTheme.warning)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(
                             Capsule()
-                                .fill((status.online ? DuoTheme.ok : Color.orange).opacity(0.16))
+                                .fill((status.online ? DuoTheme.ok : DuoTheme.warning).opacity(0.16))
                         )
                 }
             }
@@ -529,7 +490,7 @@ public struct CompanionPairView: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated.opacity(0.65)))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuoTheme.surfaceElevated.opacity(0.65)))
 
                 HStack(spacing: 10) {
                     Button {
@@ -566,8 +527,8 @@ public struct CompanionPairView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     private var statusHeadline: String {
@@ -584,7 +545,7 @@ public struct CompanionPairView: View {
         HStack(spacing: 10) {
             Button {
                 showManualEntry = false
-                startCombinedDiscovery()
+                startCombinedDiscovery(clearFeedback: true)
             } label: {
                 HStack(spacing: 6) {
                     if isGoDiscovering {
@@ -626,8 +587,8 @@ public struct CompanionPairView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(DuoTheme.stroke, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuoTheme.surfaceElevated))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
 
                 Button("下一步") {
                     beginManualPairing()
@@ -642,8 +603,8 @@ public struct CompanionPairView: View {
             }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -658,7 +619,7 @@ public struct CompanionPairView: View {
             if !discoveryError.isEmpty {
                 Text(discoveryError)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DuoTheme.warning)
             }
 
             if !mergedPeers.isEmpty {
@@ -676,7 +637,7 @@ public struct CompanionPairView: View {
                                     .font(.title3)
                                     .foregroundStyle(accent)
                                     .frame(width: 36, height: 36)
-                                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(peer.name.isEmpty ? peer.host : peer.name)
@@ -697,8 +658,8 @@ public struct CompanionPairView: View {
                                     .foregroundStyle(DuoTheme.textTertiary)
                             }
                             .padding(12)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(DuoTheme.stroke, lineWidth: 1))
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -709,7 +670,8 @@ public struct CompanionPairView: View {
                     .foregroundStyle(DuoTheme.textSecondary)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
             }
         }
     }
@@ -750,9 +712,9 @@ public struct CompanionPairView: View {
                             .foregroundStyle(DuoTheme.textPrimary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 52)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated))
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuoTheme.surfaceElevated))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .stroke(
                                         index == pinCode.count && pinFieldFocused ? accent : DuoTheme.stroke,
                                         lineWidth: index == pinCode.count && pinFieldFocused ? 1.5 : 1
@@ -787,13 +749,14 @@ public struct CompanionPairView: View {
                     .foregroundStyle(DuoTheme.danger)
             }
 
+            let confirmDisabled = isPairing || pinCode.count != 6
             HStack(spacing: 10) {
                 Button {
                     Task { await submitPairing(peer: peer) }
                 } label: {
                     HStack(spacing: 6) {
                         if isPairing {
-                            ProgressView().controlSize(.small).tint(DuoTheme.textPrimary)
+                            ProgressView().controlSize(.small).tint(onAccent)
                         } else {
                             Image(systemName: "checkmark.circle.fill")
                         }
@@ -801,13 +764,14 @@ public struct CompanionPairView: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-                .disabled(isPairing || pinCode.count != 6)
+                .buttonStyle(DuoSolidButtonStyle(accent: accent, onAccent: onAccent))
+                .disabled(confirmDisabled)
+                .opacity(confirmDisabled ? 0.5 : 1.0)
             }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent.opacity(0.45), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
         .onAppear {
             pinFieldFocused = true
         }
@@ -821,12 +785,24 @@ public struct CompanionPairView: View {
 
     // MARK: - Actions
 
-    private func startCombinedDiscovery() {
+    private func syncDiscoveryLifecycle() {
+        if isActive && !status.paired {
+            if !bonjourScanner.isScanning && !isGoDiscovering {
+                startCombinedDiscovery()
+            }
+        } else {
+            stopDiscovery()
+        }
+    }
+
+    private func startCombinedDiscovery(clearFeedback: Bool = false) {
         discoveryTask?.cancel()
         discoveryGeneration += 1
         let generation = discoveryGeneration
         discoveryError = ""
-        feedbackMessage = ""
+        if clearFeedback {
+            feedbackMessage = ""
+        }
         isGoDiscovering = true
         bonjourScanner.start()
 
@@ -900,6 +876,7 @@ public struct CompanionPairView: View {
                 pairingTarget = nil
                 pinCode = ""
                 pinFieldFocused = false
+                onCompanionChanged()
                 let name = result.peerName.isEmpty ? peer.name : result.peerName
                 reportFeedback("已成功配对「\(name)」，正在同步配置…", isError: false)
                 let synced: Bool
@@ -1057,21 +1034,36 @@ public struct CompanionPairView: View {
         return "\(host):\(port)"
     }
 
+    @MainActor
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    @MainActor
+    private static let isoPlainFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    @MainActor
+    private static let syncDisplayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    @MainActor
     private static func formatSyncTimestamp(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = iso.date(from: trimmed) ?? {
-            let plain = ISO8601DateFormatter()
-            plain.formatOptions = [.withInternetDateTime]
-            return plain.date(from: trimmed)
-        }()
+        let date = isoFractionalFormatter.date(from: trimmed)
+            ?? isoPlainFormatter.date(from: trimmed)
         guard let date else { return trimmed }
-        let display = DateFormatter()
-        display.locale = Locale(identifier: "zh_CN")
-        display.dateFormat = "MM-dd HH:mm:ss"
-        return display.string(from: date)
+        return syncDisplayFormatter.string(from: date)
     }
 
     /// Deduplicates Bonjour peers and Go core probe peers by peer ID or `host:port`.

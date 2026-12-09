@@ -152,8 +152,10 @@ public enum BookSpreadPaginator {
         chapter: ReadChapter,
         columnWidth: CGFloat,
         columnHeight: CGFloat,
-        preferences: ReaderPreferences
+        preferences: ReaderPreferences,
+        isCancelled: @Sendable () -> Bool = { false }
     ) -> [ReaderPageSlice] {
+        if isCancelled() { return [] }
         let safeWidth = max(120, columnWidth)
         let safeHeight = max(180, columnHeight - 12)
         let fontSize = max(14, min(32, preferences.fontSize))
@@ -163,7 +165,10 @@ public enum BookSpreadPaginator {
         let bodyFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
         let titleFont = UIFont.systemFont(ofSize: fontSize + 6, weight: .bold)
         let noticeFont = UIFont.systemFont(ofSize: max(13, fontSize - 3), weight: .regular)
-        let singleLineHeight = measureTextHeight("汉", width: safeWidth, font: bodyFont, lineSpacing: lineSpacing)
+        let bodyAttrs = textAttributes(font: bodyFont, lineSpacing: lineSpacing)
+        let titleAttrs = textAttributes(font: titleFont, lineSpacing: lineSpacing * 0.75)
+        let noticeAttrs = textAttributes(font: noticeFont, lineSpacing: 4)
+        let singleLineHeight = measureTextHeight("汉", width: safeWidth, attributes: bodyAttrs)
 
         var pages: [ReaderPageSlice] = []
         var currentBlocks: [ReaderPageBlock] = []
@@ -199,13 +204,13 @@ public enum BookSpreadPaginator {
         if !headerTitle.isEmpty || !headerNotice.isEmpty {
             var headerHeight: CGFloat = 14
             if !headerTitle.isEmpty {
-                headerHeight += measureTextHeight(headerTitle, width: safeWidth, font: titleFont, lineSpacing: lineSpacing * 0.75)
+                headerHeight += measureTextHeight(headerTitle, width: safeWidth, attributes: titleAttrs)
             }
             if !headerTitle.isEmpty && !headerNotice.isEmpty {
                 headerHeight += 10
             }
             if !headerNotice.isEmpty {
-                headerHeight += measureTextHeight(headerNotice, width: max(80, safeWidth - 20), font: noticeFont, lineSpacing: 4) + 18
+                headerHeight += measureTextHeight(headerNotice, width: max(80, safeWidth - 20), attributes: noticeAttrs) + 18
             }
             currentBlocks.append(.chapterHeader(title: headerTitle, notice: headerNotice))
             currentY = headerHeight
@@ -220,23 +225,26 @@ public enum BookSpreadPaginator {
 
         // Paragraphs
         for (pIdx, rawParagraph) in chapter.paragraphs.enumerated() {
+            if isCancelled() { return [] }
             let trimmed = rawParagraph.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
 
-            var remaining = trimmed
+            var remaining: Substring = trimmed[...]
+            var remainingCharCount = trimmed.count
             var sliceIndex = 0
             var charOffset = 0
 
             while !remaining.isEmpty {
+                if isCancelled() { return [] }
                 let indented = (sliceIndex == 0)
-                let renderText = indented ? ("\u{3000}\u{3000}" + remaining) : remaining
+                let renderText = indented ? ("\u{3000}\u{3000}" + remaining) : String(remaining)
                 let gapBefore: CGFloat = currentBlocks.isEmpty ? 0 : paragraphSpacing
-                let textHeight = measureTextHeight(renderText, width: safeWidth, font: bodyFont, lineSpacing: lineSpacing)
+                let textHeight = measureTextHeight(renderText, width: safeWidth, attributes: bodyAttrs)
 
                 if currentY + gapBefore + textHeight <= safeHeight {
                     let blockStart = charOffset
-                    let blockEnd = charOffset + remaining.count
-                    currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: remaining, indented: indented))
+                    let blockEnd = charOffset + remainingCharCount
+                    currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: String(remaining), indented: indented))
                     currentY += gapBefore + textHeight
                     if firstParagraphInPage == nil {
                         firstParagraphInPage = pIdx
@@ -244,7 +252,8 @@ public enum BookSpreadPaginator {
                     }
                     lastParagraphInPage = pIdx
                     lastParagraphCharOffset = blockEnd
-                    remaining = ""
+                    remaining = trimmed[trimmed.endIndex...]
+                    remainingCharCount = 0
                 } else {
                     let availableHeight = safeHeight - currentY
                     let maxHeight = max(1, availableHeight - gapBefore)
@@ -254,14 +263,16 @@ public enum BookSpreadPaginator {
                         continue
                     }
 
-                    let splitCount = maxFittingCharacterCount(
-                        text: remaining,
+                    let (splitIndex, splitCount) = maxFittingPrefix(
+                        in: remaining,
+                        totalCharCount: remainingCharCount,
                         indented: indented,
                         width: safeWidth,
                         maxHeight: maxHeight,
-                        font: bodyFont,
-                        lineSpacing: lineSpacing
+                        attributes: bodyAttrs,
+                        isCancelled: isCancelled
                     )
+                    if isCancelled() { return [] }
 
                     if splitCount <= 0 {
                         if !currentBlocks.isEmpty {
@@ -269,11 +280,11 @@ public enum BookSpreadPaginator {
                             continue
                         }
                         // Force progress with at least one chunk on an empty page so pagination always terminates.
-                        let fallbackCount = min(remaining.count, 16)
-                        let splitIdx = remaining.index(remaining.startIndex, offsetBy: fallbackCount)
-                        let chunk = String(remaining[..<splitIdx])
+                        let fallbackCount = min(remainingCharCount, 16)
+                        let fallbackIdx = remaining.index(remaining.startIndex, offsetBy: fallbackCount)
+                        let chunk = String(remaining[..<fallbackIdx])
                         let blockStart = charOffset
-                        let blockEnd = charOffset + chunk.count
+                        let blockEnd = charOffset + fallbackCount
                         currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: chunk, indented: indented))
                         if firstParagraphInPage == nil {
                             firstParagraphInPage = pIdx
@@ -282,15 +293,17 @@ public enum BookSpreadPaginator {
                         lastParagraphInPage = pIdx
                         lastParagraphCharOffset = blockEnd
                         flushPage()
-                        let tail = remaining[splitIdx...]
-                        let skipped = tail.count - tail.drop(while: { $0.isWhitespace || $0.isNewline }).count
+                        let afterSplit = remaining[fallbackIdx...]
+                        let nextStart = afterSplit.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }) ?? afterSplit.endIndex
+                        let skipped = afterSplit.distance(from: afterSplit.startIndex, to: nextStart)
                         charOffset = blockEnd + skipped
-                        remaining = String(tail).trimmingCharacters(in: .whitespacesAndNewlines)
+                        remaining = afterSplit[nextStart...]
+                        remainingCharCount = max(0, remainingCharCount - fallbackCount - skipped)
                         sliceIndex += 1
-                    } else if splitCount >= remaining.count {
+                    } else if splitCount >= remainingCharCount {
                         let blockStart = charOffset
-                        let blockEnd = charOffset + remaining.count
-                        currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: remaining, indented: indented))
+                        let blockEnd = charOffset + remainingCharCount
+                        currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: String(remaining), indented: indented))
                         currentY += gapBefore + textHeight
                         if firstParagraphInPage == nil {
                             firstParagraphInPage = pIdx
@@ -298,15 +311,15 @@ public enum BookSpreadPaginator {
                         }
                         lastParagraphInPage = pIdx
                         lastParagraphCharOffset = blockEnd
-                        remaining = ""
+                        remaining = trimmed[trimmed.endIndex...]
+                        remainingCharCount = 0
                         if currentY >= safeHeight {
                             flushPage()
                         }
                     } else {
-                        let splitIdx = remaining.index(remaining.startIndex, offsetBy: splitCount)
-                        let chunk = String(remaining[..<splitIdx])
+                        let chunk = String(remaining[..<splitIndex])
                         let blockStart = charOffset
-                        let blockEnd = charOffset + chunk.count
+                        let blockEnd = charOffset + splitCount
                         currentBlocks.append(.paragraph(paragraphIndex: pIdx, sliceIndex: sliceIndex, text: chunk, indented: indented))
                         if firstParagraphInPage == nil {
                             firstParagraphInPage = pIdx
@@ -315,15 +328,19 @@ public enum BookSpreadPaginator {
                         lastParagraphInPage = pIdx
                         lastParagraphCharOffset = blockEnd
                         flushPage()
-                        let tail = remaining[splitIdx...]
-                        let skipped = tail.count - tail.drop(while: { $0.isWhitespace || $0.isNewline }).count
+                        let afterSplit = remaining[splitIndex...]
+                        let nextStart = afterSplit.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }) ?? afterSplit.endIndex
+                        let skipped = afterSplit.distance(from: afterSplit.startIndex, to: nextStart)
                         charOffset = blockEnd + skipped
-                        remaining = String(tail).trimmingCharacters(in: .whitespacesAndNewlines)
+                        remaining = afterSplit[nextStart...]
+                        remainingCharCount = max(0, remainingCharCount - splitCount - skipped)
                         sliceIndex += 1
                     }
                 }
             }
         }
+
+        if isCancelled() { return [] }
 
         // Chapter end marker / transition button
         let endBlockHeight: CGFloat = chapter.nextId.isEmpty ? 42 : 56
@@ -385,50 +402,116 @@ public enum BookSpreadPaginator {
         return max(0, pages.count - 1)
     }
 
-    private static func measureTextHeight(_ text: String, width: CGFloat, font: UIFont, lineSpacing: CGFloat) -> CGFloat {
+    private static func textAttributes(font: UIFont, lineSpacing: CGFloat) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         style.lineBreakMode = .byWordWrapping
-        let attrs: [NSAttributedString.Key: Any] = [
+        return [
             .font: font,
             .paragraphStyle: style,
         ]
+    }
+
+    private static func measureTextHeight(
+        _ text: String,
+        width: CGFloat,
+        attributes: [NSAttributedString.Key: Any]
+    ) -> CGFloat {
         let rect = (text as NSString).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attrs,
+            attributes: attributes,
             context: nil
         )
         return ceil(rect.height * 1.06) + 2
     }
 
-    private static func maxFittingCharacterCount(
-        text: String,
+    private static func maxFittingPrefix(
+        in text: Substring,
+        totalCharCount: Int,
         indented: Bool,
         width: CGFloat,
         maxHeight: CGFloat,
-        font: UIFont,
-        lineSpacing: CGFloat
-    ) -> Int {
-        let chars = Array(text)
-        guard !chars.isEmpty else { return 0 }
+        attributes: [NSAttributedString.Key: Any],
+        isCancelled: () -> Bool
+    ) -> (endIndex: String.Index, charCount: Int) {
+        guard totalCharCount > 0 else { return (text.startIndex, 0) }
         var low = 1
-        var high = chars.count
-        var best = 0
+        var high = totalCharCount
+        var bestCount = 0
+        var bestIndex = text.startIndex
         let prefixStr = indented ? "\u{3000}\u{3000}" : ""
 
         while low <= high {
+            if isCancelled() { return (text.startIndex, 0) }
             let mid = (low + high) / 2
-            let candidate = prefixStr + String(chars[0..<mid])
-            let h = measureTextHeight(candidate, width: width, font: font, lineSpacing: lineSpacing)
+            let midIndex = text.index(text.startIndex, offsetBy: mid)
+            let candidate = indented ? (prefixStr + text[..<midIndex]) : String(text[..<midIndex])
+            let h = measureTextHeight(candidate, width: width, attributes: attributes)
             if h <= maxHeight {
-                best = mid
+                bestCount = mid
+                bestIndex = midIndex
                 low = mid + 1
             } else {
                 high = mid - 1
             }
         }
-        return best
+        return (bestIndex, bestCount)
+    }
+}
+
+private final class PaginationCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+@MainActor
+private final class ReaderScrollBox {
+    var progressRatio: CGFloat = 0
+}
+
+private struct ReaderPaperPillButtonStyle: PrimitiveButtonStyle {
+    let active: Bool
+    let accent: Color
+    let darkPaper: Bool
+    let paperColor: Color
+    let inkColor: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fill: Color = darkPaper
+            ? (active ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
+            : (active ? accent.opacity(0.20) : inkColor.opacity(0.07))
+        let stroke: Color = darkPaper
+            ? (active ? accent.opacity(0.65) : DuoTheme.stroke)
+            : (active ? accent.opacity(0.65) : inkColor.opacity(0.22))
+        let foreground: Color = darkPaper ? DuoTheme.textPrimary : inkColor
+
+        return Button(action: configuration.trigger) {
+            configuration.label
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(darkPaper ? fill : paperColor)
+                        .overlay(Capsule().fill(darkPaper ? Color.clear : fill))
+                        .overlay(Capsule().stroke(stroke, lineWidth: 1))
+                )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -440,9 +523,14 @@ private struct ReaderScrollRatioPreferenceKey: PreferenceKey {
 }
 
 private struct ReaderVisibleParagraphsPreferenceKey: PreferenceKey {
-    static let defaultValue: [Int: CGFloat] = [:]
-    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    static let defaultValue: Int? = nil
+    static func reduce(value: inout Int?, nextValue: () -> Int?) {
+        guard let next = nextValue() else { return }
+        if let current = value {
+            value = min(current, next)
+        } else {
+            value = next
+        }
     }
 }
 
@@ -514,11 +602,12 @@ public struct ReaderView: View {
     @State private var pendingTargetItemId: String = ""
     @State private var pendingTargetAtEnd: Bool = false
     @State private var loadGeneration: Int = 0
+    @State private var chapterAppliedGeneration: Int = 0
     @State private var currentParagraph: Int = 0
     @State private var currentParagraphCharOffset: Int = 0
     @State private var currentPageIndex: Int = 0
     @State private var pendingJumpToEnd: Bool = false
-    @State private var scrollProgressRatio: CGFloat = 0
+    @State private var scrollBox = ReaderScrollBox()
     @State private var pendingScrollRatioForPageSync: CGFloat?
     @State private var pages: [ReaderPageSlice] = []
     @State private var pagesChapterId: String = ""
@@ -585,7 +674,17 @@ public struct ReaderView: View {
     }
 
     private var secondaryInkColor: Color {
-        preferences.darkPaper ? Color(hex: "#8E887A") : Color(hex: "#7A7060")
+        preferences.darkPaper ? DuoTheme.readerDarkMuted : DuoTheme.readerLightMuted
+    }
+
+    private func paperPillStyle(active: Bool) -> ReaderPaperPillButtonStyle {
+        ReaderPaperPillButtonStyle(
+            active: active,
+            accent: accentColor,
+            darkPaper: preferences.darkPaper,
+            paperColor: paperColor,
+            inkColor: inkColor
+        )
     }
 
     private var accentColor: Color {
@@ -657,6 +756,7 @@ public struct ReaderView: View {
                         .padding(.top, 14)
                         Spacer()
                     }
+                    .environment(\.colorScheme, .dark)
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
@@ -673,10 +773,11 @@ public struct ReaderView: View {
                 }
             }
             .onChange(of: geomSig) { _, _ in
-                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
+                let debounce: UInt64 = pagesReadyForCurrentChapter ? 120_000_000 : 0
+                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: debounce)
             }
             .onChange(of: typographySignature) { _, _ in
-                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
+                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 120_000_000)
             }
             .onChange(of: useScrollModeInFolded) { wasScroll, isScroll in
                 Self.savePreferences(preferences, useScrollModeInFolded: isScroll)
@@ -785,6 +886,8 @@ public struct ReaderView: View {
                     } else if let rightSlice {
                         pageSliceContent(slice: rightSlice, chapter: chapter, suppressChapterEnd: false)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if chapter.locked && chapter.paragraphs.isEmpty {
+                        Color.clear
                     } else {
                         blankTrailingPageColophon(chapter: chapter)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -894,7 +997,7 @@ public struct ReaderView: View {
                         Label("上一页", systemImage: "chevron.left")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                    .buttonStyle(paperPillStyle(active: false))
 
                     Button {
                         turnPage(+1)
@@ -905,7 +1008,7 @@ public struct ReaderView: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                    .buttonStyle(paperPillStyle(active: true))
                 }
                 .frame(maxWidth: 420)
             }
@@ -916,7 +1019,7 @@ public struct ReaderView: View {
                 } label: {
                     Label("上一章", systemImage: "backward.end.fill")
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: false))
                 .disabled(chapter.prevId.isEmpty)
                 .opacity(chapter.prevId.isEmpty ? 0.45 : 1)
 
@@ -927,7 +1030,7 @@ public struct ReaderView: View {
                 } label: {
                     Label("菜单设置", systemImage: "slider.horizontal.3")
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: false))
 
                 if let onOpenTOC {
                     Button {
@@ -938,7 +1041,7 @@ public struct ReaderView: View {
                     } label: {
                         Label("目录", systemImage: "list.bullet")
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                    .buttonStyle(paperPillStyle(active: false))
                 }
 
                 Button {
@@ -946,7 +1049,7 @@ public struct ReaderView: View {
                 } label: {
                     Label("下一章", systemImage: "forward.end.fill")
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: false))
                 .disabled(chapter.nextId.isEmpty)
                 .opacity(chapter.nextId.isEmpty ? 0.45 : 1)
             }
@@ -1002,7 +1105,7 @@ public struct ReaderView: View {
                 } label: {
                     Label("本章完 · 进入下一章", systemImage: "arrow.right")
                 }
-                .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: true))
 
                 Text("或向左滑动继续阅读")
                     .font(.caption)
@@ -1110,7 +1213,7 @@ public struct ReaderView: View {
                                                 let visible = frame.maxY > 12 && frame.minY < scrollViewportHeight
                                                 Color.clear.preference(
                                                     key: ReaderVisibleParagraphsPreferenceKey.self,
-                                                    value: visible ? [idx: frame.minY] : [:]
+                                                    value: visible ? idx : nil
                                                 )
                                             }
                                         )
@@ -1137,15 +1240,13 @@ public struct ReaderView: View {
                 }
                 .coordinateSpace(name: "readerScroll")
                 .onPreferenceChange(ReaderScrollRatioPreferenceKey.self) { ratio in
-                    scrollProgressRatio = ratio
+                    scrollBox.progressRatio = ratio
                 }
-                .onPreferenceChange(ReaderVisibleParagraphsPreferenceKey.self) { visibleMap in
-                    guard let topIdx = visibleMap.keys.min() else { return }
-                    if topIdx != currentParagraph {
-                        currentParagraph = topIdx
-                        currentParagraphCharOffset = 0
-                        scheduleDebouncedSave()
-                    }
+                .onPreferenceChange(ReaderVisibleParagraphsPreferenceKey.self) { topIdx in
+                    guard let topIdx, topIdx != currentParagraph else { return }
+                    currentParagraph = topIdx
+                    currentParagraphCharOffset = 0
+                    scheduleDebouncedSave()
                 }
                 .onAppear {
                     if pendingJumpToEnd {
@@ -1156,7 +1257,7 @@ public struct ReaderView: View {
                     }
                 }
                 .onChange(of: chapter.itemId) { _, _ in
-                    scrollProgressRatio = 0
+                    scrollBox.progressRatio = 0
                     if pendingJumpToEnd {
                         proxy.scrollTo("chapter_end", anchor: .bottom)
                         pendingJumpToEnd = false
@@ -1226,7 +1327,7 @@ public struct ReaderView: View {
                                 } label: {
                                     Label("本章完 · 进入下一章", systemImage: "arrow.right")
                                 }
-                                .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                                .buttonStyle(paperPillStyle(active: true))
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .padding(.top, 14)
                             } else {
@@ -1247,13 +1348,13 @@ public struct ReaderView: View {
     private func noticeBox(_ notice: String) -> some View {
         Text(notice)
             .font(.system(size: max(13, preferences.fontSize - 3)))
-            .foregroundStyle(Color(hex: "#D99A44"))
+            .foregroundStyle(DuoTheme.readerNotice)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(hex: "#D99A44").opacity(0.12))
+                    .fill(DuoTheme.readerNotice.opacity(0.12))
             )
     }
 
@@ -1261,7 +1362,7 @@ public struct ReaderView: View {
         VStack(spacing: 14) {
             Image(systemName: "lock.fill")
                 .font(.title2)
-                .foregroundStyle(Color(hex: "#D99A44"))
+                .foregroundStyle(DuoTheme.readerNotice)
             Text(chapter.notice.isEmpty ? "当前章节需要登录后解锁阅读" : chapter.notice)
                 .font(.subheadline)
                 .foregroundStyle(secondaryInkColor)
@@ -1272,12 +1373,12 @@ public struct ReaderView: View {
                     Button("前往登录") {
                         onOpenLogin(.fanqie)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                    .buttonStyle(paperPillStyle(active: true))
                 }
                 Button("重新加载") {
                     Task { await loadChapter(itemId: chapter.itemId, atEnd: false) }
                 }
-                .buttonStyle(DuoPillButtonStyle(active: onOpenLogin == nil, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: onOpenLogin == nil))
             }
         }
         .frame(maxWidth: .infinity)
@@ -1290,14 +1391,14 @@ public struct ReaderView: View {
                 Button("上一章") {
                     turnChapter(-1, atEnd: false)
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: false))
             }
             Spacer()
             if !chapter.nextId.isEmpty {
                 Button("下一章") {
                     turnChapter(+1, atEnd: false)
                 }
-                .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                .buttonStyle(paperPillStyle(active: true))
             } else {
                 Text("全书完")
                     .font(.subheadline.weight(.medium))
@@ -1359,17 +1460,21 @@ public struct ReaderView: View {
                             Text("退出阅读")
                                 .font(.subheadline.weight(.medium))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(DuoTheme.textPrimary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                        .background(
+                            Capsule()
+                                .fill(DuoTheme.surfaceElevated)
+                                .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                        )
                     }
                     .buttonStyle(.plain)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(book.title.isEmpty ? (chapter?.bookTitle ?? "") : book.title)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(DuoTheme.textPrimary)
                             .lineLimit(1)
                         if let ch = chapter {
                             Text("\(ch.title) · 第 \(ch.index + 1)/\(max(ch.total, ch.index + 1)) 章")
@@ -1391,10 +1496,14 @@ public struct ReaderView: View {
                         } label: {
                             Label("目录", systemImage: "list.bullet")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(DuoTheme.textPrimary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(Capsule().fill(Color.white.opacity(0.14)))
+                                .background(
+                                    Capsule()
+                                        .fill(DuoTheme.surfaceElevated)
+                                        .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -1509,10 +1618,12 @@ public struct ReaderView: View {
                             .frame(width: 48, alignment: .leading)
 
                         ForEach([(0, "窄"), (1, "中"), (2, "宽")], id: \.0) { preset, title in
-                            Button(title) {
+                            Button {
                                 preferences.marginPreset = preset
+                            } label: {
+                                Text(title)
+                                    .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
                             .buttonStyle(DuoPillButtonStyle(active: preferences.marginPreset == preset, accent: accentColor))
                         }
                     }
@@ -1551,16 +1662,20 @@ public struct ReaderView: View {
                                     .fill(accentColor.opacity(0.16))
                             )
                         } else {
-                            Button("单页翻页") {
+                            Button {
                                 useScrollModeInFolded = false
+                            } label: {
+                                Text("单页翻页")
+                                    .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
                             .buttonStyle(DuoPillButtonStyle(active: !useScrollModeInFolded, accent: accentColor))
 
-                            Button("平滑滚动") {
+                            Button {
                                 useScrollModeInFolded = true
+                            } label: {
+                                Text("平滑滚动")
+                                    .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
                             .buttonStyle(DuoPillButtonStyle(active: useScrollModeInFolded, accent: accentColor))
                         }
                     }
@@ -1579,6 +1694,7 @@ public struct ReaderView: View {
                 .padding(.bottom, 14)
             }
         }
+        .environment(\.colorScheme, .dark)
     }
 
     private func paperThemeButton(title: String, dark: Bool) -> some View {
@@ -1595,23 +1711,10 @@ public struct ReaderView: View {
                     .overlay(Circle().stroke(swatchInk.opacity(0.45), lineWidth: 1))
                     .frame(width: 16, height: 16)
                 Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(DuoTheme.textPrimary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
-            .background(
-                Capsule()
-                    .fill(selected ? accentColor.opacity(0.24) : DuoTheme.surfaceElevated)
-                    .overlay(
-                        Capsule().stroke(
-                            selected ? accentColor.opacity(0.65) : DuoTheme.stroke,
-                            lineWidth: 1
-                        )
-                    )
-            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoPillButtonStyle(active: selected, accent: accentColor, compact: true))
     }
 
     // MARK: - Loading & Error Canvases
@@ -1650,6 +1753,7 @@ public struct ReaderView: View {
             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
         }
         .padding(20)
+        .environment(\.colorScheme, .dark)
     }
 
     private func floatingChapterErrorOverlay(_ error: ErrorDetail) -> some View {
@@ -1682,6 +1786,7 @@ public struct ReaderView: View {
             }
             .padding(20)
         }
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Navigation Gestures & Page Turns
@@ -1770,7 +1875,7 @@ public struct ReaderView: View {
         } else {
             creaseKey = "none"
         }
-        return "\(Int(size.width))x\(Int(size.height))|\(isSpreadMode)|\(usesHorizontalCreaseLayout)|\(creaseKey)|\(chapter?.itemId ?? "")|\(loadGeneration)"
+        return "\(Int(size.width))x\(Int(size.height))|\(isSpreadMode)|\(usesHorizontalCreaseLayout)|\(creaseKey)|\(chapter?.itemId ?? "")|\(chapterAppliedGeneration)"
     }
 
     private func fullLayoutSignature(size: CGSize, originInRoot: CGPoint) -> String {
@@ -1778,8 +1883,8 @@ public struct ReaderView: View {
     }
 
     private func effectiveScrollRatio() -> CGFloat {
-        if scrollProgressRatio > 0.001 {
-            return min(1, max(0, scrollProgressRatio))
+        if scrollBox.progressRatio > 0.001 {
+            return min(1, max(0, scrollBox.progressRatio))
         }
         let totalParagraphs = max(1, (chapter?.paragraphs.count ?? 1) - 1)
         return min(1, max(0, CGFloat(currentParagraph) / CGFloat(totalParagraphs)))
@@ -1849,6 +1954,7 @@ public struct ReaderView: View {
         paginationTask?.cancel()
         paginationGeneration += 1
         let gen = paginationGeneration
+        let cancellationFlag = PaginationCancellationFlag()
 
         paginationTask = Task {
             if debounceNanoseconds > 0 {
@@ -1856,16 +1962,21 @@ public struct ReaderView: View {
                 guard !Task.isCancelled else { return }
             }
 
-            let computed = await Task.detached(priority: .userInitiated) {
-                BookSpreadPaginator.paginate(
-                    chapter: chapterSnapshot,
-                    columnWidth: columnWidth,
-                    columnHeight: availableHeight,
-                    preferences: prefsSnapshot
-                )
-            }.value
+            let computed = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    BookSpreadPaginator.paginate(
+                        chapter: chapterSnapshot,
+                        columnWidth: columnWidth,
+                        columnHeight: availableHeight,
+                        preferences: prefsSnapshot,
+                        isCancelled: { cancellationFlag.isCancelled }
+                    )
+                }.value
+            } onCancel: {
+                cancellationFlag.cancel()
+            }
 
-            guard !Task.isCancelled, gen == paginationGeneration else { return }
+            guard !Task.isCancelled, !cancellationFlag.isCancelled, gen == paginationGeneration else { return }
             guard self.chapter?.itemId == chapterSnapshot.itemId else { return }
             guard !isContinuousScrollActive else { return }
 
@@ -1960,13 +2071,14 @@ public struct ReaderView: View {
         lastLayoutSignature = ""
 
         chapter = loaded
+        chapterAppliedGeneration &+= 1
         isLoading = false
         error = nil
         pendingTargetItemId = loaded.itemId
         pendingTargetAtEnd = false
         pendingJumpToEnd = atEnd
         pendingScrollRatioForPageSync = nil
-        scrollProgressRatio = 0
+        scrollBox.progressRatio = 0
         currentParagraph = atEnd ? max(0, loaded.paragraphs.count - 1) : max(0, loaded.paragraph)
         currentParagraphCharOffset = 0
         currentPageIndex = 0

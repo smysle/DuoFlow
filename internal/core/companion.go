@@ -28,11 +28,11 @@ type companionState struct {
 	client    *companion.Client
 	probeHost func(context.Context, string, time.Duration) (companion.Peer, error)
 
-	loopMu    sync.Mutex // serializes startLoop / stopLoop transitions
-	mu        sync.Mutex
-	closed    bool
-	runCtx    context.Context
-	runCancel context.CancelFunc
+	loopMu     sync.Mutex // serializes startLoop / stopLoop transitions
+	mu         sync.Mutex
+	closed     bool
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 	runDone    chan struct{}
 	caps       []string
 	lastSyncAt string
@@ -415,10 +415,7 @@ func (c *Core) syncCompanion(ctx context.Context) (syncResult, error) {
 }
 
 func (c *Core) emitCompanionSynced(ctx context.Context, files []companion.File) {
-	c.lifeMu.Lock()
-	stopped := c.stopped
-	c.lifeMu.Unlock()
-	if stopped {
+	if c.stopped.Load() {
 		return
 	}
 	peer, paired := c.comp.client.Paired()
@@ -431,6 +428,9 @@ func (c *Core) emitCompanionSynced(ctx context.Context, files []companion.File) 
 	}
 	c.profileMu.RLock()
 	defer c.profileMu.RUnlock()
+	if c.stopped.Load() {
+		return
+	}
 	for _, m := range authModes {
 		if a := c.signInMode(m); a != nil {
 			st := a.Auth(ctx)

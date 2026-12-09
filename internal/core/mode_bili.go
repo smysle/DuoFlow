@@ -1257,7 +1257,9 @@ func parseBiliSession(raw []byte) (bili.Session, error) {
 	if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
 		for _, c := range list {
 			if k := strings.TrimSpace(c.Name); k != "" {
-				cookies[k] = strings.TrimSpace(c.Value)
+				if v := strings.TrimSpace(c.Value); v != "" || cookies[k] == "" {
+					cookies[k] = v
+				}
 			}
 		}
 	} else if json.Unmarshal(raw, &header) != nil {

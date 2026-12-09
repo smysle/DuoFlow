@@ -7,11 +7,9 @@ import SwiftUI
 /// detection and interactive Simulator/developer overrides.
 public struct DuoPostureBadge: View {
     @ObservedObject private var postureStore: DuoPostureStore
-    private let showAngle: Bool
 
-    public init(postureStore: DuoPostureStore, showAngle: Bool = true) {
+    public init(postureStore: DuoPostureStore) {
         self.postureStore = postureStore
-        self.showAngle = showAngle
     }
 
     private var effectiveMetrics: DuoLayoutMetrics {
@@ -45,8 +43,7 @@ public struct DuoPostureBadge: View {
     }
 
     private var angleLabel: String? {
-        guard showAngle,
-              !isSimulated,
+        guard !isSimulated,
               let radians = effectiveMetrics.hingeAngleRadians,
               radians.isFinite,
               radians >= 0 else {

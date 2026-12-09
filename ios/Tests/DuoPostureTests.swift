@@ -349,4 +349,27 @@ final class DuoPostureTests: XCTestCase {
         XCTAssertEqual(decoded.primaryMode(for: .shortVideo, currentMode: .bili), .tiktok)
         XCTAssertEqual(decoded.primaryMode(for: .videoCommunity, currentMode: .douyin), .youtube)
     }
+
+    func testDuoCreaseRegionResolvePrimaryFiltersInvalidAndInfersOrientation() {
+        let bounds = CGSize(width: 951, height: 669)
+        let regions: [(frame: CGRect, isActive: Bool)] = [
+            (CGRect(x: 0, y: 330, width: 951, height: 12), false), // inactive -> ignored
+            (CGRect.null, true),
+            (CGRect.infinite, true),
+            (CGRect(x: 470, y: 0, width: 11, height: 669), true), // vertical crease
+            (CGRect(x: 100, y: 100, width: 10, height: 20), true), // smaller secondary region
+        ]
+        let resolved = DuoCreaseRegion.resolvePrimary(from: regions, in: bounds)
+        XCTAssertEqual(resolved?.frame, CGRect(x: 470, y: 0, width: 11, height: 669))
+        XCTAssertEqual(resolved?.isHorizontal, false)
+        XCTAssertEqual(resolved?.isActive, true)
+
+        let horizontal = DuoCreaseRegion.resolvePrimary(
+            from: [(CGRect(x: 0, y: 470, width: 669, height: 11), true)],
+            in: CGSize(width: 669, height: 951)
+        )
+        XCTAssertEqual(horizontal?.isHorizontal, true)
+        XCTAssertNil(DuoCreaseRegion.resolvePrimary(from: [], in: bounds))
+        XCTAssertNil(DuoCreaseRegion.resolvePrimary(from: regions, in: .zero))
+    }
 }

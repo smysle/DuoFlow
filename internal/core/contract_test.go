@@ -664,7 +664,12 @@ func TestSwiftContractSync(t *testing.T) {
 	if parseIdx < 0 {
 		t.Fatal("CoreEvent.parse not found in Models.swift")
 	}
-	swiftEvs := extractMatches(modelsText[parseIdx:], `case\s+"([^"]+)":`)
+	parseBody := modelsText[parseIdx:]
+	defaultIdx := strings.Index(parseBody, "default:")
+	if defaultIdx < 0 {
+		t.Fatal("CoreEvent.parse default case not found in Models.swift")
+	}
+	swiftEvs := extractMatches(parseBody[:defaultIdx], `case\s+"([^"]+)":`)
 	if !reflect.DeepEqual(goEvs, swiftEvs) {
 		t.Errorf("WS event type mismatch: Go events.go=%v vs Swift Models.swift=%v", goEvs, swiftEvs)
 	}

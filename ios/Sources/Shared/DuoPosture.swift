@@ -34,6 +34,49 @@ public struct DuoCreaseRegion: Equatable, Sendable {
         self.isHorizontal = isHorizontal
         self.isActive = isActive
     }
+
+    /// Selects the primary active division/hinge crease region from raw reserved regions
+    /// (e.g. `UIView.reservedRegions(kind: .division)` or `GeometryProxy.reservedRegions(kind: .division)`),
+    /// filtering out inactive, null, infinite, non-finite, or zero-extent rects and inferring crease orientation.
+    public static func resolvePrimary(
+        from regions: [(frame: CGRect, isActive: Bool)],
+        in bounds: CGSize
+    ) -> DuoCreaseRegion? {
+        guard bounds.width > 0 && bounds.height > 0 else { return nil }
+        let activeRegions = regions.filter { region in
+            guard region.isActive else { return false }
+            let frame = region.frame
+            guard !frame.isNull, !frame.isInfinite else { return false }
+            guard frame.origin.x.isFinite,
+                  frame.origin.y.isFinite,
+                  frame.size.width.isFinite,
+                  frame.size.height.isFinite else {
+                return false
+            }
+            return frame.width >= 0 && frame.height >= 0 && (frame.width > 0 || frame.height > 0)
+        }
+        guard let primaryRegion = activeRegions.max(by: {
+            max($0.frame.width, $0.frame.height) < max($1.frame.width, $1.frame.height)
+        }) else {
+            return nil
+        }
+
+        let frame = primaryRegion.frame
+        let isHorizontal: Bool
+        if abs(frame.width - frame.height) > 1 {
+            isHorizontal = frame.width > frame.height
+        } else {
+            let dx = abs(frame.midX - bounds.width * 0.5)
+            let dy = abs(frame.midY - bounds.height * 0.5)
+            isHorizontal = dy < dx
+        }
+
+        return DuoCreaseRegion(
+            frame: frame,
+            isHorizontal: isHorizontal,
+            isActive: true
+        )
+    }
 }
 
 /// Pure, unit-testable snapshot of the active iPhone Duo / iOS layout geometry.
@@ -237,10 +280,10 @@ public struct DuoChromePreferences: Equatable, Sendable {
     }
 }
 
-/// Shared `PreferenceKey` and `EnvironmentKey` allowing any SwiftUI stage to propagate or read
-/// `DuoChromePreferences` (`prefersStatusBarHidden`, `prefersHomeIndicatorAutoHidden`,
-/// `deferSystemGestures`, `orientation`, and `disableVerticalBar`).
-public struct DuoChromePreferencesKey: PreferenceKey, EnvironmentKey {
+/// Shared `PreferenceKey` allowing any SwiftUI stage to propagate `DuoChromePreferences`
+/// (`prefersStatusBarHidden`, `prefersHomeIndicatorAutoHidden`, `deferSystemGestures`,
+/// `orientation`, and `disableVerticalBar`) to `DuoHingeHost`.
+public struct DuoChromePreferencesKey: PreferenceKey {
     public static let defaultValue: DuoChromePreferences = .default
 
     public static func reduce(value: inout DuoChromePreferences, nextValue: () -> DuoChromePreferences) {
@@ -248,13 +291,6 @@ public struct DuoChromePreferencesKey: PreferenceKey, EnvironmentKey {
         if next != defaultValue {
             value = next
         }
-    }
-}
-
-public extension EnvironmentValues {
-    var duoChromePreferences: DuoChromePreferences {
-        get { self[DuoChromePreferencesKey.self] }
-        set { self[DuoChromePreferencesKey.self] = newValue }
     }
 }
 

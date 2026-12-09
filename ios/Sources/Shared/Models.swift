@@ -40,7 +40,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
 
     public var fallbackLabel: String {
         switch id {
-        case "tvbox": return "MyTV"
+        case "tvbox": return "影视"
         case "bili": return "哔哩哔哩"
         case "hongguo": return "红果短剧"
         case "renren": return "人人视频"
@@ -492,6 +492,11 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         extra["reservationOnly"]?.boolValue == true
     }
 
+    /// True when this card represents a creator/user search result (`extra["kind"] == "user"` or `"user:..."`).
+    public var isUserCard: Bool {
+        extra["kind"]?.stringValue == "user" || id.hasPrefix("user:")
+    }
+
     /// True when this card refers to a standalone audio file (e.g. OpenList/WebDAV remote disk audio).
     public var isAudioFile: Bool {
         Self.hasAudioFileExtension(id) || Self.hasAudioFileExtension(title)
@@ -517,14 +522,19 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         return audioFileExtensions.contains(ext)
     }
 
-    public var aspectRatioValue: CGFloat {
+    public static func aspectRatio(for aspect: String, isVertical: Bool = false) -> CGFloat {
         switch aspect {
+        case "1:1": return 1.0
         case "16:9": return 16.0 / 9.0
         case "2:3": return 2.0 / 3.0
         case "3:4": return 3.0 / 4.0
         case "9:16": return 9.0 / 16.0
         default: return isVertical ? (9.0 / 16.0) : (16.0 / 9.0)
         }
+    }
+
+    public var aspectRatioValue: CGFloat {
+        Self.aspectRatio(for: aspect, isVertical: isVertical)
     }
 
     public init(
@@ -1929,20 +1939,6 @@ public struct PluginsResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Request payload for `POST /api/v1/plugins`, matching `decodePluginBundle` in `internal/core/mode_plugin.go`.
-/// `manifestJson` is a JSON string (or base64 JSON) and `files` maps relative paths to UTF-8 text or base64 data.
-public struct PluginBundleInput: Codable, Equatable, Sendable {
-    public var id: String
-    public var manifestJson: String
-    public var files: [String: String]
-
-    public init(id: String = "", manifestJson: String, files: [String: String] = [:]) {
-        self.id = id
-        self.manifestJson = manifestJson
-        self.files = files
-    }
-}
-
 /// Response wrapper for `POST /api/v1/plugins` (`{"ok": true, "plugin": PluginInfo}`).
 public struct PluginInstallResponse: Codable, Equatable, Sendable {
     public var ok: Bool
@@ -2060,14 +2056,6 @@ public enum CoreEvent: Equatable, Sendable {
     case authUpdated(mode: CoreMode, signedIn: Bool, account: String)
     case toast(message: String, level: String = "info")
     case unknown(type: String)
-
-    /// Extracts `(message, level)` when this event is `.toast`.
-    public var toastPayload: (message: String, level: String)? {
-        if case .toast(let message, let level) = self {
-            return (message, level)
-        }
-        return nil
-    }
 
     public static func parse(_ jsonData: Data) -> CoreEvent {
         struct RawEvent: Decodable {

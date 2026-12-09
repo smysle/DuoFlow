@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import DuoFlow
 
@@ -637,5 +638,118 @@ final class AppRoutingAndStateTests: XCTestCase {
         controller.stop()
         XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.01)
         XCTAssertFalse(controller.hasActiveBackgroundKeepAlive)
+    }
+
+    // MARK: - 0.3.2 User Card Guard, Theme Luminance & Core URL Matching
+
+    @MainActor
+    func testUserCardIsGuardedFromRoutingAndShowsToastOnOpen() {
+        let idPrefixedUser = MediaCard(
+            source: .douyin,
+            id: "user:MS4wLjABAAAA1234",
+            title: "抖音创作者",
+            isVertical: true
+        )
+        let extraKindUser = MediaCard(
+            source: .bili,
+            id: "mid-998877",
+            title: "B站UP主",
+            extra: ["kind": .string("user")]
+        )
+        let normalVideo = MediaCard(
+            source: .douyin,
+            id: "aweme-778899",
+            title: "普通短视频",
+            isVertical: true
+        )
+
+        XCTAssertTrue(idPrefixedUser.isUserCard)
+        XCTAssertTrue(extraKindUser.isUserCard)
+        XCTAssertFalse(normalVideo.isUserCard)
+
+        XCTAssertNil(AppStore.resolveCardDestination(idPrefixedUser, queue: [idPrefixedUser], modeInfos: []))
+        XCTAssertNil(AppStore.resolveCardDestination(extraKindUser, queue: [extraKindUser], modeInfos: []))
+        XCTAssertNotNil(AppStore.resolveCardDestination(normalVideo, queue: [normalVideo], modeInfos: []))
+
+        let store = AppStore()
+        store.openCard(idPrefixedUser, queue: [idPrefixedUser])
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(store.toastState.message, "创作者主页功能敬请期待")
+    }
+
+    func testDuoThemeOnAccentColorRespectsRelativeLuminance() {
+        // High-luminance built-in accent (TikTok #25F4EE) receives dark background foreground.
+        XCTAssertEqual(DuoTheme.onAccentColor(for: .tiktok), DuoTheme.background)
+        // Darker built-in accents receive light textPrimary foreground.
+        XCTAssertEqual(DuoTheme.onAccentColor(for: .douyin), DuoTheme.textPrimary)
+        XCTAssertEqual(DuoTheme.onAccentColor(for: .youtube), DuoTheme.textPrimary)
+        XCTAssertEqual(DuoTheme.onAccentColor(for: .tvbox), DuoTheme.textPrimary)
+
+        // Dynamic plugin ModeInfo accent colors follow WCAG relative luminance threshold.
+        let lightPlugin = ModeInfo(
+            id: CoreMode("plugin-sun"),
+            name: "Sun",
+            label: "亮色插件",
+            accentColor: "#FDE047"
+        )
+        let darkPlugin = ModeInfo(
+            id: CoreMode("plugin-navy"),
+            name: "Navy",
+            label: "深色插件",
+            accentColor: "#1D4ED8"
+        )
+        XCTAssertEqual(
+            DuoTheme.onAccentColor(for: lightPlugin.id, modeInfos: [lightPlugin, darkPlugin]),
+            DuoTheme.background
+        )
+        XCTAssertEqual(
+            DuoTheme.onAccentColor(for: darkPlugin.id, modeInfos: [lightPlugin, darkPlugin]),
+            DuoTheme.textPrimary
+        )
+    }
+
+    func testCoreClientIsCoreURLRejectsNilHostsAndMismatchedPorts() throws {
+        let client = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:43210", token: "secret"))
+
+        let valid = try XCTUnwrap(URL(string: "http://127.0.0.1:43210/api/v1/image?url=a"))
+        let wrongPort = try XCTUnwrap(URL(string: "http://127.0.0.1:43211/api/v1/image?url=a"))
+        let wrongHost = try XCTUnwrap(URL(string: "https://example.com:43210/api/v1/image?url=a"))
+        let relative = try XCTUnwrap(URL(string: "/api/v1/image?url=a"))
+        let dataURL = try XCTUnwrap(URL(string: "data:text/plain,hello"))
+
+        XCTAssertTrue(client.isCoreURL(valid))
+        XCTAssertFalse(client.isCoreURL(wrongPort))
+        XCTAssertFalse(client.isCoreURL(wrongHost))
+        XCTAssertFalse(client.isCoreURL(relative))
+        XCTAssertFalse(client.isCoreURL(dataURL))
+        // Even if apiBaseURL has no host, nil == nil must NEVER match.
+        XCTAssertFalse(CoreClient.isCoreURL(relative, apiBaseURL: "/relative-base"))
+        XCTAssertFalse(CoreClient.isCoreURL(dataURL, apiBaseURL: "data:text/plain,base"))
+    }
+
+    @MainActor
+    func testApplySavedSettingsClearsLastModeWhenDefaultModeChangesEvenAfterBindingMutation() {
+        let defaults = UserDefaults.standard
+        let lastModeKey = "duoflow.ios.lastMode"
+        let priorLastMode = defaults.string(forKey: lastModeKey)
+        defer {
+            if let priorLastMode {
+                defaults.set(priorLastMode, forKey: lastModeKey)
+            } else {
+                defaults.removeObject(forKey: lastModeKey)
+            }
+        }
+
+        let store = AppStore()
+        store.selectMode(.bili)
+        XCTAssertEqual(defaults.string(forKey: lastModeKey), CoreMode.bili.id)
+
+        // Simulate SettingsView mutating `$store.settings` via `@Binding` before invoking `onSettingsSaved`.
+        var updated = store.settings
+        updated.defaultMode = .douyin
+        store.settings = updated
+        store.applySavedSettings(updated)
+
+        XCTAssertNil(defaults.string(forKey: lastModeKey))
     }
 }

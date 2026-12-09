@@ -438,12 +438,12 @@ type streamProxy struct {
 	listen string // listen address; "" is loopback only
 	client *http.Client
 
-	lifeMu    sync.Mutex // serializes suspend / resume transitions
-	mu        sync.RWMutex
-	addr      string
-	lastAddr  string // remembered across suspend so resume rebinds the same port first
-	ln        net.Listener
-	srv       *http.Server
+	lifeMu          sync.Mutex // serializes suspend / resume transitions
+	mu              sync.RWMutex
+	addr            string
+	lastAddr        string // remembered across suspend so resume rebinds the same port first
+	ln              net.Listener
+	srv             *http.Server
 	running         bool
 	suspended       bool
 	liveInvalidated bool
@@ -895,6 +895,13 @@ func (p *streamProxy) ensureStarted() (string, error) {
 	if p.running && p.addr != "" {
 		return p.addr, nil
 	}
+	return p.startLocked()
+}
+
+func (p *streamProxy) startLocked() (string, error) {
+	if p.running && p.addr != "" {
+		return p.addr, nil
+	}
 	defaultListen := p.listen
 	if defaultListen == "" {
 		defaultListen = "127.0.0.1:0"
@@ -950,13 +957,13 @@ func (p *streamProxy) suspend() {
 	p.ln = nil
 	p.addr = ""
 	routes := make([]*proxyRoute, 0, len(p.routes))
-	var liveRoutes []*proxyRoute
+	var cancelRoutes []*proxyRoute
 	for tok, r := range p.routes {
 		routes = append(routes, r)
-		if (r.flv != nil && r.flv.live) || (r.sabr != nil && r.sabr.src.Live) {
+		if (r.flv != nil && (r.flv.live || !r.flv.isComplete())) || (r.sabr != nil && r.sabr.src.Live) {
 			delete(p.routes, tok)
 			p.liveInvalidated = true
-			liveRoutes = append(liveRoutes, r)
+			cancelRoutes = append(cancelRoutes, r)
 		}
 	}
 	// Close the listener while holding p.mu so a concurrent resume cannot race
@@ -971,9 +978,14 @@ func (p *streamProxy) suspend() {
 	}
 	for _, r := range routes {
 		r.dropHeadRest()
+		r.mu.Lock()
+		r.cachedBody = nil
+		r.cachedType = ""
+		r.mu.Unlock()
 	}
-	for _, r := range liveRoutes {
-		// Live routes keep upstream puller goroutines open; cancel them on background suspend.
+	for _, r := range cancelRoutes {
+		// Active puller routes (live FLV/TS/SABR and incomplete FLV VOD scans)
+		// keep upstream readers open; cancel them on background suspend.
 		if r.cancel != nil {
 			r.cancel()
 		}
@@ -989,33 +1001,31 @@ func (p *streamProxy) resume() (addr string, changed, liveInvalidated bool, err 
 
 	p.mu.Lock()
 	prev := p.lastAddr
-	p.suspended = false
-	p.mu.Unlock()
-
-	cur, err := p.ensureStarted()
+	cur, err := p.startLocked()
 	if err != nil {
+		p.mu.Unlock()
 		return "", false, false, err
 	}
-	p.mu.Lock()
+	p.suspended = false
 	liveInvalidated = p.liveInvalidated
 	p.liveInvalidated = false
 	p.mu.Unlock()
 	changed = prev != "" && cur != prev
-	if changed {
-		p.mu.RLock()
-		routes := make([]*proxyRoute, 0, len(p.routes))
-		for _, r := range p.routes {
-			routes = append(routes, r)
-		}
-		p.mu.RUnlock()
-		for _, r := range routes {
-			r.mu.Lock()
-			r.cachedBody = nil
-			r.cachedType = ""
-			r.mu.Unlock()
-		}
-	}
 	return cur, changed, liveInvalidated, nil
+}
+
+func (p *streamProxy) addRoute(token string, route *proxyRoute) error {
+	p.mu.Lock()
+	if p.suspended {
+		p.mu.Unlock()
+		route.dropHeadRest()
+		route.vodCache.Close()
+		route.cancel()
+		return errProxySuspended
+	}
+	p.routes[token] = route
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *streamProxy) trimRoutes() {
@@ -1334,9 +1344,9 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		}
 		dp.setOnBytes(route.noteBytes)
 		route.dash = dp
-		p.mu.Lock()
-		p.routes[token] = route
-		p.mu.Unlock()
+		if err := p.addRoute(token, route); err != nil {
+			return "", nil, err
+		}
 
 		var once sync.Once
 		release := func() {
@@ -1362,12 +1372,12 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 			return "", nil, serr
 		}
 		route.sabr = sp
+		if err := p.addRoute(token, route); err != nil {
+			return "", nil, err
+		}
 		if opts.SABR.Live {
 			go sp.followLive(routeCtx)
 		}
-		p.mu.Lock()
-		p.routes[token] = route
-		p.mu.Unlock()
 
 		var once sync.Once
 		release := func() {
@@ -1700,9 +1710,9 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 	if ext != ".m3u8" || route.flv != nil || route.mkvPlan != nil || route.plan != nil {
 		route.split = nil
 	}
-	p.mu.Lock()
-	p.routes[token] = route
-	p.mu.Unlock()
+	if err := p.addRoute(token, route); err != nil {
+		return "", nil, err
+	}
 
 	var once sync.Once
 	release := func() {
@@ -2723,7 +2733,8 @@ func LoopbackAddr() (string, error) {
 }
 
 // SuspendLoopback closes the loopback proxy's listener while remembering its
-// bound port and keeping registered routes intact for ResumeLoopback.
+// bound port. Active background puller routes (live FLV/TS/SABR and incomplete
+// FLV scans) are canceled and removed; other routes remain for ResumeLoopback.
 func SuspendLoopback() {
 	localProxy.suspend()
 }
@@ -2731,7 +2742,7 @@ func SuspendLoopback() {
 // ResumeLoopback restarts the loopback proxy listener, attempting to rebind
 // the previous port first and falling back to an ephemeral loopback port if
 // the OS reassigned it while suspended. liveInvalidated reports whether any
-// active live routes were canceled and removed during suspend.
+// active puller routes were canceled and removed during suspend.
 func ResumeLoopback() (addr string, changed, liveInvalidated bool, err error) {
 	return localProxy.resume()
 }

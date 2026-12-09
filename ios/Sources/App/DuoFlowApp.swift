@@ -18,7 +18,11 @@ public struct DuoFlowApp: App {
     public var body: some Scene {
         WindowGroup {
             DuoHingeHost(postureStore: owner.store.postureStore) {
-                RootContentView(store: owner.store)
+                ZStack(alignment: .bottom) {
+                    RootContentView(store: owner.store)
+                    ToastOverlayView(toastState: owner.store.toastState)
+                        .zIndex(100)
+                }
             }
             .ignoresSafeArea()
             .preferredColorScheme(.dark)
@@ -35,12 +39,30 @@ public struct DuoFlowApp: App {
     }
 }
 
+private struct ToastOverlayView: View {
+    @ObservedObject var toastState: ToastHostState
+
+    var body: some View {
+        VStack {
+            Spacer(minLength: 0)
+            if let toast = toastState.message {
+                DuoToastBanner(text: toast)
+                    .padding(.bottom, 28)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.2), value: toastState.message)
+    }
+}
+
 private struct RootContentView: View {
     @ObservedObject var store: AppStore
     @State private var activeDisk: SourceEntry?
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             DuoTheme.canvasBackground(oledBlack: store.settings.oledBlack)
                 .ignoresSafeArea()
 
@@ -69,15 +91,7 @@ private struct RootContentView: View {
                     readyContent(client: client, imageLoader: imageLoader, playbackController: playbackController)
                 }
             }
-
-            if let toast = store.toastMessage {
-                DuoToastBanner(text: toast)
-                    .padding(.bottom, 28)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(100)
-            }
         }
-        .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
         .sheet(item: $store.loginSheet) { req in
             if let client = store.client {
                 loginSheetView(for: req, client: client)
@@ -98,10 +112,7 @@ private struct RootContentView: View {
                 postureStore: store.postureStore,
                 modeInfos: store.modeInfos,
                 settings: store.settings,
-                currentMode: Binding(
-                    get: { store.currentMode },
-                    set: { store.selectMode($0) }
-                ),
+                currentMode: store.currentMode,
                 activeTab: $store.activeTab,
                 feedCache: store.feedCache,
                 groupMemory: store.groupMemory,
@@ -133,6 +144,7 @@ private struct RootContentView: View {
                         companionStatus: store.companionStatus,
                         crashReport: store.pendingCrashReport,
                         coreVersion: store.coreVersion,
+                        isActive: store.activeTab == .settings && store.destination == .browse,
                         onSettingsSaved: { store.applySavedSettings($0) },
                         onAuthChanged: {
                             Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
@@ -230,6 +242,7 @@ private struct RootContentView: View {
                 },
                 miniAudioBar: {
                     GlobalAudioMiniBar(
+                        miniBar: playbackController.miniBarState,
                         controller: playbackController,
                         imageLoader: imageLoader,
                         modeInfos: store.modeInfos,
@@ -406,7 +419,8 @@ private struct RootContentView: View {
                 onSuccess: {
                     store.loginSheet = nil
                     Task { await store.refreshCompanionAndAuth(invalidateMode: site.mode) }
-                    store.showToast("\(site.mode.fallbackLabel) 登录成功")
+                    let label = store.modeInfos.first(where: { $0.id == site.mode })?.label ?? site.mode.fallbackLabel
+                    store.showToast("\(label) 登录成功")
                 },
                 onDismiss: { store.loginSheet = nil }
             )
@@ -446,14 +460,15 @@ private struct RootContentView: View {
 }
 
 private struct GlobalAudioMiniBar: View {
-    @ObservedObject var controller: PlaybackController
+    @ObservedObject var miniBar: PlaybackMiniBarState
+    let controller: PlaybackController
     let imageLoader: any CoverImageLoaderProtocol
     let modeInfos: [ModeInfo]
     let onOpenPlayer: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
-        if controller.isAudioBackgroundActive, let card = controller.miniPlayerCard {
+        if miniBar.isAudioBackgroundActive, let card = miniBar.miniPlayerCard {
             let accent = DuoTheme.accentColor(for: card.source, modeInfos: modeInfos)
             HStack(spacing: 10) {
                 Button(action: onOpenPlayer) {
@@ -467,7 +482,7 @@ private struct GlobalAudioMiniBar: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(controller.session?.title.isEmpty == false ? (controller.session?.title ?? card.title) : card.title)
+                            Text(miniBar.title.isEmpty ? card.title : miniBar.title)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(DuoTheme.textPrimary)
                                 .lineLimit(1)
@@ -485,16 +500,16 @@ private struct GlobalAudioMiniBar: View {
                 Button {
                     controller.togglePlayPause()
                 } label: {
-                    Image(systemName: controller.showsPauseControl ? "pause.fill" : "play.fill")
+                    Image(systemName: miniBar.showsPauseControl ? "pause.fill" : "play.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(DuoTheme.textPrimary)
                         .frame(width: 34, height: 34)
                         .background(Circle().fill(accent.opacity(0.24)))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(controller.showsPauseControl ? "暂停" : "播放")
+                .accessibilityLabel(miniBar.showsPauseControl ? "暂停" : "播放")
 
-                if !controller.backgroundEpisodeQueue.isEmpty {
+                if miniBar.hasEpisodeQueue {
                     Button {
                         controller.advanceBackgroundEpisode(delta: 1)
                     } label: {
@@ -533,13 +548,13 @@ private struct GlobalAudioMiniBar: View {
     }
 
     private func subtitleText(card: MediaCard) -> String {
-        if let sub = controller.session?.subtitle, !sub.isEmpty {
-            return sub
+        if !miniBar.subtitle.isEmpty {
+            return miniBar.subtitle
         }
         if !card.author.isEmpty {
             return card.author
         }
-        return controller.showsPauseControl ? "后台播放中" : "已暂停"
+        return miniBar.showsPauseControl ? "后台播放中" : "已暂停"
     }
 }
 
@@ -571,28 +586,34 @@ private struct CrashDiagnosticView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("上次启动在「\(report.stage)」阶段异常退出，已拦截防止反复闪退。")
                         .font(.subheadline)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.warning)
 
                     if !report.crashLog.isEmpty {
                         Text("Go Crash Log")
                             .font(.headline)
+                            .foregroundStyle(DuoTheme.textPrimary)
                         Text(report.crashLog)
                             .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(DuoTheme.textSecondary)
                             .textSelection(.enabled)
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                     }
 
                     if !report.stderrTail.isEmpty {
                         Text("Stderr Tail")
                             .font(.headline)
+                            .foregroundStyle(DuoTheme.textPrimary)
                         Text(report.stderrTail)
                             .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(DuoTheme.textSecondary)
                             .textSelection(.enabled)
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                     }
 
                     Button("清除诊断标记并继续启动", action: onStartAnyway)
@@ -601,6 +622,8 @@ private struct CrashDiagnosticView: View {
                 }
                 .padding()
             }
+            .background(DuoTheme.background.ignoresSafeArea())
+            .scrollContentBackground(.hidden)
             .navigationTitle("启动崩溃诊断")
         }
     }

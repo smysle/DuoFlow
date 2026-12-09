@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 public enum ShellTab: String, CaseIterable, Identifiable {
     case discover
@@ -33,9 +34,9 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     @ObservedObject private var postureStore: DuoPostureStore
     private let modeInfos: [ModeInfo]
     private let settings: CoreSettings
-    @Binding private var currentMode: CoreMode
+    private let currentMode: CoreMode
     @Binding public var activeTab: ShellTab
-    @ObservedObject public var feedCache: FeedCacheStore
+    public let feedCache: FeedCacheStore
     private let groupMemory: ModeGroupMemory
     public var requestedChannelKind: String?
     public var onConsumeRequestedChannelKind: (() -> Void)?
@@ -53,6 +54,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     private let miniAudioBar: () -> MiniBar
 
     @State private var showModePicker: Bool = false
+    @State private var pendingLoginMode: CoreMode?
     @State private var mountedTabs: Set<ShellTab>
 
     public init(
@@ -61,7 +63,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         postureStore: DuoPostureStore,
         modeInfos: [ModeInfo],
         settings: CoreSettings,
-        currentMode: Binding<CoreMode>,
+        currentMode: CoreMode,
         activeTab: Binding<ShellTab>,
         feedCache: FeedCacheStore,
         groupMemory: ModeGroupMemory,
@@ -85,9 +87,9 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         _postureStore = ObservedObject(wrappedValue: postureStore)
         self.modeInfos = modeInfos
         self.settings = settings
-        _currentMode = currentMode
+        self.currentMode = currentMode
         _activeTab = activeTab
-        _feedCache = ObservedObject(wrappedValue: feedCache)
+        self.feedCache = feedCache
         self.groupMemory = groupMemory
         self.requestedChannelKind = requestedChannelKind
         self.onConsumeRequestedChannelKind = onConsumeRequestedChannelKind
@@ -159,7 +161,12 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         .tint(accent)
         .background(canvasBackground.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showModePicker) {
+        .sheet(isPresented: $showModePicker, onDismiss: {
+            if let mode = pendingLoginMode {
+                pendingLoginMode = nil
+                onOpenLogin(mode)
+            }
+        }) {
             ModePickerSheet(
                 modeInfos: modeInfos,
                 hiddenModes: hiddenSet,
@@ -172,31 +179,27 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     chooseMode(mode)
                 },
                 onOpenLogin: { mode in
-                    onOpenLogin(mode)
+                    pendingLoginMode = mode
                 }
             )
             .presentationDetents(metrics.supportsSideBySide ? [.large] : [.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .task(id: "\(currentMode.id)|\(feedCache.invalidationEpoch)") {
-            await feedCache.ensureChannels(mode: currentMode, client: client)
-            applyRequestedChannelKindIfNeeded()
-        }
         .onAppear {
             mountedTabs.insert(activeTab)
-            applyRequestedChannelKindIfNeeded()
+            focusDiscoverForRequestedChannelIfNeeded()
         }
         .onChange(of: requestedChannelKind) { _, _ in
-            applyRequestedChannelKindIfNeeded()
-        }
-        .onChange(of: feedCache.channels(for: currentMode)) { _, _ in
-            applyRequestedChannelKindIfNeeded()
+            focusDiscoverForRequestedChannelIfNeeded()
         }
         .onChange(of: activeTab) { _, nextTab in
             mountedTabs.insert(nextTab)
             if nextTab == .settings {
                 onOpenSettingsTab()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            mountedTabs = [activeTab]
         }
     }
 
@@ -211,7 +214,25 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     } else {
                         foldedTopHeader
                     }
-                    discoverBody
+                    DiscoverBodyHost(
+                        client: client,
+                        imageLoader: imageLoader,
+                        feedCache: feedCache,
+                        currentMode: currentMode,
+                        currentModeInfo: currentModeInfo,
+                        accent: accent,
+                        metrics: metrics,
+                        oledBlack: settings.oledBlack,
+                        requestedChannelKind: requestedChannelKind,
+                        onConsumeRequestedChannelKind: onConsumeRequestedChannelKind,
+                        onOpenCard: onOpenCard,
+                        onLaunchShortFeed: onLaunchShortFeed,
+                        onOpenLogin: onOpenLogin,
+                        onOpenSettings: openSettings,
+                        sourcesContent: sourcesContent,
+                        diskContent: diskContent,
+                        liveContent: liveContent
+                    )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(activeTab == .discover ? 1 : 0)
@@ -229,6 +250,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     metrics: metrics,
                     oledBlack: settings.oledBlack,
                     hiddenModes: Set(settings.hiddenModes.map(\.id)),
+                    isActive: activeTab == .search,
                     onOpenCard: onOpenCard,
                     onOpenLogin: onOpenLogin,
                     onOpenSettings: openSettings,
@@ -249,6 +271,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     metrics: metrics,
                     oledBlack: settings.oledBlack,
                     refreshToken: historyRefreshToken,
+                    isActive: activeTab == .history,
                     onOpenCard: onOpenCard,
                     onOpenLogin: onOpenLogin,
                     onOpenSettings: openSettings,
@@ -310,23 +333,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
             HStack(spacing: 10) {
                 modeCapsuleButton
                 Spacer(minLength: 6)
-                if currentModeInfo.needsLogin && !currentModeInfo.signedIn && currentMode != .tvbox {
-                    Button {
-                        onOpenLogin(currentMode)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "person.crop.circle.badge.exclamationmark")
-                                .font(.caption)
-                            Text("登录")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.orange.opacity(0.16)))
-                    }
-                    .buttonStyle(.plain)
-                }
+                loginPromptBadge
                 DuoPostureBadge(postureStore: postureStore)
             }
             .padding(.horizontal, 14)
@@ -387,39 +394,21 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         )
                         let groupAccent = DuoTheme.accentColor(for: targetMode, modeInfos: modeInfos)
 
-                        Button {
+                        railItemButton(
+                            title: group.title,
+                            symbolName: group.symbolName,
+                            selected: selected,
+                            itemAccent: groupAccent,
+                            minimumScaleFactor: 0.78
+                        ) {
                             activeTab = .discover
                             chooseMode(targetMode)
-                        } label: {
-                            VStack(spacing: 2) {
-                                Image(systemName: group.symbolName)
-                                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? groupAccent : DuoTheme.textSecondary)
-                                    .frame(width: 42, height: 27)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .fill(selected ? groupAccent.opacity(0.24) : Color.clear)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                    .stroke(selected ? groupAccent.opacity(0.65) : Color.clear, lineWidth: 1)
-                                            )
-                                    )
-                                Text(group.title)
-                                    .font(.system(size: 10, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.78)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
             }
-            .scrollIndicators(.automatic)
             .overlay(alignment: .bottom) {
                 LinearGradient(
                     colors: [DuoTheme.surface.opacity(0), DuoTheme.surface.opacity(0.85)],
@@ -447,27 +436,43 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     }
 
     private func railTabButton(tab: ShellTab) -> some View {
-        let selected = activeTab == tab
-        return Button {
+        railItemButton(
+            title: tab.title,
+            symbolName: tab.symbolName,
+            selected: activeTab == tab,
+            itemAccent: accent
+        ) {
             activeTab = tab
-        } label: {
+        }
+    }
+
+    private func railItemButton(
+        title: String,
+        symbolName: String,
+        selected: Bool,
+        itemAccent: Color,
+        minimumScaleFactor: CGFloat = 1.0,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             VStack(spacing: 2) {
-                Image(systemName: tab.symbolName)
+                Image(systemName: symbolName)
                     .font(.system(size: 15, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? accent : DuoTheme.textSecondary)
+                    .foregroundStyle(selected ? itemAccent : DuoTheme.textSecondary)
                     .frame(width: 42, height: 27)
                     .background(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(selected ? accent.opacity(0.24) : Color.clear)
+                            .fill(selected ? itemAccent.opacity(0.24) : Color.clear)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(selected ? accent.opacity(0.65) : Color.clear, lineWidth: 1)
+                                    .stroke(selected ? itemAccent.opacity(0.65) : Color.clear, lineWidth: 1)
                             )
                     )
-                Text(tab.title)
+                Text(title)
                     .font(.system(size: 10, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(minimumScaleFactor)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
@@ -485,19 +490,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 Spacer(minLength: 0)
             }
 
-            if currentModeInfo.needsLogin && !currentModeInfo.signedIn && currentMode != .tvbox {
-                Button {
-                    onOpenLogin(currentMode)
-                } label: {
-                    Label("登录", systemImage: "person.crop.circle.badge.exclamationmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.orange.opacity(0.16)))
-                }
-                .buttonStyle(.plain)
-            }
+            loginPromptBadge
 
             DuoPostureBadge(postureStore: postureStore)
         }
@@ -510,6 +503,27 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     }
 
     // MARK: - Shared Header Controls
+
+    @ViewBuilder
+    private var loginPromptBadge: some View {
+        if currentModeInfo.needsLogin && !currentModeInfo.signedIn && currentMode != .tvbox {
+            Button {
+                onOpenLogin(currentMode)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .font(.caption)
+                    Text("登录")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(DuoTheme.warning)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
+            }
+            .buttonStyle(.plain)
+        }
+    }
 
     private var modeCapsuleButton: some View {
         Button {
@@ -556,33 +570,60 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                                 .font(.caption2)
                                 .foregroundStyle(selected ? pillAccent : DuoTheme.textSecondary)
                             Text(info.label)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule()
-                                .fill(selected ? pillAccent.opacity(0.24) : DuoTheme.surfaceElevated.opacity(0.75))
-                                .overlay(
-                                    Capsule().stroke(
-                                        selected ? pillAccent.opacity(0.65) : DuoTheme.stroke,
-                                        lineWidth: 1
-                                    )
-                                )
-                        )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DuoPillButtonStyle(active: selected, accent: pillAccent, compact: true))
                 }
             }
             .padding(.horizontal, metrics.supportsSideBySide ? 2 : 14)
         }
     }
 
-    // MARK: - Discover Body & Special Channel Routing
+    // MARK: - Actions
 
-    @ViewBuilder
-    private var discoverBody: some View {
+    private func chooseMode(_ mode: CoreMode) {
+        if activeTab != .discover {
+            activeTab = .discover
+        }
+        guard currentMode != mode else { return }
+        onSelectMode(mode)
+    }
+
+    private func openSettings() {
+        activeTab = .settings
+    }
+
+    private func focusDiscoverForRequestedChannelIfNeeded() {
+        guard let kind = requestedChannelKind, !kind.isEmpty else { return }
+        if activeTab != .discover {
+            activeTab = .discover
+        }
+        mountedTabs.insert(.discover)
+    }
+}
+
+// MARK: - Isolated Discover Body Host
+
+private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveContent: View>: View {
+    let client: any CoreClientProtocol
+    let imageLoader: any CoverImageLoaderProtocol
+    @ObservedObject var feedCache: FeedCacheStore
+    let currentMode: CoreMode
+    let currentModeInfo: ModeInfo
+    let accent: Color
+    let metrics: DuoLayoutMetrics
+    let oledBlack: Bool
+    let requestedChannelKind: String?
+    let onConsumeRequestedChannelKind: (() -> Void)?
+    let onOpenCard: (MediaCard, [MediaCard]) -> Void
+    let onLaunchShortFeed: (([MediaCard], Int) -> Void)?
+    let onOpenLogin: (CoreMode) -> Void
+    let onOpenSettings: () -> Void
+    let sourcesContent: () -> SourcesContent
+    let diskContent: () -> DiskContent
+    let liveContent: () -> LiveContent
+
+    var body: some View {
         let tabs = feedCache.channels(for: currentMode)
         let activeChannel = feedCache.selectedChannel(for: currentMode)
         let isLoadingChannels = feedCache.loadingChannelsModes.contains(currentMode)
@@ -628,7 +669,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                             Task { await feedCache.ensureChannels(mode: currentMode, client: client, force: true) }
                         },
                         onOpenLogin: { onOpenLogin(currentMode) },
-                        onOpenSettings: openSettings
+                        onOpenSettings: onOpenSettings
                     )
                 }
                 .padding(20)
@@ -648,6 +689,19 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task(id: "\(currentMode.id)|\(feedCache.invalidationEpoch)") {
+            await feedCache.ensureChannels(mode: currentMode, client: client)
+            applyRequestedChannelKindIfNeeded()
+        }
+        .onAppear {
+            applyRequestedChannelKindIfNeeded()
+        }
+        .onChange(of: requestedChannelKind) { _, _ in
+            applyRequestedChannelKindIfNeeded()
+        }
+        .onChange(of: feedCache.channels(for: currentMode)) { _, _ in
+            applyRequestedChannelKindIfNeeded()
         }
     }
 
@@ -670,28 +724,14 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 channel: channel,
                 cacheStore: feedCache,
                 showShortFeedBanner: channel.kind == "short_feed",
-                oledBlack: settings.oledBlack,
+                oledBlack: oledBlack,
                 onOpenCard: onOpenCard,
                 onLaunchShortFeed: onLaunchShortFeed,
                 onOpenLogin: onOpenLogin,
-                onOpenSettings: openSettings,
+                onOpenSettings: onOpenSettings,
                 onOpenSources: openSourcesChannelIfAvailable
             )
         }
-    }
-
-    // MARK: - Actions
-
-    private func chooseMode(_ mode: CoreMode) {
-        if activeTab != .discover {
-            activeTab = .discover
-        }
-        guard currentMode != mode else { return }
-        onSelectMode(mode)
-    }
-
-    private func openSettings() {
-        activeTab = .settings
     }
 
     private func openSourcesChannelIfAvailable() {
@@ -703,9 +743,6 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
 
     private func applyRequestedChannelKindIfNeeded() {
         guard let kind = requestedChannelKind, !kind.isEmpty else { return }
-        if activeTab != .discover {
-            activeTab = .discover
-        }
         let tabs = feedCache.channels(for: currentMode)
         if let match = tabs.first(where: { $0.kind == kind }) {
             feedCache.selectChannel(match, for: currentMode)
@@ -713,58 +750,5 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         } else if feedCache.channelsByMode[currentMode] != nil && !feedCache.loadingChannelsModes.contains(currentMode) {
             onConsumeRequestedChannelKind?()
         }
-    }
-}
-
-public extension AppShellView where MiniBar == EmptyView {
-    init(
-        client: any CoreClientProtocol,
-        imageLoader: any CoverImageLoaderProtocol,
-        postureStore: DuoPostureStore,
-        modeInfos: [ModeInfo],
-        settings: CoreSettings,
-        currentMode: Binding<CoreMode>,
-        activeTab: Binding<ShellTab>,
-        feedCache: FeedCacheStore,
-        groupMemory: ModeGroupMemory,
-        requestedChannelKind: String? = nil,
-        onConsumeRequestedChannelKind: (() -> Void)? = nil,
-        historyRefreshToken: Int = 0,
-        onToast: ((String) -> Void)? = nil,
-        onSelectMode: @escaping (CoreMode) -> Void,
-        onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
-        onOpenLogin: @escaping (CoreMode) -> Void,
-        onOpenSettingsTab: @escaping () -> Void = {},
-        onLaunchShortFeed: (([MediaCard], Int) -> Void)? = nil,
-        @ViewBuilder settingsContent: @escaping () -> SettingsContent,
-        @ViewBuilder sourcesContent: @escaping () -> SourcesContent,
-        @ViewBuilder diskContent: @escaping () -> DiskContent,
-        @ViewBuilder liveContent: @escaping () -> LiveContent
-    ) {
-        self.init(
-            client: client,
-            imageLoader: imageLoader,
-            postureStore: postureStore,
-            modeInfos: modeInfos,
-            settings: settings,
-            currentMode: currentMode,
-            activeTab: activeTab,
-            feedCache: feedCache,
-            groupMemory: groupMemory,
-            requestedChannelKind: requestedChannelKind,
-            onConsumeRequestedChannelKind: onConsumeRequestedChannelKind,
-            historyRefreshToken: historyRefreshToken,
-            onToast: onToast,
-            onSelectMode: onSelectMode,
-            onOpenCard: onOpenCard,
-            onOpenLogin: onOpenLogin,
-            onOpenSettingsTab: onOpenSettingsTab,
-            onLaunchShortFeed: onLaunchShortFeed,
-            settingsContent: settingsContent,
-            sourcesContent: sourcesContent,
-            diskContent: diskContent,
-            liveContent: liveContent,
-            miniAudioBar: { EmptyView() }
-        )
     }
 }

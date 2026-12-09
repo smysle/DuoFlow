@@ -34,7 +34,7 @@ func TestIOSCoreBridgeLifecycle(t *testing.T) {
 		t.Fatalf("crash.log should not be created on invalid configJSON (stat err=%v)", err)
 	}
 
-	cfgJSON := `{"deviceId":"ios-test-1","deviceName":"iPhone Duo Test","appVersion":"0.3.1-ios","enableRemoteWeb":false,"supportsAV1":true}`
+	cfgJSON := `{"deviceId":"ios-test-1","deviceName":"iPhone Duo Test","appVersion":"0.3.2-ios","enableRemoteWeb":false,"supportsAV1":true}`
 	raw := startCore(dataDir, cacheDir, cfgJSON)
 	var info core.Info
 	if err := json.Unmarshal([]byte(raw), &info); err != nil {
@@ -99,6 +99,19 @@ func TestIOSCoreBridgeLifecycle(t *testing.T) {
 		t.Fatalf("resumeCore error: %s", resumed.Error)
 	}
 	checkHealth(resumed.APIBaseURL, resumed.Token)
+
+	// Suspend -> Stop -> Start must resume loopback proxy and succeed cleanly.
+	suspendCore()
+	stopCore()
+	afterSuspendStopRaw := startCore(dataDir, cacheDir, cfgJSON)
+	var afterSuspendStop core.Info
+	if err := json.Unmarshal([]byte(afterSuspendStopRaw), &afterSuspendStop); err != nil {
+		t.Fatalf("unmarshal startCore-after-suspend-stop: %v (%s)", err, afterSuspendStopRaw)
+	}
+	if afterSuspendStop.Error != "" {
+		t.Fatalf("startCore after suspend->stop error: %s", afterSuspendStop.Error)
+	}
+	checkHealth(afterSuspendStop.APIBaseURL, afterSuspendStop.Token)
 
 	// Trim and stop cleanly.
 	trimMemory(1)

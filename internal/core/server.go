@@ -703,8 +703,8 @@ func (c *Core) itemCard(it hub.Item) MediaCard {
 			card.Subtitle = "听到第 " + strconv.Itoa(it.Episode) + " 集"
 		}
 	default:
-		if pm, ok := c.pluginManifest(m); ok {
-			if pm.IsVertical {
+		if _, ok := c.pluginManifest(m); ok {
+			if isVertical {
 				card.Aspect = Aspect9x16
 			} else {
 				card.Aspect = Aspect2x3

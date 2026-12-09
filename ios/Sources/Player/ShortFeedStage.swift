@@ -57,6 +57,7 @@ public struct ShortFeedStage: View {
     @State private var hasConsumedInitialRequest: Bool = false
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
+    @State private var paginationTask: Task<Void, Never>?
     @State private var cleanScreen: Bool = false
     @State private var isFullCinema: Bool = false
     @State private var forceAspectFill: Bool? = nil
@@ -70,8 +71,7 @@ public struct ShortFeedStage: View {
     @State private var isSwipingVertically: Bool = false
     @State private var dragOffsetY: CGFloat = 0
     @State private var lastBoostEndedClock: CFTimeInterval = 0
-    @State private var sliderSettingsDraft: CoreSettings?
-    @State private var sliderDebounceTask: Task<Void, Never>?
+    @StateObject private var settingsBuffer = PlayerDebouncedSettingsBuffer()
 
     @GestureState private var isHoldBoosting: Bool = false
 
@@ -115,7 +115,7 @@ public struct ShortFeedStage: View {
     }
 
     private var effectiveSettings: CoreSettings {
-        sliderSettingsDraft ?? settings
+        settingsBuffer.effectiveSettings(base: settings)
     }
 
     private var currentCard: MediaCard? {
@@ -132,7 +132,7 @@ public struct ShortFeedStage: View {
     }
 
     private var onAccent: Color {
-        DuoTheme.onAccentColor(for: activeSource)
+        DuoTheme.onAccentColor(for: activeSource, modeInfos: modeInfos)
     }
 
     private var activeVideoAspect: CGFloat {
@@ -165,7 +165,7 @@ public struct ShortFeedStage: View {
         ).showsSecondary
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
         let isFullscreenActive = (canToggleFullCinema && isFullCinema)
-            || (!baseSplitShowsSecondary && !metrics.isTabletop && (isFullCinema || cleanScreen))
+            || (!baseSplitShowsSecondary && !metrics.isTabletop && cleanScreen)
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -207,13 +207,18 @@ public struct ShortFeedStage: View {
                 disableVerticalBar: true
             )
         )
-        .task(id: currentIndex) {
+        .task(id: "\(currentIndex)|\(currentCard?.uniqueKey ?? "")") {
             forceAspectFill = nil
             await loadCurrentCard()
             triggerPaginationIfNeeded()
         }
         .onAppear {
             wireControllerCallbacks()
+        }
+        .onChange(of: canToggleFullCinema) { _, canToggle in
+            if !canToggle && isFullCinema {
+                isFullCinema = false
+            }
         }
         .onChange(of: cards) { _, incoming in
             syncExternalCards(incoming)
@@ -230,17 +235,17 @@ public struct ShortFeedStage: View {
             wireControllerCallbacks()
         }
         .onChange(of: settings) { _, newValue in
-            if sliderSettingsDraft == nil {
+            if !settingsBuffer.hasPendingDraft {
                 controller.applySettings(newValue)
             }
         }
         .onChange(of: selectedSideTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty {
+            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
                 Task { await controller.loadComments(reset: true) }
             }
         }
         .onChange(of: isHoldBoosting) { _, boosting in
-            if boosting && !isSwipingVertically {
+            if boosting && !isLive && !isSwipingVertically {
                 suppressSwipeEnd = true
                 if dragOffsetY != 0 {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
@@ -260,10 +265,14 @@ public struct ShortFeedStage: View {
         }
         .onDisappear {
             flushPendingSliderSettings()
+            paginationTask?.cancel()
+            paginationTask = nil
+            isLoadingMoreCards = false
             lockHideTask?.cancel()
             lockHideTask = nil
             controller.setBoost2x(false)
             controller.onPlaybackEnded = nil
+            controller.canAutoAdvanceNext = nil
             controller.onRemoteNextTrack = nil
             controller.onRemotePreviousTrack = nil
         }
@@ -290,16 +299,7 @@ public struct ShortFeedStage: View {
 
         return GeometryReader { geo in
             let isCompactTopBar = geo.size.width < 430
-            let autoGravity = metrics.isTabletop
-                ? AVLayerVideoGravity.resizeAspect
-                : PlayerVideoScale.shortFeedGravity(stageSize: geo.size, videoAspect: activeVideoAspect)
-            let gravity: AVLayerVideoGravity = {
-                if metrics.isTabletop { return .resizeAspect }
-                if let forceAspectFill {
-                    return forceAspectFill ? .resizeAspectFill : .resizeAspect
-                }
-                return autoGravity
-            }()
+            let gravity = resolvedVideoGravity(for: geo.size, isTabletop: metrics.isTabletop)
 
             ZStack {
                 Color.black
@@ -355,6 +355,7 @@ public struct ShortFeedStage: View {
                     fontScale: effectiveSettings.subtitleSize,
                     bottomPadding: subtitleBottomPadding(isFolded: isFolded, isTabletop: metrics.isTabletop) + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0),
                     isPlaying: controller.isActivelyAdvancing,
+                    progressState: controller.progressState,
                     timeProvider: { controller.livePlaybackTimeSec() }
                 )
 
@@ -379,7 +380,7 @@ public struct ShortFeedStage: View {
                             .font(.system(size: 34))
                             .foregroundStyle(.white.opacity(0.92))
                             .padding(20)
-                            .background(Circle().fill(Color.black.opacity(0.48)))
+                            .background(Circle().fill(Color.black.opacity(0.52)))
                     }
                     .buttonStyle(.plain)
                 }
@@ -391,35 +392,27 @@ public struct ShortFeedStage: View {
                 }
 
                 if controller.isBoosted2x {
-                    boostBadge(topPad: topSafePad + 44)
+                    PlayerBoost2xBadge(topPadding: topSafePad + 44)
                 }
 
                 if let errorMessage = controller.errorMessage {
-                    VStack(spacing: 12) {
-                        DuoErrorBanner(
-                            message: errorMessage,
-                            action: controller.errorAction,
-                            accent: accent,
-                            onRetry: { Task { await retryCurrentCard() } },
-                            onOpenLogin: onOpenLogin.map { cb in { cb(activeSource) } },
-                            onOpenSettings: onOpenSettings
-                        )
-                        if controller.needsExternalPlayer {
-                            Button {
-                                activeSheet = .externalPlayer
-                            } label: {
-                                Label("使用外部播放器打开 (Infuse / VLC)", systemImage: "arrow.up.forward.app.fill")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: true, accent: .orange))
-                        }
-                    }
+                    PlayerErrorOverlay(
+                        message: errorMessage,
+                        action: controller.errorAction,
+                        accent: accent,
+                        needsExternalPlayer: controller.needsExternalPlayer,
+                        onRetry: { Task { await retryCurrentCard() } },
+                        onOpenLogin: onOpenLogin.map { cb in { cb(activeSource) } },
+                        onOpenSettings: onOpenSettings,
+                        onOpenExternalPlayer: { activeSheet = .externalPlayer }
+                    )
                     .padding(20)
                 }
 
                 // Top chrome bar (fits cleanly even on 374pt cover/split panes with zero overflow, single fullscreen button).
                 if !lockState.isLocked {
                     VStack {
-                        HStack(spacing: isCompactTopBar ? 6 : 8) {
+                        HStack(spacing: isCompactTopBar ? 2 : 4) {
                             closeCircleButton
                             if !cleanScreen {
                                 indexCounterPill
@@ -427,16 +420,18 @@ public struct ShortFeedStage: View {
                             Spacer(minLength: 4)
                             if !metrics.isTabletop {
                                 if danmakuSupported && !cleanScreen {
-                                    Button {
-                                        toggleDanmaku()
-                                    } label: {
-                                        if isCompactTopBar {
-                                            Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(effectiveSettings.danmaku ? accent : .white.opacity(0.75))
-                                                .frame(width: 34, height: 34)
-                                                .background(Circle().fill(Color.black.opacity(0.52)))
-                                        } else {
+                                    if isCompactTopBar {
+                                        PlayerCircleIconButton(
+                                            systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble",
+                                            foreground: effectiveSettings.danmaku ? accent : .white.opacity(0.75),
+                                            accessibilityLabel: effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕"
+                                        ) {
+                                            toggleDanmaku()
+                                        }
+                                    } else {
+                                        Button {
+                                            toggleDanmaku()
+                                        } label: {
                                             HStack(spacing: 4) {
                                                 Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
                                                 Text(effectiveSettings.danmaku ? "弹幕开" : "弹幕关")
@@ -447,52 +442,46 @@ public struct ShortFeedStage: View {
                                             .padding(.vertical, 8)
                                             .background(Capsule().fill(Color.black.opacity(0.52)))
                                         }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
                                 }
 
                                 if hasSubtitles && !cleanScreen {
-                                    Button {
+                                    PlayerCircleIconButton(
+                                        systemName: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
+                                        foreground: effectiveSettings.subtitles ? accent : .white,
+                                        accessibilityLabel: "字幕设置"
+                                    ) {
                                         activeSheet = .subtitle
-                                    } label: {
-                                        Image(systemName: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(effectiveSettings.subtitles ? accent : .white)
-                                            .frame(width: 34, height: 34)
-                                            .background(Circle().fill(Color.black.opacity(0.52)))
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("字幕设置")
                                 }
 
                                 if controller.isPiPSupported && !cleanScreen {
-                                    Button {
+                                    PlayerCircleIconButton(
+                                        systemName: controller.isPiPActive ? "pip.exit" : "pip.enter",
+                                        accessibilityLabel: "画中画"
+                                    ) {
                                         controller.togglePiP()
-                                    } label: {
-                                        Image(systemName: controller.isPiPActive ? "pip.exit" : "pip.enter")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .frame(width: 34, height: 34)
-                                            .background(Circle().fill(Color.black.opacity(0.52)))
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("画中画")
                                 }
 
                                 if canToggleFullCinema {
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.22)) {
-                                            isFullCinema.toggle()
+                                    if isCompactTopBar {
+                                        PlayerCircleIconButton(
+                                            systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right",
+                                            accessibilityLabel: isFullCinema ? "退出全屏并显示侧栏" : "全屏播放"
+                                        ) {
+                                            withAnimation(.easeInOut(duration: 0.22)) {
+                                                isFullCinema.toggle()
+                                            }
                                         }
-                                    } label: {
-                                        if isCompactTopBar {
-                                            Image(systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.white)
-                                                .frame(width: 34, height: 34)
-                                                .background(Circle().fill(Color.black.opacity(0.52)))
-                                        } else {
+                                    } else {
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.22)) {
+                                                isFullCinema.toggle()
+                                            }
+                                        } label: {
                                             HStack(spacing: 5) {
                                                 Image(systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right")
                                                 Text(isFullCinema ? "显示侧栏" : "全屏")
@@ -503,27 +492,22 @@ public struct ShortFeedStage: View {
                                             .padding(.vertical, 8)
                                             .background(Capsule().fill(Color.black.opacity(0.52)))
                                         }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                 }
 
-                                Button {
+                                PlayerCircleIconButton(
+                                    systemName: cleanScreen ? "eye.fill" : "eye.slash.fill",
+                                    accessibilityLabel: cleanScreen ? "退出清屏" : "清屏模式"
+                                ) {
                                     withAnimation(.easeInOut(duration: 0.18)) {
                                         cleanScreen.toggle()
                                     }
-                                } label: {
-                                    Image(systemName: cleanScreen ? "eye.fill" : "eye.slash.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 34, height: 34)
-                                        .background(Circle().fill(Color.black.opacity(0.52)))
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(cleanScreen ? "退出清屏" : "清屏模式")
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                         .padding(.top, topSafePad)
                         Spacer()
                     }
@@ -564,16 +548,13 @@ public struct ShortFeedStage: View {
                             // Unfolded or Full-Cinema bottom bar (NO duplicate fullscreen button; full quick drawers in cinema).
                             VStack(spacing: 8) {
                                 HStack(spacing: 8) {
-                                    Button {
+                                    PlayerCircleIconButton(
+                                        systemName: controller.showsPauseControl ? "pause.fill" : "play.fill",
+                                        font: .footnote.weight(.bold),
+                                        accessibilityLabel: controller.showsPauseControl ? "暂停" : "播放"
+                                    ) {
                                         controller.togglePlayPause()
-                                    } label: {
-                                        Image(systemName: controller.showsPauseControl ? "pause.fill" : "play.fill")
-                                            .font(.footnote.weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .frame(width: 34, height: 34)
-                                            .background(Circle().fill(Color.black.opacity(0.52)))
                                     }
-                                    .buttonStyle(.plain)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(displayTitle)
@@ -607,7 +588,7 @@ public struct ShortFeedStage: View {
                                                     cinemaPillButton(
                                                         icon: actions.collected ? "star.fill" : "star",
                                                         label: actions.collected ? "已藏" : "收藏",
-                                                        tint: actions.collected ? .orange : .white
+                                                        tint: actions.collected ? accent : .white
                                                     ) {
                                                         Task { await controller.toggleInteraction(.collect) }
                                                     }
@@ -653,18 +634,15 @@ public struct ShortFeedStage: View {
                                             .background(Capsule().fill(Color.black.opacity(0.52)))
                                             .buttonStyle(.plain)
 
-                                            Button {
+                                            PlayerCircleIconButton(
+                                                systemName: "aspectratio",
+                                                foreground: gravity == .resizeAspectFill ? accent : .white,
+                                                font: .caption.weight(.semibold),
+                                                accessibilityLabel: gravity == .resizeAspectFill ? "适应画面" : "铺满画面"
+                                            ) {
                                                 let currentlyFilled = (gravity == .resizeAspectFill)
                                                 forceAspectFill = !currentlyFilled
-                                            } label: {
-                                                Image(systemName: gravity == .resizeAspectFill ? "arrow.down.forward.and.arrow.up.backward" : "arrow.up.backward.and.arrow.down.forward")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(.white)
-                                                    .frame(width: 32, height: 32)
-                                                    .background(Circle().fill(Color.black.opacity(0.52)))
                                             }
-                                            .buttonStyle(.plain)
-                                            .accessibilityLabel(gravity == .resizeAspectFill ? "适应画面" : "铺满画面")
                                         }
                                     }
                                     .frame(maxWidth: geo.size.width * 0.56)
@@ -674,9 +652,8 @@ public struct ShortFeedStage: View {
                         }
 
                         if !isLive {
-                            PlayerScrubBar(
-                                currentSec: controller.currentTimeSec,
-                                durationSec: controller.durationSec,
+                            PlayerLiveScrubBar(
+                                progressState: controller.progressState,
                                 accent: accent,
                                 compact: true,
                                 onSeek: { controller.seek(to: $0) }
@@ -702,6 +679,7 @@ public struct ShortFeedStage: View {
                         controlsVisible: !cleanScreen && (!controller.showsPauseControl || showLockControl),
                         onUnlock: { bumpLockControlVisibility() }
                     )
+                    .padding(.leading, isFullscreenActive ? metrics.safeAreaInsets.leading : 0)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -727,13 +705,10 @@ public struct ShortFeedStage: View {
         let boostGesture = LongPressGesture(minimumDuration: 0.34, maximumDistance: 18)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($isHoldBoosting) { value, state, _ in
-                guard !isSwipingVertically else { return }
+                guard !isLive && !isSwipingVertically else { return }
                 if case .second(true, _) = value {
                     state = true
                 }
-            }
-            .onEnded { _ in
-                controller.setBoost2x(false)
             }
 
         let swipeGesture = DragGesture(minimumDistance: 18)
@@ -840,15 +815,13 @@ public struct ShortFeedStage: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 12) {
                 HStack(alignment: .center, spacing: 10) {
-                    Button(action: onClose) {
-                        Image(systemName: "chevron.backward")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(DuoTheme.surfaceElevated))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("返回")
+                    PlayerCircleIconButton(
+                        systemName: "chevron.backward",
+                        background: DuoTheme.surfaceElevated,
+                        font: .subheadline.weight(.bold),
+                        accessibilityLabel: "返回",
+                        action: onClose
+                    )
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(displayTitle)
@@ -863,18 +836,19 @@ public struct ShortFeedStage: View {
                         }
                     }
                     Spacer()
-                    Button {
-                        controller.setBoost2x(!controller.isBoosted2x)
-                    } label: {
-                        Text(controller.isBoosted2x ? "2.0× 开" : "2.0×")
+                    if !isLive {
+                        Button {
+                            controller.setBoost2x(!controller.isBoosted2x)
+                        } label: {
+                            Text(controller.isBoosted2x ? "2.0× 开" : "2.0×")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: controller.isBoosted2x, accent: accent))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: controller.isBoosted2x, accent: accent))
                 }
 
                 if !isLive {
-                    PlayerScrubBar(
-                        currentSec: controller.currentTimeSec,
-                        durationSec: controller.durationSec,
+                    PlayerLiveScrubBar(
+                        progressState: controller.progressState,
                         accent: accent,
                         compact: false,
                         onSeek: { controller.seek(to: $0) }
@@ -940,14 +914,14 @@ public struct ShortFeedStage: View {
                             } label: {
                                 Label(actions.collected ? "已收藏" : "收藏", systemImage: actions.collected ? "star.fill" : "star")
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: .orange))
+                            .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
                         }
 
                         if actions.canFollow {
                             Button {
                                 Task { await controller.toggleInteraction(.follow) }
                             } label: {
-                                Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "checkmark" : "plus")
+                                Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "person.fill.checkmark" : "person.badge.plus")
                             }
                             .buttonStyle(DuoPillButtonStyle(active: actions.followed, accent: accent))
                         }
@@ -1009,7 +983,7 @@ public struct ShortFeedStage: View {
                             } label: {
                                 Label("外部播放器", systemImage: "arrow.up.forward.app")
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: true, accent: .orange))
+                            .buttonStyle(DuoPillButtonStyle(active: true, accent: DuoTheme.warning))
                         }
                     }
                 }
@@ -1040,7 +1014,7 @@ public struct ShortFeedStage: View {
                     dockButton(
                         icon: actions.collected ? "star.fill" : "star",
                         label: actions.collected ? "已藏" : "收藏",
-                        tint: actions.collected ? .orange : .white
+                        tint: actions.collected ? accent : .white
                     ) {
                         Task { await controller.toggleInteraction(.collect) }
                     }
@@ -1137,12 +1111,15 @@ public struct ShortFeedStage: View {
         case .route:
             PlayerSheetChrome(title: "切换线路", onDismiss: { activeSheet = nil }) {
                 ScrollView {
-                    PlayerRoutePicker(
-                        routes: controller.session?.routes ?? [],
+                    PlayerOptionPicker(
+                        items: controller.session?.routes ?? [],
                         accent: accent,
-                        style: .list
-                    ) { routeId in
-                        Task { await controller.selectRoute(routeId) }
+                        style: .list,
+                        gridMinimumWidth: 96,
+                        title: \.name,
+                        isActive: \.active
+                    ) { route in
+                        Task { await controller.selectRoute(route.id) }
                         activeSheet = nil
                     }
                     .padding(16)
@@ -1171,60 +1148,21 @@ public struct ShortFeedStage: View {
         case .danmaku:
             PlayerSheetChrome(title: "弹幕设置", onDismiss: { activeSheet = nil }) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Toggle(
-                            "开启弹幕",
-                            isOn: Binding(
-                                get: { effectiveSettings.danmaku },
-                                set: { val in updateSettingsImmediate { $0.danmaku = val } }
-                            )
-                        )
-                        .tint(accent)
-
-                        compactSliderRow(
-                            title: "弹幕密度",
-                            valueText: String(format: "%.0f%%", effectiveSettings.danmakuDensity * 100),
-                            value: Binding(
-                                get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
-                                set: { val in updateSettingsDebounced { $0.danmakuDensity = val } }
-                            ),
-                            range: DuoPlaybackLimits.danmakuDensity
-                        )
-
-                        compactSliderRow(
-                            title: "不透明度",
-                            valueText: String(format: "%.0f%%", effectiveSettings.danmakuOpacity * 100),
-                            value: Binding(
-                                get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
-                                set: { val in updateSettingsDebounced { $0.danmakuOpacity = val } }
-                            ),
-                            range: DuoPlaybackLimits.danmakuOpacity
-                        )
-
-                        compactSliderRow(
-                            title: "字号缩放",
-                            valueText: String(format: "%.2g×", effectiveSettings.danmakuSize),
-                            value: Binding(
-                                get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
-                                set: { val in updateSettingsDebounced { $0.danmakuSize = val } }
-                            ),
-                            range: DuoPlaybackLimits.danmakuSize
-                        )
-
-                        compactSliderRow(
-                            title: "显示区域",
-                            valueText: String(format: "%.0f%%", effectiveSettings.danmakuArea * 100),
-                            value: Binding(
-                                get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
-                                set: { val in updateSettingsDebounced { $0.danmakuArea = val } }
-                            ),
-                            range: DuoPlaybackLimits.danmakuArea
-                        )
-                    }
+                    PlayerDanmakuSettingsContent(
+                        settings: effectiveSettings,
+                        accent: accent,
+                        onImmediateChange: { mutate in
+                            updateSettingsImmediate(mutate)
+                        },
+                        onDebouncedSliderChange: { mutate in
+                            updateSettingsDebounced(mutate)
+                        }
+                    )
                     .padding(16)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         case .externalPlayer:
             PlayerSheetChrome(title: "外部播放器", onDismiss: { activeSheet = nil }) {
                 ScrollView {
@@ -1235,22 +1173,6 @@ public struct ShortFeedStage: View {
                 }
             }
             .presentationDetents([.medium])
-        }
-    }
-
-    private func compactSliderRow(title: String, valueText: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(DuoTheme.textSecondary)
-                Spacer()
-                Text(valueText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(DuoTheme.textPrimary)
-            }
-            Slider(value: value, in: range)
-                .tint(accent)
         }
     }
 
@@ -1336,14 +1258,14 @@ public struct ShortFeedStage: View {
                     } label: {
                         Label(actions.collected ? "已收藏" : "收藏", systemImage: actions.collected ? "star.fill" : "star")
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: .orange))
+                    .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
                 }
 
                 if actions.canFollow {
                     Button {
                         Task { await controller.toggleInteraction(.follow) }
                     } label: {
-                        Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "checkmark" : "plus")
+                        Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "person.fill.checkmark" : "person.badge.plus")
                     }
                     .buttonStyle(DuoPillButtonStyle(active: actions.followed, accent: accent))
                 }
@@ -1398,7 +1320,7 @@ public struct ShortFeedStage: View {
                                         contentMode: .fill
                                     )
                                     .frame(width: 44, height: 60)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.title.isEmpty ? "视频 #\(idx + 1)" : item.title)
@@ -1467,13 +1389,16 @@ public struct ShortFeedStage: View {
                     Text("清晰度")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textSecondary)
-                    PlayerQualityPicker(
-                        qualities: qualities,
+                    PlayerOptionPicker(
+                        items: qualities,
                         accent: accent,
-                        style: .grid
-                    ) { qualityId in
-                        sessionPreferredQuality = qualityId
-                        Task { await controller.selectQuality(qualityId) }
+                        style: .grid,
+                        gridMinimumWidth: 92,
+                        title: \.label,
+                        isActive: \.active
+                    ) { quality in
+                        sessionPreferredQuality = quality.id
+                        Task { await controller.selectQuality(quality.id) }
                         activeSheet = nil
                     }
                 }
@@ -1484,12 +1409,15 @@ public struct ShortFeedStage: View {
                     Text("播放线路")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textSecondary)
-                    PlayerRoutePicker(
-                        routes: routes,
+                    PlayerOptionPicker(
+                        items: routes,
                         accent: accent,
-                        style: .grid
-                    ) { routeId in
-                        Task { await controller.selectRoute(routeId) }
+                        style: .grid,
+                        gridMinimumWidth: 96,
+                        title: \.name,
+                        isActive: \.active
+                    ) { route in
+                        Task { await controller.selectRoute(route.id) }
                         activeSheet = nil
                     }
                 }
@@ -1524,17 +1452,17 @@ public struct ShortFeedStage: View {
                 }
                 .tint(accent)
 
+                let currentlyFilled = (currentStageResolvedGravity == .resizeAspectFill)
                 HStack(spacing: 10) {
                     Button {
-                        let currentlyFill = forceAspectFill ?? true
-                        forceAspectFill = !currentlyFill
+                        forceAspectFill = !currentlyFilled
                     } label: {
                         Label(
-                            (forceAspectFill ?? true) ? "切换适应画面" : "切换铺满画面",
+                            currentlyFilled ? "切换适应画面" : "切换铺满画面",
                             systemImage: "aspectratio"
                         )
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: forceAspectFill == true, accent: accent))
+                    .buttonStyle(DuoPillButtonStyle(active: currentlyFilled, accent: accent))
 
                     if controller.session?.danmaku.supported == true {
                         Button {
@@ -1563,33 +1491,33 @@ public struct ShortFeedStage: View {
 
     // MARK: - Helpers & Reusable Chrome
 
-    private func boostBadge(topPad: CGFloat) -> some View {
-        VStack {
-            HStack(spacing: 6) {
-                Image(systemName: "forward.fill")
-                Text("2.0× 倍速播放中")
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(Capsule().fill(Color.black.opacity(0.68)))
-            .padding(.top, topPad)
-            Spacer()
+    private func resolvedVideoGravity(for stageSize: CGSize, isTabletop: Bool) -> AVLayerVideoGravity {
+        if isTabletop { return .resizeAspect }
+        if let forceAspectFill {
+            return forceAspectFill ? .resizeAspectFill : .resizeAspect
         }
-        .allowsHitTesting(false)
+        return PlayerVideoScale.shortFeedGravity(stageSize: stageSize, videoAspect: activeVideoAspect)
+    }
+
+    private var currentStageResolvedGravity: AVLayerVideoGravity {
+        let metrics = postureStore.effectiveMetrics
+        let baseSplit = DuoSplitGeometry.resolve(
+            metrics: metrics,
+            containerSize: metrics.containerSize,
+            splitRatio: 0.56
+        )
+        let hideSecondary = baseSplit.showsSecondary && !metrics.isTabletop && isFullCinema
+        let stageSize = hideSecondary ? metrics.containerSize : baseSplit.primaryFrame.size
+        return resolvedVideoGravity(for: stageSize, isTabletop: metrics.isTabletop)
     }
 
     private var closeCircleButton: some View {
-        Button(action: onClose) {
-            Image(systemName: "chevron.backward")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(Color.black.opacity(0.48)))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("返回")
+        PlayerCircleIconButton(
+            systemName: "chevron.backward",
+            font: .subheadline.weight(.bold),
+            accessibilityLabel: "返回",
+            action: onClose
+        )
     }
 
     private var indexCounterPill: some View {
@@ -1615,7 +1543,7 @@ public struct ShortFeedStage: View {
         .minimumScaleFactor(0.85)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Capsule().fill(Color.black.opacity(0.48)))
+        .background(Capsule().fill(Color.black.opacity(0.52)))
     }
 
     private var emptyFeedState: some View {
@@ -1662,9 +1590,13 @@ public struct ShortFeedStage: View {
 
     private var canStepNext: Bool {
         if isEpisodeStepping, let pos = currentEpisodePosition, let count = controller.session?.episodes.count {
-            return pos + 1 < count
+            if pos + 1 < count { return true }
+            return controller.session?.nextCard != nil
         }
-        return currentIndex + 1 < feedCards.count
+        if currentIndex + 1 < feedCards.count {
+            return true
+        }
+        return controller.session?.nextCard != nil
     }
 
     private func preferredQualityForCard(_ card: MediaCard) -> String {
@@ -1737,9 +1669,14 @@ public struct ShortFeedStage: View {
         }
 
         isLoadingMoreCards = true
-        Task {
+        paginationTask?.cancel()
+        paginationTask = Task { @MainActor in
+            defer {
+                isLoadingMoreCards = false
+                paginationTask = nil
+            }
             let fetched = await onLoadMoreCards()
-            isLoadingMoreCards = false
+            guard !Task.isCancelled else { return }
             let existingKeys = Set(feedCards.map { "\($0.source.id)::\($0.id)" })
             var seenNew = Set<String>()
             let fresh = fetched.filter { card in
@@ -1754,20 +1691,35 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private func advanceToNextSeason(_ nextSeason: MediaCard) {
+        feedCards = [nextSeason]
+        currentIndex = 0
+    }
+
     private func stepCard(by delta: Int) {
         if isEpisodeStepping,
            let session = controller.session,
            let pos = currentEpisodePosition
         {
             let targetPos = pos + delta
-            guard session.episodes.indices.contains(targetPos) else { return }
-            let targetIndex = session.episodes[targetPos].index
-            Task { await controller.selectEpisode(targetIndex) }
+            if session.episodes.indices.contains(targetPos) {
+                let targetIndex = session.episodes[targetPos].index
+                Task { await controller.selectEpisode(targetIndex) }
+                return
+            }
+            if delta > 0, let nextSeason = session.nextCard {
+                advanceToNextSeason(nextSeason)
+            }
             return
         }
         let next = currentIndex + delta
-        guard feedCards.indices.contains(next) else { return }
-        currentIndex = next
+        if feedCards.indices.contains(next) {
+            currentIndex = next
+            return
+        }
+        if delta > 0, let nextSeason = controller.session?.nextCard {
+            advanceToNextSeason(nextSeason)
+        }
     }
 
     private func loadCurrentCard() async {
@@ -1804,13 +1756,30 @@ public struct ShortFeedStage: View {
             initialStartSec = nil
         }
 
-        await controller.play(
-            card: card,
-            request: request,
-            settings: effectiveSettings,
-            startAtSec: initialStartSec
-        )
-        if postureStore.effectiveMetrics.supportsSideBySide && selectedSideTab == .comments {
+        let isSameActiveSession = initialStartSec == nil
+            && controller.session != nil
+            && controller.player.currentItem != nil
+            && controller.errorMessage == nil
+            && controller.currentCard?.source == card.source
+            && controller.currentCard?.id == card.id
+            && controller.lastRequest?.routeId == request.routeId
+            && controller.lastRequest?.episodeIndex == request.episodeIndex
+            && controller.lastRequest?.episodeId == request.episodeId
+            && controller.lastRequest?.quality == request.quality
+        if !isSameActiveSession {
+            await controller.play(
+                card: card,
+                request: request,
+                settings: effectiveSettings,
+                startAtSec: initialStartSec
+            )
+        } else {
+            controller.applySettings(effectiveSettings)
+        }
+        if postureStore.effectiveMetrics.supportsSideBySide
+            && selectedSideTab == .comments
+            && (!isSameActiveSession || controller.comments.isEmpty)
+        {
             await controller.loadComments(reset: true)
         }
     }
@@ -1843,19 +1812,6 @@ public struct ShortFeedStage: View {
                         Task { await controller.selectEpisode(nextEp) }
                         return
                     }
-                    if let nextSeason = controller.session?.nextCard {
-                        feedCards = [nextSeason]
-                        currentIndex = 0
-                        let nextReq = PlayRequest(
-                            source: nextSeason.source,
-                            id: nextSeason.id,
-                            episodeIndex: nextSeason.episodeIndex,
-                            quality: preferredQualityForCard(nextSeason),
-                            extra: nextSeason.extra
-                        )
-                        Task { await controller.play(card: nextSeason, request: nextReq, settings: controller.currentSettings) }
-                        return
-                    }
                 } else if currentIndex + 1 < feedCards.count {
                     currentIndex += 1
                     return
@@ -1867,44 +1823,39 @@ public struct ShortFeedStage: View {
                     Task { await controller.selectEpisode(nextEp) }
                     return
                 }
+                if let nextSeason = controller.session?.nextCard {
+                    advanceToNextSeason(nextSeason)
+                    return
+                }
             }
             // Race-free loop from 0:00 when auto-next is disabled or at end of feed.
             controller.replayFromStart()
         }
+        controller.canAutoAdvanceNext = { canStepNext }
         controller.onRemoteNextTrack = { stepCard(by: 1) }
         controller.onRemotePreviousTrack = { stepCard(by: -1) }
     }
 
     private func updateSettingsImmediate(autoSelectSubtitle: Bool = true, _ mutate: (inout CoreSettings) -> Void) {
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = nil
-        var copy = sliderSettingsDraft ?? settings
-        sliderSettingsDraft = nil
-        mutate(&copy)
-        controller.applySettings(copy, autoSelectSubtitleIfNeeded: autoSelectSubtitle)
-        onSettingsChange(copy)
+        settingsBuffer.updateImmediate(
+            base: settings,
+            controller: controller,
+            autoSelectSubtitle: autoSelectSubtitle,
+            onCommit: onSettingsChange,
+            mutate
+        )
     }
 
     private func updateSettingsDebounced(_ mutate: (inout CoreSettings) -> Void) {
-        var copy = sliderSettingsDraft ?? settings
-        mutate(&copy)
-        sliderSettingsDraft = copy
-        controller.applySettings(copy, autoSelectSubtitleIfNeeded: false)
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, let pending = sliderSettingsDraft else { return }
-            sliderSettingsDraft = nil
-            onSettingsChange(pending)
-        }
+        settingsBuffer.updateDebounced(
+            base: settings,
+            controller: controller,
+            onCommit: onSettingsChange,
+            mutate
+        )
     }
 
     private func flushPendingSliderSettings() {
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = nil
-        if let pending = sliderSettingsDraft {
-            sliderSettingsDraft = nil
-            onSettingsChange(pending)
-        }
+        settingsBuffer.flush(onCommit: onSettingsChange)
     }
 }

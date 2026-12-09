@@ -104,13 +104,25 @@ func TestStreamProxySuspendResumeInvalidatesLiveRoutes(t *testing.T) {
 	}
 	defer releaseVOD()
 
-	var flvCanceled, sabrCanceled atomic.Bool
+	var flvCanceled, scanCanceled, indexedCanceled, sabrCanceled atomic.Bool
 	flvTok := "live-flv-tok"
+	scanTok := "scan-flv-tok"
+	indexedTok := "indexed-flv-tok"
 	sabrTok := "live-sabr-tok"
 	p.mu.Lock()
 	p.routes[flvTok] = &proxyRoute{
 		flv:    &flvPlan{live: true},
 		cancel: func() { flvCanceled.Store(true) },
+	}
+	p.routes[scanTok] = &proxyRoute{
+		flv:    &flvPlan{live: false, complete: false},
+		cancel: func() { scanCanceled.Store(true) },
+	}
+	p.routes[indexedTok] = &proxyRoute{
+		flv:        &flvPlan{live: false, complete: true},
+		cachedBody: []byte("#EXTM3U\n"),
+		cachedType: "application/vnd.apple.mpegurl",
+		cancel:     func() { indexedCanceled.Store(true) },
 	}
 	p.routes[sabrTok] = &proxyRoute{
 		sabr:   &sabrPlan{src: SABRSource{Live: true}},
@@ -121,16 +133,33 @@ func TestStreamProxySuspendResumeInvalidatesLiveRoutes(t *testing.T) {
 	origAddr := p.listenAddr()
 	p.suspend()
 
-	if !flvCanceled.Load() || !sabrCanceled.Load() {
-		t.Fatalf("expected live routes canceled on suspend: flv=%v sabr=%v", flvCanceled.Load(), sabrCanceled.Load())
+	if !flvCanceled.Load() || !scanCanceled.Load() || !sabrCanceled.Load() {
+		t.Fatalf("expected puller routes canceled on suspend: flv=%v scan=%v sabr=%v", flvCanceled.Load(), scanCanceled.Load(), sabrCanceled.Load())
+	}
+	if indexedCanceled.Load() {
+		t.Fatal("indexed complete VOD FLV route should not be canceled on suspend")
 	}
 	p.mu.RLock()
 	_, flvStillPresent := p.routes[flvTok]
+	_, scanStillPresent := p.routes[scanTok]
+	indexedRoute, indexedStillPresent := p.routes[indexedTok]
 	_, sabrStillPresent := p.routes[sabrTok]
 	p.mu.RUnlock()
-	if flvStillPresent || sabrStillPresent {
-		t.Fatalf("dead live routes still in p.routes after suspend: flv=%v sabr=%v", flvStillPresent, sabrStillPresent)
+	if flvStillPresent || scanStillPresent || sabrStillPresent {
+		t.Fatalf("dead puller routes still in p.routes after suspend: flv=%v scan=%v sabr=%v", flvStillPresent, scanStillPresent, sabrStillPresent)
 	}
+	if !indexedStillPresent {
+		t.Fatal("indexed complete VOD FLV route missing after suspend")
+	}
+	indexedRoute.mu.Lock()
+	cachedLen, cachedType := len(indexedRoute.cachedBody), indexedRoute.cachedType
+	indexedRoute.mu.Unlock()
+	if cachedLen != 0 || cachedType != "" {
+		t.Fatalf("suspend did not clear cachedBody/cachedType: len=%d type=%q", cachedLen, cachedType)
+	}
+	p.mu.Lock()
+	delete(p.routes, indexedTok)
+	p.mu.Unlock()
 
 	// Idempotent second suspend must not clear liveInvalidated.
 	p.suspend()
@@ -257,6 +286,58 @@ func TestStreamProxyRejectsRegisterWhileSuspended(t *testing.T) {
 	_, _, err := p.registerOptions(context.Background(), "http://127.0.0.1/clip.mp4", StreamOptions{passthrough: true}, true)
 	if !errors.Is(err, errProxySuspended) {
 		t.Fatalf("registerOptions while suspended err = %v, want %v", err, errProxySuspended)
+	}
+
+	// Racing suspend during preflight must abort before inserting into p.routes.
+	entered := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	slowUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-releaseUpstream
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("late-vod"))
+	}))
+	defer slowUpstream.Close()
+
+	p2 := &streamProxy{
+		routes: make(map[string]*proxyRoute),
+		client: slowUpstream.Client(),
+	}
+	regErrCh := make(chan error, 1)
+	go func() {
+		_, rel, rerr := p2.registerOptions(context.Background(), slowUpstream.URL+"/clip.mp4", StreamOptions{}, true)
+		if rel != nil {
+			rel()
+		}
+		regErrCh <- rerr
+	}()
+	<-entered
+	p2.suspend()
+	close(releaseUpstream)
+	if rerr := <-regErrCh; !errors.Is(rerr, errProxySuspended) {
+		t.Fatalf("registerOptions racing suspend err = %v, want %v", rerr, errProxySuspended)
+	}
+	p2.mu.RLock()
+	nRoutes := len(p2.routes)
+	p2.mu.RUnlock()
+	if nRoutes != 0 {
+		t.Fatalf("routes leaked after racing suspend: %d", nRoutes)
+	}
+
+	// Failed resume bind must keep p.suspended == true so registerAt stays blocked.
+	p3 := &streamProxy{
+		listen: "127.0.0.1:99999",
+		routes: make(map[string]*proxyRoute),
+	}
+	p3.suspend()
+	if _, _, _, err := p3.resume(); err == nil {
+		t.Fatal("expected resume with invalid listen addr to fail")
+	}
+	p3.mu.RLock()
+	stillSuspended := p3.suspended
+	p3.mu.RUnlock()
+	if !stillSuspended {
+		t.Fatal("p.suspended became false after failed resume bind")
 	}
 }
 

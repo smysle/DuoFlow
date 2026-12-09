@@ -3,7 +3,6 @@ import AVKit
 import Combine
 import Foundation
 import MediaPlayer
-import SwiftUI
 import UIKit
 
 /// Supported iOS external player handoff targets declared in Info.plist (`LSApplicationQueriesSchemes`).
@@ -71,6 +70,31 @@ public enum ExternalPlayerApp: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Isolated high-frequency playback clock state observed ONLY by live scrub bars and paused subtitle views
+/// so 4Hz periodic ticks never invalidate full player/app SwiftUI hierarchies.
+@MainActor
+public final class PlaybackProgressState: ObservableObject {
+    @Published public var currentTimeSec: Double = 0
+    @Published public var durationSec: Double = 0
+
+    public init() {}
+}
+
+/// Isolated background audio mini-bar snapshot observed ONLY by `GlobalAudioMiniBar`
+/// so periodic playback ticks never redraw the global app chrome.
+@MainActor
+public final class PlaybackMiniBarState: ObservableObject {
+    @Published public var isAudioBackgroundActive: Bool = false
+    @Published public var miniPlayerCard: MediaCard? = nil
+    @Published public var miniPlayerRequest: PlayRequest? = nil
+    @Published public var title: String = ""
+    @Published public var subtitle: String = ""
+    @Published public var showsPauseControl: Bool = false
+    @Published public var hasEpisodeQueue: Bool = false
+
+    public init() {}
+}
+
 /// Persistent AVPlayer + synchronized split-audio AVPlayer + danmaku + subtitle + Now Playing coordinator
 /// shared across all iPhone Duo postures (Folded / Unfolded / Tabletop) so geometry changes never reset playback.
 @MainActor
@@ -81,32 +105,36 @@ public final class PlaybackController: ObservableObject {
     private static let maxCommentsCount: Int = 500
     private static let maxTransientRetries: Int = 2
     private static let audioDriftThresholdSec: Double = 0.15
+    private static let audioDriftSeekCooldownSec: Double = 1.0
     private static let unsupportedExtensions: Set<String> = ["mkv", "flv", "avi", "rmvb", "wmv", "webm", "ogg"]
     private static let unsupportedSchemes: Set<String> = ["rtmp", "rtmps", "rtsp", "mms"]
 
-    // Single persistent AVPlayer and DanmakuEngine owned for the lifetime of the controller.
+    // Single persistent AVPlayer, DanmakuEngine, and isolated high-frequency / mini-bar state holders.
     public let player = AVPlayer()
     public let danmakuEngine = DanmakuEngine()
+    public let progressState = PlaybackProgressState()
+    public let miniBarState = PlaybackMiniBarState()
 
     // MARK: - Published State
 
-    @Published public var session: PlaySession?
+    @Published public var session: PlaySession? {
+        didSet { syncMiniBarMetadata() }
+    }
     @Published public var currentCard: MediaCard?
     @Published public var isLoading: Bool = false
-    @Published public var isPlaying: Bool = false
-    @Published public var isBuffering: Bool = false
-    @Published public var currentTimeSec: Double = 0
-    @Published public var durationSec: Double = 0
+    @Published public var isPlaying: Bool = false {
+        didSet { syncMiniBarMetadata() }
+    }
+    @Published public var isBuffering: Bool = false {
+        didSet { syncMiniBarMetadata() }
+    }
     @Published public var playbackRate: Float = 1.0
     @Published public var errorMessage: String?
     @Published public var errorAction: ErrorAction = .none
     @Published public var needsExternalPlayer: Bool = false
-    @Published public var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
+    @Published public var isPiPSupported: Bool = false
     @Published public var isPiPActive: Bool = false
-    @Published public var isAudioBackgroundActive: Bool = false
     @Published public private(set) var isExternalPlayerHandoffActive: Bool = false
-    @Published public private(set) var miniPlayerCard: MediaCard?
-    @Published public private(set) var miniPlayerRequest: PlayRequest?
     @Published public private(set) var videoNaturalSize: CGSize = .zero
     @Published public private(set) var hasRenderedFirstFrame: Bool = false
     @Published public var subtitleCues: [SubtitleCue] = []
@@ -121,6 +149,44 @@ public final class PlaybackController: ObservableObject {
     @Published public var isBoosted2x: Bool = false
     @Published public var sleepTimerRemainingSec: Int?
     @Published public var sleepAfterCurrentTrack: Bool = false
+
+    // MARK: - Non-@Published Passthrough Properties (Isolated in `progressState` / `miniBarState`)
+
+    public var currentTimeSec: Double {
+        get { progressState.currentTimeSec }
+        set {
+            if abs(progressState.currentTimeSec - newValue) > 0.0001 || (newValue == 0 && progressState.currentTimeSec != 0) {
+                progressState.currentTimeSec = newValue
+            }
+        }
+    }
+
+    public var durationSec: Double {
+        get { progressState.durationSec }
+        set {
+            if abs(progressState.durationSec - newValue) > 0.01 || (newValue == 0 && progressState.durationSec != 0) {
+                progressState.durationSec = newValue
+            }
+        }
+    }
+
+    public var isAudioBackgroundActive: Bool {
+        get { miniBarState.isAudioBackgroundActive }
+        set {
+            if miniBarState.isAudioBackgroundActive != newValue {
+                miniBarState.isAudioBackgroundActive = newValue
+            }
+            syncMiniBarMetadata()
+        }
+    }
+
+    public var miniPlayerCard: MediaCard? {
+        miniBarState.miniPlayerCard
+    }
+
+    public var miniPlayerRequest: PlayRequest? {
+        miniBarState.miniPlayerRequest
+    }
 
     /// Strictly true only when `AVPlayer` is actively advancing frames (never true during stall/buffering).
     public var isActivelyAdvancing: Bool {
@@ -147,17 +213,7 @@ public final class PlaybackController: ObservableObject {
             || isExternalPlayerHandoffActive
     }
 
-    /// True when the local Go HTTP/media proxy core MUST stay alive while the app moves to background
-    /// (including the brief Auto-PiP startup grace window).
-    public var shouldKeepCoreAliveInBackground: Bool {
-        hasActiveBackgroundKeepAlive || isAutoPiPEligible
-    }
-
-    public var activeSubtitleTrackId: String? {
-        selectedSubtitleTrack?.id
-    }
-
-    /// External player apps sorted with installed players first.
+    /// External player apps sorted with installed players first (backed by foreground-cached `canOpenURL` status).
     public var sortedExternalPlayerApps: [ExternalPlayerApp] {
         let installed = ExternalPlayerApp.allCases.filter { isExternalPlayerInstalled($0) }
         let uninstalled = ExternalPlayerApp.allCases.filter { !isExternalPlayerInstalled($0) }
@@ -165,14 +221,20 @@ public final class PlaybackController: ObservableObject {
     }
 
     // Background audio chapter queue & stage callbacks (wired by active stage or handled natively in background).
-    public var backgroundEpisodeQueue: [Episode] = []
-    public var onBackgroundAdvance: ((Episode) -> Void)?
+    public var backgroundEpisodeQueue: [Episode] = [] {
+        didSet { syncMiniBarMetadata() }
+    }
     public var onPlaybackEnded: (() -> Void)?
+    public var canAutoAdvanceNext: (() -> Bool)?
     public var onRemoteNextTrack: (() -> Void)?
     public var onRemotePreviousTrack: (() -> Void)?
     public var onToast: ((String) -> Void)?
     /// Invoked when PiP stops or fails to start so `AppStore` can suspend the Go core if the app is still backgrounded.
     public var onPiPStateEndedOrFailedInBackground: (() -> Void)?
+    /// Invoked when PiP stops without a restore request so `AppStore` can stop playback if the player stage is already closed.
+    public var onPiPStoppedWhileOffStage: (() -> Void)?
+    /// Invoked when the user taps Restore on the PiP window so `AppStore` can reopen the active player stage.
+    public var onPiPRestoreRequested: (() -> Void)?
 
     public private(set) var lastRequest: PlayRequest?
     /// Latest settings snapshot exposed for callers; internal `lastAppliedSettings` tracks what was actually applied.
@@ -184,9 +246,15 @@ public final class PlaybackController: ObservableObject {
     private let imageLoader: (any CoverImageLoaderProtocol)?
     private var lastAppliedSettings: CoreSettings?
     private var playGeneration: UInt64 = 0
+    private var seekRequestID: UInt64 = 0
+    private var commentsRequestID: UInt64 = 0
     private var endedFired: Bool = false
-    private var pendingSeekSec: Double?
-    private var shouldAutoPlayWhenReady: Bool = true
+    private var pendingSeekSec: Double? {
+        didSet { syncMiniBarMetadata() }
+    }
+    private var shouldAutoPlayWhenReady: Bool = true {
+        didSet { syncMiniBarMetadata() }
+    }
     private var wasPlayingBeforeInterruption: Bool = false
     private var lastProgressReportClock: Double = 0
     private var lastSleepTimerTickClock: Double = 0
@@ -194,10 +262,16 @@ public final class PlaybackController: ObservableObject {
     private var commentsCursor: String = ""
     private var transientRetryCount: Int = 0
     private var isSurfaceReadyForDisplay: Bool = false
+    private var lastAudioSessionMode: AVAudioSession.Mode?
+    @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
+    private var isRestoringFromPiP: Bool = false
 
     // Synchronized secondary audio player for split video+audio streams (`PlaySession.audioUrl`).
     private var audioPlayer: AVPlayer?
     private var audioPendingSeekSec: Double?
+    private var isAudioSeeking: Bool = false
+    private var audioSeekRequestID: UInt64 = 0
+    private var lastAudioDriftSeekClock: Double = 0
 
     // Background task keeping `127.0.0.1` alive during Infuse/VLC external player handoff.
     private var externalHandoffBgTask: UIBackgroundTaskIdentifier = .invalid
@@ -227,6 +301,7 @@ public final class PlaybackController: ObservableObject {
         player.allowsExternalPlayback = true
         player.preventsDisplaySleepDuringVideoPlayback = true
 
+        refreshExternalPlayerInstallCache()
         configureAudioSession(isAudioMode: false)
         setupPlayerObservers()
         setupAudioSessionNotifications()
@@ -238,8 +313,59 @@ public final class PlaybackController: ObservableObject {
         observerBag.teardown()
     }
 
-    /// Removes all NotificationCenter, KVO, remote command, and AVPlayer time observers.
-    public func teardownObservers() {
+    private func setMiniBarSession(isAudioActive: Bool, card: MediaCard?, request: PlayRequest?) {
+        if miniBarState.isAudioBackgroundActive != isAudioActive {
+            miniBarState.isAudioBackgroundActive = isAudioActive
+        }
+        if miniBarState.miniPlayerCard != card {
+            miniBarState.miniPlayerCard = card
+        }
+        if miniBarState.miniPlayerRequest != request {
+            miniBarState.miniPlayerRequest = request
+        }
+        syncMiniBarMetadata()
+    }
+
+    private func syncMiniBarMetadata() {
+        let nextHasQueue = !backgroundEpisodeQueue.isEmpty
+        if miniBarState.hasEpisodeQueue != nextHasQueue {
+            miniBarState.hasEpisodeQueue = nextHasQueue
+        }
+        let nextShowsPause = showsPauseControl
+        if miniBarState.showsPauseControl != nextShowsPause {
+            miniBarState.showsPauseControl = nextShowsPause
+        }
+
+        guard miniBarState.isAudioBackgroundActive, let card = miniBarState.miniPlayerCard else {
+            if !miniBarState.title.isEmpty { miniBarState.title = "" }
+            if !miniBarState.subtitle.isEmpty { miniBarState.subtitle = "" }
+            return
+        }
+
+        let nextTitle: String
+        if let sTitle = session?.title, !sTitle.isEmpty {
+            nextTitle = sTitle
+        } else {
+            nextTitle = card.title
+        }
+        if miniBarState.title != nextTitle {
+            miniBarState.title = nextTitle
+        }
+
+        let nextSubtitle: String
+        if let sub = session?.subtitle, !sub.isEmpty {
+            nextSubtitle = sub
+        } else if !card.author.isEmpty {
+            nextSubtitle = card.author
+        } else {
+            nextSubtitle = nextShowsPause ? "后台播放中" : "已暂停"
+        }
+        if miniBarState.subtitle != nextSubtitle {
+            miniBarState.subtitle = nextSubtitle
+        }
+    }
+
+    private func cancelPlaybackTasks() {
         activePlayTask?.cancel()
         activePlayTask = nil
         retryTask?.cancel()
@@ -252,15 +378,28 @@ public final class PlaybackController: ObservableObject {
         artworkTask = nil
         commentsTask?.cancel()
         commentsTask = nil
-        toastClearTask?.cancel()
-        toastClearTask = nil
-        clearExternalPlayerHandoff()
-        teardownAudioPlayer()
-        pipPossibleObservation?.invalidate()
-        pipPossibleObservation = nil
-        pipController?.delegate = nil
-        pipController = nil
-        observerBag.teardown()
+        commentsRequestID &+= 1
+    }
+
+    private func applyEffectiveRate(startPlaying: Bool) {
+        let rate = effectiveRate
+        player.defaultRate = rate
+        audioPlayer?.defaultRate = rate
+        if startPlaying {
+            player.play()
+            if player.rate != rate {
+                player.rate = rate
+            }
+            isPlaying = (player.timeControlStatus == .playing)
+            isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        } else {
+            if player.timeControlStatus != .paused {
+                player.rate = rate
+            }
+            if let audioPlayer, audioPlayer.timeControlStatus != .paused {
+                audioPlayer.rate = rate
+            }
+        }
     }
 
     // MARK: - Surface Readiness
@@ -313,26 +452,13 @@ public final class PlaybackController: ObservableObject {
         }
 
         // Cancel in-flight tasks from previous playback immediately.
-        activePlayTask?.cancel()
-        activePlayTask = nil
-        retryTask?.cancel()
-        retryTask = nil
-        stallRecoveryTask?.cancel()
-        stallRecoveryTask = nil
-        subtitleTask?.cancel()
-        subtitleTask = nil
-        artworkTask?.cancel()
-        artworkTask = nil
-        commentsTask?.cancel()
-        commentsTask = nil
+        cancelPlaybackTasks()
 
         // Immediately clear stale state & detach previous AVPlayerItem + secondary audio BEFORE awaiting network I/O
         // so old video/audio/subtitles/comments never bleed into the incoming item.
         let targetIsAudio = request.source.isAudioMode || (request.id.hasPrefix("remote:") && card.isAudioFile)
         if !targetIsAudio {
-            isAudioBackgroundActive = false
-            miniPlayerCard = nil
-            miniPlayerRequest = nil
+            setMiniBarSession(isAudioActive: false, card: nil, request: nil)
             backgroundEpisodeQueue = []
         }
         player.pause()
@@ -470,13 +596,7 @@ public final class PlaybackController: ObservableObject {
             )
         } else {
             if shouldAutoPlay && player.timeControlStatus == .paused {
-                player.defaultRate = effectiveRate
-                player.play()
-                if player.rate != effectiveRate {
-                    player.rate = effectiveRate
-                }
-                isPlaying = (player.timeControlStatus == .playing)
-                isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                applyEffectiveRate(startPlaying: true)
                 syncAudioPlayerPlayState()
                 updateNowPlayingInfo()
             }
@@ -495,18 +615,7 @@ public final class PlaybackController: ObservableObject {
             reportProgress(finished: false)
         }
         playGeneration &+= 1
-        activePlayTask?.cancel()
-        activePlayTask = nil
-        retryTask?.cancel()
-        retryTask = nil
-        stallRecoveryTask?.cancel()
-        stallRecoveryTask = nil
-        subtitleTask?.cancel()
-        subtitleTask = nil
-        artworkTask?.cancel()
-        artworkTask = nil
-        commentsTask?.cancel()
-        commentsTask = nil
+        cancelPlaybackTasks()
         clearExternalPlayerHandoff()
 
         clearCurrentItemObservers()
@@ -522,8 +631,7 @@ public final class PlaybackController: ObservableObject {
         session = nil
         currentCard = nil
         lastRequest = nil
-        miniPlayerCard = nil
-        miniPlayerRequest = nil
+        setMiniBarSession(isAudioActive: false, card: nil, request: nil)
         backgroundEpisodeQueue = []
         cachedArtwork = nil
         pendingSeekSec = nil
@@ -542,7 +650,6 @@ public final class PlaybackController: ObservableObject {
         errorAction = .none
         needsExternalPlayer = false
         isBoosted2x = false
-        isAudioBackgroundActive = false
         subtitleCues = []
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
@@ -590,17 +697,12 @@ public final class PlaybackController: ObservableObject {
                durationSec > 1,
                currentTimeSec >= durationSec - 0.5
             {
-                seek(to: 0)
+                replayFromStart()
+                return
             }
             endedFired = false
-            player.defaultRate = effectiveRate
-            player.play()
-            if player.rate != effectiveRate {
-                player.rate = effectiveRate
-            }
             // Do not falsely claim playback is advancing before AVPlayer reaches `.playing`.
-            isPlaying = (player.timeControlStatus == .playing)
-            isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+            applyEffectiveRate(startPlaying: true)
             syncAudioPlayerPlayState()
             updateNowPlayingInfo()
         }
@@ -611,26 +713,37 @@ public final class PlaybackController: ObservableObject {
         guard let currentSession = session, !currentSession.isLive else { return }
         endedFired = false
         shouldAutoPlayWhenReady = true
-        pendingSeekSec = nil
+        seekRequestID &+= 1
+        let reqID = seekRequestID
+        let generation = playGeneration
+        pendingSeekSec = 0
         currentTimeSec = 0
         danmakuEngine.handleSeek(to: 0)
         danmakuEngine.ensureSegmentsLoaded(around: 0)
 
         let target = CMTime.zero
         audioPlayer?.pause()
-        audioPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        seekSecondaryAudio(to: 0, generation: generation, resumeAfter: false)
 
         let sessionId = currentSession.sessionId
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard let self, self.session?.sessionId == sessionId, self.shouldAutoPlayWhenReady else { return }
-                self.player.defaultRate = self.effectiveRate
-                self.player.play()
-                if self.player.rate != self.effectiveRate {
-                    self.player.rate = self.effectiveRate
+                guard let self,
+                      self.playGeneration == generation,
+                      self.session?.sessionId == sessionId,
+                      self.seekRequestID == reqID
+                else {
+                    return
                 }
-                self.isPlaying = (self.player.timeControlStatus == .playing)
-                self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                self.pendingSeekSec = nil
+                if !finished {
+                    let actual = self.player.currentTime().seconds
+                    if actual.isFinite && actual >= 0 {
+                        self.currentTimeSec = actual
+                    }
+                }
+                guard self.shouldAutoPlayWhenReady else { return }
+                self.applyEffectiveRate(startPlaying: true)
                 self.syncAudioPlayerPlayState()
                 self.updateNowPlayingInfo()
             }
@@ -652,20 +765,29 @@ public final class PlaybackController: ObservableObject {
             return
         }
 
-        pendingSeekSec = nil
-        audioPendingSeekSec = nil
+        seekRequestID &+= 1
+        let reqID = seekRequestID
+        let generation = playGeneration
+        pendingSeekSec = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        if let audioPlayer {
-            if audioPlayer.currentItem?.status == .readyToPlay {
-                audioPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            } else {
-                audioPendingSeekSec = clamped
-            }
-        }
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        seekSecondaryAudio(to: clamped, generation: generation, resumeAfter: true)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                self?.syncAudioPlayerPlayState()
-                self?.updateNowPlayingInfo()
+                guard let self,
+                      self.playGeneration == generation,
+                      self.seekRequestID == reqID
+                else {
+                    return
+                }
+                self.pendingSeekSec = nil
+                if !finished {
+                    let actual = self.player.currentTime().seconds
+                    if actual.isFinite && actual >= 0 {
+                        self.currentTimeSec = actual
+                    }
+                }
+                self.syncAudioPlayerPlayState()
+                self.updateNowPlayingInfo()
             }
         }
         danmakuEngine.handleSeek(to: clamped)
@@ -681,28 +803,14 @@ public final class PlaybackController: ObservableObject {
         let maxRate: Float = isAudioBackgroundActive ? 2.5 : 2.0
         let clamped = min(max(rate, 0.5), maxRate)
         playbackRate = clamped
-        player.defaultRate = effectiveRate
-        audioPlayer?.defaultRate = effectiveRate
-        if player.timeControlStatus != .paused {
-            player.rate = effectiveRate
-        }
-        if let audioPlayer, audioPlayer.timeControlStatus != .paused {
-            audioPlayer.rate = effectiveRate
-        }
+        applyEffectiveRate(startPlaying: false)
         updateNowPlayingInfo()
     }
 
     public func setBoost2x(_ active: Bool) {
         guard isBoosted2x != active else { return }
         isBoosted2x = active
-        player.defaultRate = effectiveRate
-        audioPlayer?.defaultRate = effectiveRate
-        if player.timeControlStatus != .paused {
-            player.rate = effectiveRate
-        }
-        if let audioPlayer, audioPlayer.timeControlStatus != .paused {
-            audioPlayer.rate = effectiveRate
-        }
+        applyEffectiveRate(startPlaying: false)
         updateNowPlayingInfo()
     }
 
@@ -756,7 +864,6 @@ public final class PlaybackController: ObservableObject {
             return false
         }
         let targetEp = episodes[pos + delta]
-        onBackgroundAdvance?(targetEp)
         Task { await selectEpisode(targetEp.index) }
         return true
     }
@@ -866,12 +973,14 @@ public final class PlaybackController: ObservableObject {
         let expectedSource = currentSession.source
         let cursorToFetch = commentsCursor
         let generation = playGeneration
+        commentsRequestID &+= 1
+        let requestID = commentsRequestID
         isLoadingComments = true
 
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.playGeneration == generation {
+                if self.playGeneration == generation && self.commentsRequestID == requestID {
                     self.isLoadingComments = false
                     self.commentsTask = nil
                 }
@@ -880,6 +989,7 @@ public final class PlaybackController: ObservableObject {
                 let page = try await self.client.comments(mode: expectedSource, id: expectedId, cursor: cursorToFetch)
                 guard !Task.isCancelled,
                       self.playGeneration == generation,
+                      self.commentsRequestID == requestID,
                       self.session?.id == expectedId,
                       self.session?.source == expectedSource
                 else {
@@ -896,7 +1006,12 @@ public final class PlaybackController: ObservableObject {
                     && !page.nextCursor.isEmpty
                     && self.comments.count < Self.maxCommentsCount
             } catch {
-                guard !Task.isCancelled, self.playGeneration == generation else { return }
+                guard !Task.isCancelled,
+                      self.playGeneration == generation,
+                      self.commentsRequestID == requestID
+                else {
+                    return
+                }
                 self.commentsHasMore = false
             }
         }
@@ -921,7 +1036,7 @@ public final class PlaybackController: ObservableObject {
                 let isLiveDanmaku = currentSession.danmaku.mode.lowercased() == "live"
                 let needsStart = !wasDanmakuOn
                     || (isLiveDanmaku && !danmakuEngine.isLiveMode)
-                    || (!isLiveDanmaku && danmakuEngine.loadedCount == 0 && !danmakuEngine.isLiveMode)
+                    || (!isLiveDanmaku && !danmakuEngine.hasActiveVODEndpoint)
                 if needsStart {
                     startDanmaku(for: currentSession, startSec: currentTimeSec)
                 }
@@ -978,11 +1093,14 @@ public final class PlaybackController: ObservableObject {
     public func attachPiPController(_ controller: AVPictureInPictureController?) {
         pipPossibleObservation?.invalidate()
         pipPossibleObservation = nil
+        if pipController !== controller {
+            isRestoringFromPiP = false
+        }
         pipController?.delegate = nil
         pipController = controller
 
         guard let controller else {
-            isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
+            isPiPSupported = false
             isPiPActive = false
             return
         }
@@ -1077,8 +1195,22 @@ public final class PlaybackController: ObservableObject {
     }
 
     public func isExternalPlayerInstalled(_ app: ExternalPlayerApp) -> Bool {
-        guard let probe = URL(string: "\(app.rawValue)://") else { return false }
-        return UIApplication.shared.canOpenURL(probe)
+        externalPlayerInstalledCache[app] ?? false
+    }
+
+    private func refreshExternalPlayerInstallCache() {
+        var next: [ExternalPlayerApp: Bool] = [:]
+        next.reserveCapacity(ExternalPlayerApp.allCases.count)
+        for app in ExternalPlayerApp.allCases {
+            if let probe = URL(string: "\(app.rawValue)://") {
+                next[app] = UIApplication.shared.canOpenURL(probe)
+            } else {
+                next[app] = false
+            }
+        }
+        if externalPlayerInstalledCache != next {
+            externalPlayerInstalledCache = next
+        }
     }
 
     private func beginExternalPlayerHandoff() {
@@ -1170,20 +1302,17 @@ public final class PlaybackController: ObservableObject {
 
         let isAudioMode = card.source.isAudioMode || resolved.source.isAudioMode || card.isAudioFile
         configureAudioSession(isAudioMode: isAudioMode)
-        isAudioBackgroundActive = isAudioMode
         player.preventsDisplaySleepDuringVideoPlayback = !isAudioMode
         updateRemoteCommandStates(isLive: resolved.isLive)
 
         if isAudioMode {
-            miniPlayerCard = card
-            miniPlayerRequest = request
             if !resolved.episodes.isEmpty {
                 backgroundEpisodeQueue = resolved.episodes
             }
+            setMiniBarSession(isAudioActive: true, card: card, request: request)
         } else {
-            miniPlayerCard = nil
-            miniPlayerRequest = nil
             backgroundEpisodeQueue = []
+            setMiniBarSession(isAudioActive: false, card: nil, request: nil)
             // Reset audio-only (> 2.0×) playback rate back to 1.0× when switching to video/HLS.
             if playbackRate > 2.0 {
                 playbackRate = 1.0
@@ -1215,7 +1344,8 @@ public final class PlaybackController: ObservableObject {
         var startSec: Double = 0
         if !resolved.isLive {
             startSec = startAtSec ?? Double(max(0, resolved.resumePositionSec))
-            if settings.skipIntroOutro && resolved.skipIntroSec > 0 && startSec < Double(resolved.skipIntroSec) {
+            let isFreshStart = (startAtSec == nil || startAtSec == 0)
+            if isFreshStart && settings.skipIntroOutro && resolved.skipIntroSec > 0 && startSec < Double(resolved.skipIntroSec) {
                 startSec = Double(resolved.skipIntroSec)
             }
         }
@@ -1339,6 +1469,7 @@ public final class PlaybackController: ObservableObject {
 
         let obs = audioItem.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let status = observedItem.status
+            let itemError = observedItem.error
             Task { @MainActor [weak self] in
                 guard let self,
                       self.playGeneration == generation,
@@ -1346,28 +1477,74 @@ public final class PlaybackController: ObservableObject {
                 else {
                     return
                 }
-                if status == .readyToPlay {
+                switch status {
+                case .readyToPlay:
                     let targetSec = self.audioPendingSeekSec ?? self.livePlaybackTimeSec()
                     self.audioPendingSeekSec = nil
                     if targetSec > 0.05 && self.session?.isLive != true {
-                        let cmTime = CMTime(seconds: targetSec, preferredTimescale: 600)
-                        secondary.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                            Task { @MainActor [weak self] in
-                                self?.syncAudioPlayerPlayState()
-                            }
-                        }
+                        self.seekSecondaryAudio(to: targetSec, generation: generation, resumeAfter: true)
                     } else {
                         self.syncAudioPlayerPlayState()
                     }
+                case .failed:
+                    guard let sessionId = self.session?.sessionId else { return }
+                    self.handleTransientPlaybackFailure(
+                        error: itemError,
+                        fallbackMessage: "伴音轨解码或加载失败，可尝试重试或使用外部播放器打开",
+                        sessionId: sessionId,
+                        generation: generation
+                    )
+                case .unknown:
+                    break
+                @unknown default:
+                    break
                 }
             }
         }
         observerBag.setAudioItemObservation(obs)
     }
 
+    private func seekSecondaryAudio(to seconds: Double, generation: UInt64, resumeAfter: Bool) {
+        guard let secondary = audioPlayer,
+              playGeneration == generation,
+              session?.isLive != true,
+              seconds.isFinite
+        else {
+            return
+        }
+        let clamped = max(0, seconds)
+        guard secondary.currentItem?.status == .readyToPlay else {
+            audioPendingSeekSec = clamped
+            return
+        }
+        audioPendingSeekSec = nil
+        isAudioSeeking = true
+        audioSeekRequestID &+= 1
+        let reqID = audioSeekRequestID
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        secondary.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playGeneration == generation,
+                      self.audioPlayer === secondary,
+                      self.audioSeekRequestID == reqID
+                else {
+                    return
+                }
+                self.isAudioSeeking = false
+                if resumeAfter {
+                    self.syncAudioPlayerPlayState()
+                }
+            }
+        }
+    }
+
     private func teardownAudioPlayer() {
         observerBag.clearAudioItemObservation()
         audioPendingSeekSec = nil
+        isAudioSeeking = false
+        audioSeekRequestID &+= 1
+        lastAudioDriftSeekClock = 0
         if let secondary = audioPlayer {
             secondary.pause()
             secondary.replaceCurrentItem(with: nil)
@@ -1378,14 +1555,16 @@ public final class PlaybackController: ObservableObject {
     private func syncAudioPlayerPlayState() {
         guard let secondary = audioPlayer else { return }
         if player.timeControlStatus == .playing && !isBuffering {
-            if secondary.currentItem?.status == .readyToPlay {
+            if secondary.currentItem?.status == .readyToPlay && !isAudioSeeking {
                 syncAudioDriftIfNeeded(force: false)
-                secondary.defaultRate = effectiveRate
-                if secondary.timeControlStatus != .playing {
-                    secondary.play()
-                }
-                if secondary.rate != effectiveRate {
-                    secondary.rate = effectiveRate
+                if !isAudioSeeking {
+                    secondary.defaultRate = effectiveRate
+                    if secondary.timeControlStatus != .playing {
+                        secondary.play()
+                    }
+                    if secondary.rate != effectiveRate {
+                        secondary.rate = effectiveRate
+                    }
                 }
             }
         } else {
@@ -1399,8 +1578,16 @@ public final class PlaybackController: ObservableObject {
         guard let secondary = audioPlayer,
               secondary.currentItem?.status == .readyToPlay,
               session?.isLive != true,
-              pendingSeekSec == nil
+              pendingSeekSec == nil,
+              !isAudioSeeking
         else {
+            return
+        }
+        if !force && secondary.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            return
+        }
+        let nowClock = ProcessInfo.processInfo.systemUptime
+        if !force && (nowClock - lastAudioDriftSeekClock) < Self.audioDriftSeekCooldownSec {
             return
         }
         let videoSec = player.currentTime().seconds
@@ -1408,8 +1595,8 @@ public final class PlaybackController: ObservableObject {
         guard videoSec.isFinite && videoSec >= 0 else { return }
         let drift = audioSec.isFinite ? abs(videoSec - audioSec) : Double.greatestFiniteMagnitude
         if force || drift > Self.audioDriftThresholdSec {
-            let target = CMTime(seconds: videoSec, preferredTimescale: 600)
-            secondary.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            lastAudioDriftSeekClock = nowClock
+            seekSecondaryAudio(to: videoSec, generation: playGeneration, resumeAfter: true)
         }
     }
 
@@ -1458,8 +1645,12 @@ public final class PlaybackController: ObservableObject {
 
     private static let audioSessionQueue = DispatchQueue(label: "com.smysle.duoflow.audioSession", qos: .userInitiated)
 
-    private func configureAudioSession(isAudioMode: Bool) {
+    private func configureAudioSession(isAudioMode: Bool, force: Bool = false) {
         let mode: AVAudioSession.Mode = isAudioMode ? .spokenAudio : .moviePlayback
+        if !force && lastAudioSessionMode == mode {
+            return
+        }
+        lastAudioSessionMode = mode
         Self.audioSessionQueue.async {
             let audioSession = AVAudioSession.sharedInstance()
             do {
@@ -1479,6 +1670,7 @@ public final class PlaybackController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.clearExternalPlayerHandoff()
+                self?.refreshExternalPlayerInstallCache()
             }
         }
         observerBag.addNotificationToken(fgToken)
@@ -1512,13 +1704,11 @@ public final class PlaybackController: ObservableObject {
                     let shouldResume = self.wasPlayingBeforeInterruption
                     self.wasPlayingBeforeInterruption = false
                     if shouldResume, options.contains(.shouldResume), self.player.currentItem != nil {
+                        self.configureAudioSession(isAudioMode: self.isAudioBackgroundActive, force: true)
                         self.shouldAutoPlayWhenReady = true
-                        self.player.defaultRate = self.effectiveRate
-                        self.player.play()
-                        if self.player.rate != self.effectiveRate {
-                            self.player.rate = self.effectiveRate
-                        }
+                        self.applyEffectiveRate(startPlaying: true)
                         self.syncAudioPlayerPlayState()
+                        self.updateNowPlayingInfo()
                     }
                 @unknown default:
                     break
@@ -1546,6 +1736,8 @@ public final class PlaybackController: ObservableObject {
                 self.audioPlayer?.pause()
                 self.isPlaying = false
                 self.isBuffering = false
+                self.reportProgress(finished: false)
+                self.updateNowPlayingInfo()
             }
         }
         observerBag.addNotificationToken(routeToken)
@@ -1704,6 +1896,9 @@ public final class PlaybackController: ObservableObject {
                     self.stallRecoveryTask = nil
                     self.isPlaying = true
                     self.isBuffering = false
+                    if self.sleepTimerRemainingSec != nil {
+                        self.lastSleepTimerTickClock = ProcessInfo.processInfo.systemUptime
+                    }
                     if self.playbackHealthySinceClock == nil {
                         self.playbackHealthySinceClock = ProcessInfo.processInfo.systemUptime
                     }
@@ -1754,25 +1949,34 @@ public final class PlaybackController: ObservableObject {
                         self.durationSec = dur
                     }
                     if let targetSec = self.pendingSeekSec {
-                        self.pendingSeekSec = nil
                         let clamped = self.durationSec > 0 ? min(max(0, targetSec), self.durationSec) : max(0, targetSec)
+                        self.seekRequestID &+= 1
+                        let reqID = self.seekRequestID
+                        self.pendingSeekSec = clamped
                         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
                         self.currentTimeSec = clamped
-                        self.audioPlayer?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.seekSecondaryAudio(to: clamped, generation: generation, resumeAfter: false)
                         self.player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                             Task { @MainActor [weak self] in
-                                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
-                                if finished {
-                                    self.danmakuEngine.handleSeek(to: clamped)
+                                guard let self,
+                                      self.playGeneration == generation,
+                                      self.session?.sessionId == sessionId,
+                                      self.seekRequestID == reqID
+                                else {
+                                    return
                                 }
+                                self.pendingSeekSec = nil
+                                let settledSec: Double
+                                if finished {
+                                    settledSec = clamped
+                                } else {
+                                    let actual = self.player.currentTime().seconds
+                                    settledSec = (actual.isFinite && actual >= 0) ? actual : clamped
+                                    self.currentTimeSec = settledSec
+                                }
+                                self.danmakuEngine.handleSeek(to: settledSec)
                                 if self.shouldAutoPlayWhenReady {
-                                    self.player.defaultRate = self.effectiveRate
-                                    self.player.play()
-                                    if self.player.rate != self.effectiveRate {
-                                        self.player.rate = self.effectiveRate
-                                    }
-                                    self.isPlaying = (self.player.timeControlStatus == .playing)
-                                    self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                                    self.applyEffectiveRate(startPlaying: true)
                                     self.syncAudioPlayerPlayState()
                                 } else {
                                     self.isBuffering = false
@@ -1783,8 +1987,7 @@ public final class PlaybackController: ObservableObject {
                         }
                     } else {
                         if self.shouldAutoPlayWhenReady && self.player.timeControlStatus == .paused {
-                            self.player.defaultRate = self.effectiveRate
-                            self.player.play()
+                            self.applyEffectiveRate(startPlaying: true)
                         }
                         if self.player.timeControlStatus == .playing {
                             self.isBuffering = false
@@ -2038,11 +2241,15 @@ public final class PlaybackController: ObservableObject {
         guard let currentSession = session else { return }
 
         if pendingSeekSec == nil && seconds.isFinite && seconds >= 0 {
-            currentTimeSec = seconds
+            if abs(progressState.currentTimeSec - seconds) > 0.005 {
+                progressState.currentTimeSec = seconds
+            }
         }
 
         if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
-            durationSec = itemDur
+            if abs(progressState.durationSec - itemDur) > 0.01 {
+                progressState.durationSec = itemDur
+            }
         }
 
         let nowClock = ProcessInfo.processInfo.systemUptime
@@ -2073,25 +2280,27 @@ public final class PlaybackController: ObservableObject {
             danmakuEngine.syncRecentItems(currentTimeSec: currentTimeSec, force: false)
         }
 
-        // Skip-outro check: only skip outro early when `autoNext` is enabled so `autoNext == false`
-        // does not prematurely report `finished: true` while the video continues playing.
+        // Skip-outro check: only skip outro early when `autoNext` is enabled AND a next item exists
+        // so the final episode never cuts off prematurely or leaves video playing muted.
+        let hasNextItemForOutro = hasNextBuiltInItem(for: currentSession) || (canAutoAdvanceNext?() ?? false)
         if !currentSession.isLive,
            pendingSeekSec == nil,
            currentSettings.skipIntroOutro,
            currentSettings.autoNext,
+           hasNextItemForOutro,
            currentSession.skipOutroSec > 0,
            durationSec > Double(currentSession.skipOutroSec) + 2,
            currentTimeSec >= durationSec - Double(currentSession.skipOutroSec)
         {
-            handlePlaybackEnded()
+            handlePlaybackEnded(triggeredBySkipOutro: true)
             return
         }
 
-        // Sleep timer countdown (for AudioPlayerStage).
+        // Sleep timer countdown (for AudioPlayerStage) with zero fractional-second drift.
         if let remaining = sleepTimerRemainingSec, isActivelyAdvancing {
             let delta = Int(nowClock - lastSleepTimerTickClock)
             if delta >= 1 {
-                lastSleepTimerTickClock = nowClock
+                lastSleepTimerTickClock += Double(delta)
                 let nextRemaining = remaining - delta
                 if nextRemaining <= 0 {
                     sleepTimerRemainingSec = nil
@@ -2116,9 +2325,28 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
-    private func handlePlaybackEnded() {
+    private func hasNextBuiltInItem(for currentSession: PlaySession) -> Bool {
+        if currentSession.nextCard != nil {
+            return true
+        }
+        let episodes = currentSession.episodes.isEmpty ? backgroundEpisodeQueue : currentSession.episodes
+        if let idx = episodes.firstIndex(where: { $0.index == currentSession.currentEpisodeIndex }),
+           idx + 1 < episodes.count
+        {
+            return true
+        }
+        return false
+    }
+
+    private func handlePlaybackEnded(triggeredBySkipOutro: Bool = false) {
         guard !endedFired else { return }
         endedFired = true
+        if triggeredBySkipOutro {
+            shouldAutoPlayWhenReady = false
+            player.pause()
+            isPlaying = false
+            isBuffering = false
+        }
         audioPlayer?.pause()
         reportProgress(finished: true)
 
@@ -2196,15 +2424,22 @@ public final class PlaybackController: ObservableObject {
 
         func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             Task { @MainActor [weak self] in
-                self?.owner?.isPiPActive = true
+                guard let owner = self?.owner else { return }
+                owner.isRestoringFromPiP = false
+                owner.isPiPActive = true
             }
         }
 
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             Task { @MainActor [weak self] in
                 guard let owner = self?.owner else { return }
+                let wasRestoring = owner.isRestoringFromPiP
+                owner.isRestoringFromPiP = false
                 owner.isPiPActive = false
                 owner.onPiPStateEndedOrFailedInBackground?()
+                if !wasRestoring {
+                    owner.onPiPStoppedWhileOffStage?()
+                }
             }
         }
 
@@ -2214,16 +2449,37 @@ public final class PlaybackController: ObservableObject {
         ) {
             Task { @MainActor [weak self] in
                 guard let owner = self?.owner else { return }
+                owner.isRestoringFromPiP = false
                 owner.isPiPActive = false
                 owner.onPiPStateEndedOrFailedInBackground?()
             }
+        }
+
+        private struct UncheckedCompletionBox: @unchecked Sendable {
+            let invoke: (Bool) -> Void
         }
 
         func pictureInPictureController(
             _ pictureInPictureController: AVPictureInPictureController,
             restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
         ) {
-            completionHandler(true)
+            let owner = self.owner
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    owner?.isRestoringFromPiP = true
+                    owner?.onPiPRestoreRequested?()
+                }
+                completionHandler(true)
+            } else {
+                let box = UncheckedCompletionBox(invoke: completionHandler)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        owner?.isRestoringFromPiP = true
+                        owner?.onPiPRestoreRequested?()
+                    }
+                    box.invoke(true)
+                }
+            }
         }
     }
 

@@ -26,7 +26,7 @@ public enum CoreRuntimeError: LocalizedError, Equatable, Sendable {
 
 /// Manages the in-process Go core lifecycle over the `DuoFlowCore` C FFI,
 /// including App Support / Caches directories, crash breadcrumbs, and AV1 probing.
-public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
+public final class CoreRuntime: @unchecked Sendable {
     private static let startingMarkerName = "starting"
     private static let crashLogName = "crash.log"
     private static let stderrLogName = "core-stderr.log"
@@ -36,6 +36,7 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
     private static let maxCrashLines = 16
     private static let maxStderrLines = 12
     private static let maxStderrTailBytes = 16 * 1024
+    private static let maxStderrLogBytes: Int64 = 2 * 1024 * 1024
 
     private static let stderrGate = StderrRedirectGate()
 
@@ -44,12 +45,7 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
     private let userDefaults: UserDefaults
     private let stateLock = NSLock()
     private let lifecycleLock = NSLock()
-    private var _currentEndpoint: CoreEndpoint?
     private var cachedDeviceName: String?
-
-    public var currentEndpoint: CoreEndpoint? {
-        stateLock.withLock { _currentEndpoint }
-    }
 
     public init(
         dataDir: URL? = nil,
@@ -175,11 +171,7 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
                 cachePath: cacheDirURL.path,
                 configJSON: configJSON
             )
-            let endpoint = try decodeEndpoint(rawJSON, isResume: false)
-            stateLock.withLock {
-                _currentEndpoint = endpoint
-            }
-            return endpoint
+            return try decodeEndpoint(rawJSON, isResume: false)
         }
     }
 
@@ -191,25 +183,20 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
 
     public func resume() throws -> CoreEndpoint {
         try lifecycleLock.withLock {
+            rotateStderrIfOversized()
             let rawJSON = invokeResumeCore()
-            let endpoint = try decodeEndpoint(rawJSON, isResume: true)
-            stateLock.withLock {
-                _currentEndpoint = endpoint
-            }
-            return endpoint
+            return try decodeEndpoint(rawJSON, isResume: true)
         }
     }
 
     public func trimMemory(level: Int) {
         DuoFlowTrimMemory(Int32(clamping: level))
+        rotateStderrIfOversized()
     }
 
     public func stop() {
         lifecycleLock.withLock {
             DuoFlowStopCore()
-            stateLock.withLock {
-                _currentEndpoint = nil
-            }
         }
     }
 
@@ -308,7 +295,7 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
            !shortVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return shortVersion
         }
-        return "0.3.1"
+        return "0.3.2"
     }
 
     // MARK: - Crash Log & Stderr Helpers
@@ -321,22 +308,48 @@ public final class CoreRuntime: CoreRuntimeProtocol, @unchecked Sendable {
             return
         }
 
-        guard Self.stderrGate.claimOnce() else { return }
-
-        let fm = FileManager.default
         let currentURL = dataDirURL.appendingPathComponent(Self.stderrLogName)
         let prevURL = dataDirURL.appendingPathComponent(Self.stderrPrevLogName)
-        if let attrs = try? fm.attributesOfItem(atPath: currentURL.path),
-           let size = attrs[.size] as? NSNumber,
-           size.int64Value > 0 {
-            try? fm.removeItem(at: prevURL)
-            try? fm.moveItem(at: currentURL, to: prevURL)
-        }
+        Self.stderrGate.redirectOnce {
+            let fm = FileManager.default
+            if let attrs = try? fm.attributesOfItem(atPath: currentURL.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value > 0 {
+                try? fm.removeItem(at: prevURL)
+                try? fm.moveItem(at: currentURL, to: prevURL)
+            }
 
-        let fd = open(currentURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o600)
-        guard fd >= 0 else { return }
-        _ = dup2(fd, STDERR_FILENO)
-        close(fd)
+            let fd = open(currentURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o600)
+            guard fd >= 0 else { return false }
+            _ = dup2(fd, STDERR_FILENO)
+            close(fd)
+            return true
+        }
+    }
+
+    private func rotateStderrIfOversized() {
+        let currentURL = dataDirURL.appendingPathComponent(Self.stderrLogName)
+        let prevURL = dataDirURL.appendingPathComponent(Self.stderrPrevLogName)
+        Self.stderrGate.withLock { isRedirected in
+            let fm = FileManager.default
+            guard let attrs = try? fm.attributesOfItem(atPath: currentURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > Self.maxStderrLogBytes else {
+                return
+            }
+            try? fm.removeItem(at: prevURL)
+            if (try? fm.moveItem(at: currentURL, to: prevURL)) != nil {
+                if isRedirected {
+                    let fd = open(currentURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o600)
+                    if fd >= 0 {
+                        _ = dup2(fd, STDERR_FILENO)
+                        close(fd)
+                    }
+                }
+            } else {
+                _ = truncate(currentURL.path, 0)
+            }
+        }
     }
 
     private static func readCrashLogSummary(at url: URL, maxLines: Int) -> String {
@@ -401,11 +414,18 @@ private final class StderrRedirectGate: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
 
-    func claimOnce() -> Bool {
+    func redirectOnce(_ body: () -> Bool) {
         lock.withLock {
-            guard !claimed else { return false }
-            claimed = true
-            return true
+            guard !claimed else { return }
+            if body() {
+                claimed = true
+            }
+        }
+    }
+
+    func withLock<T>(_ body: (_ isRedirected: Bool) -> T) -> T {
+        lock.withLock {
+            body(claimed)
         }
     }
 }

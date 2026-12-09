@@ -9,7 +9,6 @@ public struct ModePickerSheet: View {
     public let imageLoader: (any CoverImageLoaderProtocol)?
     public let onSelect: (CoreMode) -> Void
     public let onOpenLogin: ((CoreMode) -> Void)?
-    public let onDismiss: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -21,8 +20,7 @@ public struct ModePickerSheet: View {
         oledBlack: Bool = false,
         imageLoader: (any CoverImageLoaderProtocol)? = nil,
         onSelect: @escaping (CoreMode) -> Void,
-        onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onOpenLogin: ((CoreMode) -> Void)? = nil
     ) {
         self.modeInfos = modeInfos
         self.hiddenModes = hiddenModes
@@ -32,7 +30,6 @@ public struct ModePickerSheet: View {
         self.imageLoader = imageLoader
         self.onSelect = onSelect
         self.onOpenLogin = onOpenLogin
-        self.onDismiss = onDismiss
     }
 
     private var groups: [ModeGroup] {
@@ -49,14 +46,6 @@ public struct ModePickerSheet: View {
 
     private func info(for mode: CoreMode) -> ModeInfo {
         modeInfos.first(where: { $0.id == mode }) ?? ModeInfo(id: mode)
-    }
-
-    private func closeSheet() {
-        if let onDismiss {
-            onDismiss()
-        } else {
-            dismiss()
-        }
     }
 
     public var body: some View {
@@ -103,7 +92,7 @@ public struct ModePickerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {
-                        closeSheet()
+                        dismiss()
                     }
                     .foregroundStyle(DuoTheme.textPrimary)
                 }
@@ -118,7 +107,7 @@ public struct ModePickerSheet: View {
 
         return Button {
             onSelect(mode)
-            closeSheet()
+            dismiss()
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
@@ -131,7 +120,7 @@ public struct ModePickerSheet: View {
                                 urlString: info.iconUrl,
                                 source: mode,
                                 loader: imageLoader,
-                                contentMode: .fill
+                                contentMode: .fit
                             )
                             .frame(width: 24, height: 24)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -177,17 +166,17 @@ public struct ModePickerSheet: View {
 
                 HStack(spacing: 6) {
                     if info.signedIn {
-                        statusChip(title: "已登录", symbol: "checkmark.shield.fill", color: .green)
+                        statusChip(title: "已登录", symbol: "checkmark.shield.fill", color: DuoTheme.ok)
                     } else if info.needsLogin {
-                        statusChip(title: "需登录", symbol: "person.crop.circle.badge.exclamationmark", color: .orange)
+                        statusChip(title: "需登录", symbol: "person.crop.circle.badge.exclamationmark", color: DuoTheme.warning)
                     }
 
                     if info.needsProxy {
-                        statusChip(title: "代理", symbol: "network", color: .cyan)
+                        statusChip(title: "代理", symbol: "network", color: DuoTheme.infoCyan)
                     }
 
                     if info.isPlugin {
-                        statusChip(title: "插件", symbol: "puzzlepiece.extension.fill", color: .purple)
+                        statusChip(title: "插件", symbol: "puzzlepiece.extension.fill", color: DuoTheme.accentPurple)
                     }
 
                     Spacer(minLength: 0)
@@ -209,8 +198,8 @@ public struct ModePickerSheet: View {
         .contextMenu {
             if let onOpenLogin, mode != .tvbox {
                 Button {
-                    closeSheet()
                     onOpenLogin(mode)
+                    dismiss()
                 } label: {
                     Label(info.signedIn ? "管理 \(info.label) 账号" : "登录 \(info.label)", systemImage: "person.crop.circle")
                 }

@@ -110,7 +110,7 @@ if [[ "$BUILD_SIM" -eq 1 ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-rm -rf "$XCFRAMEWORK" "$OUT_DIR/MyDouyinCore.xcframework"
+rm -rf "$XCFRAMEWORK"
 xcodebuild -create-xcframework "${XCFW_ARGS[@]}" -output "$XCFRAMEWORK"
 
 echo "==> Built $XCFRAMEWORK"

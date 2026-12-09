@@ -104,6 +104,7 @@ public struct SettingsView: View {
     public let companionStatus: CompanionStatus
     public let crashReport: CoreCrashReport?
     public let coreVersion: String
+    public let isActive: Bool
     public let onSettingsSaved: (CoreSettings) -> Void
     public let onAuthChanged: () -> Void
     public let onCompanionChanged: () -> Void
@@ -124,6 +125,8 @@ public struct SettingsView: View {
     @State private var showCrashLogSheet: Bool = false
     @State private var saveError: String = ""
     @State private var preEditSettings: CoreSettings?
+    @State private var sliderDraft: CoreSettings?
+    @State private var sliderDebounceTask: Task<Void, Never>?
     @State private var hasDirtySliderEdit: Bool = false
     @State private var pendingRollback: CoreSettings?
     @State private var saveTask: Task<Void, Never>?
@@ -137,7 +140,7 @@ public struct SettingsView: View {
     @State private var isLoadingPlugins: Bool = false
     @State private var pluginsLoadedOnce: Bool = false
     @State private var pluginsError: String = ""
-    @State private var verifyingPluginId: String?
+    @State private var verifyingPlugin: (id: String, probeNetwork: Bool)?
     @State private var deletingPluginId: String?
     @State private var pendingDeletePlugin: PluginInfo?
     @State private var verifyReports: [String: PluginVerifyReport] = [:]
@@ -153,6 +156,7 @@ public struct SettingsView: View {
         companionStatus: CompanionStatus,
         crashReport: CoreCrashReport?,
         coreVersion: String = "",
+        isActive: Bool = true,
         onSettingsSaved: @escaping (CoreSettings) -> Void,
         onAuthChanged: @escaping () -> Void,
         onCompanionChanged: @escaping () -> Void,
@@ -173,6 +177,7 @@ public struct SettingsView: View {
         self.companionStatus = companionStatus
         self.crashReport = crashReport
         self.coreVersion = coreVersion
+        self.isActive = isActive
         self.onSettingsSaved = onSettingsSaved
         self.onAuthChanged = onAuthChanged
         self.onCompanionChanged = onCompanionChanged
@@ -191,6 +196,14 @@ public struct SettingsView: View {
 
     private var activeAccent: Color {
         DuoTheme.accentColor(for: currentMode, modeInfos: modeInfos)
+    }
+
+    private var activeOnAccent: Color {
+        DuoTheme.onAccentColor(for: currentMode, modeInfos: modeInfos)
+    }
+
+    private var displayedSettings: CoreSettings {
+        sliderDraft ?? settings
     }
 
     private var allModes: [CoreMode] {
@@ -269,6 +282,11 @@ public struct SettingsView: View {
                     Task { await loadPlugins() }
                 }
             }
+            .onChange(of: isActive) { _, nextActive in
+                if !nextActive {
+                    flushPendingSliderEditIfNeeded()
+                }
+            }
             .onDisappear {
                 flushPendingSliderEditIfNeeded()
             }
@@ -295,6 +313,7 @@ public struct SettingsView: View {
                 InstallPluginSheet(
                     client: client,
                     accent: activeAccent,
+                    onAccent: activeOnAccent,
                     oledBlack: settings.oledBlack,
                     onInstalled: { installed in
                         Task {
@@ -341,42 +360,20 @@ public struct SettingsView: View {
     // MARK: - Identity-Preserving Adaptive Layout
 
     private var adaptiveContent: some View {
-        let sideBySide = metrics.supportsSideBySide
-        return SettingsAdaptiveLayout(isSideBySide: sideBySide, sidebarRatio: 0.34) {
-            // Slot 0: ALWAYS active detail pane -> preserves CompanionPairView & Form identity across fold/unfold.
+        DuoAdaptiveSidebarLayout(
+            isSideBySide: metrics.supportsSideBySide,
+            sidebarRatio: 0.34,
+            minSidebarWidth: 190,
+            maxSidebarWidth: 310,
+            maxTopBarHeightRatio: 0.25
+        ) {
+            categorySidebar
+        } topBar: {
+            foldedCategoryStrip
+        } detail: {
             detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(canvasBackground)
-
-            // Slot 1: Unfolded left category sidebar (34% width, never snapped/crushed by physical crease).
-            ZStack {
-                if sideBySide {
-                    categorySidebar
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .opacity(sideBySide ? 1 : 0)
-            .allowsHitTesting(sideBySide)
-            .accessibilityHidden(!sideBySide)
-
-            // Slot 2: Hairline divider.
-            Rectangle()
-                .fill(DuoTheme.stroke)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-            // Slot 3: Folded/compact top horizontal category pill strip.
-            ZStack {
-                if !sideBySide {
-                    foldedCategoryStrip
-                }
-            }
-            .opacity(sideBySide ? 0 : 1)
-            .allowsHitTesting(!sideBySide)
-            .accessibilityHidden(sideBySide)
         }
-        .animation(.easeInOut(duration: 0.2), value: sideBySide)
     }
 
     @ViewBuilder
@@ -386,10 +383,10 @@ public struct SettingsView: View {
                 client: client,
                 status: companionStatus,
                 onCompanionChanged: onCompanionChanged,
-                isEmbedded: false,
                 accent: activeAccent,
+                onAccent: activeOnAccent,
                 oledBlack: settings.oledBlack,
-                autoScanOnAppear: true,
+                isActive: isActive && selectedCategory == .companion,
                 onToast: onToast
             )
         } else {
@@ -441,7 +438,6 @@ public struct SettingsView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DuoTheme.surface.opacity(0.65))
     }
 
     private var foldedCategoryStrip: some View {
@@ -455,40 +451,26 @@ public struct SettingsView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: category.symbolName)
-                                    .font(.caption)
                                     .foregroundStyle(active ? activeAccent : DuoTheme.textSecondary)
                                 Text(category.shortTitle)
-                                    .font(.caption.weight(active ? .semibold : .medium))
-                                    .foregroundStyle(active ? DuoTheme.textPrimary : DuoTheme.textSecondary)
                                 if category == .diagnostics && crashReport != nil {
                                     Circle()
-                                        .fill(Color.orange)
+                                        .fill(DuoTheme.warning)
                                         .frame(width: 6, height: 6)
                                 } else if category == .companion && companionStatus.paired {
                                     Circle()
-                                        .fill(companionStatus.online ? DuoTheme.ok : Color.orange)
+                                        .fill(companionStatus.online ? DuoTheme.ok : DuoTheme.warning)
                                         .frame(width: 6, height: 6)
                                 }
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(
-                                Capsule()
-                                    .fill(active ? activeAccent.opacity(0.24) : DuoTheme.surfaceElevated)
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(active ? activeAccent.opacity(0.65) : DuoTheme.stroke, lineWidth: 1)
-                                    )
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DuoPillButtonStyle(active: active, accent: activeAccent, compact: true))
                         .id(category)
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
             }
-            .background(DuoTheme.surface.opacity(0.75))
             .onChange(of: selectedCategory) { _, next in
                 withAnimation(.easeInOut(duration: 0.2)) {
                     proxy.scrollTo(next, anchor: .center)
@@ -508,7 +490,7 @@ public struct SettingsView: View {
                     .foregroundStyle(active ? activeAccent : DuoTheme.textSecondary)
                     .frame(width: 26, height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(active ? activeAccent.opacity(0.22) : DuoTheme.surfaceElevated)
                     )
 
@@ -524,10 +506,10 @@ public struct SettingsView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
             .background(
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(active ? activeAccent.opacity(0.24) : Color.clear)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .stroke(active ? activeAccent.opacity(0.65) : Color.clear, lineWidth: 1)
                     )
             )
@@ -543,7 +525,7 @@ public struct SettingsView: View {
             if crashReport != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DuoTheme.warning)
             } else {
                 Text(postureLabel(metrics.posture))
                     .font(.caption2)
@@ -564,7 +546,7 @@ public struct SettingsView: View {
             }
         case .companion:
             Circle()
-                .fill(companionStatus.online ? DuoTheme.ok : (companionStatus.paired ? Color.orange : DuoTheme.textTertiary))
+                .fill(companionStatus.online ? DuoTheme.ok : (companionStatus.paired ? DuoTheme.warning : DuoTheme.textTertiary))
                 .frame(width: 8, height: 8)
         default:
             EmptyView()
@@ -612,17 +594,19 @@ public struct SettingsView: View {
                 }
             }
 
-            Picker(
-                "抖音/TikTok 偏好清晰度",
-                selection: Binding(
-                    get: { normalizedPreferredQuality(settings.preferredQuality) },
-                    set: { quality in
-                        mutateSettings { $0.preferredQuality = quality }
+            if showShortVideoSkipLive {
+                Picker(
+                    "抖音/TikTok 偏好清晰度",
+                    selection: Binding(
+                        get: { normalizedPreferredQuality(settings.preferredQuality) },
+                        set: { quality in
+                            mutateSettings { $0.preferredQuality = quality }
+                        }
+                    )
+                ) {
+                    ForEach(qualityPickerOptions, id: \.value) { item in
+                        Text(item.label).tag(item.value)
                     }
-                )
-            ) {
-                ForEach(qualityPickerOptions, id: \.value) { item in
-                    Text(item.label).tag(item.value)
                 }
             }
 
@@ -691,8 +675,8 @@ public struct SettingsView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(DuoTheme.surfaceElevated))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(DuoTheme.stroke, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(DuoTheme.surfaceElevated))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
 
                     Button {
                         saveProxyURL()
@@ -770,12 +754,11 @@ public struct SettingsView: View {
 
             sliderRow(
                 title: "弹幕密度",
-                valueText: "\(Int((DuoPlaybackLimits.clamp(settings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) * 100).rounded()))%",
+                valueText: "\(Int((DuoPlaybackLimits.clamp(displayedSettings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
+                    get: { DuoPlaybackLimits.clamp(displayedSettings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
                     set: { val in
-                        markSliderDirty()
-                        settings.danmakuDensity = val
+                        updateSliderDraft { $0.danmakuDensity = val }
                     }
                 ),
                 range: DuoPlaybackLimits.danmakuDensity,
@@ -784,12 +767,11 @@ public struct SettingsView: View {
 
             sliderRow(
                 title: "弹幕字号",
-                valueText: "\(Int((DuoPlaybackLimits.clamp(settings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) * 100).rounded()))%",
+                valueText: "\(Int((DuoPlaybackLimits.clamp(displayedSettings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
+                    get: { DuoPlaybackLimits.clamp(displayedSettings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
                     set: { val in
-                        markSliderDirty()
-                        settings.danmakuSize = val
+                        updateSliderDraft { $0.danmakuSize = val }
                     }
                 ),
                 range: DuoPlaybackLimits.danmakuSize,
@@ -798,12 +780,11 @@ public struct SettingsView: View {
 
             sliderRow(
                 title: "弹幕不透明度",
-                valueText: "\(Int((DuoPlaybackLimits.clamp(settings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) * 100).rounded()))%",
+                valueText: "\(Int((DuoPlaybackLimits.clamp(displayedSettings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
+                    get: { DuoPlaybackLimits.clamp(displayedSettings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
                     set: { val in
-                        markSliderDirty()
-                        settings.danmakuOpacity = val
+                        updateSliderDraft { $0.danmakuOpacity = val }
                     }
                 ),
                 range: DuoPlaybackLimits.danmakuOpacity,
@@ -813,12 +794,11 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 sliderRow(
                     title: "弹幕显示区域",
-                    valueText: "\(Int((DuoPlaybackLimits.clamp(settings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) * 100).rounded()))%",
+                    valueText: "\(Int((DuoPlaybackLimits.clamp(displayedSettings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) * 100).rounded()))%",
                     value: Binding(
-                        get: { DuoPlaybackLimits.clamp(settings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
+                        get: { DuoPlaybackLimits.clamp(displayedSettings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
                         set: { val in
-                            markSliderDirty()
-                            settings.danmakuArea = val
+                            updateSliderDraft { $0.danmakuArea = val }
                         }
                     ),
                     range: DuoPlaybackLimits.danmakuArea,
@@ -828,12 +808,11 @@ public struct SettingsView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(DuoPlaybackLimits.danmakuAreaChoices, id: \.value) { choice in
-                            let selected = abs(settings.danmakuArea - choice.value) < 0.03
+                            let selected = abs(displayedSettings.danmakuArea - choice.value) < 0.03
                             Button(choice.label) {
                                 mutateSettings { $0.danmakuArea = choice.value }
                             }
-                            .font(.caption2.weight(.medium))
-                            .buttonStyle(DuoPillButtonStyle(active: selected, accent: activeAccent))
+                            .buttonStyle(DuoPillButtonStyle(active: selected, accent: activeAccent, compact: true))
                         }
                     }
                 }
@@ -862,12 +841,11 @@ public struct SettingsView: View {
 
             sliderRow(
                 title: "字幕字号",
-                valueText: "\(Int((DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) * 100).rounded()))%",
+                valueText: "\(Int((DuoPlaybackLimits.clamp(displayedSettings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
+                    get: { DuoPlaybackLimits.clamp(displayedSettings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
                     set: { val in
-                        markSliderDirty()
-                        settings.subtitleSize = val
+                        updateSliderDraft { $0.subtitleSize = val }
                     }
                 ),
                 range: DuoPlaybackLimits.subtitleSize,
@@ -908,8 +886,8 @@ public struct SettingsView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(DuoTheme.surfaceElevated))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(DuoTheme.stroke, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(DuoTheme.surfaceElevated))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
 
                 Button("添加") {
                     addDanmakuBlockKeyword()
@@ -961,20 +939,41 @@ public struct SettingsView: View {
         mutateSettings { $0.danmakuBlock.removeAll { $0 == keyword } }
     }
 
+    private func updateSliderDraft(_ transform: (inout CoreSettings) -> Void) {
+        if preEditSettings == nil {
+            preEditSettings = settings
+        }
+        var draft = sliderDraft ?? settings
+        transform(&draft)
+        sliderDraft = draft
+        markSliderDirty()
+    }
+
     private func markSliderDirty() {
         if preEditSettings == nil {
             preEditSettings = settings
         }
         hasDirtySliderEdit = true
+        sliderDebounceTask?.cancel()
+        sliderDebounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            flushPendingSliderEditIfNeeded()
+        }
     }
 
     private func flushPendingSliderEditIfNeeded() {
-        guard hasDirtySliderEdit || preEditSettings != nil else { return }
+        sliderDebounceTask?.cancel()
+        sliderDebounceTask = nil
+        guard hasDirtySliderEdit || sliderDraft != nil || preEditSettings != nil else { return }
         let rollback = preEditSettings ?? settings
+        let committed = sliderDraft ?? settings
+        sliderDraft = nil
         preEditSettings = nil
         hasDirtySliderEdit = false
-        if settings != rollback {
-            persistSettings(settings, rollback: rollback)
+        if committed != rollback {
+            settings = committed
+            persistSettings(committed, rollback: rollback)
         }
     }
 
@@ -1118,7 +1117,9 @@ public struct SettingsView: View {
         Section("已安装插件 · \(installedPlugins.count)") {
             if isLoadingPlugins && installedPlugins.isEmpty {
                 HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(activeAccent)
                     Text("正在加载插件列表…")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -1139,7 +1140,9 @@ public struct SettingsView: View {
 
     private func pluginRow(_ plugin: PluginInfo) -> some View {
         let pluginAccent = plugin.accentColor.isEmpty ? activeAccent : Color(hex: plugin.accentColor)
-        let isVerifying = verifyingPluginId == plugin.id
+        let isVerifyingAny = verifyingPlugin?.id == plugin.id
+        let isVerifyingLocal = verifyingPlugin?.id == plugin.id && verifyingPlugin?.probeNetwork == false
+        let isVerifyingNetwork = verifyingPlugin?.id == plugin.id && verifyingPlugin?.probeNetwork == true
         let isDeleting = deletingPluginId == plugin.id
         let report = verifyReports[plugin.id]
 
@@ -1149,7 +1152,7 @@ public struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(pluginAccent)
                     .frame(width: 32, height: 32)
-                    .background(pluginAccent.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    .background(pluginAccent.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -1216,7 +1219,7 @@ public struct SettingsView: View {
                         Task { await verifyPlugin(plugin, probeNetwork: false) }
                     } label: {
                         HStack(spacing: 4) {
-                            if isVerifying {
+                            if isVerifyingLocal {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Image(systemName: "checkmark.shield")
@@ -1226,13 +1229,13 @@ public struct SettingsView: View {
                         .font(.caption.weight(.medium))
                     }
                     .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent))
-                    .disabled(isVerifying || isDeleting)
+                    .disabled(isVerifyingAny || isDeleting)
 
                     Button {
                         Task { await verifyPlugin(plugin, probeNetwork: true) }
                     } label: {
                         HStack(spacing: 4) {
-                            if isVerifying {
+                            if isVerifyingNetwork {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Image(systemName: "network")
@@ -1242,7 +1245,7 @@ public struct SettingsView: View {
                         .font(.caption.weight(.medium))
                     }
                     .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent))
-                    .disabled(isVerifying || isDeleting)
+                    .disabled(isVerifyingAny || isDeleting)
 
                     if !plugin.builtin {
                         Button {
@@ -1257,10 +1260,9 @@ public struct SettingsView: View {
                                 Text("卸载")
                             }
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(DuoTheme.danger)
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger))
-                        .disabled(isVerifying || isDeleting)
+                        .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, destructive: true))
+                        .disabled(isVerifyingAny || isDeleting)
                     }
                 }
             }
@@ -1325,9 +1327,9 @@ public struct SettingsView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated.opacity(0.75)))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuoTheme.surfaceElevated.opacity(0.75)))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke((report.ok ? DuoTheme.ok : DuoTheme.danger).opacity(0.35), lineWidth: 1)
         )
     }
@@ -1339,21 +1341,26 @@ public struct SettingsView: View {
         pluginsError = ""
         defer {
             isLoadingPlugins = false
-            pluginsLoadedOnce = true
         }
         do {
-            installedPlugins = try await client.plugins()
+            let fetched = try await client.plugins()
+            guard !Task.isCancelled else { return }
+            installedPlugins = fetched
+            pluginsLoadedOnce = true
+            let validIDs = Set(fetched.map(\.id))
+            verifyReports = verifyReports.filter { validIDs.contains($0.key) }
         } catch {
+            if error is CancellationError || Task.isCancelled { return }
             pluginsError = "加载插件列表失败：\(error.localizedDescription)"
         }
     }
 
     @MainActor
     private func verifyPlugin(_ plugin: PluginInfo, probeNetwork: Bool) async {
-        guard verifyingPluginId == nil else { return }
-        verifyingPluginId = plugin.id
+        guard verifyingPlugin == nil else { return }
+        verifyingPlugin = (id: plugin.id, probeNetwork: probeNetwork)
         pluginsError = ""
-        defer { verifyingPluginId = nil }
+        defer { verifyingPlugin = nil }
         do {
             let report = try await client.verifyPlugin(id: plugin.id, probeNetwork: probeNetwork)
             verifyReports[plugin.id] = report
@@ -1429,7 +1436,7 @@ public struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(accent)
                     .frame(width: 30, height: 30)
-                    .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                    .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label(for: mode))
@@ -1442,7 +1449,7 @@ public struct SettingsView: View {
                     } else if needsLogin {
                         Text("需要登录以加载内容")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DuoTheme.warning)
                     } else {
                         Text(mode == .live ? "未导入虎牙 / 斗鱼 Cookie" : "未登录")
                             .font(.caption)
@@ -1462,10 +1469,10 @@ public struct SettingsView: View {
                 } else if needsLogin {
                     Text("需登录")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.warning)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                        .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
                 }
             }
 
@@ -1542,10 +1549,10 @@ public struct SettingsView: View {
                     if postureStore.simulatedPostureOverride != nil {
                         Text("模拟")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DuoTheme.warning)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.orange.opacity(0.18)))
+                            .background(Capsule().fill(DuoTheme.warning.opacity(0.18)))
                     }
                 }
             }
@@ -1601,7 +1608,7 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.octagon.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DuoTheme.warning)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("检测到上次 Core 异常退出")
                                 .font(.subheadline.weight(.semibold))
@@ -1617,7 +1624,7 @@ public struct SettingsView: View {
                         Button("查看崩溃日志") {
                             showCrashLogSheet = true
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: true, accent: .orange))
+                        .buttonStyle(DuoPillButtonStyle(active: true, accent: DuoTheme.warning))
 
                         Button("清除报告") {
                             onDismissCrashReport()
@@ -1676,10 +1683,14 @@ public struct SettingsView: View {
     }
 
     private func mutateSettings(_ transform: (inout CoreSettings) -> Void) {
+        sliderDebounceTask?.cancel()
+        sliderDebounceTask = nil
         let previous = preEditSettings ?? settings
+        let base = sliderDraft ?? settings
+        sliderDraft = nil
         preEditSettings = nil
         hasDirtySliderEdit = false
-        var updated = settings
+        var updated = base
         transform(&updated)
         settings = updated
         persistSettings(updated, rollback: previous)
@@ -1861,97 +1872,6 @@ public struct SettingsView: View {
     }
 }
 
-// MARK: - Identity-Preserving Adaptive Master-Detail Layout
-
-private struct SettingsAdaptiveLayout: Layout {
-    let isSideBySide: Bool
-    let sidebarRatio: CGFloat
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        if let w = proposal.width, let h = proposal.height {
-            return CGSize(width: max(0, w), height: max(0, h))
-        }
-        let fallback = subviews.first?.sizeThatFits(proposal) ?? .zero
-        let resolved = proposal.replacingUnspecifiedDimensions(by: fallback)
-        return CGSize(width: max(0, resolved.width), height: max(0, resolved.height))
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        guard subviews.count >= 4 else {
-            for view in subviews {
-                view.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
-            }
-            return
-        }
-
-        if isSideBySide {
-            let dividerW: CGFloat = min(1, max(0, bounds.width))
-            let availableW = max(0, bounds.width - dividerW)
-            let desiredSidebar = floor(availableW * sidebarRatio)
-            let minSidebar = min(190, availableW * 0.36)
-            let maxSidebar = min(310, availableW * 0.42)
-            let sidebarW = min(max(desiredSidebar, minSidebar), maxSidebar)
-            let detailW = max(0, availableW - sidebarW)
-
-            // Slot 1: Left sidebar
-            subviews[1].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: sidebarW, height: bounds.height)
-            )
-            // Slot 2: Vertical hairline
-            subviews[2].place(
-                at: CGPoint(x: bounds.minX + sidebarW, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: dividerW, height: bounds.height)
-            )
-            // Slot 0: Right detail (always index 0 -> preserves CompanionPairView & Form identity)
-            subviews[0].place(
-                at: CGPoint(x: bounds.minX + sidebarW + dividerW, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: detailW, height: bounds.height)
-            )
-            // Slot 3: Hidden compact strip
-            subviews[3].place(at: .zero, anchor: .topLeading, proposal: .zero)
-        } else {
-            let topBarMeasured = subviews[3].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            let topBarH = min(max(0, topBarMeasured.height), bounds.height * 0.25)
-            let dividerH: CGFloat = topBarH > 0 ? min(1, max(0, bounds.height - topBarH)) : 0
-            let detailH = max(0, bounds.height - topBarH - dividerH)
-
-            // Slot 3: Top compact category pills bar
-            subviews[3].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: topBarH)
-            )
-            // Slot 2: Horizontal hairline
-            subviews[2].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY + topBarH),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: dividerH)
-            )
-            // Slot 0: Bottom detail (always index 0)
-            subviews[0].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY + topBarH + dividerH),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: detailH)
-            )
-            // Slot 1: Hidden sidebar
-            subviews[1].place(at: .zero, anchor: .topLeading, proposal: .zero)
-        }
-    }
-}
-
 // MARK: - Wrapping Chip Flow Layout for Danmaku Blocklist
 
 private struct DanmakuChipFlowLayout: Layout {
@@ -2020,12 +1940,14 @@ private struct DanmakuChipFlowLayout: Layout {
 private struct InstallPluginSheet: View {
     let client: any CoreClientProtocol
     let accent: Color
+    let onAccent: Color
     let oledBlack: Bool
     let onInstalled: (PluginInfo) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var bundleText: String = ""
+    @State private var isValidJSON: Bool = false
     @State private var isInstalling: Bool = false
     @State private var errorMessage: String = ""
 
@@ -2033,9 +1955,10 @@ private struct InstallPluginSheet: View {
         bundleText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isValidJSON: Bool {
-        guard !trimmedText.isEmpty, let data = trimmedText.data(using: .utf8) else { return false }
-        return (try? JSONSerialization.jsonObject(with: data)) != nil
+    private static func validatePluginJSON(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] != nil
     }
 
     var body: some View {
@@ -2089,8 +2012,8 @@ private struct InstallPluginSheet: View {
                             Text("JSON 格式有效，点击下方按钮安装插件。")
                                 .foregroundStyle(DuoTheme.ok)
                         } else {
-                            Text("当前内容不是合法 JSON，请检查括号与引号。")
-                                .foregroundStyle(.orange)
+                            Text("当前内容不是合法 JSON 对象，请检查括号与引号。")
+                                .foregroundStyle(DuoTheme.warning)
                         }
                     } else {
                         Text("支持 {\"id\": \"...\", \"manifestJson\": \"...\", \"files\": {...}} 或 {\"manifest\": {...}, \"files\": {...}}。")
@@ -2112,7 +2035,9 @@ private struct InstallPluginSheet: View {
                         HStack {
                             Spacer()
                             if isInstalling {
-                                ProgressView().controlSize(.small)
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(onAccent)
                                 Text("正在安装插件…")
                             } else {
                                 Label("安装插件", systemImage: "square.and.arrow.down.fill")
@@ -2121,7 +2046,7 @@ private struct InstallPluginSheet: View {
                             Spacer()
                         }
                     }
-                    .buttonStyle(DuoSolidButtonStyle(accent: accent))
+                    .buttonStyle(DuoSolidButtonStyle(accent: accent, onAccent: onAccent))
                     .disabled(isInstalling || !isValidJSON)
                     .opacity((isInstalling || !isValidJSON) ? 0.5 : 1.0)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
@@ -2138,6 +2063,12 @@ private struct InstallPluginSheet: View {
                     Button("取消") { dismiss() }
                 }
             }
+            .onChange(of: bundleText) { _, newValue in
+                isValidJSON = Self.validatePluginJSON(newValue)
+                if !errorMessage.isEmpty {
+                    errorMessage = ""
+                }
+            }
         }
         .tint(accent)
         .preferredColorScheme(.dark)
@@ -2148,8 +2079,8 @@ private struct InstallPluginSheet: View {
         guard !isInstalling else { return }
         let trimmed = trimmedText
         guard let data = trimmed.data(using: .utf8),
-              (try? JSONSerialization.jsonObject(with: data)) != nil else {
-            errorMessage = "插件包不是有效的 JSON，请检查粘贴内容。"
+              (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] != nil else {
+            errorMessage = "插件包不是有效的 JSON 对象，请检查粘贴内容。"
             return
         }
 

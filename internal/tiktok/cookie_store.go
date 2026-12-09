@@ -67,10 +67,6 @@ type cookiePaths struct {
 	legacyTmp    string
 }
 
-func resolveCookiePaths() (cookiePaths, error) {
-	return resolveCookiePathsAt("")
-}
-
 func resolveCookiePathsAt(configDir string) (cookiePaths, error) {
 	ttDir := strings.TrimSpace(configDir)
 	if ttDir == "" {
@@ -104,10 +100,6 @@ func writeFileAtomic(path, tmpPath string, data []byte) error {
 	return nil
 }
 
-func savePersistedCookies(p CookieProtector, plain []byte) error {
-	return savePersistedCookiesAt("", p, plain)
-}
-
 func savePersistedCookiesAt(configDir string, p CookieProtector, plain []byte) error {
 	paths, err := resolveCookiePathsAt(configDir)
 	if err != nil {
@@ -129,10 +121,6 @@ func savePersistedCookiesAt(configDir string, p CookieProtector, plain []byte) e
 	_ = os.Remove(paths.legacy)
 	_ = os.Remove(paths.legacyTmp)
 	return nil
-}
-
-func loadPersistedCookies(p CookieProtector, allowMigrate bool) ([]dy.Cookie, []byte, error) {
-	return loadPersistedCookiesAt("", p, allowMigrate)
 }
 
 func loadPersistedCookiesAt(configDir string, p CookieProtector, allowMigrate bool) ([]dy.Cookie, []byte, error) {
@@ -228,10 +216,6 @@ func migrateLegacyCookies(p CookieProtector, paths cookiePaths, canonical []byte
 	return nil
 }
 
-func removeAllCookieFiles() error {
-	return removeAllCookieFilesAt("")
-}
-
 func removeAllCookieFilesAt(configDir string) error {
 	paths, err := resolveCookiePathsAt(configDir)
 	if err != nil {
@@ -251,7 +235,7 @@ func removeAllCookieFilesAt(configDir string) error {
 // is active, it decrypts cookies.dpapi in memory without writing plaintext
 // cookies.json to disk.
 func ExportPersistedCookiesJSON() ([]byte, error) {
-	_, raw, err := loadPersistedCookies(activeCookieProtector(), false)
+	_, raw, err := loadPersistedCookiesAt("", activeCookieProtector(), false)
 	if err != nil {
 		return nil, err
 	}

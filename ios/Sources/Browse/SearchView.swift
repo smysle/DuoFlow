@@ -14,6 +14,8 @@ private struct SearchAspectRun: Identifiable {
 }
 
 public struct SearchView: View {
+    private static let maxItemsPerSection = 200
+
     private let client: any CoreClientProtocol
     private let imageLoader: any CoverImageLoaderProtocol
     private let currentMode: CoreMode
@@ -21,6 +23,7 @@ public struct SearchView: View {
     private let metrics: DuoLayoutMetrics
     private let oledBlack: Bool
     private let hiddenModes: Set<String>
+    private let isActive: Bool
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
     private let onOpenLogin: ((CoreMode) -> Void)?
     private let onOpenSettings: (() -> Void)?
@@ -42,6 +45,9 @@ public struct SearchView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var sectionPaginationTasks: [String: Task<Void, Never>] = [:]
     @State private var suppressNextSuggest: Bool = false
+    @State private var lastSuggestMode: CoreMode?
+    @State private var lastSearchMode: CoreMode?
+    @State private var interruptedSearchQuery: String?
     @FocusState private var fieldFocused: Bool
 
     public init(
@@ -52,6 +58,7 @@ public struct SearchView: View {
         metrics: DuoLayoutMetrics,
         oledBlack: Bool = false,
         hiddenModes: Set<String> = [],
+        isActive: Bool = true,
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
@@ -64,6 +71,7 @@ public struct SearchView: View {
         self.metrics = metrics
         self.oledBlack = oledBlack
         self.hiddenModes = hiddenModes
+        self.isActive = isActive
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
@@ -86,22 +94,37 @@ public struct SearchView: View {
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .task(id: currentMode.id) {
-            suggestTask?.cancel()
-            suggest = SuggestResponse(suggestions: [], hot: [], recent: suggest.recent)
-            await fetchSuggestions(for: query)
+        .onAppear {
+            guard isActive else { return }
+            syncOnBecomeActive()
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                syncOnBecomeActive()
+            } else {
+                let wasSearching = isSearching
+                suggestTask?.cancel()
+                suggestTask = nil
+                searchTask?.cancel()
+                searchTask = nil
+                cancelSectionPaginationTasks()
+                if wasSearching {
+                    isSearching = false
+                    interruptedSearchQuery = submittedQuery
+                }
+                fieldFocused = false
+            }
         }
         .onChange(of: currentMode) { _, _ in
+            guard isActive else { return }
+            lastSuggestMode = currentMode
+            suggestTask?.cancel()
+            suggest = SuggestResponse(suggestions: [], hot: [], recent: suggest.recent)
+            startSuggestFetch(for: query)
+
+            lastSearchMode = currentMode
             guard !searchAllModes else { return }
-            cancelSectionPaginationTasks()
-            let activeQuery = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            sections = nil
-            searchError = nil
-            if !activeQuery.isEmpty {
-                submitSearch(activeQuery, allModes: false)
-            } else {
-                submittedModeLabel = ""
-            }
+            handleModeChangedWhileActive()
         }
         .onChange(of: query) { _, newValue in
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,13 +133,15 @@ public struct SearchView: View {
             }
             if suppressNextSuggest {
                 suppressNextSuggest = false
-            } else {
+            } else if isActive {
                 scheduleSuggest(for: newValue)
             }
         }
         .onDisappear {
             suggestTask?.cancel()
+            suggestTask = nil
             searchTask?.cancel()
+            searchTask = nil
             cancelSectionPaginationTasks()
         }
     }
@@ -198,23 +223,9 @@ public struct SearchView: View {
     private func scopePill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
                 .lineLimit(1)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(selected ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
-                        .overlay(
-                            Capsule().stroke(
-                                selected ? accent.opacity(0.65) : DuoTheme.stroke,
-                                lineWidth: 1
-                            )
-                        )
-                )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoPillButtonStyle(active: selected, accent: accent, compact: true))
     }
 
     // MARK: - Search Body
@@ -229,7 +240,7 @@ public struct SearchView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DuoTheme.warning)
                         Text(banner)
                             .font(.caption)
                             .foregroundStyle(DuoTheme.textPrimary)
@@ -251,7 +262,7 @@ public struct SearchView: View {
                             .fill(DuoTheme.surface)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                                    .stroke(DuoTheme.warning.opacity(0.45), lineWidth: 1)
                             )
                     )
                 }
@@ -395,37 +406,30 @@ public struct SearchView: View {
             let columns = [GridItem(.adaptive(minimum: 112), spacing: 8, alignment: .leading)]
             LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
                 ForEach(entries) { entry in
-                    HStack(spacing: 6) {
-                        Button {
-                            selectSuggestionAndSearch(entry.word)
-                        } label: {
+                    Button {
+                        selectSuggestionAndSearch(entry.word)
+                    } label: {
+                        HStack(spacing: 6) {
                             Text(entry.word)
-                                .font(.caption.weight(.medium))
                                 .foregroundStyle(DuoTheme.textPrimary)
                                 .lineLimit(1)
+                            Spacer(minLength: 16)
                         }
-                        .buttonStyle(.plain)
-
-                        Spacer(minLength: 2)
-
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accent, compact: true))
+                    .overlay(alignment: .trailing) {
                         Button {
                             Task { await removeRecent(entry.word) }
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(DuoTheme.textTertiary)
-                                .padding(3)
+                                .padding(6)
                         }
                         .buttonStyle(.plain)
+                        .padding(.trailing, 4)
                     }
-                    .padding(.leading, 11)
-                    .padding(.trailing, 7)
-                    .padding(.vertical, 7)
-                    .background(
-                        Capsule()
-                            .fill(DuoTheme.surfaceElevated)
-                            .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
-                    )
                 }
             }
         }
@@ -477,12 +481,7 @@ public struct SearchView: View {
 
     @ViewBuilder
     private func resultsView(sections: [SearchSection]) -> some View {
-        let displayedSections: [SearchSection] = {
-            if submittedAllModes && !hiddenModes.isEmpty {
-                return sections.filter { !hiddenModes.contains($0.source.id) }
-            }
-            return sections
-        }()
+        let displayedSections = filterVisibleSections(sections, allModes: submittedAllModes)
         let totalCount = displayedSections.reduce(0) { $0 + $1.items.count }
         let scopeTitle = submittedModeLabel.isEmpty
             ? (submittedAllModes ? "全平台" : currentModeLabel)
@@ -527,9 +526,13 @@ public struct SearchView: View {
     private func searchSectionBlock(section: SearchSection) -> some View {
         let sectionAccent = DuoTheme.accentColor(for: section.source, modeInfos: modeInfos)
         let entries = stableCardEntries(section.items)
-        let aspectRuns = splitAspectRuns(entries)
+        let isUserSection = section.kind == "user" || (!section.items.isEmpty && section.items.allSatisfy(\.isUserCard))
+        let useHorizontalRow = submittedAllModes || section.kind == "live"
         let isLoadingMore = loadingMoreSections.contains(section.id)
         let loadMoreErr = sectionLoadMoreErrors[section.id]
+        let canLoadMore = !isUserSection
+            && !section.nextCursor.isEmpty
+            && section.items.count < Self.maxItemsPerSection
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -551,7 +554,7 @@ public struct SearchView: View {
             if !section.error.isEmpty && section.items.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.warning)
                     Text(section.error)
                         .font(.caption)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -561,39 +564,83 @@ public struct SearchView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(DuoTheme.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(DuoTheme.stroke, lineWidth: 1)
+                        )
                 )
             } else if section.items.isEmpty {
                 Text("该平台无匹配内容")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textTertiary)
                     .padding(.vertical, 4)
+            } else if isUserSection {
+                userCreatorStrip(entries: entries, sectionAccent: sectionAccent)
             } else {
+                let userEntries = entries.filter { $0.card.isUserCard }
+                let mediaEntries = userEntries.isEmpty ? entries : entries.filter { !$0.card.isUserCard }
+                let mediaItems = userEntries.isEmpty ? section.items : mediaEntries.map(\.card)
+
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(aspectRuns) { run in
-                        let columnCount = metrics.gridColumns(forAspect: run.gridAspect)
-                        let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnCount)
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(run.entries) { entry in
-                                let tileAspect = browseCardAspect(
-                                    for: entry.card,
-                                    modeIsVertical: entry.card.isVertical && !entry.card.isLive
-                                )
-                                MediaCardTile(
-                                    card: entry.card,
-                                    aspect: tileAspect,
-                                    accent: sectionAccent,
-                                    imageLoader: imageLoader
-                                ) {
-                                    onOpenCard(entry.card, section.items)
+                    if !userEntries.isEmpty {
+                        userCreatorStrip(entries: userEntries, sectionAccent: sectionAccent)
+                    }
+
+                    if useHorizontalRow {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 12) {
+                                ForEach(mediaEntries) { entry in
+                                    let tileAspect = browseCardAspect(
+                                        for: entry.card,
+                                        modeIsVertical: entry.card.isVertical && !entry.card.isLive
+                                    )
+                                    let tileIsPortrait = tileAspect == "2:3" || tileAspect == "3:4" || tileAspect == "9:16"
+                                    let tileWidth: CGFloat = tileIsPortrait
+                                        ? (metrics.supportsSideBySide ? 148 : 126)
+                                        : (metrics.supportsSideBySide ? 248 : 204)
+
+                                    MediaCardTile(
+                                        card: entry.card,
+                                        aspect: tileAspect,
+                                        accent: sectionAccent,
+                                        imageLoader: imageLoader,
+                                        fixedWidth: tileWidth
+                                    ) {
+                                        onOpenCard(entry.card, mediaItems)
+                                    }
                                 }
-                                .onAppear {
-                                    if !submittedAllModes,
-                                       !section.nextCursor.isEmpty,
-                                       !isLoadingMore,
-                                       loadMoreErr == nil,
-                                       section.items.count < 200,
-                                       entry.index >= max(0, section.items.count - 4) {
-                                        loadMoreSection(section)
+                            }
+                        }
+                    } else {
+                        let aspectRuns = splitAspectRuns(mediaEntries)
+                        ForEach(aspectRuns) { run in
+                            let columnCount = metrics.gridColumns(forAspect: run.gridAspect)
+                            let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnCount)
+                            LazyVGrid(columns: columns, spacing: 14) {
+                                ForEach(run.entries) { entry in
+                                    let tileAspect = browseCardAspect(
+                                        for: entry.card,
+                                        modeIsVertical: entry.card.isVertical && !entry.card.isLive
+                                    )
+                                    MediaCardTile(
+                                        card: entry.card,
+                                        aspect: tileAspect,
+                                        accent: sectionAccent,
+                                        imageLoader: imageLoader
+                                    ) {
+                                        onOpenCard(entry.card, mediaItems)
+                                    }
+                                    .onAppear {
+                                        if !submittedAllModes,
+                                           section.kind != "user",
+                                           section.kind != "live",
+                                           !section.nextCursor.isEmpty,
+                                           !isLoadingMore,
+                                           loadMoreErr == nil,
+                                           section.items.count < Self.maxItemsPerSection,
+                                           entry.index >= max(0, section.items.count - 4) {
+                                            loadMoreSection(section)
+                                        }
                                     }
                                 }
                             }
@@ -613,7 +660,7 @@ public struct SearchView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DuoTheme.warning)
                             Text(loadMoreErr)
                                 .font(.caption)
                                 .foregroundStyle(DuoTheme.textSecondary)
@@ -628,8 +675,12 @@ public struct SearchView: View {
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(DuoTheme.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(DuoTheme.stroke, lineWidth: 1)
+                                )
                         )
-                    } else if !section.nextCursor.isEmpty {
+                    } else if canLoadMore {
                         HStack {
                             Spacer()
                             Button {
@@ -644,6 +695,101 @@ public struct SearchView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func userCreatorStrip(entries: [IdentifiableMediaCard], sectionAccent: Color) -> some View {
+        let cardWidth: CGFloat = metrics.supportsSideBySide ? 176 : 158
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(entries) { entry in
+                    let card = entry.card
+                    let displayName = card.title.isEmpty ? (card.author.isEmpty ? "创作者" : card.author) : card.title
+                    let followers = followerCount(for: card)
+                    let isLiveBadge = !card.badge.isEmpty && card.badge.contains("直播")
+
+                    Button {
+                        onOpenCard(card, [card])
+                    } label: {
+                        VStack(spacing: 8) {
+                            ZStack(alignment: .bottom) {
+                                CoverAsyncImage(
+                                    urlString: card.cover,
+                                    source: card.source,
+                                    loader: imageLoader,
+                                    contentMode: .fill
+                                )
+                                .frame(width: 56, height: 56)
+                                .clipShape(Circle())
+                                .overlay(
+                                    Circle().stroke(
+                                        isLiveBadge ? DuoTheme.danger : DuoTheme.stroke,
+                                        lineWidth: isLiveBadge ? 2 : 1
+                                    )
+                                )
+
+                                if !card.badge.isEmpty {
+                                    Text(card.badge)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(isLiveBadge ? .white : DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(isLiveBadge ? DuoTheme.danger : sectionAccent))
+                                        .offset(y: 4)
+                                }
+                            }
+                            .padding(.bottom, card.badge.isEmpty ? 0 : 4)
+
+                            Text(displayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textPrimary)
+                                .lineLimit(1)
+
+                            if let followers {
+                                Text("\(DuoFormatters.count(followers)) 粉丝")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(sectionAccent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(sectionAccent.opacity(0.16)))
+                            }
+
+                            if !card.subtitle.isEmpty {
+                                Text(card.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(DuoTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: cardWidth)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(DuoTheme.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(DuoTheme.stroke, lineWidth: 1)
+                                )
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func followerCount(for card: MediaCard) -> Int64? {
+        switch card.extra["followers"] {
+        case .int(let value) where value > 0:
+            return value
+        case .double(let value) where value > 0:
+            return Int64(value)
+        case .string(let text):
+            if let value = Int64(text), value > 0 { return value }
+            return nil
+        default:
+            return nil
         }
     }
 
@@ -692,6 +838,66 @@ public struct SearchView: View {
 
     // MARK: - Helpers & Networking
 
+    private func filterVisibleSections(_ rawSections: [SearchSection], allModes: Bool) -> [SearchSection] {
+        guard allModes, !hiddenModes.isEmpty else { return rawSections }
+        return rawSections.filter { !hiddenModes.contains($0.source.id) }
+    }
+
+    private func clampSection(_ section: SearchSection) -> SearchSection {
+        var clamped = section
+        if clamped.items.count > Self.maxItemsPerSection {
+            clamped.items = Array(clamped.items.prefix(Self.maxItemsPerSection))
+            clamped.nextCursor = ""
+        } else if clamped.items.count >= Self.maxItemsPerSection {
+            clamped.nextCursor = ""
+        }
+        return clamped
+    }
+
+    private func syncOnBecomeActive() {
+        if lastSuggestMode != currentMode {
+            lastSuggestMode = currentMode
+            suggestTask?.cancel()
+            suggest = SuggestResponse(suggestions: [], hot: [], recent: suggest.recent)
+            startSuggestFetch(for: query)
+        }
+
+        if let prevMode = lastSearchMode, prevMode != currentMode {
+            lastSearchMode = currentMode
+            if !searchAllModes {
+                handleModeChangedWhileActive()
+                return
+            }
+        } else if lastSearchMode == nil {
+            lastSearchMode = currentMode
+        }
+
+        if let pending = interruptedSearchQuery, !pending.isEmpty {
+            interruptedSearchQuery = nil
+            submitSearch(pending, allModes: submittedAllModes)
+        }
+    }
+
+    private func handleModeChangedWhileActive() {
+        cancelSectionPaginationTasks()
+        interruptedSearchQuery = nil
+        let activeQuery = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        sections = nil
+        searchError = nil
+        if !activeQuery.isEmpty {
+            submitSearch(activeQuery, allModes: false)
+        } else {
+            submittedModeLabel = ""
+        }
+    }
+
+    private func startSuggestFetch(for text: String) {
+        suggestTask?.cancel()
+        suggestTask = Task {
+            await fetchSuggestions(for: text)
+        }
+    }
+
     private func stableKeywordEntries(_ words: [String]) -> [IdentifiableKeyword] {
         var counts: [String: Int] = [:]
         counts.reserveCapacity(words.count)
@@ -716,6 +922,7 @@ public struct SearchView: View {
         searchTask?.cancel()
         searchTask = nil
         cancelSectionPaginationTasks()
+        interruptedSearchQuery = nil
         isSearching = false
         sections = nil
         searchError = nil
@@ -732,18 +939,20 @@ public struct SearchView: View {
 
     private func scheduleSuggest(for text: String) {
         suggestTask?.cancel()
+        guard isActive else { return }
         suggestTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isActive else { return }
             await fetchSuggestions(for: text)
         }
     }
 
     private func fetchSuggestions(for text: String) async {
+        guard isActive else { return }
         let requestMode = currentMode
         do {
             let fetched = try await client.suggest(query: text, mode: requestMode)
-            guard !Task.isCancelled, requestMode == currentMode else { return }
+            guard !Task.isCancelled, isActive, requestMode == currentMode else { return }
             var merged = fetched
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                merged.hot.isEmpty,
@@ -757,13 +966,16 @@ public struct SearchView: View {
     }
 
     private func submitSearch(_ rawQuery: String, allModes: Bool) {
+        guard isActive else { return }
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         suggestTask?.cancel()
         searchTask?.cancel()
         cancelSectionPaginationTasks()
+        interruptedSearchQuery = nil
         fieldFocused = false
+        lastSearchMode = currentMode
         submittedQuery = trimmed
         submittedAllModes = allModes
         submittedModeLabel = allModes ? "全平台" : currentModeLabel
@@ -775,18 +987,15 @@ public struct SearchView: View {
         searchTask = Task {
             do {
                 let response = try await client.search(query: trimmed, mode: modeParam, cursor: "")
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isActive else { return }
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                let filteredSections = (allModes && !hiddenModes.isEmpty)
-                    ? response.sections.filter { !hiddenModes.contains($0.source.id) }
-                    : response.sections
-                sections = filteredSections
+                sections = filterVisibleSections(response.sections, allModes: allModes).map(clampSection)
                 isSearching = false
                 await fetchSuggestions(for: "")
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isActive else { return }
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 searchError = browseErrorDetail(from: error)
                 isSearching = false
@@ -797,13 +1006,16 @@ public struct SearchView: View {
     private func loadMoreSection(_ section: SearchSection) {
         let cursor = section.nextCursor
         let querySnapshot = submittedQuery
-        guard !cursor.isEmpty,
+        guard isActive,
+              !cursor.isEmpty,
               !querySnapshot.isEmpty,
+              section.items.count < Self.maxItemsPerSection,
               !loadingMoreSections.contains(section.id) else {
             return
         }
 
         let sectionId = section.id
+        let sectionKind = section.kind
         let sourceMode = section.source
         sectionPaginationTasks[sectionId]?.cancel()
         loadingMoreSections.insert(sectionId)
@@ -812,7 +1024,7 @@ public struct SearchView: View {
         sectionPaginationTasks[sectionId] = Task {
             do {
                 let response = try await client.search(query: querySnapshot, mode: sourceMode, cursor: cursor)
-                guard !Task.isCancelled, submittedQuery == querySnapshot else {
+                guard !Task.isCancelled, isActive, submittedQuery == querySnapshot else {
                     loadingMoreSections.remove(sectionId)
                     sectionPaginationTasks.removeValue(forKey: sectionId)
                     return
@@ -825,17 +1037,40 @@ public struct SearchView: View {
                     return
                 }
 
-                if let nextSection = response.sections.first(where: { $0.id == sectionId })
-                    ?? response.sections.first(where: { $0.source == sourceMode })
-                    ?? response.sections.first
-                {
-                    let existingKeys = Set(currentSections[idx].items.map(\.uniqueKey))
-                    let freshItems = nextSection.items.filter { !existingKeys.contains($0.uniqueKey) }
-                    currentSections[idx].items.append(contentsOf: freshItems)
-                    let cursorAdvanced = !nextSection.nextCursor.isEmpty && nextSection.nextCursor != cursor
-                    currentSections[idx].nextCursor = cursorAdvanced ? nextSection.nextCursor : ""
-                    if !nextSection.error.isEmpty {
+                let matchedSection: SearchSection? = {
+                    if let exact = response.sections.first(where: { $0.id == sectionId }) {
+                        return exact
+                    }
+                    if !sectionKind.isEmpty {
+                        // Never merge items of a different non-empty kind; only surface an untyped error section.
+                        return response.sections.first(where: {
+                            $0.kind.isEmpty && !$0.error.isEmpty && ($0.source == sourceMode || response.sections.count == 1)
+                        })
+                    }
+                    return response.sections.first(where: { $0.source == sourceMode && $0.kind.isEmpty })
+                        ?? response.sections.first(where: { $0.kind.isEmpty })
+                        ?? response.sections.first
+                }()
+
+                if let nextSection = matchedSection {
+                    let canMergeItems = sectionKind.isEmpty || nextSection.kind == sectionKind
+                    let remainingCapacity = max(0, Self.maxItemsPerSection - currentSections[idx].items.count)
+                    if canMergeItems && remainingCapacity > 0 {
+                        let existingKeys = Set(currentSections[idx].items.map(\.uniqueKey))
+                        let freshItems = nextSection.items.filter { !existingKeys.contains($0.uniqueKey) }
+                        currentSections[idx].items.append(contentsOf: freshItems.prefix(remainingCapacity))
+                    }
+                    if currentSections[idx].items.count >= Self.maxItemsPerSection {
+                        currentSections[idx].items = Array(currentSections[idx].items.prefix(Self.maxItemsPerSection))
+                        currentSections[idx].nextCursor = ""
+                    } else if !nextSection.error.isEmpty && nextSection.items.isEmpty {
                         sectionLoadMoreErrors[sectionId] = nextSection.error
+                    } else {
+                        let cursorAdvanced = !nextSection.nextCursor.isEmpty && nextSection.nextCursor != cursor
+                        currentSections[idx].nextCursor = cursorAdvanced ? nextSection.nextCursor : ""
+                        if !nextSection.error.isEmpty {
+                            sectionLoadMoreErrors[sectionId] = nextSection.error
+                        }
                     }
                     sections = currentSections
                 } else {
@@ -848,7 +1083,7 @@ public struct SearchView: View {
             } catch {
                 loadingMoreSections.remove(sectionId)
                 sectionPaginationTasks.removeValue(forKey: sectionId)
-                guard submittedQuery == querySnapshot else { return }
+                guard isActive, submittedQuery == querySnapshot else { return }
                 sectionLoadMoreErrors[sectionId] = browseErrorDetail(from: error).message
             }
         }

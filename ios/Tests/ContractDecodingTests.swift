@@ -67,6 +67,11 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(session.qualities.isEmpty)
         XCTAssertFalse(session.routes.isEmpty)
         XCTAssertFalse(session.subtitles.isEmpty)
+        XCTAssertEqual(session.authorId, "12345")
+        XCTAssertEqual(
+            session.authorAvatar,
+            "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg&source=bili"
+        )
 
         _ = try decodeFixture(ProgressReport.self, key: "progressReport", from: fixtures)
         _ = try decodeFixture(InteractRequest.self, key: "interaction", from: fixtures)
@@ -76,6 +81,8 @@ final class ContractDecodingTests: XCTestCase {
 
         let search = try decodeFixture(SearchResponse.self, key: "searchResponse", from: fixtures)
         XCTAssertFalse(search.sections.isEmpty)
+        XCTAssertEqual(search.sections[0].kind, "video")
+        XCTAssertEqual(search.sections[0].id, "bili:video")
 
         _ = try decodeFixture(SuggestResponse.self, key: "suggestResponse", from: fixtures)
         _ = try decodeFixture(HistoryResponse.self, key: "historyResponse", from: fixtures)
@@ -185,13 +192,10 @@ final class ContractDecodingTests: XCTestCase {
         let defaultToastJSON = #"{"type":"toast","payload":{"message":"同步完成"}}"#.data(using: .utf8)!
         let parsedDefaultToast = CoreEvent.parse(defaultToastJSON)
         XCTAssertEqual(parsedDefaultToast, .toast(message: "同步完成", level: "info"))
-        XCTAssertEqual(parsedDefaultToast.toastPayload?.message, "同步完成")
-        XCTAssertEqual(parsedDefaultToast.toastPayload?.level, "info")
 
         let warnToastJSON = #"{"type":"toast","payload":{"message":"网络较慢","level":"warn"}}"#.data(using: .utf8)!
         let parsedWarnToast = CoreEvent.parse(warnToastJSON)
         XCTAssertEqual(parsedWarnToast, .toast(message: "网络较慢", level: "warn"))
-        XCTAssertEqual(parsedWarnToast.toastPayload?.level, "warn")
 
         let compStatusJSON = #"{"type":"companion.status","payload":{"paired":true,"online":true,"peerName":"客厅电脑"}}"#.data(using: .utf8)!
         XCTAssertEqual(CoreEvent.parse(compStatusJSON), .companionStatus(paired: true, online: true, peerName: "客厅电脑"))
@@ -287,6 +291,20 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(partialReport.steps[0].durationMs, 0)
         XCTAssertEqual(partialReport.steps[0].detail, "")
         XCTAssertEqual(partialReport.steps[0].error, "")
+
+        // 0.3.2 SearchSection.kind & composite id: empty kind uses source.id; non-empty kind uses "\(source.id):\(kind)".
+        let plainSection = try decoder.decode(SearchSection.self, from: Data(#"{"source":"douyin"}"#.utf8))
+        XCTAssertEqual(plainSection.kind, "")
+        XCTAssertEqual(plainSection.id, "douyin")
+
+        let userSection = try decoder.decode(SearchSection.self, from: Data(#"{"source":"douyin","kind":"user","label":"创作者"}"#.utf8))
+        XCTAssertEqual(userSection.kind, "user")
+        XCTAssertEqual(userSection.id, "douyin:user")
+
+        // 0.3.2 PlaySession.authorId & authorAvatar default to empty strings when omitted.
+        let minimalSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1minimal"}"#.utf8))
+        XCTAssertEqual(minimalSession.authorId, "")
+        XCTAssertEqual(minimalSession.authorAvatar, "")
     }
 
     func testJSONEncodeDecodeRoundTrips() throws {
@@ -342,7 +360,7 @@ final class ContractDecodingTests: XCTestCase {
             let startConfig = CoreStartConfig(
                 deviceId: "ios-duo-test",
                 deviceName: "iPhone Duo",
-                appVersion: "0.3.1",
+                appVersion: "0.3.2",
                 systemProxy: "http://127.0.0.1:7890",
                 enableRemoteWeb: false,
                 apiPort: 0,

@@ -19,7 +19,7 @@ func TestCoreSuspendResumeAndTrim(t *testing.T) {
 	c, err := Start(filepath.Join(root, "data"), filepath.Join(root, "cache"), Config{
 		DeviceID:        "ios-duo-test",
 		DeviceName:      "iPhone Duo",
-		AppVersion:      "0.3.1-ios",
+		AppVersion:      "0.3.2-ios",
 		EnableRemoteWeb: false,
 		SupportsAV1:     true,
 	})
@@ -113,7 +113,7 @@ func TestCoreSuspendResumeAndTrim(t *testing.T) {
 }
 
 func TestParseBiliSessionJSONCookies(t *testing.T) {
-	raw := []byte(`[{"name":"SESSDATA","value":"abc123","domain":".bilibili.com"},{"name":"bili_jct","value":"csrf456","domain":".bilibili.com"},{"name":"DedeUserID","value":"42","domain":".bilibili.com"}]`)
+	raw := []byte(`[{"name":"SESSDATA","value":"abc123","domain":".bilibili.com"},{"name":"SESSDATA","value":"","domain":"www.bilibili.com"},{"name":"bili_jct","value":"csrf456","domain":".bilibili.com"},{"name":"bili_jct","value":"   ","domain":"www.bilibili.com"},{"name":"DedeUserID","value":"42","domain":".bilibili.com"}]`)
 	sess, err := parseBiliSession(raw)
 	if err != nil {
 		t.Fatalf("parseBiliSession JSON array: %v", err)
@@ -143,7 +143,7 @@ func TestCoreResumeInvalidatesLiveSessionsPreservesVOD(t *testing.T) {
 	c, err := Start(filepath.Join(root, "data"), filepath.Join(root, "cache"), Config{
 		DeviceID:        "ios-live-resume-test",
 		DeviceName:      "iPhone Live Test",
-		AppVersion:      "0.3.1-ios",
+		AppVersion:      "0.3.2-ios",
 		EnableRemoteWeb: false,
 	})
 	if err != nil {

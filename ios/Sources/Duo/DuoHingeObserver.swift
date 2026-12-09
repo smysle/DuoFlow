@@ -23,6 +23,30 @@ private final class DuoRootSafeAreaState: ObservableObject {
     @Published var insets: EdgeInsets = EdgeInsets()
 }
 
+@MainActor
+private final class DuoChromeState: ObservableObject {
+    @Published var preferences: DuoChromePreferences = .default
+}
+
+/// Non-publishing box so `DuoHingeHost.body` does not subscribe to `DuoChromeState.objectWillChange`,
+/// ensuring player HUD chrome toggles never re-run `updateUIViewController` or reassign `hostingController.rootView`.
+@MainActor
+private final class DuoChromeStateOwner: ObservableObject {
+    let state = DuoChromeState()
+}
+
+private struct DuoChromePreferencesModifier: ViewModifier {
+    @ObservedObject var chromeState: DuoChromeState
+
+    func body(content: Content) -> some View {
+        let prefs = chromeState.preferences
+        content
+            .statusBarHidden(prefs.prefersStatusBarHidden)
+            .persistentSystemOverlays(prefs.prefersHomeIndicatorAutoHidden ? .hidden : .automatic)
+            .defersSystemGestures(on: prefs.deferSystemGestures ? .all : [])
+    }
+}
+
 private struct DuoHingeRootContainer<Content: View>: View {
     let content: Content
     @ObservedObject var safeAreaState: DuoRootSafeAreaState
@@ -55,7 +79,7 @@ private struct DuoHingeRootContainer<Content: View>: View {
 public struct DuoHingeHost<Content: View>: View {
     private let postureStore: DuoPostureStore
     private let content: Content
-    @State private var chromePreferences: DuoChromePreferences = .default
+    @StateObject private var chromeOwner = DuoChromeStateOwner()
 
     public init(
         postureStore: DuoPostureStore,
@@ -69,22 +93,16 @@ public struct DuoHingeHost<Content: View>: View {
         DuoHingeHostRepresentable(
             postureStore: postureStore,
             content: content,
-            onChromePreferencesChange: { newPreferences in
-                if chromePreferences != newPreferences {
-                    chromePreferences = newPreferences
-                }
-            }
+            chromeState: chromeOwner.state
         )
-        .statusBarHidden(chromePreferences.prefersStatusBarHidden)
-        .persistentSystemOverlays(chromePreferences.prefersHomeIndicatorAutoHidden ? .hidden : .automatic)
-        .defersSystemGestures(on: chromePreferences.deferSystemGestures ? .all : [])
+        .modifier(DuoChromePreferencesModifier(chromeState: chromeOwner.state))
     }
 }
 
 private struct DuoHingeHostRepresentable<Content: View>: UIViewControllerRepresentable {
     let postureStore: DuoPostureStore
     let content: Content
-    let onChromePreferencesChange: (DuoChromePreferences) -> Void
+    let chromeState: DuoChromeState
 
     final class Coordinator {
         var hasPendingInitialSync = false
@@ -97,7 +115,10 @@ private struct DuoHingeHostRepresentable<Content: View>: UIViewControllerReprese
     func makeUIViewController(context: Context) -> DuoHingeHostViewController<Content> {
         context.coordinator.hasPendingInitialSync = true
         let controller = DuoHingeHostViewController(postureStore: postureStore, rootView: content)
-        controller.onChromePreferencesChange = onChromePreferencesChange
+        controller.onChromePreferencesChange = { [weak chromeState] newPreferences in
+            guard let chromeState, chromeState.preferences != newPreferences else { return }
+            chromeState.preferences = newPreferences
+        }
         return controller
     }
 
@@ -105,7 +126,10 @@ private struct DuoHingeHostRepresentable<Content: View>: UIViewControllerReprese
         _ uiViewController: DuoHingeHostViewController<Content>,
         context: Context
     ) {
-        uiViewController.onChromePreferencesChange = onChromePreferencesChange
+        uiViewController.onChromePreferencesChange = { [weak chromeState] newPreferences in
+            guard let chromeState, chromeState.preferences != newPreferences else { return }
+            chromeState.preferences = newPreferences
+        }
         if context.coordinator.hasPendingInitialSync {
             context.coordinator.hasPendingInitialSync = false
             uiViewController.updatePostureStore(postureStore)
@@ -144,13 +168,9 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
     private var pendingMetrics: DuoLayoutMetrics?
     private var isPublishScheduled = false
-    private var isUpdatingFromSwiftUI = false
+    private var pendingSafeAreaInsets: EdgeInsets?
+    private var isSafeAreaPublishScheduled = false
     private var isTornDown = false
-
-    /// Active chrome preferences last reported by the hosted SwiftUI hierarchy.
-    public var currentChromePreferences: DuoChromePreferences {
-        chromePreferences
-    }
 
     public init(postureStore: DuoPostureStore, rootView: Content) {
         self.postureStore = postureStore
@@ -253,6 +273,10 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         chromePreferences.deferSystemGestures ? .all : []
     }
 
+    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        Self.orientationMask(for: chromePreferences.orientation)
+    }
+
     @available(iOS 27.1, *)
     public override var childForPreferredVerticalBarBehavior: UIViewController? { nil }
 
@@ -299,8 +323,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     /// Updates hosted SwiftUI root in place without rebuilding the child `UIHostingController`.
     public func update(postureStore: DuoPostureStore, rootView: Content) {
         guard !isTornDown else { return }
-        isUpdatingFromSwiftUI = true
-        defer { isUpdatingFromSwiftUI = false }
         updatePostureStore(postureStore)
         hostingController.rootView = makeRootContainer(content: rootView)
     }
@@ -320,6 +342,8 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         isTornDown = true
         pendingMetrics = nil
         isPublishScheduled = false
+        pendingSafeAreaInsets = nil
+        isSafeAreaPublishScheduled = false
         onChromePreferencesChange = nil
 
         if let registration = traitChangeRegistration {
@@ -365,6 +389,17 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         }
     }
 
+    private static func orientationMask(for preference: DuoOrientationPreference) -> UIInterfaceOrientationMask {
+        switch preference {
+        case .automatic:
+            return .allButUpsideDown
+        case .portrait:
+            return .portrait
+        case .landscape:
+            return .landscape
+        }
+    }
+
     private func applyOrientationPreferenceIfNeeded() {
         guard !isTornDown, isViewLoaded else { return }
         guard let windowScene = view.window?.windowScene else { return }
@@ -372,22 +407,13 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         let desired = chromePreferences.orientation
         lastAppliedOrientation = desired
 
-        let mask: UIInterfaceOrientationMask
-        switch desired {
-        case .automatic:
-            mask = .allButUpsideDown
-        case .portrait:
-            mask = .portrait
-        case .landscape:
-            mask = .landscape
-        }
-
+        let mask = Self.orientationMask(for: desired)
+        setNeedsUpdateOfSupportedInterfaceOrientations()
         let geometryPreferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
         windowScene.requestGeometryUpdate(geometryPreferences) { _ in
             // Gracefully ignore orientation update rejections on devices/postures
             // (such as unfolded Duo or Split View) that disallow programmatic rotation.
         }
-        setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
     // MARK: - Observation Setup
@@ -445,17 +471,28 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     private func syncRootSafeAreaInsets() {
         guard !isTornDown, isViewLoaded else { return }
         let insets = currentSafeAreaInsets()
-        guard safeAreaState.insets != insets else { return }
-        if isUpdatingFromSwiftUI {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isTornDown, self.isViewLoaded else { return }
-                let latest = self.currentSafeAreaInsets()
-                if self.safeAreaState.insets != latest {
-                    self.safeAreaState.insets = latest
-                }
+        let baseline = pendingSafeAreaInsets ?? safeAreaState.insets
+        guard insets != baseline else { return }
+
+        if insets == safeAreaState.insets {
+            pendingSafeAreaInsets = nil
+            return
+        }
+
+        pendingSafeAreaInsets = insets
+        guard !isSafeAreaPublishScheduled else { return }
+        isSafeAreaPublishScheduled = true
+
+        // Coalesce onto the next main runloop turn so layout/safe-area callbacks never mutate
+        // `@Published` synchronously inside an active SwiftUI view update or layout pass.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isTornDown, self.isViewLoaded else { return }
+            self.isSafeAreaPublishScheduled = false
+            guard let latest = self.pendingSafeAreaInsets else { return }
+            self.pendingSafeAreaInsets = nil
+            if self.safeAreaState.insets != latest {
+                self.safeAreaState.insets = latest
             }
-        } else {
-            safeAreaState.insets = insets
         }
     }
 
@@ -519,39 +556,10 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         guard #available(iOS 27.1, *) else { return nil }
         // `UIView.ReservedRegion.frame` is in `view.bounds` coordinates and already includes
         // interactive `margins`; downstream split dividers avoid painting opaque bars across it.
-        let activeRegions = view.reservedRegions(kind: .division).filter { region in
-            guard region.isActive else { return false }
-            let frame = region.frame
-            guard !frame.isNull, !frame.isInfinite else { return false }
-            guard frame.origin.x.isFinite,
-                  frame.origin.y.isFinite,
-                  frame.size.width.isFinite,
-                  frame.size.height.isFinite else {
-                return false
-            }
-            return frame.width >= 0 && frame.height >= 0 && (frame.width > 0 || frame.height > 0)
+        let rawRegions = view.reservedRegions(kind: .division).map {
+            (frame: $0.frame, isActive: $0.isActive)
         }
-        guard let primaryRegion = activeRegions.max(by: {
-            max($0.frame.width, $0.frame.height) < max($1.frame.width, $1.frame.height)
-        }) else {
-            return nil
-        }
-
-        let frame = primaryRegion.frame
-        let isHorizontal: Bool
-        if abs(frame.width - frame.height) > 1 {
-            isHorizontal = frame.width > frame.height
-        } else {
-            let dx = abs(frame.midX - containerSize.width * 0.5)
-            let dy = abs(frame.midY - containerSize.height * 0.5)
-            isHorizontal = dy < dx
-        }
-
-        return DuoCreaseRegion(
-            frame: frame,
-            isHorizontal: isHorizontal,
-            isActive: true
-        )
+        return DuoCreaseRegion.resolvePrimary(from: rawRegions, in: containerSize)
     }
 
     @available(iOS 27.1, *)

@@ -5,15 +5,10 @@ import Network
 /// Reads iOS system HTTP/HTTPS/SOCKS proxy settings via `CFNetworkCopySystemProxySettings()`
 /// and watches network path transitions with `NWPathMonitor`.
 public final class SystemProxyMonitor: @unchecked Sendable {
-    private enum DeliveryHandler: Sendable {
-        case sync(@Sendable (String) -> Void)
-        case async(@Sendable (String) async -> Bool)
-    }
-
     private let lock = NSLock()
     private let monitorQueue = DispatchQueue(label: "com.smysle.duoflow.system-proxy-monitor", qos: .utility)
     private var monitor: NWPathMonitor?
-    private var handler: DeliveryHandler?
+    private var handler: (@Sendable (String) async -> Bool)?
     private var lastReportedProxy: String?
     private var activeGeneration: UInt64 = 0
     private var reportSequence: UInt64 = 0
@@ -34,12 +29,6 @@ public final class SystemProxyMonitor: @unchecked Sendable {
         return Self.extractProxyURL(from: settings)
     }
 
-    /// Starts observing network path changes and invokes `onChange` whenever the resolved proxy URL changes.
-    /// Prefer `start(initialProxy:onProxyChanged:)` when delivery is async so failed reports are not cached.
-    public func start(onChange: @escaping @Sendable (String) -> Void) {
-        startInternal(initialProxy: nil, handler: .sync(onChange))
-    }
-
     /// Starts observing network path changes using an async delivery callback.
     /// `lastReportedProxy` is only cached after `onProxyChanged` returns `true`, so failed deliveries
     /// (such as while Go core is suspended) are automatically retried on the next refresh or path event.
@@ -47,21 +36,17 @@ public final class SystemProxyMonitor: @unchecked Sendable {
         initialProxy: String? = nil,
         onProxyChanged: @escaping @Sendable (String) async -> Bool
     ) {
-        startInternal(initialProxy: initialProxy, handler: .async(onProxyChanged))
-    }
-
-    private func startInternal(initialProxy: String?, handler: DeliveryHandler) {
         stop()
 
         let initial = initialProxy ?? currentProxyURL()
         let pathMonitor = NWPathMonitor()
         pathMonitor.pathUpdateHandler = { [weak self] _ in
-            self?.triggerCheck(forceReport: false)
+            self?.triggerCheck()
         }
         lock.withLock {
             self.activeGeneration &+= 1
             self.reportSequence &+= 1
-            self.handler = handler
+            self.handler = onProxyChanged
             self.lastReportedProxy = initial
             self.monitor = pathMonitor
         }
@@ -86,26 +71,12 @@ public final class SystemProxyMonitor: @unchecked Sendable {
         existingMonitor?.cancel()
     }
 
-    /// Clears the cached last-reported proxy so the next refresh or `reportCurrentProxy()` call
-    /// is guaranteed to deliver the current system proxy.
-    public func invalidateReportedProxy() {
-        lock.withLock {
-            reportSequence &+= 1
-            lastReportedProxy = nil
-        }
-    }
-
-    /// Forces an immediate re-read of system proxy settings (for example on foreground resume).
-    public func refreshNow(forceReport: Bool = false) {
-        triggerCheck(forceReport: forceReport)
-    }
-
     /// Re-reads the active system proxy and reports it when changed (or when `force` is `true`).
     /// Updates `lastReportedProxy` only after delivery succeeds, returning `true` when up-to-date or delivered.
     @discardableResult
     public func reportCurrentProxy(force: Bool = false) async -> Bool {
         let current = currentProxyURL()
-        let snapshot: (handler: DeliveryHandler, generation: UInt64, sequence: UInt64)? = lock.withLock {
+        let snapshot: (handler: @Sendable (String) async -> Bool, generation: UInt64, sequence: UInt64)? = lock.withLock {
             guard monitor != nil, let handler else { return nil }
             if !force && current == lastReportedProxy {
                 return nil
@@ -118,14 +89,7 @@ public final class SystemProxyMonitor: @unchecked Sendable {
             return lock.withLock { monitor != nil && handler != nil }
         }
 
-        let delivered: Bool
-        switch snapshot.handler {
-        case .async(let asyncHandler):
-            delivered = await asyncHandler(current)
-        case .sync(let syncHandler):
-            syncHandler(current)
-            delivered = true
-        }
+        let delivered = await snapshot.handler(current)
 
         if delivered {
             lock.withLock {
@@ -137,49 +101,25 @@ public final class SystemProxyMonitor: @unchecked Sendable {
         return delivered
     }
 
-    private func triggerCheck(forceReport: Bool) {
+    private func triggerCheck() {
         let current = currentProxyURL()
-        enum Action {
-            case none
-            case invokeSync(@Sendable (String) -> Void, generation: UInt64, sequence: UInt64)
-            case scheduleAsync
+        let shouldSchedule: Bool = lock.withLock {
+            guard monitor != nil, handler != nil else { return false }
+            return current != lastReportedProxy
         }
+        guard shouldSchedule else { return }
 
-        let action: Action = lock.withLock {
-            guard monitor != nil, let handler else { return .none }
-            guard forceReport || current != lastReportedProxy else { return .none }
-            switch handler {
-            case .sync(let syncHandler):
-                reportSequence &+= 1
-                return .invokeSync(syncHandler, generation: activeGeneration, sequence: reportSequence)
-            case .async:
-                return .scheduleAsync
-            }
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            return await self.reportCurrentProxy(force: false)
         }
-
-        switch action {
-        case .none:
-            return
-        case .invokeSync(let syncHandler, let generation, let sequence):
-            syncHandler(current)
-            lock.withLock {
-                if activeGeneration == generation && reportSequence == sequence {
-                    lastReportedProxy = current
-                }
-            }
-        case .scheduleAsync:
-            let task = Task<Bool, Never> { [weak self] in
-                guard let self else { return false }
-                return await self.reportCurrentProxy(force: forceReport)
-            }
-            let previousTask: Task<Bool, Never>? = lock.withLock {
-                guard monitor != nil else { return task }
-                let previous = pendingReportTask
-                pendingReportTask = task
-                return previous
-            }
-            previousTask?.cancel()
+        let previousTask: Task<Bool, Never>? = lock.withLock {
+            guard monitor != nil else { return task }
+            let previous = pendingReportTask
+            pendingReportTask = task
+            return previous
         }
+        previousTask?.cancel()
     }
 
     // MARK: - Proxy Dictionary Parsing

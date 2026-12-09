@@ -255,7 +255,7 @@ public struct QRLoginSheet: View {
                 .font(.title3)
                 .foregroundStyle(accentColor)
                 .frame(width: 38, height: 38)
-                .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+                .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(modeLabel)
@@ -274,15 +274,15 @@ public struct QRLoginSheet: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     @ViewBuilder
     private var qrContentCard: some View {
         VStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 18)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(Color.white)
                     .frame(width: 232, height: 232)
 
@@ -295,19 +295,19 @@ public struct QRLoginSheet: View {
                         .opacity(isTerminalFailure ? 0.25 : 1.0)
                 } else if case .starting = phase {
                     ProgressView()
-                        .tint(.gray)
+                        .tint(DuoTheme.qrPlaceholderInk)
                 } else if case .waiting = phase, currentQRPayload.isEmpty {
                     VStack(spacing: 8) {
                         ProgressView()
-                            .tint(.gray)
+                            .tint(DuoTheme.qrPlaceholderInk)
                         Text("正在获取二维码…")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DuoTheme.qrPlaceholderInk)
                     }
                 } else {
                     Image(systemName: "qrcode")
                         .font(.system(size: 54))
-                        .foregroundStyle(.gray.opacity(0.5))
+                        .foregroundStyle(DuoTheme.qrPlaceholderInk)
                 }
 
                 if case .scanned = phase {
@@ -315,7 +315,7 @@ public struct QRLoginSheet: View {
                 } else if case .confirmed = phase {
                     overlayMask(icon: "checkmark.seal.fill", color: DuoTheme.ok, text: "登录成功")
                 } else if case .expired = phase {
-                    overlayMask(icon: "clock.badge.exclamationmark.fill", color: .orange, text: "二维码已过期")
+                    overlayMask(icon: "clock.badge.exclamationmark.fill", color: DuoTheme.warning, text: "二维码已过期")
                 } else if case .failed = phase {
                     overlayMask(icon: "exclamationmark.triangle.fill", color: DuoTheme.danger, text: "登录未完成")
                 }
@@ -337,11 +337,11 @@ public struct QRLoginSheet: View {
                 .foregroundStyle(color)
             Text(text)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(DuoTheme.textPrimary)
                 .multilineTextAlignment(.center)
         }
         .frame(width: 232, height: 232)
-        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 18))
+        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private func deviceCodeCard(_ start: QRStart) -> some View {
@@ -374,8 +374,8 @@ public struct QRLoginSheet: View {
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surfaceElevated))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(DuoTheme.stroke, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surfaceElevated))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
 
@@ -385,7 +385,9 @@ public struct QRLoginSheet: View {
                 }
             }
 
-            if !start.verificationUrl.isEmpty, let verifyURL = URL(string: start.verificationUrl) {
+            if !start.verificationUrl.isEmpty,
+               let verifyURL = URL(string: start.verificationUrl),
+               ["http", "https"].contains(verifyURL.scheme?.lowercased() ?? "") {
                 VStack(spacing: 8) {
                     Text(start.verificationUrl)
                         .font(.caption.monospaced())
@@ -408,8 +410,8 @@ public struct QRLoginSheet: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     private var statusSection: some View {
@@ -450,9 +452,9 @@ public struct QRLoginSheet: View {
     private var statusDotColor: Color {
         switch phase {
         case .starting, .waiting: return accentColor
-        case .scanned: return .yellow
+        case .scanned: return DuoTheme.ok
         case .confirmed: return DuoTheme.ok
-        case .expired: return .orange
+        case .expired: return DuoTheme.warning
         case .failed: return DuoTheme.danger
         }
     }

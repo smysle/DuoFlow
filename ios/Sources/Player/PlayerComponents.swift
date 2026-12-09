@@ -237,9 +237,337 @@ internal struct PlayerScrubBar: View {
     }
 }
 
+/// Lightweight wrapper observing ONLY `PlaybackProgressState` so 4Hz periodic playback ticks
+/// redraw only the scrub bar instead of invalidating the entire player stage hierarchy.
+internal struct PlayerLiveScrubBar: View {
+    @ObservedObject var progressState: PlaybackProgressState
+    let accent: Color
+    var compact: Bool = false
+    let onSeek: (Double) -> Void
+    var onDraggingChanged: ((Bool) -> Void)? = nil
+
+    var body: some View {
+        PlayerScrubBar(
+            currentSec: progressState.currentTimeSec,
+            durationSec: progressState.durationSec,
+            accent: accent,
+            compact: compact,
+            onSeek: onSeek,
+            onDraggingChanged: onDraggingChanged
+        )
+    }
+}
+
+// MARK: - Shared Stage Chrome (Circle Icon Button, 2x Boost Badge, Error Overlay)
+
+/// Standardized 36×36 overlay circle icon button with a 44×44 HIG tap target and `0.52` dark scrim.
+internal struct PlayerCircleIconButton: View {
+    let systemName: String
+    var foreground: Color = .white
+    var background: Color = Color.black.opacity(0.52)
+    var font: Font = .subheadline.weight(.semibold)
+    var accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(font)
+                .foregroundStyle(foreground)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(background))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Shared 2.0× long-press speed boost indicator pill.
+internal struct PlayerBoost2xBadge: View {
+    let topPadding: CGFloat
+
+    var body: some View {
+        VStack {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.fill")
+                Text("2.0× 倍速播放中")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Capsule().fill(Color.black.opacity(0.68)))
+            .padding(.top, topPadding)
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Shared playback error banner + optional external player fallback CTA.
+internal struct PlayerErrorOverlay: View {
+    let message: String
+    let action: ErrorAction
+    let accent: Color
+    var needsExternalPlayer: Bool = false
+    let onRetry: () -> Void
+    var onOpenLogin: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
+    var onOpenExternalPlayer: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 12) {
+            DuoErrorBanner(
+                message: message,
+                action: action,
+                accent: accent,
+                onRetry: onRetry,
+                onOpenLogin: onOpenLogin,
+                onOpenSettings: onOpenSettings
+            )
+            if needsExternalPlayer, let onOpenExternalPlayer {
+                Button(action: onOpenExternalPlayer) {
+                    Label("使用外部播放器打开", systemImage: "arrow.up.forward.app.fill")
+                }
+                .buttonStyle(DuoPillButtonStyle(active: true, accent: DuoTheme.warning))
+            }
+        }
+    }
+}
+
+// MARK: - Debounced Player Settings Buffer
+
+/// Coordinates instant live preview of playback/danmaku/subtitle slider changes with 300ms debounced persistence.
+@MainActor
+internal final class PlayerDebouncedSettingsBuffer: ObservableObject {
+    @Published private(set) var draft: CoreSettings?
+    private var debounceTask: Task<Void, Never>?
+
+    deinit {
+        debounceTask?.cancel()
+    }
+
+    var hasPendingDraft: Bool {
+        draft != nil
+    }
+
+    func effectiveSettings(base: CoreSettings) -> CoreSettings {
+        draft ?? base
+    }
+
+    func updateImmediate(
+        base: CoreSettings,
+        controller: PlaybackController,
+        autoSelectSubtitle: Bool = true,
+        onCommit: (CoreSettings) -> Void,
+        _ mutate: (inout CoreSettings) -> Void
+    ) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        var copy = draft ?? base
+        draft = nil
+        mutate(&copy)
+        controller.applySettings(copy, autoSelectSubtitleIfNeeded: autoSelectSubtitle)
+        onCommit(copy)
+    }
+
+    func updateDebounced(
+        base: CoreSettings,
+        controller: PlaybackController,
+        onCommit: @escaping (CoreSettings) -> Void,
+        _ mutate: (inout CoreSettings) -> Void
+    ) {
+        var copy = draft ?? base
+        mutate(&copy)
+        draft = copy
+        controller.applySettings(copy, autoSelectSubtitleIfNeeded: false)
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, let pending = self.draft else { return }
+            self.draft = nil
+            onCommit(pending)
+        }
+    }
+
+    func flush(onCommit: (CoreSettings) -> Void) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if let pending = draft {
+            draft = nil
+            onCommit(pending)
+        }
+    }
+}
+
+// MARK: - Shared Slider Row & Danmaku Settings Content
+
+internal struct PlayerSliderRow: View {
+    let title: String
+    let valueText: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(DuoTheme.textSecondary)
+                Spacer()
+                Text(valueText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(DuoTheme.textPrimary)
+            }
+            Slider(value: $value, in: range)
+                .tint(accent)
+        }
+    }
+}
+
+/// Unified danmaku settings panel (toggle, density, opacity, font scale, area, and case-insensitive blocklist)
+/// shared across `ShortFeedStage` and `LongPlayerStage`.
+internal struct PlayerDanmakuSettingsContent: View {
+    let settings: CoreSettings
+    let accent: Color
+    let onImmediateChange: ((inout CoreSettings) -> Void) -> Void
+    let onDebouncedSliderChange: ((inout CoreSettings) -> Void) -> Void
+    var onBlockFieldFocusChanged: ((Bool) -> Void)? = nil
+
+    @State private var newBlockKeyword: String = ""
+    @FocusState private var isBlockKeywordFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(
+                "开启弹幕",
+                isOn: Binding(
+                    get: { settings.danmaku },
+                    set: { val in onImmediateChange { $0.danmaku = val } }
+                )
+            )
+            .tint(accent)
+
+            PlayerSliderRow(
+                title: "弹幕密度",
+                valueText: String(format: "%.0f%%", settings.danmakuDensity * 100),
+                value: Binding(
+                    get: { DuoPlaybackLimits.clamp(settings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
+                    set: { val in onDebouncedSliderChange { $0.danmakuDensity = val } }
+                ),
+                range: DuoPlaybackLimits.danmakuDensity,
+                accent: accent
+            )
+
+            PlayerSliderRow(
+                title: "不透明度",
+                valueText: String(format: "%.0f%%", settings.danmakuOpacity * 100),
+                value: Binding(
+                    get: { DuoPlaybackLimits.clamp(settings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
+                    set: { val in onDebouncedSliderChange { $0.danmakuOpacity = val } }
+                ),
+                range: DuoPlaybackLimits.danmakuOpacity,
+                accent: accent
+            )
+
+            PlayerSliderRow(
+                title: "字号缩放",
+                valueText: String(format: "%.2g×", settings.danmakuSize),
+                value: Binding(
+                    get: { DuoPlaybackLimits.clamp(settings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
+                    set: { val in onDebouncedSliderChange { $0.danmakuSize = val } }
+                ),
+                range: DuoPlaybackLimits.danmakuSize,
+                accent: accent
+            )
+
+            PlayerSliderRow(
+                title: "显示区域",
+                valueText: String(format: "%.0f%%", settings.danmakuArea * 100),
+                value: Binding(
+                    get: { DuoPlaybackLimits.clamp(settings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
+                    set: { val in onDebouncedSliderChange { $0.danmakuArea = val } }
+                ),
+                range: DuoPlaybackLimits.danmakuArea,
+                accent: accent
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("屏蔽词")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textSecondary)
+                HStack(spacing: 8) {
+                    TextField("添加弹幕屏蔽词", text: $newBlockKeyword)
+                        .font(.subheadline)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .focused($isBlockKeywordFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            addBlockKeyword()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(DuoTheme.surfaceElevated)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(DuoTheme.stroke, lineWidth: 1)
+                                )
+                        )
+
+                    Button("添加") {
+                        addBlockKeyword()
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                }
+                if !settings.danmakuBlock.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(settings.danmakuBlock, id: \.self) { kw in
+                                Button {
+                                    onImmediateChange { $0.danmakuBlock.removeAll { $0 == kw } }
+                                } label: {
+                                    Label(kw, systemImage: "xmark.circle.fill")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(DuoPillButtonStyle(accent: accent))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: isBlockKeywordFocused) { _, focused in
+            onBlockFieldFocusChanged?(focused)
+        }
+        .onDisappear {
+            onBlockFieldFocusChanged?(false)
+        }
+    }
+
+    private func addBlockKeyword() {
+        let cleaned = newBlockKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              !settings.danmakuBlock.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame })
+        else {
+            isBlockKeywordFocused = false
+            return
+        }
+        onImmediateChange { $0.danmakuBlock.append(cleaned) }
+        newBlockKeyword = ""
+        isBlockKeywordFocused = false
+    }
+}
+
 // MARK: - Segmented Translucent-Accent Panel Tabs
 
-/// Shared capsule tab strip styled with MyDouyin's translucent accent tint (`DuoPillButtonStyle` language).
+/// Shared capsule tab strip styled with DuoFlow's translucent accent tint (`DuoPillButtonStyle` language).
 internal struct PlayerPanelTabs<Tab: Hashable & Identifiable>: View {
     let tabs: [Tab]
     @Binding var selection: Tab
@@ -348,100 +676,56 @@ internal struct PlayerEpisodeGrid: View {
     }
 }
 
-// MARK: - Shared Quality, Route & Speed Pickers
+// MARK: - Shared Option & Speed Pickers
 
-internal struct PlayerQualityPicker: View {
+internal struct PlayerOptionPicker<Item: Identifiable>: View {
     enum LayoutStyle {
         case grid
         case list
     }
 
-    let qualities: [Quality]
+    let items: [Item]
     let accent: Color
     var style: LayoutStyle = .grid
-    let onSelect: (String) -> Void
+    var gridMinimumWidth: CGFloat = 92
+    let title: (Item) -> String
+    let isActive: (Item) -> Bool
+    let onSelect: (Item) -> Void
 
     var body: some View {
         switch style {
         case .grid:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], spacing: 8) {
-                ForEach(qualities) { q in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: gridMinimumWidth), spacing: 8)], spacing: 8) {
+                ForEach(items) { item in
+                    let active = isActive(item)
                     Button {
-                        onSelect(q.id)
+                        onSelect(item)
                     } label: {
-                        Text(q.label)
+                        Text(title(item))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: q.active, accent: accent))
+                    .buttonStyle(DuoPillButtonStyle(active: active, accent: accent))
                 }
             }
         case .list:
             VStack(spacing: 10) {
-                ForEach(qualities) { q in
+                ForEach(items) { item in
+                    let active = isActive(item)
                     Button {
-                        onSelect(q.id)
+                        onSelect(item)
                     } label: {
                         HStack {
-                            Text(q.label)
+                            Text(title(item))
                             Spacer()
-                            if q.active {
+                            if active {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(accent)
                             }
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: q.active, accent: accent))
-                }
-            }
-        }
-    }
-}
-
-internal struct PlayerRoutePicker: View {
-    enum LayoutStyle {
-        case grid
-        case list
-    }
-
-    let routes: [RouteRef]
-    let accent: Color
-    var style: LayoutStyle = .grid
-    let onSelect: (String) -> Void
-
-    var body: some View {
-        switch style {
-        case .grid:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
-                ForEach(routes) { route in
-                    Button {
-                        onSelect(route.id)
-                    } label: {
-                        Text(route.name)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(DuoPillButtonStyle(active: route.active, accent: accent))
-                }
-            }
-        case .list:
-            VStack(spacing: 10) {
-                ForEach(routes) { route in
-                    Button {
-                        onSelect(route.id)
-                    } label: {
-                        HStack {
-                            Text(route.name)
-                            Spacer()
-                            if route.active {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(accent)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(DuoPillButtonStyle(active: route.active, accent: accent))
+                    .buttonStyle(DuoPillButtonStyle(active: active, accent: accent))
                 }
             }
         }
@@ -593,6 +877,16 @@ internal struct PlayerCommentsPanel: View {
                 }
             }
         }
+        .task(id: controller.session?.sessionId) {
+            guard controller.session != nil,
+                  controller.comments.isEmpty,
+                  controller.commentsHasMore,
+                  !controller.isLoadingComments
+            else {
+                return
+            }
+            await controller.loadComments(reset: false)
+        }
     }
 }
 
@@ -604,10 +898,11 @@ internal struct PlayerExternalPlayerPicker: View {
     var onPicked: (() -> Void)? = nil
 
     var body: some View {
-        let apps = controller.sortedExternalPlayerApps
+        let entries = controller.sortedExternalPlayerApps.map { (app: $0, installed: controller.isExternalPlayerInstalled($0)) }
         VStack(spacing: 10) {
-            ForEach(apps) { app in
-                let installed = controller.isExternalPlayerInstalled(app)
+            ForEach(entries, id: \.app.id) { entry in
+                let app = entry.app
+                let installed = entry.installed
                 Button {
                     controller.openInExternalPlayer(scheme: app.rawValue)
                     onPicked?()
@@ -665,33 +960,24 @@ internal struct PlayerSubtitleSettingsContent: View {
             )
             .tint(accent)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("字幕大小")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(DuoTheme.textSecondary)
-                    Spacer()
-                    Text(String(format: "%.2g×", settings.subtitleSize))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(DuoTheme.textPrimary)
-                }
-                Slider(
-                    value: Binding(
-                        get: { DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
-                        set: { val in onDebouncedSliderChange { $0.subtitleSize = val } }
-                    ),
-                    in: DuoPlaybackLimits.subtitleSize
-                )
-                .tint(accent)
-            }
+            PlayerSliderRow(
+                title: "字幕大小",
+                valueText: String(format: "%.2g×", settings.subtitleSize),
+                value: Binding(
+                    get: { DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
+                    set: { val in onDebouncedSliderChange { $0.subtitleSize = val } }
+                ),
+                range: DuoPlaybackLimits.subtitleSize,
+                accent: accent
+            )
 
             if let err = controller.subtitleErrorMessage, !err.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.danger)
                     Text(err)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 10)
@@ -699,7 +985,7 @@ internal struct PlayerSubtitleSettingsContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.orange.opacity(0.14))
+                        .fill(DuoTheme.danger.opacity(0.14))
                 )
             }
 

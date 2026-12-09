@@ -169,16 +169,22 @@ public struct AVPlayerSurface: UIViewRepresentable {
         if !keepForActivePiP {
             // Detaching `AVPlayerLayer.player` releases the surface cleanly without pausing `AVPlayer`.
             uiView.playerLayer.player = nil
+            let readyCallback = coordinator.onReadyForDisplayChanged
             if let existingPiP {
                 coordinator.pipController = nil
                 let detach = coordinator.onDetachPiP
                 let attach = coordinator.onAttachPiP
                 DispatchQueue.main.async {
+                    readyCallback?(false)
                     if let detach {
                         detach(existingPiP)
                     } else {
                         attach?(nil)
                     }
+                }
+            } else if let readyCallback {
+                DispatchQueue.main.async {
+                    readyCallback(false)
                 }
             }
         }

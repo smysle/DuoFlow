@@ -1,8 +1,8 @@
 package plugin
 
 import (
-	"context"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ const (
 	maxDecodeBytes      = 16 << 20
 	maxDecodeNodes      = 600_000
 	maxIdleWorkers      = 8
+	maxIdleWorkersIOS   = 2
 	allEpisodesPageSize = 100
 	maxAllEpisodesTotal = 2000
 )
@@ -126,6 +128,9 @@ func (s *scriptInstance) Trim() {
 	for _, w := range workers {
 		w.close()
 	}
+	if s.net != nil {
+		s.net.close()
+	}
 }
 
 func (s *scriptInstance) Close() error {
@@ -193,8 +198,12 @@ func (s *scriptInstance) releaseWorker(w *runtimeWorker, poisoned bool) {
 		w.close()
 		return
 	}
+	limit := maxIdleWorkers
+	if runtime.GOOS == "ios" {
+		limit = maxIdleWorkersIOS
+	}
 	s.poolMu.Lock()
-	if s.closed || len(s.idle) >= maxIdleWorkers {
+	if s.closed || len(s.idle) >= limit {
 		s.poolMu.Unlock()
 		w.close()
 		return

@@ -20,8 +20,6 @@ public struct TVBoxSourcesView: View {
     @State private var isLoading: Bool = true
     @State private var loadError: Error?
     @State private var actionError: String = ""
-    @State private var toastText: String = ""
-    @State private var toastTask: Task<Void, Never>?
 
     @State private var showAddSheet: Bool = false
     @State private var addDefaultKind: AddSourceKind = .sub
@@ -56,57 +54,56 @@ public struct TVBoxSourcesView: View {
         DuoTheme.accentColor(for: .tvbox, modeInfos: modeInfos)
     }
 
+    private var onAccentColor: Color {
+        DuoTheme.onAccentColor(for: .tvbox, modeInfos: modeInfos)
+    }
+
     private var canvasBackground: Color {
         DuoTheme.canvasBackground(oledBlack: oledBlack)
     }
 
+    private var hasAnySources: Bool {
+        !sources.subscriptions.isEmpty || !sources.disks.isEmpty || !sources.lives.isEmpty
+    }
+
     public var body: some View {
-        ZStack(alignment: .bottom) {
-            contentView
-            if onToast == nil && !toastText.isEmpty {
-                DuoToastBanner(text: toastText)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        contentView
+            .background(canvasBackground)
+            .tint(accentColor)
+            .preferredColorScheme(.dark)
+            .task {
+                await loadSources()
             }
-        }
-        .background(canvasBackground)
-        .tint(accentColor)
-        .preferredColorScheme(.dark)
-        .task {
-            await loadSources()
-        }
-        .onDisappear {
-            toastTask?.cancel()
-            toastTask = nil
-        }
-        .sheet(isPresented: $showAddSheet) {
-            AddTVBoxSourceSheet(
-                client: client,
-                initialKind: addDefaultKind,
-                accent: accentColor,
-                oledBlack: oledBlack,
-                onAdded: { added in
-                    showToast("已添加「\(added.name.isEmpty ? added.kind : added.name)」")
-                    Task {
-                        await loadSources()
-                        onSourcesChanged?()
+            .sheet(isPresented: $showAddSheet) {
+                AddTVBoxSourceSheet(
+                    client: client,
+                    initialKind: addDefaultKind,
+                    accent: accentColor,
+                    onAccent: onAccentColor,
+                    oledBlack: oledBlack,
+                    onAdded: { added in
+                        onToast?("已添加「\(added.name.isEmpty ? added.kind : added.name)」")
+                        Task {
+                            await loadSources()
+                            onSourcesChanged?()
+                        }
                     }
-                }
-            )
-        }
+                )
+            }
     }
 
     @ViewBuilder
     private var contentView: some View {
-        if isLoading && sources.subscriptions.isEmpty && sources.disks.isEmpty && sources.lives.isEmpty {
+        if isLoading && !hasAnySources {
             VStack(spacing: 12) {
                 ProgressView()
+                    .tint(accentColor)
                 Text("正在加载片源配置…")
                     .font(.subheadline)
                     .foregroundStyle(DuoTheme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let loadError, sources.subscriptions.isEmpty && sources.disks.isEmpty && sources.lives.isEmpty {
+        } else if let loadError, !hasAnySources {
             VStack {
                 DuoErrorBanner(
                     message: loadError.localizedDescription,
@@ -237,7 +234,9 @@ public struct TVBoxSourcesView: View {
                             Spacer(minLength: 0)
 
                             if activatingSubId == sub.id {
-                                ProgressView().controlSize(.small)
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(accentColor)
                             }
                         }
                         .contentShape(Rectangle())
@@ -531,7 +530,7 @@ public struct TVBoxSourcesView: View {
         return Section("已跳过的 Type-3 安卓源") {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "info.circle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DuoTheme.warning)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已跳过 \(names.count) 个 Type-3 JAR 源：\(preview)")
@@ -547,7 +546,8 @@ public struct TVBoxSourcesView: View {
     }
 
     private var tmdbSection: some View {
-        Section {
+        let saveDisabled = isSavingTMDB || tmdbKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Section {
             HStack(spacing: 8) {
                 TextField("输入 TMDB API Key (v3)", text: $tmdbKeyDraft)
                     .font(.system(.footnote, design: .monospaced))
@@ -562,13 +562,14 @@ public struct TVBoxSourcesView: View {
                     Task { await saveTMDBKey() }
                 } label: {
                     if isSavingTMDB {
-                        ProgressView().controlSize(.small).tint(.white)
+                        ProgressView().controlSize(.small).tint(DuoTheme.textPrimary)
                     } else {
                         Text("保存")
                     }
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
-                .disabled(isSavingTMDB || tmdbKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(saveDisabled)
+                .opacity(saveDisabled ? 0.5 : 1.0)
             }
 
             if !sources.tmdbKey.isEmpty {
@@ -613,16 +614,25 @@ public struct TVBoxSourcesView: View {
     private func loadSources() async {
         isLoading = true
         loadError = nil
+        defer { isLoading = false }
         do {
             let fetched = try await client.tvboxSources()
+            guard !Task.isCancelled else { return }
             sources = fetched
+            actionError = ""
             if !isSavingTMDB {
                 tmdbKeyDraft = fetched.tmdbKey
             }
         } catch {
-            loadError = error
+            if error is CancellationError || Task.isCancelled { return }
+            if hasAnySources {
+                let message = "刷新片源配置失败：\(error.localizedDescription)"
+                actionError = message
+                onToast?(message)
+            } else {
+                loadError = error
+            }
         }
-        isLoading = false
     }
 
     @MainActor
@@ -634,7 +644,7 @@ public struct TVBoxSourcesView: View {
 
         do {
             try await client.activateTVBoxSource(id: sub.id)
-            showToast("已切换到「\(sub.name.isEmpty ? sub.id : sub.name)」")
+            onToast?("已切换到「\(sub.name.isEmpty ? sub.id : sub.name)」")
             await loadSources()
             onSourcesChanged?()
         } catch {
@@ -647,7 +657,7 @@ public struct TVBoxSourcesView: View {
         actionError = ""
         do {
             try await client.deleteTVBoxSource(id: id, kind: kind)
-            showToast("已删除「\(label)」")
+            onToast?("已删除「\(label)」")
             await loadSources()
             onSourcesChanged?()
         } catch {
@@ -665,7 +675,7 @@ public struct TVBoxSourcesView: View {
 
         do {
             _ = try await client.addTVBoxSource(TVSourceInput(kind: "tmdb", url: key))
-            showToast("TMDB API Key 已保存")
+            onToast?("TMDB API Key 已保存")
             await loadSources()
             onSourcesChanged?()
         } catch {
@@ -683,31 +693,11 @@ public struct TVBoxSourcesView: View {
         do {
             try await client.deleteTVBoxSource(id: "tmdb", kind: "tmdb")
             tmdbKeyDraft = ""
-            showToast("已清除 TMDB API Key")
+            onToast?("已清除 TMDB API Key")
             await loadSources()
             onSourcesChanged?()
         } catch {
             actionError = "清除 TMDB Key 失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func showToast(_ text: String) {
-        if let onToast {
-            onToast(text)
-            return
-        }
-        toastTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.2)) {
-            toastText = text
-        }
-        toastTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
-            guard !Task.isCancelled else { return }
-            if toastText == text {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    toastText = ""
-                }
-            }
         }
     }
 }
@@ -749,6 +739,7 @@ private enum DiskBackendType: String, CaseIterable, Identifiable {
 private struct AddTVBoxSourceSheet: View {
     let client: any CoreClientProtocol
     let accent: Color
+    let onAccent: Color
     let oledBlack: Bool
     let onAdded: (TVSourceAdded) -> Void
 
@@ -769,12 +760,14 @@ private struct AddTVBoxSourceSheet: View {
         client: any CoreClientProtocol,
         initialKind: AddSourceKind,
         accent: Color,
+        onAccent: Color,
         oledBlack: Bool,
         onAdded: @escaping (TVSourceAdded) -> Void
     ) {
         self.client = client
         self._kind = State(initialValue: initialKind)
         self.accent = accent
+        self.onAccent = onAccent
         self.oledBlack = oledBlack
         self.onAdded = onAdded
     }
@@ -852,7 +845,9 @@ private struct AddTVBoxSourceSheet: View {
                         HStack {
                             Spacer()
                             if isSubmitting {
-                                ProgressView().controlSize(.small)
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(onAccent)
                                 Text("正在校验并添加…")
                             } else {
                                 Text("确认添加")
@@ -861,7 +856,11 @@ private struct AddTVBoxSourceSheet: View {
                             Spacer()
                         }
                     }
+                    .buttonStyle(DuoSolidButtonStyle(accent: accent, onAccent: onAccent))
                     .disabled(!canSubmit)
+                    .opacity(canSubmit ? 1.0 : 0.5)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
                 }
             }
             .scrollDismissesKeyboard(.interactively)

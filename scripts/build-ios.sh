@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
 		--test)            RUN_TEST=1; shift ;;
 		--device-unsigned) BUILD_DEVICE_UNSIGNED=1; shift ;;
 		--ipa)             BUILD_DEVICE_UNSIGNED=1; PACKAGE_IPA=1; shift ;;
-		-h|--help)         sed -n '2,10p' "$0"; exit 0 ;;
+		-h|--help)         sed -n '2,9p' "$0"; exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 done

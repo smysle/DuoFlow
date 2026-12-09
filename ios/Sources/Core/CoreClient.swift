@@ -21,7 +21,6 @@ public enum CoreClientError: LocalizedError, Equatable, Sendable {
 /// Always bypasses system/VPN proxies for loopback traffic and signs core requests with `Bearer <token>`.
 public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     private static let bridgeMaxMessageBytes = 16 * 1024 * 1024
-    private static let pingIntervalNanoseconds: UInt64 = 20_000_000_000
 
     private let endpointLock = NSLock()
     private var _endpoint: CoreEndpoint
@@ -86,22 +85,31 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     }
 
     public func isCoreURL(_ url: URL) -> Bool {
-        isCoreURL(url, against: endpoint)
+        Self.isCoreURL(url, apiBaseURL: endpoint.apiBaseUrl)
     }
 
-    private func isCoreURL(_ url: URL, against current: CoreEndpoint) -> Bool {
-        guard let apiBase = normalizedBaseURL(from: current.apiBaseUrl) else { return false }
+    public static func isCoreURL(_ url: URL, apiBaseURL: String) -> Bool {
+        guard let apiBase = normalizedBaseURL(from: apiBaseURL) else { return false }
         return isCoreURL(url, apiBase: apiBase)
     }
 
-    private func isCoreURL(_ url: URL, apiBase: URL) -> Bool {
-        url.host?.lowercased() == apiBase.host?.lowercased() && url.port == apiBase.port
+    private func isCoreURL(_ url: URL, against current: CoreEndpoint) -> Bool {
+        Self.isCoreURL(url, apiBaseURL: current.apiBaseUrl)
+    }
+
+    private static func isCoreURL(_ url: URL, apiBase: URL) -> Bool {
+        guard let h = url.host?.lowercased(),
+              let bh = apiBase.host?.lowercased(),
+              !h.isEmpty else {
+            return false
+        }
+        return h == bh && url.port == apiBase.port
     }
 
     /// Rewrites a stale pre-Resume loopback `/api/v1/*` URL to the active core `apiBase`,
     /// returning `nil` if `url` already matches `apiBase` or is not a loopback core URL.
     private func rewriteLoopbackCoreURL(_ url: URL, to apiBase: URL) -> URL? {
-        guard !isCoreURL(url, apiBase: apiBase),
+        guard !Self.isCoreURL(url, apiBase: apiBase),
               let host = url.host?.lowercased(),
               host == "127.0.0.1" || host == "localhost" || host == "::1",
               url.path.hasPrefix("/api/v1/"),
@@ -118,7 +126,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         guard !trimmed.isEmpty else { return nil }
 
         let current = endpoint
-        guard let apiBase = normalizedBaseURL(from: current.apiBaseUrl) else { return nil }
+        guard let apiBase = Self.normalizedBaseURL(from: current.apiBaseUrl) else { return nil }
 
         let normalized: String
         if trimmed.hasPrefix("//") {
@@ -131,7 +139,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
 
         guard let parsed = URL(string: normalized) else { return nil }
 
-        if isCoreURL(parsed, apiBase: apiBase) {
+        if Self.isCoreURL(parsed, apiBase: apiBase) {
             return parsed
         }
         if let rewritten = rewriteLoopbackCoreURL(parsed, to: apiBase) {
@@ -360,85 +368,23 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
             }
 
             let activeSocket = ActiveWebSocketBox()
-            let attemptCounter = BackoffAttemptCounter()
-
             let runner = Task { [weak self] in
                 defer {
                     activeSocket.close()
                     continuation.finish()
                 }
-                let decoder = JSONDecoder()
-
-                while !Task.isCancelled && !activeSocket.isClosed {
-                    let maybeTask: URLSessionWebSocketTask?
-                    if let client = self {
-                        maybeTask = client.makeDanmakuWebSocketTask(wsEndpoint: trimmedEndpoint)
-                    } else {
-                        break
+                await CoreWebSocketLoop.run(
+                    activeSocket: activeSocket,
+                    shouldContinue: { [weak self] in self != nil },
+                    makeTask: { [weak self] in
+                        self?.makeDanmakuWebSocketTask(wsEndpoint: trimmedEndpoint)
+                    },
+                    onMessage: { payload, _ in
+                        for item in Self.parseDanmakuFrame(payload) {
+                            continuation.yield(item)
+                        }
                     }
-
-                    if let wsTask = maybeTask {
-                        wsTask.delegate = WebSocketOpenDelegate {
-                            guard !activeSocket.isClosed else { return }
-                            attemptCounter.reset()
-                        }
-                        guard activeSocket.setIfOpen(wsTask) else {
-                            wsTask.delegate = nil
-                            wsTask.cancel(with: .goingAway, reason: nil)
-                            break
-                        }
-                        wsTask.resume()
-
-                        let pingTask = Task {
-                            while !Task.isCancelled {
-                                try? await Task.sleep(nanoseconds: Self.pingIntervalNanoseconds)
-                                guard !Task.isCancelled else { break }
-                                let failed: Bool = await withCheckedContinuation { cont in
-                                    wsTask.sendPing { err in
-                                        cont.resume(returning: err != nil)
-                                    }
-                                }
-                                if failed {
-                                    wsTask.cancel(with: .goingAway, reason: nil)
-                                    break
-                                }
-                            }
-                        }
-
-                        do {
-                            while !Task.isCancelled && !activeSocket.isClosed {
-                                let message = try await withTaskCancellationHandler {
-                                    try await wsTask.receive()
-                                } onCancel: {
-                                    wsTask.cancel(with: .goingAway, reason: nil)
-                                }
-                                let payload: Data
-                                switch message {
-                                case .string(let text):
-                                    payload = Data(text.utf8)
-                                case .data(let raw):
-                                    payload = raw
-                                @unknown default:
-                                    continue
-                                }
-                                for item in Self.parseDanmakuFrame(payload, decoder: decoder) {
-                                    continuation.yield(item)
-                                }
-                            }
-                        } catch {
-                            // Reconnect with exponential backoff below.
-                        }
-
-                        pingTask.cancel()
-                        wsTask.cancel(with: .goingAway, reason: nil)
-                        wsTask.delegate = nil
-                        activeSocket.clearIfMatching(wsTask)
-                    }
-
-                    guard !Task.isCancelled && !activeSocket.isClosed, self != nil else { break }
-                    let delaySeconds = attemptCounter.nextDelaySeconds()
-                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
-                }
+                )
             }
 
             continuation.onTermination = { _ in
@@ -690,81 +636,22 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     public func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> {
         AsyncStream { continuation in
             let activeSocket = ActiveWebSocketBox()
-            let attemptCounter = BackoffAttemptCounter()
-
             let runner = Task { [weak self] in
                 defer {
                     activeSocket.close()
                     continuation.finish()
                 }
-                while !Task.isCancelled && !activeSocket.isClosed {
-                    let maybeTask: URLSessionWebSocketTask?
-                    if let client = self {
-                        maybeTask = client.makeEventWebSocketTask()
-                    } else {
-                        break
+                await CoreWebSocketLoop.run(
+                    activeSocket: activeSocket,
+                    shouldContinue: { [weak self] in self != nil },
+                    makeTask: { [weak self] in
+                        self?.makeEventWebSocketTask()
+                    },
+                    onOpen: onConnected,
+                    onMessage: { payload, _ in
+                        continuation.yield(CoreEvent.parse(payload))
                     }
-                    if let wsTask = maybeTask {
-                        wsTask.delegate = WebSocketOpenDelegate {
-                            guard !activeSocket.isClosed else { return }
-                            attemptCounter.reset()
-                            onConnected()
-                        }
-                        guard activeSocket.setIfOpen(wsTask) else {
-                            wsTask.delegate = nil
-                            wsTask.cancel(with: .goingAway, reason: nil)
-                            break
-                        }
-                        wsTask.resume()
-
-                        let pingTask = Task {
-                            while !Task.isCancelled {
-                                try? await Task.sleep(nanoseconds: Self.pingIntervalNanoseconds)
-                                guard !Task.isCancelled else { break }
-                                let failed: Bool = await withCheckedContinuation { cont in
-                                    wsTask.sendPing { err in
-                                        cont.resume(returning: err != nil)
-                                    }
-                                }
-                                if failed {
-                                    wsTask.cancel(with: .goingAway, reason: nil)
-                                    break
-                                }
-                            }
-                        }
-
-                        do {
-                            while !Task.isCancelled && !activeSocket.isClosed {
-                                let message = try await withTaskCancellationHandler {
-                                    try await wsTask.receive()
-                                } onCancel: {
-                                    wsTask.cancel(with: .goingAway, reason: nil)
-                                }
-                                let payload: Data
-                                switch message {
-                                case .string(let text):
-                                    payload = Data(text.utf8)
-                                case .data(let raw):
-                                    payload = raw
-                                @unknown default:
-                                    continue
-                                }
-                                continuation.yield(CoreEvent.parse(payload))
-                            }
-                        } catch {
-                            // Reconnect with exponential backoff below.
-                        }
-
-                        pingTask.cancel()
-                        wsTask.cancel(with: .goingAway, reason: nil)
-                        wsTask.delegate = nil
-                        activeSocket.clearIfMatching(wsTask)
-                    }
-
-                    guard !Task.isCancelled && !activeSocket.isClosed, self != nil else { break }
-                    let delaySeconds = attemptCounter.nextDelaySeconds()
-                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
-                }
+                )
             }
 
             continuation.onTermination = { _ in
@@ -920,7 +807,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
 
     // MARK: - URL Construction & Encoding
 
-    private func normalizedBaseURL(from base: String) -> URL? {
+    private static func normalizedBaseURL(from base: String) -> URL? {
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let withoutTrailingSlash = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
@@ -932,7 +819,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         queryItems: [(String, String)] = [],
         base: String
     ) throws -> URL {
-        guard let baseURL = normalizedBaseURL(from: base),
+        guard let baseURL = Self.normalizedBaseURL(from: base),
               var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw CoreClientError.invalidEndpoint(base)
         }
@@ -955,7 +842,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
 
     private func resolveURL(_ pathOrURL: String, base: String) -> URL? {
         let trimmed = pathOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let baseURL = normalizedBaseURL(from: base) else {
+        guard !trimmed.isEmpty, let baseURL = Self.normalizedBaseURL(from: base) else {
             return nil
         }
         guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL else {
@@ -1011,7 +898,91 @@ private final class NoRedirectTaskDelegate: NSObject, URLSessionTaskDelegate, Se
     }
 }
 
-final class WebSocketOpenDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+/// Shared internal WebSocket lifecycle runner providing 20s keepalive pings,
+/// cancellation-safe receives, and exponential reconnect backoff across
+/// `CoreClient.openDanmakuStream`, `CoreClient.eventStream`, and `NativeReverseBridge`.
+enum CoreWebSocketLoop {
+    static let pingIntervalNanoseconds: UInt64 = 20_000_000_000
+
+    static func run(
+        activeSocket: ActiveWebSocketBox,
+        shouldContinue: @escaping @Sendable () -> Bool,
+        makeTask: @escaping @Sendable () -> URLSessionWebSocketTask?,
+        onOpen: (@Sendable () -> Void)? = nil,
+        onMessage: @escaping @Sendable (Data, URLSessionWebSocketTask) async -> Void,
+        onDisconnect: (@Sendable () async -> Void)? = nil
+    ) async {
+        let attemptCounter = BackoffAttemptCounter()
+
+        while !Task.isCancelled && !activeSocket.isClosed && shouldContinue() {
+            if let wsTask = makeTask() {
+                wsTask.delegate = WebSocketOpenDelegate {
+                    guard !activeSocket.isClosed else { return }
+                    attemptCounter.reset()
+                    onOpen?()
+                }
+                guard activeSocket.setIfOpen(wsTask) else {
+                    wsTask.delegate = nil
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    break
+                }
+                wsTask.resume()
+
+                let pingTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: pingIntervalNanoseconds)
+                        guard !Task.isCancelled else { break }
+                        let failed: Bool = await withCheckedContinuation { cont in
+                            wsTask.sendPing { err in
+                                cont.resume(returning: err != nil)
+                            }
+                        }
+                        if failed {
+                            wsTask.cancel(with: .goingAway, reason: nil)
+                            break
+                        }
+                    }
+                }
+
+                do {
+                    while !Task.isCancelled && !activeSocket.isClosed && shouldContinue() {
+                        let message = try await withTaskCancellationHandler {
+                            try await wsTask.receive()
+                        } onCancel: {
+                            wsTask.cancel(with: .goingAway, reason: nil)
+                        }
+                        let payload: Data
+                        switch message {
+                        case .string(let text):
+                            payload = Data(text.utf8)
+                        case .data(let raw):
+                            payload = raw
+                        @unknown default:
+                            continue
+                        }
+                        await onMessage(payload, wsTask)
+                    }
+                } catch {
+                    // Reconnect with exponential backoff below.
+                }
+
+                pingTask.cancel()
+                wsTask.cancel(with: .goingAway, reason: nil)
+                wsTask.delegate = nil
+                activeSocket.clearIfMatching(wsTask)
+                await onDisconnect?()
+            }
+
+            guard !Task.isCancelled && !activeSocket.isClosed && shouldContinue() else {
+                break
+            }
+            let delaySeconds = attemptCounter.nextDelaySeconds()
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+        }
+    }
+}
+
+private final class WebSocketOpenDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let onOpen: @Sendable () -> Void
 
     init(onOpen: @escaping @Sendable () -> Void) {
@@ -1027,7 +998,7 @@ final class WebSocketOpenDelegate: NSObject, URLSessionWebSocketDelegate, @unche
     }
 }
 
-private final class ActiveWebSocketBox: @unchecked Sendable {
+final class ActiveWebSocketBox: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
     private var closed = false
@@ -1063,7 +1034,7 @@ private final class ActiveWebSocketBox: @unchecked Sendable {
     }
 }
 
-final class BackoffAttemptCounter: @unchecked Sendable {
+private final class BackoffAttemptCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var attempt = 0
 

@@ -88,6 +88,7 @@ public final class FeedCacheStore: ObservableObject {
     private weak var lastClient: (any CoreClientProtocol)?
     private var feedAccessOrder: [String] = []
     private var requestTokens: [String: UUID] = [:]
+    private var resetTokens: [String: UUID] = [:]
     private var channelTokens: [CoreMode: UUID] = [:]
     private var activeLoadMoreCursorByKey: [String: String] = [:]
     private var activeShelfCursorByKey: [String: String] = [:]
@@ -245,6 +246,7 @@ public final class FeedCacheStore: ObservableObject {
         let key = feedKey(mode: mode, channelId: channelId)
         let token = UUID()
         requestTokens[key] = token
+        resetTokens[key] = token
         activeLoadMoreCursorByKey.removeValue(forKey: key)
         clearShelfTransientState(forFeedKey: key)
 
@@ -393,7 +395,7 @@ public final class FeedCacheStore: ObservableObject {
         }
 
         let currentCursor = shelf.cursor
-        let feedToken = requestTokens[key]
+        let feedResetToken = resetTokens[key]
         activeShelfCursorByKey[sKey] = currentCursor
         loadingShelfKeys.insert(sKey)
         shelfErrors.removeValue(forKey: sKey)
@@ -405,7 +407,7 @@ public final class FeedCacheStore: ObservableObject {
                 cursor: currentCursor,
                 filter: state.filter
             )
-            guard requestTokens[key] == feedToken else {
+            guard resetTokens[key] == feedResetToken else {
                 loadingShelfKeys.remove(sKey)
                 activeShelfCursorByKey.removeValue(forKey: sKey)
                 return
@@ -420,9 +422,9 @@ public final class FeedCacheStore: ObservableObject {
             }
 
             var updatedShelf = latestPage.shelves[idx]
-            let incoming = nextPage.items.isEmpty
-                ? (nextPage.shelves.first(where: { $0.id == shelfId })?.items ?? [])
-                : nextPage.items
+            let matchedShelf = nextPage.shelves.first(where: { $0.id == shelfId })
+            let usedMatchedShelf = nextPage.items.isEmpty && matchedShelf != nil
+            let incoming = usedMatchedShelf ? (matchedShelf?.items ?? []) : nextPage.items
             let existingKeys = Set(updatedShelf.items.map { $0.uniqueKey })
             updatedShelf.items.append(contentsOf: incoming.filter { !existingKeys.contains($0.uniqueKey) })
             if updatedShelf.items.count >= Self.maxItemsPerShelf {
@@ -430,9 +432,11 @@ public final class FeedCacheStore: ObservableObject {
                 updatedShelf.hasMore = false
                 updatedShelf.cursor = ""
             } else {
-                let cursorAdvanced = !nextPage.nextCursor.isEmpty && nextPage.nextCursor != currentCursor
-                updatedShelf.cursor = cursorAdvanced ? nextPage.nextCursor : ""
-                updatedShelf.hasMore = nextPage.hasMore && cursorAdvanced
+                let nextCursor = usedMatchedShelf ? (matchedShelf?.cursor ?? "") : nextPage.nextCursor
+                let nextHasMore = usedMatchedShelf ? (matchedShelf?.hasMore ?? false) : nextPage.hasMore
+                let cursorAdvanced = !nextCursor.isEmpty && nextCursor != currentCursor
+                updatedShelf.cursor = cursorAdvanced ? nextCursor : ""
+                updatedShelf.hasMore = nextHasMore && cursorAdvanced
             }
 
             latestPage.shelves[idx] = updatedShelf
@@ -489,6 +493,11 @@ public final class FeedCacheStore: ObservableObject {
             } else {
                 requestTokens.removeAll()
             }
+            if let rToken = resetTokens[keep] {
+                resetTokens = [keep: rToken]
+            } else {
+                resetTokens.removeAll()
+            }
             if let cursor = activeLoadMoreCursorByKey[keep] {
                 activeLoadMoreCursorByKey = [keep: cursor]
             } else {
@@ -502,6 +511,7 @@ public final class FeedCacheStore: ObservableObject {
             feeds.removeAll()
             feedAccessOrder.removeAll()
             requestTokens.removeAll()
+            resetTokens.removeAll()
             activeLoadMoreCursorByKey.removeAll()
             loadingShelfKeys.removeAll()
             shelfErrors.removeAll()
@@ -521,6 +531,9 @@ public final class FeedCacheStore: ObservableObject {
         }
         for key in Array(requestTokens.keys) where key.hasPrefix(prefix) {
             requestTokens.removeValue(forKey: key)
+        }
+        for key in Array(resetTokens.keys) where key.hasPrefix(prefix) {
+            resetTokens.removeValue(forKey: key)
         }
         for key in Array(activeLoadMoreCursorByKey.keys) where key.hasPrefix(prefix) {
             activeLoadMoreCursorByKey.removeValue(forKey: key)
@@ -544,6 +557,7 @@ public final class FeedCacheStore: ObservableObject {
         feeds.removeAll()
         feedAccessOrder.removeAll()
         requestTokens.removeAll()
+        resetTokens.removeAll()
         channelTokens.removeAll()
         activeLoadMoreCursorByKey.removeAll()
         loadingShelfKeys.removeAll()
@@ -581,6 +595,16 @@ public final class FeedCacheStore: ObservableObject {
             clamped.hasMore = false
             clamped.nextCursor = ""
         }
+        for idx in clamped.shelves.indices {
+            if clamped.shelves[idx].items.count > Self.maxItemsPerShelf {
+                clamped.shelves[idx].items = Array(clamped.shelves[idx].items.prefix(Self.maxItemsPerShelf))
+                clamped.shelves[idx].hasMore = false
+                clamped.shelves[idx].cursor = ""
+            } else if clamped.shelves[idx].items.count >= Self.maxItemsPerShelf {
+                clamped.shelves[idx].hasMore = false
+                clamped.shelves[idx].cursor = ""
+            }
+        }
         return clamped
     }
 
@@ -594,13 +618,189 @@ public final class FeedCacheStore: ObservableObject {
             if evicted == key { continue }
             feeds.removeValue(forKey: evicted)
             requestTokens.removeValue(forKey: evicted)
+            resetTokens.removeValue(forKey: evicted)
             activeLoadMoreCursorByKey.removeValue(forKey: evicted)
             clearShelfTransientState(forFeedKey: evicted)
         }
     }
 }
 
-// MARK: - Media Card Tile
+// MARK: - Shared Media Card Cover & Tile
+
+internal struct MediaCardCoverView: View {
+    let card: MediaCard
+    let ratio: CGFloat
+    let accent: Color
+    let imageLoader: any CoverImageLoaderProtocol
+    var cornerRadius: CGFloat = 12
+    var showSourceBadge: Bool = false
+    var sourceLabel: String? = nil
+    var onAccentColor: Color? = nil
+    var showTopTrailingBadge: Bool = true
+    var showBottomLeadingBadge: Bool = true
+    var bottomTrailingBadge: String? = nil
+
+    private var resolvedOnAccent: Color {
+        onAccentColor ?? DuoTheme.onAccentColor(for: card.source)
+    }
+
+    private var episodeTag: String? {
+        if card.episode > 0 && card.totalEpisodes > 0 {
+            return card.source.isReaderMode
+                ? "第\(card.episode)/\(card.totalEpisodes)章"
+                : "第\(card.episode)/\(card.totalEpisodes)集"
+        }
+        if card.totalEpisodes > 0 {
+            return card.source.isReaderMode ? "共\(card.totalEpisodes)章" : "全\(card.totalEpisodes)集"
+        }
+        if card.episode > 0 {
+            return card.source.isReaderMode ? "第\(card.episode)章" : "第\(card.episode)集"
+        }
+        return nil
+    }
+
+    private var progressFraction: CGFloat? {
+        guard card.progressSec > 0, card.durationSec > 0 else { return nil }
+        return min(1.0, max(0.02, CGFloat(card.progressSec) / CGFloat(card.durationSec)))
+    }
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(ratio, contentMode: .fit)
+            .overlay {
+                CoverAsyncImage(
+                    urlString: card.cover,
+                    source: card.source,
+                    loader: imageLoader,
+                    contentMode: .fill
+                )
+            }
+            .overlay(alignment: .bottom) {
+                if (showBottomLeadingBadge && !card.score.isEmpty) || bottomTrailingBadge != nil || progressFraction != nil {
+                    LinearGradient(
+                        colors: [.clear, Color.black.opacity(0.72)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 44)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if showSourceBadge {
+                    badgePill(
+                        text: sourceLabel ?? card.source.fallbackLabel,
+                        fill: accent.opacity(0.88),
+                        foreground: resolvedOnAccent
+                    )
+                    .padding(6)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if showTopTrailingBadge {
+                    if card.isLive {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 5, height: 5)
+                            Text("直播")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(DuoTheme.danger.opacity(0.92)))
+                        .padding(6)
+                    } else if card.isFolder {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(card.badge.isEmpty ? "文件夹" : card.badge)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(resolvedOnAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(accent.opacity(0.88)))
+                        .padding(6)
+                    } else if card.isReservationOnly {
+                        badgePill(
+                            text: card.badge.isEmpty ? "预约中" : card.badge,
+                            fill: DuoTheme.warning.opacity(0.92),
+                            foreground: DuoTheme.background
+                        )
+                        .padding(6)
+                    } else if !card.badge.isEmpty {
+                        badgePill(text: card.badge, fill: Color.black.opacity(0.68))
+                            .padding(6)
+                    } else if let ep = episodeTag {
+                        badgePill(text: ep, fill: Color.black.opacity(0.68))
+                            .padding(6)
+                    }
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if showBottomLeadingBadge {
+                    if !card.score.isEmpty {
+                        HStack(spacing: 2) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                            Text(card.score)
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(DuoTheme.ratingGold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.black.opacity(0.62)))
+                        .padding(6)
+                    } else if !card.badge.isEmpty, let ep = episodeTag {
+                        badgePill(text: ep, fill: Color.black.opacity(0.62))
+                            .padding(6)
+                    }
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let badge = bottomTrailingBadge {
+                    Text(badge)
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.black.opacity(0.72)))
+                        .padding(6)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let progress = progressFraction {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.28))
+                            Rectangle()
+                                .fill(accent)
+                                .frame(width: geo.size.width * progress)
+                        }
+                    }
+                    .frame(height: 3)
+                }
+            }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(DuoTheme.stroke, lineWidth: 1)
+            )
+    }
+
+    private func badgePill(text: String, fill: Color, foreground: Color = .white) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(fill))
+    }
+}
 
 public struct MediaCardTile: View {
     public let card: MediaCard
@@ -639,31 +839,7 @@ public struct MediaCardTile: View {
     }
 
     private var ratio: CGFloat {
-        if aspect == "1:1" { return 1.0 }
-        if aspect == card.aspect { return card.aspectRatioValue }
-        var temp = card
-        temp.aspect = aspect
-        return temp.aspectRatioValue
-    }
-
-    private var episodeTag: String? {
-        if card.episode > 0 && card.totalEpisodes > 0 {
-            return card.source.isReaderMode
-                ? "第\(card.episode)/\(card.totalEpisodes)章"
-                : "第\(card.episode)/\(card.totalEpisodes)集"
-        }
-        if card.totalEpisodes > 0 {
-            return card.source.isReaderMode ? "共\(card.totalEpisodes)章" : "全\(card.totalEpisodes)集"
-        }
-        if card.episode > 0 {
-            return card.source.isReaderMode ? "第\(card.episode)章" : "第\(card.episode)集"
-        }
-        return nil
-    }
-
-    private var progressFraction: CGFloat? {
-        guard card.progressSec > 0, card.durationSec > 0 else { return nil }
-        return min(1.0, max(0.02, CGFloat(card.progressSec) / CGFloat(card.durationSec)))
+        MediaCard.aspectRatio(for: aspect, isVertical: card.isVertical)
     }
 
     private var metaLine: String {
@@ -689,7 +865,15 @@ public struct MediaCardTile: View {
     public var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 6) {
-                coverView
+                MediaCardCoverView(
+                    card: card,
+                    ratio: ratio,
+                    accent: accent,
+                    imageLoader: imageLoader,
+                    showSourceBadge: showSourceBadge,
+                    sourceLabel: sourceLabel,
+                    bottomTrailingBadge: bottomTrailingBadge
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(card.title.isEmpty ? "未命名" : card.title)
                         .font(.subheadline.weight(.medium))
@@ -713,138 +897,6 @@ public struct MediaCardTile: View {
         }
         .buttonStyle(.plain)
     }
-
-    private var coverView: some View {
-        Color.clear
-            .aspectRatio(ratio, contentMode: .fit)
-            .overlay {
-                CoverAsyncImage(
-                    urlString: card.cover,
-                    source: card.source,
-                    loader: imageLoader,
-                    contentMode: .fill
-                )
-            }
-            .overlay(alignment: .bottom) {
-                if !card.score.isEmpty || bottomTrailingBadge != nil || progressFraction != nil {
-                    LinearGradient(
-                        colors: [.clear, Color.black.opacity(0.72)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 44)
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if showSourceBadge {
-                    badgePill(
-                        text: sourceLabel ?? card.source.fallbackLabel,
-                        fill: accent.opacity(0.88),
-                        foreground: DuoTheme.onAccentColor(for: card.source)
-                    )
-                    .padding(6)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if card.isLive {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 5, height: 5)
-                        Text("直播")
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.red.opacity(0.92)))
-                    .padding(6)
-                } else if card.isFolder {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(card.badge.isEmpty ? "文件夹" : card.badge)
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(accent.opacity(0.88)))
-                    .padding(6)
-                } else if card.isReservationOnly {
-                    badgePill(
-                        text: card.badge.isEmpty ? "预约中" : card.badge,
-                        fill: Color.orange.opacity(0.88)
-                    )
-                    .padding(6)
-                } else if !card.badge.isEmpty {
-                    badgePill(text: card.badge, fill: Color.black.opacity(0.68))
-                        .padding(6)
-                } else if let ep = episodeTag {
-                    badgePill(text: ep, fill: Color.black.opacity(0.68))
-                        .padding(6)
-                }
-            }
-            .overlay(alignment: .bottomLeading) {
-                if !card.score.isEmpty {
-                    HStack(spacing: 2) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 9))
-                        Text(card.score)
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(Color(hex: "#FFC53D"))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.black.opacity(0.62)))
-                    .padding(6)
-                } else if !card.badge.isEmpty, let ep = episodeTag {
-                    badgePill(text: ep, fill: Color.black.opacity(0.62))
-                        .padding(6)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if let badge = bottomTrailingBadge {
-                    Text(badge)
-                        .font(.caption2.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.black.opacity(0.72)))
-                        .padding(6)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if let progress = progressFraction {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.28))
-                            Rectangle()
-                                .fill(accent)
-                                .frame(width: geo.size.width * progress)
-                        }
-                    }
-                    .frame(height: 3)
-                }
-            }
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(DuoTheme.stroke, lineWidth: 1)
-            )
-    }
-
-    private func badgePill(text: String, fill: Color, foreground: Color = .white) -> some View {
-        Text(text)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(foreground)
-            .lineLimit(1)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(fill))
-    }
 }
 
 // MARK: - Feed Grid View
@@ -860,7 +912,7 @@ public struct FeedGridView: View {
     private let mode: CoreMode
     private let modeInfo: ModeInfo
     private let metrics: DuoLayoutMetrics
-    private let externalChannel: ChannelTab?
+    private let channel: ChannelTab
     @ObservedObject private var cacheStore: FeedCacheStore
     private let showShortFeedBanner: Bool
     private let oledBlack: Bool
@@ -878,7 +930,7 @@ public struct FeedGridView: View {
         mode: CoreMode,
         modeInfo: ModeInfo? = nil,
         metrics: DuoLayoutMetrics,
-        channel: ChannelTab? = nil,
+        channel: ChannelTab,
         cacheStore: FeedCacheStore,
         showShortFeedBanner: Bool = false,
         oledBlack: Bool = false,
@@ -893,7 +945,7 @@ public struct FeedGridView: View {
         self.mode = mode
         self.modeInfo = modeInfo ?? ModeInfo(id: mode)
         self.metrics = metrics
-        self.externalChannel = channel
+        self.channel = channel
         _cacheStore = ObservedObject(wrappedValue: cacheStore)
         self.showShortFeedBanner = showShortFeedBanner
         self.oledBlack = oledBlack
@@ -908,33 +960,20 @@ public struct FeedGridView: View {
         DuoTheme.accentColor(for: mode, modeInfos: [modeInfo])
     }
 
-    private var activeChannel: ChannelTab? {
-        externalChannel ?? cacheStore.selectedChannel(for: mode)
-    }
-
-    private var activeChannelId: String {
-        activeChannel?.id ?? ""
-    }
-
     private var activeFeedKey: String {
-        cacheStore.feedKey(mode: mode, channelId: activeChannelId)
+        cacheStore.feedKey(mode: mode, channelId: channel.id)
     }
 
     private var activeFolderStack: [FeedFolderCrumb] {
         folderStacksByKey[activeFeedKey] ?? []
     }
 
-    private var activeFolderStackKey: String {
-        activeFolderStack.map(\.id).joined(separator: "/")
-    }
-
     private var feedState: CachedFeedState {
-        guard !activeChannelId.isEmpty else { return CachedFeedState() }
-        return cacheStore.feedState(mode: mode, channelId: activeChannelId)
+        cacheStore.feedState(mode: mode, channelId: channel.id)
     }
 
     private var taskKey: String {
-        "\(mode.id)|\(activeChannelId)|\(cacheStore.invalidationEpoch)|\(activeFolderStackKey)"
+        "\(mode.id)|\(channel.id)|\(cacheStore.invalidationEpoch)"
     }
 
     public var body: some View {
@@ -944,47 +983,17 @@ public struct FeedGridView: View {
                 Divider().overlay(DuoTheme.stroke)
             }
 
-            if let channel = activeChannel {
-                feedBody(channel: channel)
-            } else if let channelError = cacheStore.channelErrors[mode], cacheStore.channels(for: mode).isEmpty {
-                centeredError(channelError) {
-                    Task { await cacheStore.ensureChannels(mode: mode, client: client, force: true) }
-                }
-            } else if cacheStore.channelsByMode[mode] == nil || cacheStore.loadingChannelsModes.contains(mode) {
-                centeredLoading("正在加载频道…")
-            } else {
-                VStack(spacing: 10) {
-                    Text("当前平台暂无可用频道")
-                        .font(.subheadline)
-                        .foregroundStyle(DuoTheme.textSecondary)
-                    Button("刷新") {
-                        Task { await cacheStore.ensureChannels(mode: mode, client: client, force: true) }
-                    }
-                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            feedBody(channel: channel)
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack))
+        .onChange(of: cacheStore.invalidationEpoch) { _, _ in
+            folderStacksByKey.removeAll()
+        }
         .task(id: taskKey) {
-            if externalChannel == nil && cacheStore.channelsByMode[mode] == nil {
-                await cacheStore.ensureChannels(mode: mode, client: client)
+            if (feedState.filter["folder"] ?? "").isEmpty && !activeFolderStack.isEmpty {
+                folderStacksByKey[activeFeedKey] = []
             }
-            if let ch = activeChannel {
-                let wantedFolder = activeFolderStack.last?.id ?? ""
-                let currentFolder = cacheStore.feedState(mode: mode, channelId: ch.id).filter["folder"] ?? ""
-                if wantedFolder != currentFolder {
-                    await cacheStore.setFilter(
-                        mode: mode,
-                        channelId: ch.id,
-                        filterKey: "folder",
-                        value: wantedFolder,
-                        client: client
-                    )
-                } else {
-                    await cacheStore.ensureFeed(mode: mode, channelId: ch.id, client: client)
-                }
-            }
+            await cacheStore.ensureFeed(mode: mode, channelId: channel.id, client: client)
         }
     }
 
@@ -997,23 +1006,15 @@ public struct FeedGridView: View {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.semibold))
                     Text("返回上级")
-                        .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(DuoTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(DuoTheme.surfaceElevated)
-                        .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
-                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DuoPillButtonStyle(active: false, accent: accent, compact: true))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     Button("全部") {
                         folderStacksByKey[activeFeedKey] = []
+                        applyFolderFilter(folderId: "")
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(accent)
@@ -1028,6 +1029,7 @@ public struct FeedGridView: View {
                         Button(crumb.title) {
                             guard !isCurrent else { return }
                             folderStacksByKey[activeFeedKey] = Array(activeFolderStack.prefix(idx + 1))
+                            applyFolderFilter(folderId: crumb.id)
                         }
                         .font(.caption.weight(isCurrent ? .semibold : .medium))
                         .foregroundStyle(isCurrent ? DuoTheme.textPrimary : DuoTheme.textSecondary)
@@ -1057,6 +1059,7 @@ public struct FeedGridView: View {
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         stack.append(FeedFolderCrumb(id: card.id, title: title.isEmpty ? "文件夹" : title))
         folderStacksByKey[activeFeedKey] = stack
+        applyFolderFilter(folderId: card.id)
     }
 
     private func popFolderOneLevel() {
@@ -1064,6 +1067,20 @@ public struct FeedGridView: View {
         guard !stack.isEmpty else { return }
         stack.removeLast()
         folderStacksByKey[activeFeedKey] = stack
+        applyFolderFilter(folderId: stack.last?.id ?? "")
+    }
+
+    private func applyFolderFilter(folderId: String) {
+        let targetChannelId = channel.id
+        Task {
+            await cacheStore.setFilter(
+                mode: mode,
+                channelId: targetChannelId,
+                filterKey: "folder",
+                value: folderId,
+                client: client
+            )
+        }
     }
 
     @ViewBuilder
@@ -1076,8 +1093,12 @@ public struct FeedGridView: View {
                 Task { await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client) }
             }
         } else if let page = state.page {
-            let flattenedItems = page.items.isEmpty ? page.shelves.flatMap(\.items) : page.items
-            let shouldRenderShelves = !page.shelves.isEmpty && channel.kind != "grid" && channel.kind != "short_feed"
+            let visibleShelves = page.shelves.filter { !$0.items.isEmpty }
+            let flattenedItems = page.items.isEmpty ? visibleShelves.flatMap(\.items) : page.items
+            let shouldRenderShelves = !visibleShelves.isEmpty
+                && channel.kind != "grid"
+                && channel.kind != "short_feed"
+                && channel.kind != "live"
             let isShortChannel = showShortFeedBanner || channel.kind == "short_feed"
             let launchableShortItems = isShortChannel ? FeedCacheStore.filterShortFeedCards(flattenedItems) : []
 
@@ -1103,7 +1124,6 @@ public struct FeedGridView: View {
                                 .padding(.horizontal, 14)
                         }
 
-                        let visibleShelves = page.shelves.filter { !$0.items.isEmpty }
                         ForEach(Array(visibleShelves.enumerated()), id: \.element.id) { idx, shelf in
                             shelfRow(shelf: shelf, channel: channel)
                                 .onAppear {
@@ -1185,7 +1205,7 @@ public struct FeedGridView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.subheadline)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DuoTheme.warning)
                 Text(error.message)
                     .font(.footnote)
                     .foregroundStyle(DuoTheme.textPrimary)
@@ -1223,14 +1243,13 @@ public struct FeedGridView: View {
                 .fill(DuoTheme.surface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.orange.opacity(0.38), lineWidth: 1)
+                        .stroke(DuoTheme.warning.opacity(0.38), lineWidth: 1)
                 )
         )
     }
 
     private func shortFeedLaunchBanner(items: [MediaCard]) -> some View {
-        let launchable = FeedCacheStore.filterShortFeedCards(items)
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Image(systemName: "play.rectangle.on.rectangle.fill")
@@ -1239,18 +1258,18 @@ public struct FeedGridView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textPrimary)
                 }
-                Text("已就绪 \(launchable.count) 条内容，支持上下滑切与全屏播放")
+                Text("已就绪 \(items.count) 条内容，支持上下滑切与全屏播放")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textSecondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
             Button {
-                guard !launchable.isEmpty else { return }
+                guard !items.isEmpty else { return }
                 if let onLaunchShortFeed {
-                    onLaunchShortFeed(launchable, 0)
-                } else if let first = launchable.first {
-                    onOpenCard(first, launchable)
+                    onLaunchShortFeed(items, 0)
+                } else if let first = items.first {
+                    onOpenCard(first, items)
                 }
             } label: {
                 Label("沉浸刷", systemImage: "flame.fill")
@@ -1293,7 +1312,7 @@ public struct FeedGridView: View {
                         if !hero.badge.isEmpty {
                             Text(hero.badge)
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(DuoTheme.onAccentColor(for: hero.source))
+                                .foregroundStyle(DuoTheme.onAccentColor(for: hero.source, modeInfos: [modeInfo]))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(Capsule().fill(accent))
@@ -1301,7 +1320,7 @@ public struct FeedGridView: View {
                         if !hero.score.isEmpty {
                             Text("★ \(hero.score)")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(Color(hex: "#FFC53D"))
+                                .foregroundStyle(DuoTheme.ratingGold)
                         }
                     }
                     Text(hero.title)
@@ -1339,7 +1358,7 @@ public struct FeedGridView: View {
                                 ForEach(Array(group.options.enumerated()), id: \.offset) { _, option in
                                     let selectedValue = currentFilter[group.key] ?? group.options.first?.value ?? ""
                                     let isSelected = selectedValue == option.value
-                                    Button {
+                                    Button(option.label) {
                                         if group.key != "folder" && !activeFolderStack.isEmpty {
                                             folderStacksByKey[activeFeedKey] = []
                                         }
@@ -1352,24 +1371,8 @@ public struct FeedGridView: View {
                                                 client: client
                                             )
                                         }
-                                    } label: {
-                                        Text(option.label)
-                                            .font(.caption.weight(isSelected ? .semibold : .regular))
-                                            .foregroundStyle(DuoTheme.textPrimary)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                Capsule()
-                                                    .fill(isSelected ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
-                                                    .overlay(
-                                                        Capsule().stroke(
-                                                            isSelected ? accent.opacity(0.65) : DuoTheme.stroke,
-                                                            lineWidth: 1
-                                                        )
-                                                    )
-                                            )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DuoPillButtonStyle(active: isSelected, accent: accent, compact: true))
                                 }
                             }
                             .padding(.trailing, 14)
@@ -1475,7 +1478,7 @@ public struct FeedGridView: View {
                                 } else if let shelfError {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.callout)
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(DuoTheme.warning)
                                     Text(shelfError.message)
                                         .font(.caption2)
                                         .foregroundStyle(DuoTheme.textSecondary)
@@ -1603,7 +1606,7 @@ public struct FeedGridView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DuoTheme.warning)
                     Text(err.message)
                         .font(.caption)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -1643,7 +1646,7 @@ public struct FeedGridView: View {
                     .fill(DuoTheme.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                            .stroke(DuoTheme.warning.opacity(0.35), lineWidth: 1)
                     )
             )
             .padding(.horizontal, 14)

@@ -29,6 +29,7 @@ public struct WebLoginSheet: View {
     public let onCookiesCaptured: (([WebAuthCookie]) async -> Void)?
     public let onSuccess: () -> Void
     public let onDismiss: () -> Void
+    private let activeProxyConfigured: Bool
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var sessionBox = WebLoginSessionBox()
@@ -62,6 +63,7 @@ public struct WebLoginSheet: View {
         self.onCookiesCaptured = onCookiesCaptured
         self.onSuccess = onSuccess
         self.onDismiss = onDismiss
+        self.activeProxyConfigured = DuoNetworkProxyHelper.makeProxyConfiguration(from: proxyURL) != nil
     }
 
     private var accentColor: Color {
@@ -72,16 +74,10 @@ public struct WebLoginSheet: View {
         DuoTheme.canvasBackground(oledBlack: oledBlack)
     }
 
-    private var activeProxyConfigured: Bool {
-        let trimmed = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        return Self.makeProxyConfiguration(from: trimmed) != nil
-    }
-
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if isLoading || loadingProgress < 1.0 {
+                if isLoading {
                     ProgressView(value: max(0.05, min(loadingProgress, 1.0)))
                         .progressViewStyle(.linear)
                         .tint(accentColor)
@@ -90,7 +86,7 @@ public struct WebLoginSheet: View {
                 if !displayedBannerMessage.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: importError.isEmpty ? "info.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(importError.isEmpty ? .orange : DuoTheme.danger)
+                            .foregroundStyle(importError.isEmpty ? DuoTheme.warning : DuoTheme.danger)
                         Text(displayedBannerMessage)
                             .font(.footnote)
                             .foregroundStyle(DuoTheme.textPrimary)
@@ -108,7 +104,7 @@ public struct WebLoginSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(importError.isEmpty ? Color.orange.opacity(0.16) : DuoTheme.danger.opacity(0.18))
+                    .background(importError.isEmpty ? DuoTheme.warning.opacity(0.16) : DuoTheme.danger.opacity(0.18))
                 }
 
                 LoginWebViewRepresentable(
@@ -161,7 +157,7 @@ public struct WebLoginSheet: View {
             }
             .onAppear {
                 let trimmed = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty && Self.makeProxyConfiguration(from: trimmed) == nil {
+                if !trimmed.isEmpty && !activeProxyConfigured {
                     pageNotice = "自定义代理地址格式无效，登录页当前将直连加载。"
                 }
             }
@@ -216,7 +212,7 @@ public struct WebLoginSheet: View {
                         if isImporting {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(DuoTheme.onAccentColor(for: site.mode))
+                                .tint(DuoTheme.onAccentColor(for: site.mode, modeInfos: modeInfos))
                         } else {
                             Image(systemName: hasDetectedRequiredCookies ? "checkmark.seal.fill" : "checkmark.shield.fill")
                         }
@@ -226,7 +222,7 @@ public struct WebLoginSheet: View {
                 .buttonStyle(
                     DuoSolidButtonStyle(
                         accent: accentColor,
-                        onAccent: DuoTheme.onAccentColor(for: site.mode)
+                        onAccent: DuoTheme.onAccentColor(for: site.mode, modeInfos: modeInfos)
                     )
                 )
                 .disabled(isImporting)
@@ -338,29 +334,6 @@ public struct WebLoginSheet: View {
         return result
     }
 
-    /// Filters WebKit cookies (including HttpOnly cookies) to non-expired cookies matching `allowedHostSuffixes`.
-    public static func filterCookies(_ cookies: [HTTPCookie], allowedHostSuffixes: [String]) -> [WebAuthCookie] {
-        let now = Date()
-        var result: [WebAuthCookie] = []
-        result.reserveCapacity(cookies.count)
-        for cookie in cookies {
-            guard !cookie.name.isEmpty else { continue }
-            if let exp = cookie.expiresDate, exp < now { continue }
-            guard hostMatches(cookie.domain, allowedSuffixes: allowedHostSuffixes) else {
-                continue
-            }
-            result.append(
-                WebAuthCookie(
-                    name: cookie.name,
-                    value: cookie.value,
-                    domain: cookie.domain,
-                    path: cookie.path
-                )
-            )
-        }
-        return result
-    }
-
     /// Returns `true` when `cookies` satisfy `site.requiredCookieNames` with non-empty values.
     /// Bilibili requires both `SESSDATA` and `bili_jct`; other sites require at least one session token.
     public static func hasRequiredCookies(_ cookies: [WebAuthCookie], for site: WebLoginSite) -> Bool {
@@ -378,48 +351,6 @@ public struct WebLoginSheet: View {
         return !site.requiredCookieNames.isDisjoint(with: nonEmptyNames)
     }
 
-    /// Builds a `Network.ProxyConfiguration` for `http://`, `https://`, or `socks5://` proxy URLs,
-    /// matching `NativeReverseBridge` proxy handling.
-    public static func makeProxyConfiguration(from rawProxyURL: String) -> ProxyConfiguration? {
-        let trimmed = rawProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
-        guard let components = URLComponents(string: normalized),
-              let host = components.host, !host.isEmpty else {
-            return nil
-        }
-        let scheme = (components.scheme ?? "http").lowercased()
-        let defaultPort: Int
-        switch scheme {
-        case "https": defaultPort = 443
-        case "socks5", "socks5h", "socks": defaultPort = 1080
-        default: defaultPort = 80
-        }
-        let portValue = components.port ?? defaultPort
-        guard portValue > 0, portValue <= 65535,
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(portValue)) else {
-            return nil
-        }
-
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
-        let config: ProxyConfiguration
-        switch scheme {
-        case "socks5", "socks5h", "socks":
-            config = ProxyConfiguration(socksv5Proxy: endpoint)
-        case "https":
-            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
-        case "http":
-            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
-        default:
-            return nil
-        }
-
-        if let user = components.user, !user.isEmpty, let password = components.password {
-            config.applyCredential(username: user, password: password)
-        }
-        return config
-    }
-
     /// Strict HTTPS host-suffix navigation policy preventing off-site leaks or credentialed URLs.
     public static func allowsNavigation(url: URL, site: WebLoginSite) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
@@ -431,16 +362,7 @@ public struct WebLoginSheet: View {
               !host.isEmpty else {
             return false
         }
-        return hostMatches(host, allowedSuffixes: site.allowedHostSuffixes)
-    }
-
-    public static func hostMatches(_ rawHost: String, allowedSuffixes: [String]) -> Bool {
-        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        guard !host.isEmpty else { return false }
-        return allowedSuffixes.contains { rawSuffix in
-            let suffix = rawSuffix.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            return !suffix.isEmpty && (host == suffix || host.hasSuffix("." + suffix))
-        }
+        return DuoNetworkProxyHelper.hostMatches(host, suffixes: site.allowedHostSuffixes)
     }
 
     fileprivate static var offSiteErrorText: String { offSiteBlockedMessage }
@@ -458,7 +380,7 @@ private final class WebLoginSessionBox: ObservableObject {
         let trimmed = rawProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard configuredProxyURL != trimmed else { return }
         configuredProxyURL = trimmed
-        if !trimmed.isEmpty, let proxyConfig = WebLoginSheet.makeProxyConfiguration(from: trimmed) {
+        if !trimmed.isEmpty, let proxyConfig = DuoNetworkProxyHelper.makeProxyConfiguration(from: trimmed) {
             dataStore.proxyConfigurations = [proxyConfig]
         } else {
             dataStore.proxyConfigurations = []
@@ -560,6 +482,10 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
             self.lastBackTrigger = parent.backTrigger
         }
 
+        deinit {
+            detachObservers()
+        }
+
         func attachObservers(to webView: WKWebView) {
             progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
                 guard let progress = change.newValue else { return }
@@ -647,8 +573,8 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
             if WebLoginSheet.allowsNavigation(url: url, site: parent.site) {
                 webView.load(navigationAction.request)
             } else {
-                Task { @MainActor in
-                    self.parent.pageNotice = WebLoginSheet.offSiteErrorText
+                Task { @MainActor [weak self] in
+                    self?.parent.pageNotice = WebLoginSheet.offSiteErrorText
                 }
             }
             return nil
@@ -658,16 +584,16 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
-            Task { @MainActor in
-                self.parent.pageNotice = "登录页加载失败：\(error.localizedDescription)"
+            Task { @MainActor [weak self] in
+                self?.parent.pageNotice = "登录页加载失败：\(error.localizedDescription)"
             }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
-            Task { @MainActor in
-                self.parent.pageNotice = "页面加载出错：\(error.localizedDescription)"
+            Task { @MainActor [weak self] in
+                self?.parent.pageNotice = "页面加载出错：\(error.localizedDescription)"
             }
         }
     }
@@ -883,7 +809,7 @@ public struct CookieImportSheet: View {
                             if isSubmitting {
                                 ProgressView()
                                     .controlSize(.small)
-                                    .tint(DuoTheme.onAccentColor(for: mode))
+                                    .tint(DuoTheme.onAccentColor(for: mode, modeInfos: modeInfos))
                                 Text("正在验证并导入…")
                             } else {
                                 Label(isRenren ? "导入 Token 登录" : "导入登录态", systemImage: "key.fill")
@@ -895,7 +821,7 @@ public struct CookieImportSheet: View {
                     .buttonStyle(
                         DuoSolidButtonStyle(
                             accent: accentColor,
-                            onAccent: DuoTheme.onAccentColor(for: mode)
+                            onAccent: DuoTheme.onAccentColor(for: mode, modeInfos: modeInfos)
                         )
                     )
                     .disabled(!canSubmit)
@@ -918,6 +844,9 @@ public struct CookieImportSheet: View {
                 }
             }
             .onChange(of: rawText) { _, _ in
+                if !errorMessage.isEmpty {
+                    errorMessage = ""
+                }
                 recomputeParsedInput()
             }
             .onChange(of: liveTarget) { _, _ in
@@ -945,7 +874,7 @@ public struct CookieImportSheet: View {
                 .foregroundStyle(DuoTheme.ok)
         } else if !trimmedInput.isEmpty {
             Text("未解析到常见 Cookie 键值，仍可尝试提交，或改用 k=v; / JSON / cookies.txt / Copy as cURL。")
-                .foregroundStyle(.orange)
+                .foregroundStyle(DuoTheme.warning)
         } else {
             Text("支持 JSON Cookie 数组/对象、k=v; 请求头、Netscape cookies.txt、Chrome「Copy as cURL」以及直播平台 JSON。")
         }

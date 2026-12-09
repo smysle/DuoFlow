@@ -422,42 +422,10 @@ public struct DuoSplitContainer<Primary: View, Secondary: View>: View {
     private func nativeLocalDivisionRegion(proxy: GeometryProxy) -> DuoCreaseRegion? {
         guard !metrics.isSimulatedPosture else { return nil }
         guard #available(iOS 27.1, *) else { return nil }
-        let containerSize = proxy.size
-        guard containerSize.width > 0 && containerSize.height > 0 else { return nil }
-
-        let activeRegions = proxy.reservedRegions(kind: .division).filter { region in
-            guard region.isActive else { return false }
-            let frame = region.frame
-            guard !frame.isNull, !frame.isInfinite else { return false }
-            guard frame.origin.x.isFinite,
-                  frame.origin.y.isFinite,
-                  frame.size.width.isFinite,
-                  frame.size.height.isFinite else {
-                return false
-            }
-            return frame.width >= 0 && frame.height >= 0 && (frame.width > 0 || frame.height > 0)
+        let rawRegions = proxy.reservedRegions(kind: .division).map {
+            (frame: $0.frame, isActive: $0.isActive)
         }
-        guard let primaryRegion = activeRegions.max(by: {
-            max($0.frame.width, $0.frame.height) < max($1.frame.width, $1.frame.height)
-        }) else {
-            return nil
-        }
-
-        let frame = primaryRegion.frame
-        let isHorizontal: Bool
-        if abs(frame.width - frame.height) > 1 {
-            isHorizontal = frame.width > frame.height
-        } else {
-            let dx = abs(frame.midX - containerSize.width * 0.5)
-            let dy = abs(frame.midY - containerSize.height * 0.5)
-            isHorizontal = dy < dx
-        }
-
-        return DuoCreaseRegion(
-            frame: frame,
-            isHorizontal: isHorizontal,
-            isActive: true
-        )
+        return DuoCreaseRegion.resolvePrimary(from: rawRegions, in: proxy.size)
     }
 }
 
@@ -553,7 +521,7 @@ private struct DuoCreaseDivider: View {
                     .frame(height: 1)
                 if isTabletop && usesPhysicalCrease {
                     Capsule()
-                        .fill(Color.white.opacity(0.24))
+                        .fill(DuoTheme.creaseHandle)
                         .frame(width: 44, height: 3)
                 }
             } else {

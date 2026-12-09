@@ -67,7 +67,7 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
             }
 
             let currentEndpoint = client.endpoint
-            let isCoreHost = Self.matchesCoreHost(url: proxyURL, apiBaseURL: currentEndpoint.apiBaseUrl)
+            let isCoreHost = CoreClient.isCoreURL(proxyURL, apiBaseURL: currentEndpoint.apiBaseUrl)
             let bearerToken = currentEndpoint.token
             let activeSession = session
 
@@ -226,12 +226,6 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
         case .rightMirrored: return .rightMirrored
         case .left: return .left
         }
-    }
-
-    private static func matchesCoreHost(url: URL, apiBaseURL: String) -> Bool {
-        let trimmed = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let apiURL = URL(string: trimmed) else { return false }
-        return url.host?.lowercased() == apiURL.host?.lowercased() && url.port == apiURL.port
     }
 
     private nonisolated static func estimatedMemoryCost(of image: UIImage) -> Int {

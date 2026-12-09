@@ -25,6 +25,7 @@ public struct DetailView: View {
     @State private var selectedChunk: Int = 0
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
+    @State private var loadGeneration: Int = 0
 
     public init(
         card: MediaCard,
@@ -264,7 +265,7 @@ public struct DetailView: View {
                         Image(systemName: ModeGroup.symbolName(for: displayCard.source))
                             .font(.title)
                             .foregroundStyle(DuoTheme.textTertiary)
-                        Text("单集内容，点击左侧主按钮即可开始\(isBook ? "阅读" : "播放")")
+                        Text("单集内容，点击\(metrics.supportsSideBySide ? "左侧" : "上方")主按钮即可开始\(isBook ? "阅读" : "播放")")
                             .font(.subheadline)
                             .foregroundStyle(DuoTheme.textSecondary)
                             .multilineTextAlignment(.center)
@@ -313,7 +314,7 @@ public struct DetailView: View {
             HStack(spacing: 6) {
                 Text(modeLabel(for: displayCard.source))
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(DuoTheme.onAccentColor(for: displayCard.source))
+                    .foregroundStyle(DuoTheme.onAccentColor(for: displayCard.source, modeInfos: modeInfos))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(accent))
@@ -321,10 +322,10 @@ public struct DetailView: View {
                 if isReservationOnly {
                     Text("预约中")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(DuoTheme.background)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.orange.opacity(0.9)))
+                        .background(Capsule().fill(DuoTheme.warning))
                 } else if !displayCard.badge.isEmpty {
                     Text(displayCard.badge)
                         .font(.caption2.weight(.medium))
@@ -352,10 +353,10 @@ public struct DetailView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "star.fill")
                         .font(.caption)
-                        .foregroundStyle(Color(hex: "#FFC53D"))
+                        .foregroundStyle(DuoTheme.ratingGold)
                     Text(displayCard.score)
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Color(hex: "#FFC53D"))
+                        .foregroundStyle(DuoTheme.ratingGold)
                 }
             }
 
@@ -417,9 +418,6 @@ public struct DetailView: View {
 
     private func actionButtons(detail: Detail) -> some View {
         let primaryTitle: String = {
-            if isReservationOnly {
-                return "该剧尚未上线（预约中）"
-            }
             if isBook && canResume, let ep = resumeEpisode {
                 let name = ep.title.isEmpty ? "第\(ep.index + 1)章" : ep.title
                 return "继续阅读 \(name)"
@@ -437,44 +435,29 @@ public struct DetailView: View {
             return "立即播放"
         }()
 
-        let primarySymbol = isReservationOnly
-            ? "clock.badge.exclamationmark"
-            : (isBook ? "book.pages.fill" : "play.fill")
+        let primarySymbol = isBook ? "book.pages.fill" : "play.fill"
 
         return VStack(alignment: .leading, spacing: 10) {
             if isReservationOnly {
-                Button {
-                    onToast?("该剧尚未上线（预约中）")
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: primarySymbol)
-                        Text(primaryTitle)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(
-                    DuoPillButtonStyle(
-                        active: false,
-                        accent: .orange
-                    )
-                )
-                .disabled(true)
-                .opacity(0.65)
-
-                HStack(spacing: 6) {
-                    Image(systemName: "clock.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.exclamationmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.warning)
                     Text("该剧尚未上线（预约中），上线后即可播放")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(DuoTheme.warning)
+                        .lineLimit(2)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.orange.opacity(0.14))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(DuoTheme.warning.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(DuoTheme.warning.opacity(0.42), lineWidth: 1)
+                        )
                 )
             } else {
                 Button {
@@ -491,7 +474,7 @@ public struct DetailView: View {
                 .buttonStyle(
                     DuoSolidButtonStyle(
                         accent: accent,
-                        onAccent: DuoTheme.onAccentColor(for: displayCard.source)
+                        onAccent: DuoTheme.onAccentColor(for: displayCard.source, modeInfos: modeInfos)
                     )
                 )
             }
@@ -762,6 +745,8 @@ public struct DetailView: View {
     // MARK: - Networking & Actions
 
     private func loadDetail(for targetCard: MediaCard) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
         error = nil
         detail = nil
@@ -770,7 +755,7 @@ public struct DetailView: View {
 
         do {
             let fetched = try await client.detail(card: targetCard)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             detail = fetched
             if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
                 selectedRouteId = fetched.resumeRouteId
@@ -787,6 +772,7 @@ public struct DetailView: View {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             self.error = browseErrorDetail(from: error)
             self.isLoading = false
         }
@@ -853,9 +839,15 @@ public struct DetailView: View {
                     authorId: targetCard.authorId
                 )
             )
-            var updated = current
-            updated.collected = result.collected
-            updated.followed = result.followed
+            guard var updated = detail, updated.card.uniqueKey == current.card.uniqueKey else { return }
+            switch action {
+            case .collect:
+                updated.collected = result.collected
+            case .follow:
+                updated.followed = result.followed
+            default:
+                break
+            }
             detail = updated
             if action == .collect || action == .follow {
                 onDidMutateCollection?(targetCard.source)

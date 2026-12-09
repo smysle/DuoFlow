@@ -175,12 +175,8 @@ func (ts *sabrTrackState) trimCache() {
 			if b, ok := ts.segCache[n]; ok {
 				keptOrder = append(keptOrder, n)
 				keptBytes += len(b)
-				continue
 			}
 		}
-		delete(ts.segCache, n)
-		delete(ts.segTime, n)
-		delete(ts.liveUntil, n)
 	}
 	for n := range ts.segCache {
 		if !keep[n] {
@@ -235,13 +231,19 @@ func (ts *sabrTrackState) putSegAt(segNum int, data []byte, startMs, durMs int64
 		slices.Sort(ts.segOrder)
 	}
 	now := time.Now()
-	for len(ts.segOrder) > sabrSegCacheLimit || ts.segBytes > segBudget {
+	for len(ts.segOrder) > 1 && (len(ts.segOrder) > sabrSegCacheLimit || ts.segBytes > segBudget) {
 		evictIdx := 0
+		if ts.segOrder[evictIdx] == segNum {
+			evictIdx = 1
+		}
 		// Prefer entries behind the published edge whose grace has ended.
 		// Segments ahead of that edge need room for the next playlist.
 		for i, n := range ts.segOrder {
 			if n > ts.livePublishedThrough {
 				break
+			}
+			if n == segNum {
+				continue
 			}
 			if !now.Before(ts.liveUntil[n]) {
 				evictIdx = i

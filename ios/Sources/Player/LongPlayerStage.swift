@@ -71,6 +71,7 @@ public struct LongPlayerStage: View {
         case brightness
         case volume
         case liveChannel
+        case ignored
     }
 
     @State private var activeCard: MediaCard
@@ -87,12 +88,10 @@ public struct LongPlayerStage: View {
     @State private var selectedFoldedTab: FoldedTab = .episodes
     @State private var activeSheet: ActiveSheet?
     @State private var hudHideTask: Task<Void, Never>?
-    @State private var newBlockKeyword: String = ""
-    @FocusState private var isBlockKeywordFocused: Bool
+    @State private var isBlockKeywordFocused: Bool = false
 
     // Debounced slider settings state (300ms save debounce, instant live preview).
-    @State private var sliderSettingsDraft: CoreSettings?
-    @State private var sliderDebounceTask: Task<Void, Never>?
+    @StateObject private var settingsBuffer = PlayerDebouncedSettingsBuffer()
 
     // Canvas gesture coordination state (zero 300ms single-tap delay + scrub/brightness/volume/boost).
     @State private var dragMode: VideoDragMode = .none
@@ -104,6 +103,7 @@ public struct LongPlayerStage: View {
     @State private var preTapShowHUD: Bool = true
     @State private var lastBoostEndedClock: CFTimeInterval = 0
     @GestureState private var isHoldBoosting: Bool = false
+    @GestureState private var isVideoDragging: Bool = false
 
     public init(
         card: MediaCard,
@@ -138,7 +138,7 @@ public struct LongPlayerStage: View {
     }
 
     private var effectiveSettings: CoreSettings {
-        sliderSettingsDraft ?? settings
+        settingsBuffer.effectiveSettings(base: settings)
     }
 
     private var accent: Color {
@@ -146,7 +146,7 @@ public struct LongPlayerStage: View {
     }
 
     private var onAccent: Color {
-        DuoTheme.onAccentColor(for: activeCard.source)
+        DuoTheme.onAccentColor(for: activeCard.source, modeInfos: modeInfos)
     }
 
     private var isLive: Bool {
@@ -269,7 +269,7 @@ public struct LongPlayerStage: View {
             scheduleHUDAutoHide()
         }
         .onChange(of: settings) { _, newValue in
-            if sliderSettingsDraft == nil {
+            if !settingsBuffer.hasPendingDraft {
                 controller.applySettings(newValue)
             }
         }
@@ -297,13 +297,18 @@ public struct LongPlayerStage: View {
                 controller.setBoost2x(false)
             }
         }
+        .onChange(of: isVideoDragging) { _, dragging in
+            if !dragging && dragMode != .none {
+                cancelActiveVideoDrag()
+            }
+        }
         .onChange(of: selectedSideTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty {
+            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
                 Task { await controller.loadComments(reset: true) }
             }
         }
         .onChange(of: selectedFoldedTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty {
+            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
                 Task { await controller.loadComments(reset: true) }
             }
         }
@@ -316,6 +321,7 @@ public struct LongPlayerStage: View {
             controller.setBoost2x(false)
             controller.danmakuEngine.setRecentPanelVisible(false)
             controller.onPlaybackEnded = nil
+            controller.canAutoAdvanceNext = nil
             controller.onRemoteNextTrack = nil
             controller.onRemotePreviousTrack = nil
         }
@@ -394,6 +400,7 @@ public struct LongPlayerStage: View {
                         ? (88 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0))
                         : (16 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0)),
                     isPlaying: controller.isActivelyAdvancing,
+                    progressState: controller.progressState,
                     timeProvider: { controller.livePlaybackTimeSec() }
                 )
 
@@ -413,20 +420,9 @@ public struct LongPlayerStage: View {
                 }
 
                 if controller.isBoosted2x {
-                    VStack {
-                        HStack(spacing: 6) {
-                            Image(systemName: "forward.fill")
-                            Text("2.0× 倍速播放中")
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Capsule().fill(Color.black.opacity(0.68)))
-                        .padding(.top, isFullscreenActive ? max(46, metrics.safeAreaInsets.top + 36) : 46)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
+                    PlayerBoost2xBadge(
+                        topPadding: isFullscreenActive ? max(46, metrics.safeAreaInsets.top + 36) : 46
+                    )
                 }
 
                 if let gestureOverlay {
@@ -435,24 +431,16 @@ public struct LongPlayerStage: View {
                 }
 
                 if let errorMessage = controller.errorMessage {
-                    VStack(spacing: 12) {
-                        DuoErrorBanner(
-                            message: errorMessage,
-                            action: controller.errorAction,
-                            accent: accent,
-                            onRetry: { Task { await retryPlayback() } },
-                            onOpenLogin: onOpenLogin.map { cb in { cb(activeCard.source) } },
-                            onOpenSettings: onOpenSettings
-                        )
-                        if controller.needsExternalPlayer {
-                            Button {
-                                activeSheet = .externalPlayer
-                            } label: {
-                                Label("使用外部播放器打开 (Infuse / VLC)", systemImage: "arrow.up.forward.app.fill")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: true, accent: .orange))
-                        }
-                    }
+                    PlayerErrorOverlay(
+                        message: errorMessage,
+                        action: controller.errorAction,
+                        accent: accent,
+                        needsExternalPlayer: controller.needsExternalPlayer,
+                        onRetry: { Task { await retryPlayback() } },
+                        onOpenLogin: onOpenLogin.map { cb in { cb(activeCard.source) } },
+                        onOpenSettings: onOpenSettings,
+                        onOpenExternalPlayer: { activeSheet = .externalPlayer }
+                    )
                     .padding(16)
                 }
 
@@ -487,6 +475,9 @@ public struct LongPlayerStage: View {
             }
 
         let dragGesture = DragGesture(minimumDistance: 16)
+            .updating($isVideoDragging) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 guard !isHoldBoosting else { return }
                 handleVideoDragChanged(
@@ -510,9 +501,6 @@ public struct LongPlayerStage: View {
                 if case .second(true, _) = value {
                     state = true
                 }
-            }
-            .onEnded { _ in
-                controller.setBoost2x(false)
             }
 
         return Color.clear
@@ -538,9 +526,19 @@ public struct LongPlayerStage: View {
             if !isLive && location.x < width * 0.30 {
                 controller.seekBy(-10)
                 showTransientGestureBadge(.seekStep(-10))
+                if showHUD {
+                    scheduleHUDAutoHide()
+                } else {
+                    hudHideTask?.cancel()
+                }
             } else if !isLive && location.x > width * 0.70 {
                 controller.seekBy(10)
                 showTransientGestureBadge(.seekStep(10))
+                if showHUD {
+                    scheduleHUDAutoHide()
+                } else {
+                    hudHideTask?.cancel()
+                }
             } else {
                 controller.togglePlayPause()
                 revealHUD()
@@ -570,7 +568,10 @@ public struct LongPlayerStage: View {
 
         if dragMode == .none {
             if abs(dx) >= abs(dy) {
-                guard !isLive && controller.durationSec > 1 else { return }
+                guard !isLive && controller.durationSec > 1 else {
+                    dragMode = .ignored
+                    return
+                }
                 dragMode = .scrub
                 dragStartValue = controller.currentTimeSec
                 isScrubbing = true
@@ -612,7 +613,7 @@ public struct LongPlayerStage: View {
             PlayerHardwareAdjuster.shared.setVolume(Float(next))
             gestureOverlay = .volume(next)
 
-        case .liveChannel, .none:
+        case .liveChannel, .ignored, .none:
             break
         }
     }
@@ -659,8 +660,24 @@ public struct LongPlayerStage: View {
                 revealHUD()
             }
 
-        case .none:
+        case .ignored, .none:
             break
+        }
+    }
+
+    private func cancelActiveVideoDrag() {
+        let previousMode = dragMode
+        dragMode = .none
+        if previousMode == .scrub || isScrubbing {
+            isScrubbing = false
+            if showHUD {
+                scheduleHUDAutoHide()
+            }
+        }
+        if previousMode == .scrub || previousMode == .brightness || previousMode == .volume {
+            gestureBadgeHideTask?.cancel()
+            gestureBadgeHideTask = nil
+            gestureOverlay = nil
         }
     }
 
@@ -694,9 +711,13 @@ public struct LongPlayerStage: View {
 
         return VStack(spacing: 0) {
             // Top bar
-            HStack(spacing: 8) {
-                Button {
-                    if !canToggleFullCinema && isFoldedFullscreen {
+            HStack(spacing: 4) {
+                PlayerCircleIconButton(
+                    systemName: "chevron.backward",
+                    font: .subheadline.weight(.bold),
+                    accessibilityLabel: "返回"
+                ) {
+                    if !canToggleFullCinema && (isFoldedFullscreen || isFoldedLandscape) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                             isFoldedFullscreen = false
                             if isFoldedLandscape {
@@ -706,15 +727,7 @@ public struct LongPlayerStage: View {
                     } else {
                         onClose()
                     }
-                } label: {
-                    Image(systemName: "chevron.backward")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(Color.black.opacity(0.5)))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回")
 
                 Text(displayTitle)
                     .font(.subheadline.weight(.semibold))
@@ -724,63 +737,50 @@ public struct LongPlayerStage: View {
                 Spacer(minLength: 6)
 
                 if isFullscreenActive {
-                    Button {
+                    PlayerCircleIconButton(
+                        systemName: "aspectratio",
+                        foreground: useAspectFill ? accent : .white,
+                        accessibilityLabel: useAspectFill ? "切换适应画面" : "切换铺满画面"
+                    ) {
                         useAspectFill.toggle()
                         scheduleHUDAutoHide()
-                    } label: {
-                        Image(systemName: useAspectFill ? "arrow.down.forward.and.arrow.up.backward" : "arrow.up.backward.and.arrow.down.forward")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(useAspectFill ? accent : .white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(Color.black.opacity(0.5)))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(useAspectFill ? "切换适应画面" : "切换铺满画面")
                 }
 
                 if controller.isPiPSupported {
-                    Button {
+                    PlayerCircleIconButton(
+                        systemName: controller.isPiPActive ? "pip.exit" : "pip.enter",
+                        accessibilityLabel: "画中画"
+                    ) {
                         controller.togglePiP()
-                    } label: {
-                        Image(systemName: controller.isPiPActive ? "pip.exit" : "pip.enter")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(Color.black.opacity(0.5)))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("画中画")
                 }
 
                 if controller.needsExternalPlayer || (isFullscreenActive && !(controller.session?.streamUrl.isEmpty ?? true)) {
-                    Button {
+                    PlayerCircleIconButton(
+                        systemName: "arrow.up.forward.app",
+                        foreground: controller.needsExternalPlayer ? DuoTheme.warning : .white,
+                        accessibilityLabel: "外部播放器"
+                    ) {
                         activeSheet = .externalPlayer
-                    } label: {
-                        Image(systemName: "arrow.up.forward.app")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(controller.needsExternalPlayer ? .orange : .white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(Color.black.opacity(0.5)))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("外部播放器")
                 }
 
                 if isFullscreenActive {
-                    Button {
+                    PlayerCircleIconButton(
+                        systemName: "ellipsis",
+                        accessibilityLabel: "更多操作"
+                    ) {
                         activeSheet = .more
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(Color.black.opacity(0.5)))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("更多操作")
                 }
 
-                Button {
+                PlayerCircleIconButton(
+                    systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    accessibilityLabel: canToggleFullCinema
+                        ? (isFullCinema ? "显示侧边栏" : "全屏影院")
+                        : (isExpanded ? "退出全屏" : "全屏播放")
+                ) {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         if canToggleFullCinema {
                             isFullCinema.toggle()
@@ -797,19 +797,7 @@ public struct LongPlayerStage: View {
                         }
                     }
                     scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(Color.black.opacity(0.5)))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    canToggleFullCinema
-                        ? (isFullCinema ? "显示侧边栏" : "全屏影院")
-                        : (isExpanded ? "退出全屏" : "全屏播放")
-                )
             }
             .padding(.leading, leadingPad)
             .padding(.trailing, trailingPad)
@@ -824,9 +812,8 @@ public struct LongPlayerStage: View {
             // Bottom transport, scrub bar & in-fullscreen quick drawers
             VStack(spacing: 4) {
                 if !isLive {
-                    PlayerScrubBar(
-                        currentSec: controller.currentTimeSec,
-                        durationSec: controller.durationSec,
+                    PlayerLiveScrubBar(
+                        progressState: controller.progressState,
                         accent: accent,
                         compact: true,
                         onSeek: {
@@ -1076,7 +1063,7 @@ public struct LongPlayerStage: View {
                             Button {
                                 controller.togglePiP()
                             } label: {
-                                Label(controller.isPiPActive ? "退出画中画" : "画中画", systemImage: "pip")
+                                Label(controller.isPiPActive ? "退出画中画" : "画中画", systemImage: controller.isPiPActive ? "pip.exit" : "pip.enter")
                             }
                             .buttonStyle(DuoPillButtonStyle(active: controller.isPiPActive, accent: accent))
                         }
@@ -1087,7 +1074,7 @@ public struct LongPlayerStage: View {
                             } label: {
                                 Label("外部播放器", systemImage: "arrow.up.forward.app")
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: .orange))
+                            .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: DuoTheme.warning))
                         }
                     }
                 }
@@ -1133,7 +1120,7 @@ public struct LongPlayerStage: View {
             } label: {
                 Label(
                     actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "点赞",
-                    systemImage: actions.liked ? "hand.thumbsup.fill" : "hand.thumbsup"
+                    systemImage: actions.liked ? "heart.fill" : "heart"
                 )
             }
             .buttonStyle(DuoPillButtonStyle(active: actions.liked, accent: accent))
@@ -1161,14 +1148,14 @@ public struct LongPlayerStage: View {
             } label: {
                 Label(actions.collected ? "已收藏" : "收藏", systemImage: actions.collected ? "star.fill" : "star")
             }
-            .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: .orange))
+            .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
         }
 
         if actions.canFollow {
             Button {
                 Task { await controller.toggleInteraction(.follow) }
             } label: {
-                Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "checkmark" : "plus")
+                Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "person.fill.checkmark" : "person.badge.plus")
             }
             .buttonStyle(DuoPillButtonStyle(active: actions.followed, accent: accent))
         }
@@ -1243,14 +1230,13 @@ public struct LongPlayerStage: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
-                    Button(action: onClose) {
-                        Image(systemName: "chevron.backward")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(DuoTheme.surfaceElevated))
-                    }
-                    .buttonStyle(.plain)
+                    PlayerCircleIconButton(
+                        systemName: "chevron.backward",
+                        background: DuoTheme.surfaceElevated,
+                        font: .subheadline.weight(.bold),
+                        accessibilityLabel: "返回",
+                        action: onClose
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(displayTitle)
                             .font(.subheadline.weight(.semibold))
@@ -1275,9 +1261,8 @@ public struct LongPlayerStage: View {
                 }
 
                 if !isLive {
-                    PlayerScrubBar(
-                        currentSec: controller.currentTimeSec,
-                        durationSec: controller.durationSec,
+                    PlayerLiveScrubBar(
+                        progressState: controller.progressState,
                         accent: accent,
                         compact: false,
                         onSeek: { controller.seek(to: $0) }
@@ -1423,7 +1408,7 @@ public struct LongPlayerStage: View {
                             Button {
                                 controller.togglePiP()
                             } label: {
-                                Label("画中画", systemImage: "pip")
+                                Label(controller.isPiPActive ? "退出画中画" : "画中画", systemImage: controller.isPiPActive ? "pip.exit" : "pip.enter")
                             }
                             .buttonStyle(DuoPillButtonStyle(active: controller.isPiPActive, accent: accent))
                         }
@@ -1434,7 +1419,7 @@ public struct LongPlayerStage: View {
                             } label: {
                                 Label("外部播放器", systemImage: "arrow.up.forward.app")
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: .orange))
+                            .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: DuoTheme.warning))
                         }
                     }
                 }
@@ -1496,7 +1481,7 @@ public struct LongPlayerStage: View {
                                         contentMode: .fill
                                     )
                                     .frame(width: 72, height: 46)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.title)
@@ -1518,10 +1503,10 @@ public struct LongPlayerStage: View {
                                 }
                                 .padding(8)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(isCurrent ? accent.opacity(0.20) : DuoTheme.surfaceElevated)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 .stroke(isCurrent ? accent.opacity(0.55) : DuoTheme.stroke, lineWidth: 1)
                                         )
                                 )
@@ -1550,8 +1535,15 @@ public struct LongPlayerStage: View {
                         Text("播放线路")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
-                        PlayerRoutePicker(routes: routes, accent: accent, style: .grid) { routeId in
-                            Task { await controller.selectRoute(routeId) }
+                        PlayerOptionPicker(
+                            items: routes,
+                            accent: accent,
+                            style: .grid,
+                            gridMinimumWidth: 96,
+                            title: \.name,
+                            isActive: \.active
+                        ) { route in
+                            Task { await controller.selectRoute(route.id) }
                         }
                     }
                 }
@@ -1561,8 +1553,15 @@ public struct LongPlayerStage: View {
                         Text("清晰度")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
-                        PlayerQualityPicker(qualities: qualities, accent: accent, style: .grid) { qualityId in
-                            Task { await controller.selectQuality(qualityId) }
+                        PlayerOptionPicker(
+                            items: qualities,
+                            accent: accent,
+                            style: .grid,
+                            gridMinimumWidth: 92,
+                            title: \.label,
+                            isActive: \.active
+                        ) { quality in
+                            Task { await controller.selectQuality(quality.id) }
                         }
                     }
                 }
@@ -1593,46 +1592,11 @@ public struct LongPlayerStage: View {
 
                 Divider().overlay(DuoTheme.stroke)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(isLive ? "实时弹幕" : "弹幕列表")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DuoTheme.textSecondary)
-                        Spacer()
-                        Text("\(controller.danmakuEngine.recentItems.count) / \(controller.danmakuEngine.loadedCount) 条")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(DuoTheme.textTertiary)
-                    }
-
-                    if controller.danmakuEngine.recentItems.isEmpty {
-                        Text(controller.session?.danmaku.supported == true ? "等待弹幕流入..." : "当前视频无弹幕源")
-                            .font(.footnote)
-                            .foregroundStyle(DuoTheme.textTertiary)
-                            .padding(.vertical, 12)
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(controller.danmakuEngine.recentItems.suffix(60).reversed()) { item in
-                                HStack(alignment: .top, spacing: 8) {
-                                    if !isLive {
-                                        Text(DuoFormatters.duration(Int(item.timeSec)))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(DuoTheme.textTertiary)
-                                    }
-                                    Text(item.text)
-                                        .font(.caption)
-                                        .foregroundStyle(DuoTheme.textPrimary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(DuoTheme.surfaceElevated.opacity(0.7))
-                                )
-                            }
-                        }
-                    }
-                }
+                DanmakuRecentListView(
+                    engine: controller.danmakuEngine,
+                    isLive: isLive,
+                    isSupported: controller.session?.danmaku.supported == true
+                )
             }
             .padding(14)
         }
@@ -1646,101 +1610,19 @@ public struct LongPlayerStage: View {
     }
 
     private var danmakuControlsContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Toggle(
-                "开启弹幕",
-                isOn: Binding(
-                    get: { effectiveSettings.danmaku },
-                    set: { val in updateSettingsImmediate { $0.danmaku = val } }
-                )
-            )
-            .tint(accent)
-
-            sliderRow(
-                title: "弹幕密度",
-                valueText: String(format: "%.0f%%", effectiveSettings.danmakuDensity * 100),
-                value: Binding(
-                    get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
-                    set: { val in updateSettingsDebounced { $0.danmakuDensity = val } }
-                ),
-                range: DuoPlaybackLimits.danmakuDensity
-            )
-
-            sliderRow(
-                title: "不透明度",
-                valueText: String(format: "%.0f%%", effectiveSettings.danmakuOpacity * 100),
-                value: Binding(
-                    get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
-                    set: { val in updateSettingsDebounced { $0.danmakuOpacity = val } }
-                ),
-                range: DuoPlaybackLimits.danmakuOpacity
-            )
-
-            sliderRow(
-                title: "字号缩放",
-                valueText: String(format: "%.2g×", effectiveSettings.danmakuSize),
-                value: Binding(
-                    get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
-                    set: { val in updateSettingsDebounced { $0.danmakuSize = val } }
-                ),
-                range: DuoPlaybackLimits.danmakuSize
-            )
-
-            sliderRow(
-                title: "显示区域",
-                valueText: String(format: "%.0f%%", effectiveSettings.danmakuArea * 100),
-                value: Binding(
-                    get: { DuoPlaybackLimits.clamp(effectiveSettings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
-                    set: { val in updateSettingsDebounced { $0.danmakuArea = val } }
-                ),
-                range: DuoPlaybackLimits.danmakuArea
-            )
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("屏蔽词")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(DuoTheme.textSecondary)
-                HStack(spacing: 8) {
-                    TextField("添加弹幕屏蔽词", text: $newBlockKeyword)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($isBlockKeywordFocused)
-                        .submitLabel(.done)
-                        .onSubmit {
-                            addBlockKeyword()
-                        }
-                    Button("添加") {
-                        addBlockKeyword()
-                    }
-                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-                }
-                if !effectiveSettings.danmakuBlock.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(effectiveSettings.danmakuBlock, id: \.self) { kw in
-                                Button {
-                                    updateSettingsImmediate { $0.danmakuBlock.removeAll { $0 == kw } }
-                                } label: {
-                                    Label(kw, systemImage: "xmark.circle.fill")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(DuoPillButtonStyle(accent: accent))
-                            }
-                        }
-                    }
-                }
+        PlayerDanmakuSettingsContent(
+            settings: effectiveSettings,
+            accent: accent,
+            onImmediateChange: { mutate in
+                updateSettingsImmediate(mutate)
+            },
+            onDebouncedSliderChange: { mutate in
+                updateSettingsDebounced(mutate)
+            },
+            onBlockFieldFocusChanged: { focused in
+                isBlockKeywordFocused = focused
             }
-        }
-    }
-
-    private func addBlockKeyword() {
-        let cleaned = newBlockKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !effectiveSettings.danmakuBlock.contains(cleaned) else {
-            isBlockKeywordFocused = false
-            return
-        }
-        updateSettingsImmediate { $0.danmakuBlock.append(cleaned) }
-        newBlockKeyword = ""
-        isBlockKeywordFocused = false
+        )
     }
 
     private func subtitleSettingsContent(tracks: [SubtitleTrack]) -> some View {
@@ -1843,21 +1725,27 @@ public struct LongPlayerStage: View {
                                 activeSheet = nil
                             }
                         case .quality:
-                            PlayerQualityPicker(
-                                qualities: controller.session?.qualities ?? [],
+                            PlayerOptionPicker(
+                                items: controller.session?.qualities ?? [],
                                 accent: accent,
-                                style: .list
-                            ) { qualityId in
-                                Task { await controller.selectQuality(qualityId) }
+                                style: .list,
+                                gridMinimumWidth: 92,
+                                title: \.label,
+                                isActive: \.active
+                            ) { quality in
+                                Task { await controller.selectQuality(quality.id) }
                                 activeSheet = nil
                             }
                         case .route:
-                            PlayerRoutePicker(
-                                routes: controller.session?.routes ?? [],
+                            PlayerOptionPicker(
+                                items: controller.session?.routes ?? [],
                                 accent: accent,
-                                style: .list
-                            ) { routeId in
-                                Task { await controller.selectRoute(routeId) }
+                                style: .list,
+                                gridMinimumWidth: 96,
+                                title: \.name,
+                                isActive: \.active
+                            ) { route in
+                                Task { await controller.selectRoute(route.id) }
                                 activeSheet = nil
                             }
                         case .episodes:
@@ -1895,22 +1783,6 @@ public struct LongPlayerStage: View {
         case .comments: return "评论"
         case .more: return "更多设置"
         case .externalPlayer: return "外部播放器"
-        }
-    }
-
-    private func sliderRow(title: String, valueText: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(DuoTheme.textSecondary)
-                Spacer()
-                Text(valueText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(DuoTheme.textPrimary)
-            }
-            Slider(value: value, in: range)
-                .tint(accent)
         }
     }
 
@@ -1971,14 +1843,28 @@ public struct LongPlayerStage: View {
     private func startPlayback() async {
         let initialStart = hasConsumedInitialStart ? nil : startAtSec
         hasConsumedInitialStart = true
-        await controller.play(
-            card: activeCard,
-            request: activeRequest,
-            settings: effectiveSettings,
-            startAtSec: initialStart
-        )
-        if (postureStore.effectiveMetrics.supportsSideBySide && selectedSideTab == .comments) ||
-            selectedFoldedTab == .comments
+        let isSameActiveSession = initialStart == nil
+            && controller.session != nil
+            && controller.player.currentItem != nil
+            && controller.errorMessage == nil
+            && controller.currentCard?.source == activeCard.source
+            && controller.currentCard?.id == activeCard.id
+            && controller.lastRequest?.routeId == activeRequest.routeId
+            && controller.lastRequest?.episodeIndex == activeRequest.episodeIndex
+            && controller.lastRequest?.episodeId == activeRequest.episodeId
+            && controller.lastRequest?.quality == activeRequest.quality
+        if !isSameActiveSession {
+            await controller.play(
+                card: activeCard,
+                request: activeRequest,
+                settings: effectiveSettings,
+                startAtSec: initialStart
+            )
+        } else {
+            controller.applySettings(effectiveSettings)
+        }
+        if ((postureStore.effectiveMetrics.supportsSideBySide && selectedSideTab == .comments) ||
+            selectedFoldedTab == .comments) && (!isSameActiveSession || controller.comments.isEmpty)
         {
             await controller.loadComments(reset: true)
         }
@@ -2057,6 +1943,7 @@ public struct LongPlayerStage: View {
                 playNextItem()
             }
         }
+        controller.canAutoAdvanceNext = { canPlayNext }
         controller.onRemoteNextTrack = { playNextItem() }
         controller.onRemotePreviousTrack = { playPreviousItem() }
     }
@@ -2082,35 +1969,76 @@ public struct LongPlayerStage: View {
     }
 
     private func updateSettingsImmediate(autoSelectSubtitle: Bool = true, _ mutate: (inout CoreSettings) -> Void) {
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = nil
-        var copy = sliderSettingsDraft ?? settings
-        sliderSettingsDraft = nil
-        mutate(&copy)
-        controller.applySettings(copy, autoSelectSubtitleIfNeeded: autoSelectSubtitle)
-        onSettingsChange(copy)
+        settingsBuffer.updateImmediate(
+            base: settings,
+            controller: controller,
+            autoSelectSubtitle: autoSelectSubtitle,
+            onCommit: onSettingsChange,
+            mutate
+        )
     }
 
     private func updateSettingsDebounced(_ mutate: (inout CoreSettings) -> Void) {
-        var copy = sliderSettingsDraft ?? settings
-        mutate(&copy)
-        sliderSettingsDraft = copy
-        controller.applySettings(copy, autoSelectSubtitleIfNeeded: false)
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, let pending = sliderSettingsDraft else { return }
-            sliderSettingsDraft = nil
-            onSettingsChange(pending)
-        }
+        settingsBuffer.updateDebounced(
+            base: settings,
+            controller: controller,
+            onCommit: onSettingsChange,
+            mutate
+        )
     }
 
     private func flushPendingSliderSettings() {
-        sliderDebounceTask?.cancel()
-        sliderDebounceTask = nil
-        if let pending = sliderSettingsDraft {
-            sliderSettingsDraft = nil
-            onSettingsChange(pending)
+        settingsBuffer.flush(onCommit: onSettingsChange)
+    }
+}
+
+/// Observes `DanmakuEngine` directly so the danmaku list and counter update reactively
+/// even when video playback is paused or buffering.
+private struct DanmakuRecentListView: View {
+    @ObservedObject var engine: DanmakuEngine
+    let isLive: Bool
+    let isSupported: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(isLive ? "实时弹幕" : "弹幕列表")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textSecondary)
+                Spacer()
+                Text("\(engine.recentItems.count) / \(engine.loadedCount) 条")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(DuoTheme.textTertiary)
+            }
+
+            if engine.recentItems.isEmpty {
+                Text(isSupported ? "等待弹幕流入..." : "当前视频无弹幕源")
+                    .font(.footnote)
+                    .foregroundStyle(DuoTheme.textTertiary)
+                    .padding(.vertical, 12)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(engine.recentItems.suffix(60).reversed()) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            if !isLive {
+                                Text(DuoFormatters.duration(Int(item.timeSec)))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(DuoTheme.textTertiary)
+                            }
+                            Text(item.text)
+                                .font(.caption)
+                                .foregroundStyle(DuoTheme.textPrimary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(DuoTheme.surfaceElevated.opacity(0.7))
+                        )
+                    }
+                }
+            }
         }
     }
 }

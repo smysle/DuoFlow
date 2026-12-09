@@ -43,13 +43,16 @@ public struct LiveGroupsView: View {
     public let onOpenSources: (() -> Void)?
     public let onOpenLogin: ((CoreMode) -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let onToast: ((String) -> Void)?
     public let onPlayChannel: (LiveChannel, [LiveChannel]) -> Void
 
     @State private var groups: [LiveGroup] = []
+    @State private var cachedAllChannels: [LiveChannel] = []
     @State private var selectedGroupIndex: Int = 0
     @State private var searchQuery: String = ""
     @State private var isLoading: Bool = true
     @State private var loadError: Error?
+    @State private var actionError: String = ""
 
     public init(
         client: any CoreClientProtocol,
@@ -60,6 +63,7 @@ public struct LiveGroupsView: View {
         onOpenSources: (() -> Void)? = nil,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
+        onToast: ((String) -> Void)? = nil,
         onPlayChannel: @escaping (LiveChannel, [LiveChannel]) -> Void
     ) {
         self.client = client
@@ -70,6 +74,7 @@ public struct LiveGroupsView: View {
         self.onOpenSources = onOpenSources
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+        self.onToast = onToast
         self.onPlayChannel = onPlayChannel
     }
 
@@ -101,18 +106,17 @@ public struct LiveGroupsView: View {
         }
     }
 
-    /// Full flattened channel list across all groups so channel stepping crosses group boundaries seamlessly.
-    private var allChannels: [LiveChannel] {
-        groups.flatMap(\.channels)
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var activeChannels: [LiveChannel] {
         guard !groups.isEmpty else { return [] }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = trimmedSearchQuery
         if query.isEmpty {
             return groups[clampedGroupIndex].channels
         }
-        return allChannels.filter { channel in
+        return cachedAllChannels.filter { channel in
             channel.name.localizedCaseInsensitiveContains(query)
                 || channel.group.localizedCaseInsensitiveContains(query)
         }
@@ -144,6 +148,7 @@ public struct LiveGroupsView: View {
             if isLoading && groups.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
+                        .tint(accentColor)
                     Text("正在加载直播频道…")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -197,12 +202,7 @@ public struct LiveGroupsView: View {
                     } label: {
                         Label("前往片源管理", systemImage: "plus.circle.fill")
                     }
-                    .buttonStyle(
-                        DuoSolidButtonStyle(
-                            accent: accentColor,
-                            onAccent: DuoTheme.onAccentColor(for: .tvbox)
-                        )
-                    )
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
                 }
 
                 if loadError == nil {
@@ -222,55 +222,59 @@ public struct LiveGroupsView: View {
     // MARK: - Identity-Preserving Adaptive Layout
 
     private var adaptiveGroupsContent: some View {
-        let sideBySide = metrics.supportsSideBySide
-        return LiveGroupsAdaptiveLayout(isSideBySide: sideBySide, sidebarRatio: 0.28) {
-            // Slot 0: ALWAYS Search + Channel Grid -> stable identity across fold/unfold transitions.
+        DuoAdaptiveSidebarLayout(
+            isSideBySide: metrics.supportsSideBySide,
+            sidebarRatio: 0.28,
+            minSidebarWidth: 168,
+            maxSidebarWidth: 280,
+            maxTopBarHeightRatio: 0.35
+        ) {
+            groupsSidebar
+        } topBar: {
+            foldedGroupPillsBar
+        } detail: {
             VStack(spacing: 0) {
+                if !actionError.isEmpty {
+                    refreshErrorBanner
+                }
                 searchBar
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                 channelGrid(columns: gridColumns)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(canvasBackground)
-
-            // Slot 1: Unfolded left groups sidebar (28% width, never snapped/crushed by physical crease).
-            ZStack {
-                if sideBySide {
-                    groupsSidebar
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .opacity(sideBySide ? 1 : 0)
-            .allowsHitTesting(sideBySide)
-            .accessibilityHidden(!sideBySide)
-
-            // Slot 2: Hairline divider.
-            Rectangle()
-                .fill(DuoTheme.stroke)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-            // Slot 3: Folded/compact top horizontal group pills strip.
-            ZStack {
-                if !sideBySide {
-                    foldedGroupPillsBar
-                }
-            }
-            .opacity(sideBySide ? 0 : 1)
-            .allowsHitTesting(!sideBySide)
-            .accessibilityHidden(sideBySide)
         }
-        .animation(.easeInOut(duration: 0.2), value: sideBySide)
+    }
+
+    private var refreshErrorBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(DuoTheme.danger)
+            Text(actionError)
+                .font(.footnote)
+                .foregroundStyle(DuoTheme.textPrimary)
+            Spacer(minLength: 0)
+            Button("关闭") {
+                actionError = ""
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DuoTheme.danger.opacity(0.16))
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
     }
 
     private var groupsSidebar: some View {
         ScrollView {
             LazyVStack(spacing: 6) {
                 ForEach(stableGroups) { item in
-                    let selected = item.index == clampedGroupIndex
-                        && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let selected = item.index == clampedGroupIndex && trimmedSearchQuery.isEmpty
                     Button {
                         searchQuery = ""
                         selectedGroupIndex = item.index
@@ -288,10 +292,10 @@ public struct LiveGroupsView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .background(
-                            RoundedRectangle(cornerRadius: 10)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(selected ? accentColor.opacity(0.24) : Color.clear)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .stroke(selected ? accentColor.opacity(0.65) : Color.clear, lineWidth: 1)
                                 )
                         )
@@ -304,15 +308,13 @@ public struct LiveGroupsView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DuoTheme.surface.opacity(0.7))
     }
 
     private var foldedGroupPillsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(stableGroups) { item in
-                    let selected = item.index == clampedGroupIndex
-                        && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let selected = item.index == clampedGroupIndex && trimmedSearchQuery.isEmpty
                     Button {
                         searchQuery = ""
                         selectedGroupIndex = item.index
@@ -325,7 +327,6 @@ public struct LiveGroupsView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-        .background(DuoTheme.surface.opacity(0.7))
     }
 
     private var searchBar: some View {
@@ -350,20 +351,21 @@ public struct LiveGroupsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(DuoTheme.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     @ViewBuilder
     private func channelGrid(columns: [GridItem]) -> some View {
         let channels = activeChannels
-        let queueChannels = allChannels.isEmpty ? channels : allChannels
+        let queryEmpty = trimmedSearchQuery.isEmpty
+        let queueChannels = cachedAllChannels.isEmpty ? channels : cachedAllChannels
         if channels.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "tv.slash")
                     .font(.title2)
                     .foregroundStyle(DuoTheme.textTertiary)
-                Text(searchQuery.isEmpty ? "该分组暂无频道" : "没有匹配的频道")
+                Text(queryEmpty ? "该分组暂无频道" : "没有匹配的频道")
                     .font(.subheadline)
                     .foregroundStyle(DuoTheme.textSecondary)
             }
@@ -373,7 +375,7 @@ public struct LiveGroupsView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 10) {
                     ForEach(items) { item in
-                        channelCard(item.channel, queue: queueChannels)
+                        channelCard(item.channel, queue: queueChannels, isSearching: !queryEmpty)
                     }
                 }
                 .padding(14)
@@ -385,7 +387,7 @@ public struct LiveGroupsView: View {
         }
     }
 
-    private func channelCard(_ channel: LiveChannel, queue: [LiveChannel]) -> some View {
+    private func channelCard(_ channel: LiveChannel, queue: [LiveChannel], isSearching: Bool) -> some View {
         let card = channel.asMediaCard
         return Button {
             onPlayChannel(channel, queue)
@@ -394,13 +396,13 @@ public struct LiveGroupsView: View {
                 if let imageLoader, !card.cover.isEmpty {
                     CoverAsyncImage(urlString: card.cover, source: card.source, loader: imageLoader, contentMode: .fit)
                         .frame(width: 48, height: 34)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 } else {
                     Image(systemName: "tv.fill")
                         .font(.callout)
                         .foregroundStyle(accentColor)
                         .frame(width: 38, height: 34)
-                        .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -412,7 +414,7 @@ public struct LiveGroupsView: View {
                         Text("\(channel.urls.count) 条线路")
                             .font(.caption2)
                             .foregroundStyle(DuoTheme.textTertiary)
-                    } else if !searchQuery.isEmpty && !card.subtitle.isEmpty {
+                    } else if isSearching && !card.subtitle.isEmpty {
                         Text(card.subtitle)
                             .font(.caption2)
                             .foregroundStyle(DuoTheme.textTertiary)
@@ -425,8 +427,8 @@ public struct LiveGroupsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(DuoTheme.stroke, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -437,106 +439,25 @@ public struct LiveGroupsView: View {
     private func loadGroups() async {
         isLoading = true
         loadError = nil
+        defer { isLoading = false }
         do {
             let fetched = try await client.liveGroups()
+            guard !Task.isCancelled else { return }
             groups = fetched
+            cachedAllChannels = fetched.flatMap(\.channels)
+            actionError = ""
             if selectedGroupIndex >= fetched.count {
                 selectedGroupIndex = 0
             }
         } catch {
-            loadError = error
-        }
-        isLoading = false
-    }
-}
-
-// MARK: - Identity-Preserving Adaptive Master-Detail Layout
-
-private struct LiveGroupsAdaptiveLayout: Layout {
-    let isSideBySide: Bool
-    let sidebarRatio: CGFloat
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        if let w = proposal.width, let h = proposal.height {
-            return CGSize(width: max(0, w), height: max(0, h))
-        }
-        let fallback = subviews.first?.sizeThatFits(proposal) ?? .zero
-        let resolved = proposal.replacingUnspecifiedDimensions(by: fallback)
-        return CGSize(width: max(0, resolved.width), height: max(0, resolved.height))
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        guard subviews.count >= 4 else {
-            for view in subviews {
-                view.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+            if error is CancellationError || Task.isCancelled { return }
+            if !groups.isEmpty {
+                let message = "刷新直播频道失败：\(error.localizedDescription)"
+                actionError = message
+                onToast?(message)
+            } else {
+                loadError = error
             }
-            return
-        }
-
-        if isSideBySide {
-            let dividerW: CGFloat = min(1, max(0, bounds.width))
-            let availableW = max(0, bounds.width - dividerW)
-            let desiredSidebar = floor(availableW * sidebarRatio)
-            let minSidebar = min(168, availableW * 0.35)
-            let maxSidebar = min(280, availableW * 0.42)
-            let sidebarW = min(max(desiredSidebar, minSidebar), maxSidebar)
-            let detailW = max(0, availableW - sidebarW)
-
-            // Slot 1: Left sidebar
-            subviews[1].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: sidebarW, height: bounds.height)
-            )
-            // Slot 2: Vertical hairline
-            subviews[2].place(
-                at: CGPoint(x: bounds.minX + sidebarW, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: dividerW, height: bounds.height)
-            )
-            // Slot 0: Right detail (always index 0)
-            subviews[0].place(
-                at: CGPoint(x: bounds.minX + sidebarW + dividerW, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: detailW, height: bounds.height)
-            )
-            // Slot 3: Hidden compact bar
-            subviews[3].place(at: .zero, anchor: .topLeading, proposal: .zero)
-        } else {
-            let topBarMeasured = subviews[3].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            let topBarH = min(max(0, topBarMeasured.height), bounds.height * 0.35)
-            let dividerH: CGFloat = topBarH > 0 ? min(1, max(0, bounds.height - topBarH)) : 0
-            let detailH = max(0, bounds.height - topBarH - dividerH)
-
-            // Slot 3: Top pills bar
-            subviews[3].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: topBarH)
-            )
-            // Slot 2: Horizontal hairline
-            subviews[2].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY + topBarH),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: dividerH)
-            )
-            // Slot 0: Bottom detail (always index 0)
-            subviews[0].place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY + topBarH + dividerH),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: detailH)
-            )
-            // Slot 1: Hidden sidebar
-            subviews[1].place(at: .zero, anchor: .topLeading, proposal: .zero)
         }
     }
 }

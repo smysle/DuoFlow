@@ -70,12 +70,19 @@ public enum SubtitleParser {
 
         for (blockIdx, block) in blocks.enumerated() {
             let lines = block.components(separatedBy: "\n")
-            guard let timingIndex = lines.firstIndex(where: { matchTiming(in: $0) != nil }),
-                  let timing = matchTiming(in: lines[timingIndex]),
+            var matchedTiming: (index: Int, startSec: Double, endSec: Double)?
+            for (idx, line) in lines.enumerated() {
+                if let timing = matchTiming(in: line) {
+                    matchedTiming = (idx, timing.startSec, timing.endSec)
+                    break
+                }
+            }
+            guard let timing = matchedTiming,
                   timing.endSec > timing.startSec
             else {
                 continue
             }
+            let timingIndex = timing.index
 
             let bodyLines = lines[(timingIndex + 1)...]
                 .flatMap { cleanCueLines($0) }
@@ -193,12 +200,6 @@ public enum SubtitleParser {
             idx -= 1
         }
         return matched.reversed()
-    }
-
-    /// Finds the active cue at `timeSec` in a time-sorted `cues` array using binary search.
-    /// Convenience wrapper returning the latest-starting active cue when cues overlap.
-    public static func activeCue(in cues: [SubtitleCue], at timeSec: Double) -> SubtitleCue? {
-        activeCues(in: cues, at: timeSec).last
     }
 
     // MARK: - Private Helpers
@@ -350,6 +351,7 @@ public struct SubtitleOverlay: View {
     public let fontScale: Double
     public var bottomPadding: CGFloat
     public var isPlaying: Bool
+    public var progressState: PlaybackProgressState?
     public var timeProvider: (() -> Double)?
 
     public init(
@@ -361,6 +363,7 @@ public struct SubtitleOverlay: View {
         fontScale: Double = 1.0,
         bottomPadding: CGFloat = 18,
         isPlaying: Bool = false,
+        progressState: PlaybackProgressState? = nil,
         timeProvider: (() -> Double)? = nil
     ) {
         self.cues = cues
@@ -371,6 +374,7 @@ public struct SubtitleOverlay: View {
         self.fontScale = fontScale
         self.bottomPadding = bottomPadding
         self.isPlaying = isPlaying
+        self.progressState = progressState
         self.timeProvider = timeProvider
     }
 
@@ -380,6 +384,10 @@ public struct SubtitleOverlay: View {
                 TimelineView(.periodic(from: .now, by: 0.1)) { _ in
                     subtitleStack(at: timeProvider())
                 }
+            } else if let progressState {
+                PausedSubtitleProgressObserver(progressState: progressState) { timeSec in
+                    subtitleStack(at: timeSec)
+                }
             } else {
                 subtitleStack(at: currentTimeSec)
             }
@@ -388,7 +396,7 @@ public struct SubtitleOverlay: View {
 
     private func subtitleStack(at timeSec: Double) -> some View {
         let active = SubtitleParser.activeCues(in: cues, at: timeSec)
-        let clampedScale = CGFloat(min(max(fontScale, DuoPlaybackLimits.subtitleSize.lowerBound), 2.0))
+        let clampedScale = CGFloat(DuoPlaybackLimits.clamp(fontScale, to: DuoPlaybackLimits.subtitleSize))
 
         return VStack {
             Spacer(minLength: 0)
@@ -427,5 +435,16 @@ public struct SubtitleOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.12), value: active.map(\.id))
+    }
+}
+
+/// Observes `PlaybackProgressState` ONLY while paused so scrubbing updates subtitles immediately
+/// without causing 4Hz SwiftUI re-renders on the parent player stages.
+private struct PausedSubtitleProgressObserver<Content: View>: View {
+    @ObservedObject var progressState: PlaybackProgressState
+    let content: (Double) -> Content
+
+    var body: some View {
+        content(progressState.currentTimeSec)
     }
 }

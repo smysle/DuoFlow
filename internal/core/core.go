@@ -1,4 +1,4 @@
-// Package core is MyDouyin's headless core for mobile and TV apps (Android TV
+// Package core is DuoFlow's headless core for mobile and TV apps (Android TV
 // and iOS / iPhone Duo): the modes' pure-Go clients behind an authenticated
 // HTTP/WebSocket API on 127.0.0.1, the loopback media proxy, the optional LAN
 // web remote, and the paired desktop/NAS companion. Wire types and routes are
@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"douyin/internal/hub"
@@ -72,12 +73,14 @@ type Core struct {
 
 	lifeMu                 sync.Mutex
 	suspended              bool
-	stopped                bool
+	stopped                atomic.Bool
 	pendingLiveInvalidated bool
 	apiAddr                string // remembered across Suspend so Resume rebinds the same port first
-	api        *http.Server
-	apiCancel  context.CancelFunc // cancels hijacked WS connections on Suspend/Stop
-	remote     *http.Server
+	api                    *http.Server
+	apiLn                  net.Listener
+	apiCancel              context.CancelFunc // cancels hijacked WS connections on Suspend/Stop
+	remote                 *http.Server
+	remoteLn               net.Listener
 	// remotePort is the phone remote's port on every interface.
 	remotePort string
 	// remoteKey is the phone remote's secret, in the URL its QR code holds.
@@ -191,7 +194,7 @@ func (c *Core) listen() error {
 	if err != nil {
 		return err
 	}
-	mediaAddr, err := media.LoopbackAddr()
+	mediaAddr, _, _, err := media.ResumeLoopback()
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -221,47 +224,66 @@ func (c *Core) listen() error {
 
 	c.lifeMu.Lock()
 	c.apiAddr = ln.Addr().String()
-	c.env.setAPIBase("http://" + c.apiAddr)
+	apiBase := "http://" + c.apiAddr
+	c.env.setAPIBase(apiBase)
 	c.api = apiSrv
+	c.apiLn = ln
 	c.apiCancel = apiCancel
 	c.remote = remoteSrv
+	c.remoteLn = rl
 	c.remotePort = remotePort
-	c.info = Info{APIBaseURL: c.env.getAPIBase(), MediaBaseURL: "http://" + mediaAddr, Token: c.env.token}
+	c.info = Info{APIBaseURL: apiBase, MediaBaseURL: "http://" + mediaAddr, Token: c.env.token}
+	if remoteSrv != nil {
+		go remoteSrv.Serve(rl)
+	}
+	go apiSrv.Serve(ln)
 	c.lifeMu.Unlock()
 
 	if remoteSrv != nil {
-		go remoteSrv.Serve(rl)
 		remoteURL := c.remoteWebURLFor(remotePort)
 		c.lifeMu.Lock()
-		c.info.RemoteWebURL = remoteURL
+		if c.remote == remoteSrv {
+			c.info.RemoteWebURL = remoteURL
+		}
 		c.lifeMu.Unlock()
 	}
-	go apiSrv.Serve(ln)
 	return nil
 }
 
 // Suspend pauses background networking, closes loopback listeners and hijacked
-// WebSockets, and drops idle upstream connections before OS suspension (iOS).
-// Registered media routes and bound port numbers are preserved for Resume.
+// WebSockets, cancels active puller media routes (live FLV/TS/SABR and
+// incomplete FLV scans), and drops idle upstream connections before OS
+// suspension (iOS). Bound port numbers and remaining media routes are preserved
+// for Resume.
 func (c *Core) Suspend() {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if c.suspended || c.stopped {
+	if c.suspended || c.stopped.Load() {
 		return
 	}
 	c.suspended = true
 	api := c.api
+	apiLn := c.apiLn
 	apiCancel := c.apiCancel
 	remote := c.remote
+	remoteLn := c.remoteLn
 	c.api = nil
+	c.apiLn = nil
 	c.apiCancel = nil
 	c.remote = nil
+	c.remoteLn = nil
 
 	if c.comp != nil {
 		c.comp.suspend()
 	}
 	if apiCancel != nil {
 		apiCancel()
+	}
+	if apiLn != nil {
+		_ = apiLn.Close()
+	}
+	if remoteLn != nil {
+		_ = remoteLn.Close()
 	}
 	if api != nil {
 		_ = api.Close()
@@ -270,7 +292,6 @@ func (c *Core) Suspend() {
 		_ = remote.Close()
 	}
 	media.SuspendLoopback()
-	media.DropIdleConnections()
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}
@@ -279,10 +300,12 @@ func (c *Core) Suspend() {
 // Resume re-binds the loopback API and media proxy listeners after Suspend,
 // attempting to reuse the previous loopback ports first and falling back to
 // ephemeral ports if the OS reassigned them. Info.PortsChanged reports whether
-// either loopback address changed so the client can update URLs and replay.
+// either loopback address changed, and Info.SessionsInvalidated reports whether
+// active playback sessions were invalidated (by port changes or canceled puller
+// routes) so the client can update URLs and replay.
 func (c *Core) Resume() (Info, error) {
 	c.lifeMu.Lock()
-	if c.stopped {
+	if c.stopped.Load() {
 		c.lifeMu.Unlock()
 		return Info{}, errors.New("core: stopped")
 	}
@@ -328,8 +351,10 @@ func (c *Core) Resume() (Info, error) {
 		}
 		if tryLn, rerr := net.Listen("tcp", net.JoinHostPort("", bindPort)); rerr == nil {
 			rl = tryLn
-		} else if tryLn, rerr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(c.cfg.RemotePort))); rerr == nil {
-			rl = tryLn
+		} else if c.cfg.RemotePort == 0 && c.remotePort != "" {
+			if tryLn, rerr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(c.cfg.RemotePort))); rerr == nil {
+				rl = tryLn
+			}
 		}
 		if rl != nil {
 			_, remotePort, _ = net.SplitHostPort(rl.Addr().String())
@@ -351,10 +376,13 @@ func (c *Core) Resume() (Info, error) {
 	apiChanged := prevAPIAddr != "" && c.apiAddr != prevAPIAddr
 	newMediaURL := "http://" + mediaAddr
 	mediaChanged := proxyChanged || (prevMediaURL != "" && newMediaURL != prevMediaURL)
-	c.env.setAPIBase("http://" + c.apiAddr)
+	apiBase := "http://" + c.apiAddr
+	c.env.setAPIBase(apiBase)
 	c.api = apiSrv
+	c.apiLn = ln
 	c.apiCancel = apiCancel
 	c.remote = remoteSrv
+	c.remoteLn = rl
 	if remotePort != "" {
 		c.remotePort = remotePort
 	}
@@ -380,6 +408,7 @@ func (c *Core) Resume() (Info, error) {
 				kept = append(kept, s)
 			}
 		}
+		clear(c.sessions[len(kept):])
 		c.sessions = kept
 		c.mu.Unlock()
 		for _, s := range dropped {
@@ -389,27 +418,31 @@ func (c *Core) Resume() (Info, error) {
 	}
 
 	c.info = Info{
-		APIBaseURL:          c.env.getAPIBase(),
+		APIBaseURL:          apiBase,
 		MediaBaseURL:        newMediaURL,
 		Token:               c.env.token,
 		PortsChanged:        apiChanged || mediaChanged,
 		SessionsInvalidated: sessionsInvalidated,
 	}
 	c.suspended = false
-	info := c.info
-	c.lifeMu.Unlock()
-
 	if remoteSrv != nil {
 		go remoteSrv.Serve(rl)
-		remoteURL := c.remoteWebURLFor(remotePort)
-		c.lifeMu.Lock()
-		c.info.RemoteWebURL = remoteURL
-		info.RemoteWebURL = remoteURL
-		c.lifeMu.Unlock()
 	}
 	go apiSrv.Serve(ln)
 	if c.comp != nil {
 		c.comp.resume()
+	}
+	info := c.info
+	c.lifeMu.Unlock()
+
+	if remoteSrv != nil {
+		remoteURL := c.remoteWebURLFor(remotePort)
+		c.lifeMu.Lock()
+		if c.remote == remoteSrv {
+			c.info.RemoteWebURL = remoteURL
+			info.RemoteWebURL = remoteURL
+		}
+		c.lifeMu.Unlock()
 	}
 	return info, nil
 }
@@ -553,18 +586,22 @@ func (c *Core) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c.lifeMu.Lock()
-	if c.stopped {
+	if c.stopped.Load() {
 		c.lifeMu.Unlock()
 		return
 	}
-	c.stopped = true
+	c.stopped.Store(true)
 	c.suspended = false
 	api := c.api
+	apiLn := c.apiLn
 	apiCancel := c.apiCancel
 	remote := c.remote
+	remoteLn := c.remoteLn
 	c.api = nil
+	c.apiLn = nil
 	c.apiCancel = nil
 	c.remote = nil
+	c.remoteLn = nil
 	c.lifeMu.Unlock()
 	if c.comp != nil {
 		c.comp.close()
@@ -575,6 +612,11 @@ func (c *Core) Stop() {
 	for _, s := range []*http.Server{api, remote} {
 		if s != nil {
 			_ = s.Shutdown(ctx)
+		}
+	}
+	for _, ln := range []net.Listener{apiLn, remoteLn} {
+		if ln != nil {
+			_ = ln.Close()
 		}
 	}
 	c.mu.Lock()
@@ -736,7 +778,7 @@ func (c *Core) Trim(level int) {
 	var stale []*PlayScope
 	if len(c.sessions) > 1 {
 		stale = append(stale, c.sessions[:len(c.sessions)-1]...)
-		c.sessions = c.sessions[len(c.sessions)-1:]
+		c.sessions = append([]*PlayScope(nil), c.sessions[len(c.sessions)-1])
 	}
 	c.mu.Unlock()
 	for _, s := range stale {

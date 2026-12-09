@@ -1181,7 +1181,7 @@ func TestSABRTrimCachePreservesActiveLiveWindow(t *testing.T) {
 	protectedOld := 4
 	expiredOld := 2
 	live.mu.Lock()
-	live.liveUntil[expiredOld] = time.Now().Add(-time.Minute) // expired
+	live.liveUntil[expiredOld] = time.Now().Add(-time.Minute)  // expired
 	live.liveUntil[protectedOld] = time.Now().Add(time.Minute) // still protected
 	live.sampleCache[total] = []fMP4Sample{{Data: []byte("sample")}}
 	live.sampleOrder = []int{total}
@@ -1248,5 +1248,56 @@ func TestSABRTrimCachePreservesActiveLiveWindow(t *testing.T) {
 	vod.trimCache()
 	if len(vod.segCache) != 0 || len(vod.segOrder) != 0 || vod.segBytes != 0 {
 		t.Fatalf("VOD trimCache did not clear cache: len=%d order=%d bytes=%d", len(vod.segCache), len(vod.segOrder), vod.segBytes)
+	}
+}
+
+func TestSABRPutSegOversizedRetainsJustInserted(t *testing.T) {
+	oversized := make([]byte, sabrSegCacheBytes+1)
+
+	// Empty VOD track: single segment exceeding segBudget must never self-evict.
+	empty := newSABRTrackState(SABRTrack{Itag: 313})
+	empty.putSeg(1, oversized)
+	if got, ok := empty.getSeg(1); !ok || len(got) != len(oversized) {
+		t.Fatalf("empty track oversized seg 1 evicted: ok=%v len=%d", ok, len(got))
+	}
+	if empty.segBytes != len(oversized) || len(empty.segOrder) != 1 {
+		t.Fatalf("empty track accounting: segBytes=%d len(segOrder)=%d", empty.segBytes, len(empty.segOrder))
+	}
+
+	// Non-empty VOD track: older segments evict, leaving only the just-inserted oversized segment.
+	vod := newSABRTrackState(SABRTrack{Itag: 313})
+	vod.putSeg(1, make([]byte, 1<<20))
+	vod.putSeg(2, oversized)
+	if _, ok := vod.getSeg(1); ok {
+		t.Fatal("older VOD segment 1 should be evicted")
+	}
+	if got, ok := vod.getSeg(2); !ok || len(got) != len(oversized) {
+		t.Fatalf("just-inserted VOD segment 2 evicted: ok=%v len=%d", ok, len(got))
+	}
+	if vod.segBytes != len(oversized) || len(vod.segOrder) != 1 {
+		t.Fatalf("VOD accounting: segBytes=%d len(segOrder)=%d", vod.segBytes, len(vod.segOrder))
+	}
+
+	// Live track: out-of-order oversized segment sorting to index 0 (and <= livePublishedThrough)
+	// must never evict itself.
+	live := newSABRTrackState(SABRTrack{Itag: 313})
+	live.live = true
+	live.putSegAt(10, make([]byte, 1<<20), 50000, 5000)
+	live.putSegAt(11, make([]byte, 1<<20), 55000, 5000)
+	live.mu.Lock()
+	live.livePublishedThrough = 10
+	live.mu.Unlock()
+	live.putSegAt(5, oversized, 25000, 5000)
+	if _, ok := live.getSeg(10); ok {
+		t.Fatal("older live segment 10 should be evicted")
+	}
+	if _, ok := live.getSeg(11); ok {
+		t.Fatal("other live segment 11 should be evicted")
+	}
+	if got, ok := live.getSeg(5); !ok || len(got) != len(oversized) {
+		t.Fatalf("just-inserted live segment 5 evicted: ok=%v len=%d", ok, len(got))
+	}
+	if live.segBytes != len(oversized) || len(live.segOrder) != 1 {
+		t.Fatalf("live accounting: segBytes=%d len(segOrder)=%d", live.segBytes, len(live.segOrder))
 	}
 }

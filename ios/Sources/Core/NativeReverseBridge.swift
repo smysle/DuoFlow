@@ -7,13 +7,12 @@ import WebKit
 /// Handles Go core reverse-bridge requests arriving over `WS /api/v1/native/bridge`,
 /// executing `webview.eval` calls inside domain-split, window-attached hidden desktop `WKWebView`s.
 @MainActor
-public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
+public final class NativeReverseBridge: NSObject {
     public static let desktopChromeUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private static let blankDocumentHTML = "<!doctype html><html><head></head><body></body></html>"
     private static let webViewFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
-    private static let pingIntervalNanoseconds: UInt64 = 20_000_000_000
     private static let idleTeardownNanoseconds: UInt64 = 90_000_000_000
     private static let defaultEvalTimeoutMs: Int64 = 20_000
     private static let defaultCookieLifetimeSeconds: TimeInterval = 180 * 24 * 60 * 60
@@ -42,8 +41,8 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
     private let client: CoreClient
     private var isRunning = false
     private var activeBridgeSessionID: UUID?
+    private var activeBridgeSocket: ActiveWebSocketBox?
     private var bridgeTask: Task<Void, Never>?
-    private var activeWebSocket: URLSessionWebSocketTask?
     private var frameTasks: [UUID: Task<Void, Never>] = [:]
 
     /// Persistent direct pool (`WKWebsiteDataStore.default()`) for domestic platforms and unproxied loads.
@@ -81,22 +80,22 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
         guard !isRunning else { return }
         isRunning = true
         let sessionID = UUID()
+        let socketBox = ActiveWebSocketBox()
         activeBridgeSessionID = sessionID
-        launchBridgeLoop(sessionID: sessionID)
+        activeBridgeSocket = socketBox
+        launchBridgeLoop(sessionID: sessionID, socketBox: socketBox)
     }
 
     public func stop() {
         isRunning = false
         activeBridgeSessionID = nil
+        activeBridgeSocket?.close()
+        activeBridgeSocket = nil
         bridgeTask?.cancel()
         bridgeTask = nil
 
         proxyCookieSyncTask?.cancel()
         proxyCookieSyncTask = nil
-
-        activeWebSocket?.cancel(with: .goingAway, reason: nil)
-        activeWebSocket?.delegate = nil
-        activeWebSocket = nil
 
         cancelAllFrameTasks()
         cancelAllEvalWaiters()
@@ -118,7 +117,7 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
         proxyCookieSyncTask?.cancel()
         proxyCookieSyncTask = nil
 
-        if !trimmed.isEmpty, let configuration = Self.makeProxyConfiguration(from: trimmed) {
+        if !trimmed.isEmpty, let configuration = DuoNetworkProxyHelper.makeProxyConfiguration(from: trimmed) {
             let store = WKWebsiteDataStore.nonPersistent()
             store.proxyConfigurations = [configuration]
             proxyDataStore = store
@@ -167,7 +166,12 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
         await Self.injectCookies(httpCookies, into: WKWebsiteDataStore.default())
         if let proxyStore = proxyDataStore {
-            await Self.injectCookies(httpCookies, into: proxyStore)
+            let overseasCookies = Self.isOverseasMode(mode)
+                ? httpCookies
+                : httpCookies.filter { Self.isOverseasCookieDomain($0.domain) }
+            if !overseasCookies.isEmpty {
+                await Self.injectCookies(overseasCookies, into: proxyStore)
+            }
         }
     }
 
@@ -201,88 +205,43 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
     // MARK: - WebSocket Loop
 
-    private func launchBridgeLoop(sessionID: UUID) {
+    private func launchBridgeLoop(sessionID: UUID, socketBox: ActiveWebSocketBox) {
+        let client = self.client
         bridgeTask = Task { [weak self] in
-            await self?.runBridgeLoop(sessionID: sessionID)
+            await CoreWebSocketLoop.run(
+                activeSocket: socketBox,
+                shouldContinue: { [weak self] in self != nil && !socketBox.isClosed },
+                makeTask: { client.makeBridgeWebSocketTask() },
+                onMessage: { [weak self] frameData, wsTask in
+                    guard let bridge = self else { return }
+                    await bridge.enqueueBridgeFrame(frameData, on: wsTask, sessionID: sessionID)
+                },
+                onDisconnect: { [weak self] in
+                    guard let bridge = self else { return }
+                    await bridge.handleBridgeDisconnect(sessionID: sessionID)
+                }
+            )
         }
     }
 
-    private func runBridgeLoop(sessionID: UUID) async {
-        let attemptCounter = BackoffAttemptCounter()
+    private func handleBridgeDisconnect(sessionID: UUID) {
+        guard activeBridgeSessionID == sessionID else { return }
+        cancelAllFrameTasks()
+    }
 
-        while isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled {
-            if let wsTask = client.makeBridgeWebSocketTask() {
-                wsTask.delegate = WebSocketOpenDelegate {
-                    attemptCounter.reset()
-                }
-                activeWebSocket = wsTask
-                wsTask.resume()
-
-                let pingTask = Task {
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: Self.pingIntervalNanoseconds)
-                        guard !Task.isCancelled else { break }
-                        let failed: Bool = await withCheckedContinuation { cont in
-                            wsTask.sendPing { error in
-                                cont.resume(returning: error != nil)
-                            }
-                        }
-                        if failed {
-                            wsTask.cancel(with: .goingAway, reason: nil)
-                            break
-                        }
-                    }
-                }
-
-                do {
-                    while isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled {
-                        let message = try await withTaskCancellationHandler {
-                            try await wsTask.receive()
-                        } onCancel: {
-                            wsTask.cancel(with: .goingAway, reason: nil)
-                        }
-
-                        let frameData: Data
-                        switch message {
-                        case .string(let text):
-                            frameData = Data(text.utf8)
-                        case .data(let raw):
-                            frameData = raw
-                        @unknown default:
-                            continue
-                        }
-
-                        let taskID = UUID()
-                        let frameTask = Task { [weak self, weak wsTask] in
-                            defer {
-                                self?.frameTasks.removeValue(forKey: taskID)
-                            }
-                            guard let self, let wsTask, !Task.isCancelled else { return }
-                            let replyJSON = await self.handleFrame(frameData)
-                            guard !Task.isCancelled, self.isRunning, self.activeBridgeSessionID == sessionID else { return }
-                            try? await wsTask.send(.string(replyJSON))
-                        }
-                        frameTasks[taskID] = frameTask
-                    }
-                } catch {
-                    // Fall through to reconnect with exponential backoff.
-                }
-
-                pingTask.cancel()
-                wsTask.cancel(with: .goingAway, reason: nil)
-                wsTask.delegate = nil
-                if activeWebSocket === wsTask {
-                    activeWebSocket = nil
-                }
-                if activeBridgeSessionID == sessionID {
-                    cancelAllFrameTasks()
-                }
+    private func enqueueBridgeFrame(_ frameData: Data, on wsTask: URLSessionWebSocketTask, sessionID: UUID) {
+        guard isRunning, activeBridgeSessionID == sessionID else { return }
+        let taskID = UUID()
+        let frameTask = Task { [weak self, weak wsTask] in
+            defer {
+                self?.frameTasks.removeValue(forKey: taskID)
             }
-
-            guard isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled else { break }
-            let delaySeconds = attemptCounter.nextDelaySeconds()
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            guard let self, let wsTask, !Task.isCancelled else { return }
+            let replyJSON = await self.handleFrame(frameData)
+            guard !Task.isCancelled, self.isRunning, self.activeBridgeSessionID == sessionID else { return }
+            try? await wsTask.send(.string(replyJSON))
         }
+        frameTasks[taskID] = frameTask
     }
 
     private func cancelAllFrameTasks() {
@@ -435,13 +394,13 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
     private func slotMatches(_ slot: WebViewSlot, domains: [String]) -> Bool {
         if let currentHost = slot.webView?.url?.host,
-           Self.hostMatches(currentHost, suffixes: domains) {
+           DuoNetworkProxyHelper.hostMatches(currentHost, suffixes: domains) {
             return true
         }
         if let key = slot.currentPageKey {
             let rawURL = key.hasPrefix("blank:") ? String(key.dropFirst("blank:".count)) : key
             if let keyHost = URL(string: rawURL)?.host,
-               Self.hostMatches(keyHost, suffixes: domains) {
+               DuoNetworkProxyHelper.hostMatches(keyHost, suffixes: domains) {
                 return true
             }
         }
@@ -692,6 +651,7 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
         }
 
         let wrapperBody = """
+        let __tid;
         try {
             const __evalPromise = Promise.resolve().then(function() {
                 return (
@@ -699,13 +659,15 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
                 );
             });
             const __timerPromise = new Promise(function(_, reject) {
-                setTimeout(function() { reject(new Error("webview.eval timed out")); }, __argTimeoutMs);
+                __tid = setTimeout(function() { reject(new Error("webview.eval timed out")); }, __argTimeoutMs);
             });
             const __v = await Promise.race([__evalPromise, __timerPromise]);
             const __serialized = (typeof __v === "string") ? __v : JSON.stringify(__v === undefined ? null : __v);
             return { ok: true, value: __serialized };
         } catch (e) {
             return { ok: false, error: String((e && e.message) || e) };
+        } finally {
+            if (__tid !== undefined) { clearTimeout(__tid); }
         }
         """
 
@@ -721,12 +683,15 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
                 activeEvalID = evalID
                 activeEvalContinuation = continuation
-                activeEvalTimeoutTask = Task { [weak self] in
+                activeEvalTimeoutTask = Task { [weak self, weak view] in
                     // Give JS-side setTimeout a tiny 250ms head start before forcibly settling from Swift.
                     let ns = UInt64(effectiveTimeoutMs + 250) * 1_000_000
                     try? await Task.sleep(nanoseconds: ns)
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, self.activeEvalID == evalID else { return }
                     self.finishActiveEval(id: evalID, with: .failure(BridgeError.timedOut))
+                    if let view, let hungSlot = self.slot(for: view) {
+                        self.tearDownSlot(hungSlot, reason: BridgeError.timedOut)
+                    }
                 }
 
                 view.callAsyncJavaScript(
@@ -836,7 +801,7 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
     private static func deleteMatchingCookies(domains: [String], from dataStore: WKWebsiteDataStore) async {
         let allCookies = await dataStore.httpCookieStore.allCookies()
         for cookie in allCookies {
-            if hostMatches(cookie.domain, suffixes: domains) {
+            if DuoNetworkProxyHelper.hostMatches(cookie.domain, suffixes: domains) {
                 await dataStore.httpCookieStore.deleteCookie(cookie)
             }
         }
@@ -932,12 +897,12 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
     static func isDomesticDirectHost(_ url: URL) -> Bool {
         guard let host = url.host else { return false }
-        return hostMatches(host, suffixes: domesticDirectHostSuffixes)
+        return DuoNetworkProxyHelper.hostMatches(host, suffixes: domesticDirectHostSuffixes)
     }
 
     static func isOverseasHost(_ url: URL) -> Bool {
         guard let host = url.host else { return false }
-        return hostMatches(host, suffixes: overseasHostSuffixes)
+        return DuoNetworkProxyHelper.hostMatches(host, suffixes: overseasHostSuffixes)
     }
 
     static func shouldUseProxyPool(for url: URL) -> Bool {
@@ -950,22 +915,7 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
     }
 
     private static func isOverseasCookieDomain(_ rawDomain: String) -> Bool {
-        hostMatches(rawDomain, suffixes: overseasHostSuffixes)
-    }
-
-    private static func hostMatches(_ rawHost: String, suffixes: [String]) -> Bool {
-        let normalized = stripIPv6Brackets(
-            rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
-        )
-        guard !normalized.isEmpty else { return false }
-        for suffix in suffixes {
-            let lower = suffix.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
-            guard !lower.isEmpty else { continue }
-            if normalized == lower || normalized.hasSuffix("." + lower) {
-                return true
-            }
-        }
-        return false
+        DuoNetworkProxyHelper.hostMatches(rawDomain, suffixes: overseasHostSuffixes)
     }
 
     private static func matchingCookies(
@@ -1061,53 +1011,15 @@ public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
 
     static func usesDesktopChromeUserAgent(for url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
-        if hostMatches(host, suffixes: youtubeUserAgentHostSuffixes) {
+        if DuoNetworkProxyHelper.hostMatches(host, suffixes: youtubeUserAgentHostSuffixes) {
             return true
         }
         for site in WebLoginSite.all {
-            if hostMatches(host, suffixes: site.allowedHostSuffixes) {
+            if DuoNetworkProxyHelper.hostMatches(host, suffixes: site.allowedHostSuffixes) {
                 return true
             }
         }
         return false
-    }
-
-    private static func makeProxyConfiguration(from rawProxyURL: String) -> ProxyConfiguration? {
-        let normalized = rawProxyURL.contains("://") ? rawProxyURL : "http://\(rawProxyURL)"
-        guard let components = URLComponents(string: normalized),
-              let host = components.host, !host.isEmpty else {
-            return nil
-        }
-        let scheme = (components.scheme ?? "http").lowercased()
-        let defaultPort: Int
-        switch scheme {
-        case "https": defaultPort = 443
-        case "socks5", "socks5h", "socks": defaultPort = 1080
-        default: defaultPort = 80
-        }
-        let portValue = components.port ?? defaultPort
-        guard portValue > 0, portValue <= 65535,
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(portValue)) else {
-            return nil
-        }
-
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
-        let config: ProxyConfiguration
-        switch scheme {
-        case "socks5", "socks5h", "socks":
-            config = ProxyConfiguration(socksv5Proxy: endpoint)
-        case "https":
-            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
-        case "http":
-            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
-        default:
-            return nil
-        }
-
-        if let user = components.user, !user.isEmpty, let password = components.password {
-            config.applyCredential(username: user, password: password)
-        }
-        return config
     }
 
     private func handleNavigationFailure(_ webView: WKWebView, navigation: WKNavigation?, error: Error) {
@@ -1162,6 +1074,9 @@ extension NativeReverseBridge: WKNavigationDelegate {
         guard webView === activeEvalWebView, navigationContinuation != nil else {
             return
         }
+        if let pendingNavigation, let navigation, navigation !== pendingNavigation {
+            return
+        }
         finishNavigation(with: .success(()))
     }
 
@@ -1211,8 +1126,6 @@ private struct BridgeEnvelope: Decodable {
 }
 
 private struct WebEvalRequest: Decodable {
-    let id: String
-    let method: String
     let params: WebEvalParams
 }
 

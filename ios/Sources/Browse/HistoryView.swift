@@ -7,6 +7,7 @@ public struct HistoryView: View {
     private let metrics: DuoLayoutMetrics
     private let oledBlack: Bool
     public let refreshToken: Int
+    private let isActive: Bool
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
     private let onOpenLogin: ((CoreMode) -> Void)?
     private let onOpenSettings: (() -> Void)?
@@ -19,6 +20,10 @@ public struct HistoryView: View {
     @State private var isManaging: Bool = false
     @State private var showClearAllConfirmation: Bool = false
     @State private var isClearingAll: Bool = false
+    @State private var deletingKeys: Set<String> = []
+    @State private var hasLoadedOnce: Bool = false
+    @State private var dirtyWhileInactive: Bool = false
+    @State private var loadTask: Task<Void, Never>?
 
     public init(
         client: any CoreClientProtocol,
@@ -27,6 +32,7 @@ public struct HistoryView: View {
         metrics: DuoLayoutMetrics,
         oledBlack: Bool = false,
         refreshToken: Int = 0,
+        isActive: Bool = true,
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
@@ -38,6 +44,7 @@ public struct HistoryView: View {
         self.metrics = metrics
         self.oledBlack = oledBlack
         self.refreshToken = refreshToken
+        self.isActive = isActive
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
@@ -73,8 +80,33 @@ public struct HistoryView: View {
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .task(id: refreshToken) {
-            await loadHistory()
+        .onAppear {
+            if isActive && (!hasLoadedOnce || dirtyWhileInactive) {
+                reloadHistory()
+            } else if !isActive {
+                dirtyWhileInactive = true
+            }
+        }
+        .onChange(of: refreshToken) { _, _ in
+            if isActive {
+                reloadHistory()
+            } else {
+                dirtyWhileInactive = true
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                if !hasLoadedOnce || dirtyWhileInactive {
+                    reloadHistory()
+                }
+            } else {
+                loadTask?.cancel()
+                loadTask = nil
+            }
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
         }
         .alert("清空全部观看历史？", isPresented: $showClearAllConfirmation) {
             Button("清空全部", role: .destructive) {
@@ -105,7 +137,7 @@ public struct HistoryView: View {
                 Button("清空全部") {
                     showClearAllConfirmation = true
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger))
+                .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, destructive: true))
                 .disabled(isClearingAll)
 
                 Button(isManaging ? "完成" : "管理") {
@@ -142,24 +174,8 @@ public struct HistoryView: View {
     }
 
     private func sourceChip(title: String, active: Bool, accent: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(active ? .semibold : .regular))
-                .foregroundStyle(active ? DuoTheme.textPrimary : DuoTheme.textSecondary)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(active ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
-                        .overlay(
-                            Capsule().stroke(
-                                active ? accent.opacity(0.65) : DuoTheme.stroke,
-                                lineWidth: 1
-                            )
-                        )
-                )
-        }
-        .buttonStyle(.plain)
+        Button(title, action: action)
+            .buttonStyle(DuoPillButtonStyle(active: active, accent: accent, compact: true))
     }
 
     // MARK: - Content
@@ -238,58 +254,27 @@ public struct HistoryView: View {
 
     private func historyListRow(card: MediaCard) -> some View {
         let accent = DuoTheme.accentColor(for: card.source, modeInfos: modeInfos)
-        let progress = progressFraction(for: card)
+        let isDeleting = deletingKeys.contains(card.uniqueKey)
 
         return HStack(spacing: 12) {
             Button {
                 onOpenCard(card, playbackQueue(for: card))
             } label: {
                 HStack(spacing: 12) {
-                    Color.clear
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        .frame(width: 142)
-                        .overlay {
-                            CoverAsyncImage(
-                                urlString: card.cover,
-                                source: card.source,
-                                loader: imageLoader,
-                                contentMode: .fill
-                            )
-                        }
-                        .overlay(alignment: .topLeading) {
-                            Text(modeLabel(for: card.source))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(DuoTheme.onAccentColor(for: card.source))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(accent.opacity(0.9)))
-                                .padding(5)
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            if let timeBadge = resumeTimestampText(for: card) {
-                                Text(timeBadge)
-                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.black.opacity(0.75)))
-                                    .padding(5)
-                            }
-                        }
-                        .overlay(alignment: .bottom) {
-                            if let progress {
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Rectangle().fill(Color.white.opacity(0.28))
-                                        Rectangle().fill(accent).frame(width: geo.size.width * progress)
-                                    }
-                                }
-                                .frame(height: 3)
-                            }
-                        }
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
+                    MediaCardCoverView(
+                        card: card,
+                        ratio: 16.0 / 9.0,
+                        accent: accent,
+                        imageLoader: imageLoader,
+                        cornerRadius: 10,
+                        showSourceBadge: true,
+                        sourceLabel: modeLabel(for: card.source),
+                        onAccentColor: DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos),
+                        showTopTrailingBadge: false,
+                        showBottomLeadingBadge: false,
+                        bottomTrailingBadge: resumeTimestampText(for: card)
+                    )
+                    .frame(width: 142)
 
                     VStack(alignment: .leading, spacing: 5) {
                         Text(card.title.isEmpty ? "未命名" : card.title)
@@ -324,9 +309,10 @@ public struct HistoryView: View {
                 } label: {
                     Image(systemName: "trash.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DuoTheme.danger)
                 }
                 .buttonStyle(.plain)
+                .disabled(isDeleting || isClearingAll)
             }
         }
         .padding(10)
@@ -341,6 +327,7 @@ public struct HistoryView: View {
 
     private func historyGridCard(card: MediaCard) -> some View {
         let accent = DuoTheme.accentColor(for: card.source, modeInfos: modeInfos)
+        let isDeleting = deletingKeys.contains(card.uniqueKey)
 
         return ZStack(alignment: .topTrailing) {
             MediaCardTile(
@@ -362,10 +349,11 @@ public struct HistoryView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.white, .red)
+                        .foregroundStyle(DuoTheme.textPrimary, DuoTheme.danger)
                         .shadow(color: .black.opacity(0.4), radius: 4)
                 }
                 .buttonStyle(.plain)
+                .disabled(isDeleting || isClearingAll)
                 .padding(6)
             }
         }
@@ -397,11 +385,6 @@ public struct HistoryView: View {
         return filteredItems.filter {
             $0.source == card.source && $0.isVertical && $0.totalEpisodes <= 1
         }
-    }
-
-    private func progressFraction(for card: MediaCard) -> CGFloat? {
-        guard card.progressSec > 0, card.durationSec > 0 else { return nil }
-        return min(1.0, max(0.03, CGFloat(card.progressSec) / CGFloat(card.durationSec)))
     }
 
     private func resumeEpisodeBadge(for card: MediaCard) -> String? {
@@ -454,20 +437,37 @@ public struct HistoryView: View {
 
     // MARK: - Networking
 
+    private func reloadHistory() {
+        loadTask?.cancel()
+        loadTask = Task {
+            await loadHistory()
+        }
+    }
+
     private func loadHistory() async {
+        dirtyWhileInactive = false
         isLoading = true
         error = nil
         do {
             let fetched = try await client.history(limit: 80)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                dirtyWhileInactive = true
+                return
+            }
             items = fetched
+            hasLoadedOnce = true
             if let selectedSource, !fetched.contains(where: { $0.source == selectedSource }) {
                 self.selectedSource = nil
             }
             isLoading = false
         } catch is CancellationError {
+            dirtyWhileInactive = true
             return
         } catch {
+            guard !Task.isCancelled else {
+                dirtyWhileInactive = true
+                return
+            }
             let detail = browseErrorDetail(from: error)
             self.error = detail
             self.isLoading = false
@@ -478,8 +478,11 @@ public struct HistoryView: View {
     }
 
     private func deleteCard(_ card: MediaCard) async {
-        let backupItems = items
-        let backupSource = selectedSource
+        let key = card.uniqueKey
+        guard !deletingKeys.contains(key), !isClearingAll else { return }
+        deletingKeys.insert(key)
+        defer { deletingKeys.remove(key) }
+
         withAnimation(.easeInOut(duration: 0.2)) {
             items.removeAll { $0.source == card.source && $0.id == card.id }
             if let activeSource = selectedSource, !items.contains(where: { $0.source == activeSource }) {
@@ -493,11 +496,8 @@ public struct HistoryView: View {
             try await client.deleteHistory(source: card.source, id: card.id)
             onToast?("已删除「\(card.title)」")
         } catch {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                items = backupItems
-                selectedSource = backupSource
-            }
             onToast?(browseErrorDetail(from: error).message)
+            await loadHistory()
         }
     }
 

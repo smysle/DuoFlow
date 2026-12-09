@@ -1,7 +1,8 @@
 import Foundation
+import Network
 import UIKit
 
-// MARK: - Core Runtime Contract
+// MARK: - Core Runtime Crash Report
 
 public struct CoreCrashReport: Equatable, Sendable {
     public let stage: String
@@ -15,15 +16,85 @@ public struct CoreCrashReport: Equatable, Sendable {
     }
 }
 
-public protocol CoreRuntimeProtocol: AnyObject {
-    var currentEndpoint: CoreEndpoint? { get }
-    func pendingCrashReport() -> CoreCrashReport?
-    func clearCrashMarker()
-    func start(systemProxy: String, supportsAV1: Bool) throws -> CoreEndpoint
-    func suspend()
-    func resume() throws -> CoreEndpoint
-    func trimMemory(level: Int)
-    func stop()
+// MARK: - Shared Proxy & Host Matching Utilities
+
+public enum DuoNetworkProxyHelper {
+    /// Builds a `Network.ProxyConfiguration` for `http://`, `https://`, or `socks5://`
+    /// (including `socks5h://` and `socks://`) proxy URLs, handling optional credentials and
+    /// IPv4, IPv6, and hostname targets cleanly.
+    public static func makeProxyConfiguration(from rawURL: String) -> ProxyConfiguration? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let components = URLComponents(string: normalized),
+              let rawHost = components.host else {
+            return nil
+        }
+        let host = stripIPv6Brackets(rawHost.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !host.isEmpty else { return nil }
+
+        let scheme = (components.scheme ?? "http").lowercased()
+        let defaultPort: Int
+        switch scheme {
+        case "https":
+            defaultPort = 443
+        case "socks5", "socks5h", "socks":
+            defaultPort = 1080
+        case "http":
+            defaultPort = 80
+        default:
+            return nil
+        }
+
+        let portValue = components.port ?? defaultPort
+        guard portValue > 0, portValue <= 65535,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(portValue)) else {
+            return nil
+        }
+
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let config: ProxyConfiguration
+        switch scheme {
+        case "socks5", "socks5h", "socks":
+            config = ProxyConfiguration(socksv5Proxy: endpoint)
+        case "https":
+            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
+        case "http":
+            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        default:
+            return nil
+        }
+
+        if let user = components.user, !user.isEmpty {
+            config.applyCredential(username: user, password: components.password ?? "")
+        }
+        return config
+    }
+
+    /// Returns `true` when `host` equals `suffix` or is a subdomain of `suffix`,
+    /// ignoring case, surrounding whitespace/dots, and IPv6 brackets.
+    public static func hostMatches(_ host: String, suffix: String) -> Bool {
+        let normalizedHost = stripIPv6Brackets(
+            host.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        )
+        let normalizedSuffix = stripIPv6Brackets(
+            suffix.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        )
+        guard !normalizedHost.isEmpty, !normalizedSuffix.isEmpty else { return false }
+        return normalizedHost == normalizedSuffix || normalizedHost.hasSuffix("." + normalizedSuffix)
+    }
+
+    /// Returns `true` when `host` matches any suffix in `suffixes`.
+    public static func hostMatches(_ host: String, suffixes: [String]) -> Bool {
+        suffixes.contains { hostMatches(host, suffix: $0) }
+    }
+
+    private static func stripIPv6Brackets(_ host: String) -> String {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            return String(host.dropFirst().dropLast())
+        }
+        return host
+    }
 }
 
 // MARK: - Core HTTP/WS API Client Contract
@@ -102,10 +173,6 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
 }
 
 public extension CoreClientProtocol {
-    func importAuthRaw(mode: CoreMode, rawBody: Data) async throws -> AuthModeStatus {
-        try await importAuthRaw(mode: mode, rawBody: rawBody, contentType: "application/json; charset=utf-8")
-    }
-
     /// Formats arbitrary pasted credentials (JSON cookie array/object, `k=v;`, Netscape `cookies.txt`,
     /// cURL snippet, Renren token, or Live platform+cookie payload) for `POST /api/v1/auth/{mode}/import`.
     func importAuthPayload(
@@ -160,27 +227,6 @@ public extension CoreClientProtocol {
             : "text/plain; charset=utf-8"
         return try await importAuthRaw(mode: mode, rawBody: rawData, contentType: contentType)
     }
-
-    func installPlugin(_ bundle: PluginBundleInput) async throws -> PluginInfo {
-        let data = try JSONEncoder().encode(bundle)
-        return try await installPlugin(bundleJSON: data)
-    }
-
-    func verifyPlugin(id: String) async throws -> PluginVerifyReport {
-        try await verifyPlugin(id: id, probeNetwork: false)
-    }
-}
-
-// MARK: - Native Reverse Bridge Contract
-
-@MainActor
-public protocol NativeReverseBridgeProtocol: AnyObject {
-    func start()
-    func stop()
-    func trimMemory()
-    func updateProxy(_ proxyURL: String)
-    func syncCookies(_ cookies: [WebAuthCookie], for mode: CoreMode) async
-    func clearCookies(for mode: CoreMode) async
 }
 
 // MARK: - Authenticated Image Loader Contract
@@ -201,11 +247,6 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
     public let primaryCookieDomain: String
     public let allowedHostSuffixes: [String]
     public let requiredCookieNames: Set<String>
-
-    /// Canonical primary cookie URL matching Android `WebLoginSite.cookieUrl` (e.g. `https://fanqienovel.com/`).
-    public var cookieURL: URL? {
-        URL(string: "https://\(primaryCookieDomain)/")
-    }
 
     public init(
         mode: CoreMode,
@@ -229,10 +270,7 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
     /// True when `rawDomain` matches `primaryCookieDomain` (exact or subdomain), preventing cross-domain
     /// SSO cookies (such as `douyin.com` during Fanqie login) from contaminating this site's cookie export.
     public func matchesPrimaryCookieDomain(_ rawDomain: String) -> Bool {
-        let host = rawDomain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        let target = primaryCookieDomain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        guard !host.isEmpty, !target.isEmpty else { return false }
-        return host == target || host.hasSuffix("." + target)
+        DuoNetworkProxyHelper.hostMatches(rawDomain, suffix: primaryCookieDomain)
     }
 
     public static let all: [WebLoginSite] = [

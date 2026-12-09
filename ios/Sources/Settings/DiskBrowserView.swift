@@ -36,11 +36,12 @@ public struct DiskBrowserView: View {
     public let onOpenSettings: (() -> Void)?
     public let onClearInitialDisk: (() -> Void)?
     public let onToast: ((String) -> Void)?
-    public let onPlayDiskEntries: (DiskEntry, [DiskEntry]) -> Void
+    public let onPlayCardWithQueue: (MediaCard, [MediaCard]) -> Void
 
     @State private var disks: [SourceEntry] = []
     @State private var isLoadingDisks: Bool = true
     @State private var disksError: Error?
+    @State private var actionError: String = ""
 
     @State private var selectedDisk: SourceEntry?
     @State private var breadcrumbs: [BreadcrumbNode] = []
@@ -50,36 +51,8 @@ public struct DiskBrowserView: View {
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: Int = 0
 
-    /// Primary initializer delivering the tapped `DiskEntry` together with all sibling playable files
-    /// in the current directory so the player can step seamlessly through the folder.
-    public init(
-        client: any CoreClientProtocol,
-        imageLoader: (any CoverImageLoaderProtocol)? = nil,
-        initialDisk: SourceEntry? = nil,
-        modeInfos: [ModeInfo] = [],
-        oledBlack: Bool = false,
-        onOpenSources: (() -> Void)? = nil,
-        onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil,
-        onClearInitialDisk: (() -> Void)? = nil,
-        onToast: ((String) -> Void)? = nil,
-        onPlayDiskQueue: @escaping (DiskEntry, [DiskEntry]) -> Void
-    ) {
-        self.client = client
-        self.imageLoader = imageLoader
-        self.initialDisk = initialDisk
-        self.modeInfos = modeInfos
-        self.oledBlack = oledBlack
-        self.onOpenSources = onOpenSources
-        self.onOpenLogin = onOpenLogin
-        self.onOpenSettings = onOpenSettings
-        self.onClearInitialDisk = onClearInitialDisk
-        self.onToast = onToast
-        self.onPlayDiskEntries = onPlayDiskQueue
-    }
-
-    /// Convenience initializer converting tapped `DiskEntry` values and all sibling playable files
-    /// in the current folder directly into `(MediaCard, [MediaCard])`.
+    /// Primary initializer delivering the tapped file and all sibling playable files in the
+    /// current folder as `(MediaCard, [MediaCard])`.
     public init(
         client: any CoreClientProtocol,
         imageLoader: (any CoverImageLoaderProtocol)? = nil,
@@ -93,85 +66,17 @@ public struct DiskBrowserView: View {
         onToast: ((String) -> Void)? = nil,
         onPlayCardWithQueue: @escaping (MediaCard, [MediaCard]) -> Void
     ) {
-        self.init(
-            client: client,
-            imageLoader: imageLoader,
-            initialDisk: initialDisk,
-            modeInfos: modeInfos,
-            oledBlack: oledBlack,
-            onOpenSources: onOpenSources,
-            onOpenLogin: onOpenLogin,
-            onOpenSettings: onOpenSettings,
-            onClearInitialDisk: onClearInitialDisk,
-            onToast: onToast,
-            onPlayDiskQueue: { entry, siblings in
-                let card = entry.asMediaCard
-                let queue = siblings.isEmpty ? [card] : siblings.map(\.asMediaCard)
-                onPlayCardWithQueue(card, queue)
-            }
-        )
-    }
-
-    /// Backward-compatible single-entry initializer.
-    public init(
-        client: any CoreClientProtocol,
-        imageLoader: (any CoverImageLoaderProtocol)? = nil,
-        initialDisk: SourceEntry? = nil,
-        modeInfos: [ModeInfo] = [],
-        oledBlack: Bool = false,
-        onOpenSources: (() -> Void)? = nil,
-        onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil,
-        onClearInitialDisk: (() -> Void)? = nil,
-        onToast: ((String) -> Void)? = nil,
-        onPlayDiskEntry: @escaping (DiskEntry) -> Void
-    ) {
-        self.init(
-            client: client,
-            imageLoader: imageLoader,
-            initialDisk: initialDisk,
-            modeInfos: modeInfos,
-            oledBlack: oledBlack,
-            onOpenSources: onOpenSources,
-            onOpenLogin: onOpenLogin,
-            onOpenSettings: onOpenSettings,
-            onClearInitialDisk: onClearInitialDisk,
-            onToast: onToast,
-            onPlayDiskQueue: { entry, _ in
-                onPlayDiskEntry(entry)
-            }
-        )
-    }
-
-    /// Backward-compatible single-card initializer.
-    public init(
-        client: any CoreClientProtocol,
-        imageLoader: (any CoverImageLoaderProtocol)? = nil,
-        initialDisk: SourceEntry? = nil,
-        modeInfos: [ModeInfo] = [],
-        oledBlack: Bool = false,
-        onOpenSources: (() -> Void)? = nil,
-        onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil,
-        onClearInitialDisk: (() -> Void)? = nil,
-        onToast: ((String) -> Void)? = nil,
-        onPlayCard: @escaping (MediaCard) -> Void
-    ) {
-        self.init(
-            client: client,
-            imageLoader: imageLoader,
-            initialDisk: initialDisk,
-            modeInfos: modeInfos,
-            oledBlack: oledBlack,
-            onOpenSources: onOpenSources,
-            onOpenLogin: onOpenLogin,
-            onOpenSettings: onOpenSettings,
-            onClearInitialDisk: onClearInitialDisk,
-            onToast: onToast,
-            onPlayDiskQueue: { entry, _ in
-                onPlayCard(entry.asMediaCard)
-            }
-        )
+        self.client = client
+        self.imageLoader = imageLoader
+        self.initialDisk = initialDisk
+        self.modeInfos = modeInfos
+        self.oledBlack = oledBlack
+        self.onOpenSources = onOpenSources
+        self.onOpenLogin = onOpenLogin
+        self.onOpenSettings = onOpenSettings
+        self.onClearInitialDisk = onClearInitialDisk
+        self.onToast = onToast
+        self.onPlayCardWithQueue = onPlayCardWithQueue
     }
 
     private var accentColor: Color {
@@ -202,18 +107,25 @@ public struct DiskBrowserView: View {
             reconcileInitialDisk()
         }
         .onChange(of: initialDisk?.id) { _, _ in
-            if let disk = initialDisk {
-                if !isLoadingDisks && disksError == nil {
-                    if let matched = disks.first(where: { $0.id == disk.id }) {
+            guard let disk = initialDisk else { return }
+            if let matched = disks.first(where: { $0.id == disk.id }) {
+                if selectedDisk?.id != matched.id {
+                    openDisk(matched)
+                }
+            } else {
+                Task { @MainActor in
+                    await loadDisks()
+                    guard !Task.isCancelled, let latestInitial = initialDisk, latestInitial.id == disk.id else { return }
+                    if let matched = disks.first(where: { $0.id == latestInitial.id }) {
                         if selectedDisk?.id != matched.id {
                             openDisk(matched)
                         }
-                    } else {
-                        // Requested initialDisk no longer exists -> clear and stay on disk list instead of 404.
+                    } else if disksError == nil {
+                        // Still absent after refreshing -> clear and stay on disk list instead of 404.
                         returnToDiskList(clearInitialDisk: true)
+                    } else if selectedDisk?.id != latestInitial.id {
+                        openDisk(latestInitial)
                     }
-                } else if selectedDisk?.id != disk.id {
-                    openDisk(disk)
                 }
             }
         }
@@ -230,6 +142,7 @@ public struct DiskBrowserView: View {
         if isLoadingDisks && disks.isEmpty {
             VStack(spacing: 12) {
                 ProgressView()
+                    .tint(accentColor)
                 Text("正在加载网盘列表…")
                     .font(.subheadline)
                     .foregroundStyle(DuoTheme.textSecondary)
@@ -270,6 +183,23 @@ public struct DiskBrowserView: View {
             .padding(24)
         } else {
             List {
+                if !actionError.isEmpty {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DuoTheme.danger)
+                            Text(actionError)
+                                .font(.footnote)
+                                .foregroundStyle(DuoTheme.textPrimary)
+                            Spacer()
+                            Button("关闭") { actionError = "" }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    .listRowBackground(DuoTheme.danger.opacity(0.16))
+                }
+
                 Section("已配置的网盘 · \(disks.count)") {
                     ForEach(disks) { disk in
                         Button {
@@ -280,7 +210,7 @@ public struct DiskBrowserView: View {
                                     .font(.title3)
                                     .foregroundStyle(accentColor)
                                     .frame(width: 34, height: 34)
-                                    .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                                    .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -335,6 +265,7 @@ public struct DiskBrowserView: View {
             if isLoadingEntries && entries.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
+                        .tint(accentColor)
                     Text("正在读取目录…")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -367,6 +298,21 @@ public struct DiskBrowserView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
+                    if !actionError.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DuoTheme.danger)
+                            Text(actionError)
+                                .font(.footnote)
+                                .foregroundStyle(DuoTheme.textPrimary)
+                            Spacer()
+                            Button("关闭") { actionError = "" }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                        }
+                        .listRowBackground(DuoTheme.danger.opacity(0.16))
+                    }
+
                     ForEach(entries) { entry in
                         entryRow(entry, disk: disk)
                     }
@@ -409,20 +355,8 @@ public struct DiskBrowserView: View {
                             jumpToBreadcrumb(index: index, disk: disk)
                         } label: {
                             Text(node.title)
-                                .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? DuoTheme.textPrimary : DuoTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(isCurrent ? accentColor.opacity(0.24) : DuoTheme.surfaceElevated)
-                                        .overlay(
-                                            Capsule()
-                                                .stroke(isCurrent ? accentColor.opacity(0.65) : Color.clear, lineWidth: 1)
-                                        )
-                                )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DuoPillButtonStyle(active: isCurrent, accent: accentColor, compact: true))
                     }
                 }
                 .padding(.vertical, 4)
@@ -441,8 +375,10 @@ public struct DiskBrowserView: View {
                 enterDirectory(entry, disk: disk)
             } else {
                 let siblings = playableSiblingEntries
-                let queue = siblings.contains(where: { $0.id == entry.id }) ? siblings : [entry]
-                onPlayDiskEntries(entry, queue)
+                let queueEntries = siblings.contains(where: { $0.id == entry.id }) ? siblings : [entry]
+                let card = entry.asMediaCard
+                let queue = queueEntries.isEmpty ? [card] : queueEntries.map(\.asMediaCard)
+                onPlayCardWithQueue(card, queue)
             }
         } label: {
             HStack(spacing: 12) {
@@ -488,7 +424,7 @@ public struct DiskBrowserView: View {
         if !entry.isDir, let imageLoader, !entry.cover.isEmpty {
             CoverAsyncImage(urlString: entry.cover, source: .tvbox, loader: imageLoader)
                 .frame(width: 52, height: 36)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         } else {
             let iconName: String = {
                 if entry.isDir { return "folder.fill" }
@@ -496,12 +432,12 @@ public struct DiskBrowserView: View {
                 if entry.isAudioFile { return "music.note" }
                 return "doc.fill"
             }()
-            let iconColor: Color = entry.isDir ? .orange : (entry.isPlayableMedia ? accentColor : DuoTheme.textTertiary)
+            let iconColor: Color = entry.isDir ? DuoTheme.warning : (entry.isPlayableMedia ? accentColor : DuoTheme.textTertiary)
             Image(systemName: iconName)
                 .font(.title3)
                 .foregroundStyle(iconColor)
                 .frame(width: 36, height: 36)
-                .background(DuoTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+                .background(DuoTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -511,16 +447,25 @@ public struct DiskBrowserView: View {
     private func loadDisks() async {
         isLoadingDisks = true
         disksError = nil
+        defer { isLoadingDisks = false }
         do {
             let sources = try await client.tvboxSources()
+            guard !Task.isCancelled else { return }
             disks = sources.disks
+            actionError = ""
             if let current = selectedDisk, !disks.contains(where: { $0.id == current.id }) {
                 returnToDiskList(clearInitialDisk: true)
             }
         } catch {
-            disksError = error
+            if error is CancellationError || Task.isCancelled { return }
+            if !disks.isEmpty {
+                let message = "刷新网盘列表失败：\(error.localizedDescription)"
+                actionError = message
+                onToast?(message)
+            } else {
+                disksError = error
+            }
         }
-        isLoadingDisks = false
     }
 
     @MainActor
@@ -544,6 +489,7 @@ public struct DiskBrowserView: View {
         breadcrumbs = []
         entries = []
         entriesError = nil
+        actionError = ""
         if clearInitialDisk {
             onClearInitialDisk?()
         }
@@ -552,6 +498,7 @@ public struct DiskBrowserView: View {
     @MainActor
     private func openDisk(_ disk: SourceEntry) {
         selectedDisk = disk
+        actionError = ""
         let rootTitle = disk.name.isEmpty ? disk.id : disk.name
         breadcrumbs = [BreadcrumbNode(id: "root::\(disk.id)", title: rootTitle, path: "")]
         entries = []
@@ -639,6 +586,7 @@ public struct DiskBrowserView: View {
             let files = fetched.filter { !$0.isDir }
             entries = dirs + files
             entriesError = nil
+            actionError = ""
             isLoadingEntries = false
         } catch {
             guard !Task.isCancelled, loadGeneration == generation, selectedDisk?.id == disk.id else { return }
@@ -654,7 +602,11 @@ public struct DiskBrowserView: View {
             }
             entriesError = error
             isLoadingEntries = false
-            onToast?("读取目录失败：\(error.localizedDescription)")
+            let message = "读取目录失败：\(error.localizedDescription)"
+            if !entries.isEmpty {
+                actionError = message
+            }
+            onToast?(message)
         }
     }
 }

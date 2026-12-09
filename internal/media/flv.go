@@ -973,6 +973,13 @@ func (p *flvPlan) finish(err error) {
 	p.grewLocked()
 }
 
+func (p *flvPlan) isComplete() bool {
+	p.mu.Lock()
+	done := p.complete
+	p.mu.Unlock()
+	return done
+}
+
 func (p *flvPlan) grewLocked() {
 	close(p.grew)
 	p.grew = make(chan struct{})

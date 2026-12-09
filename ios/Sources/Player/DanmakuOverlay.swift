@@ -25,7 +25,6 @@ public struct DanmakuBullet: Identifiable, Equatable, Sendable {
     public let colorRGB: UInt32
     public let kind: DanmakuKind
     public let lane: Int
-    public let startTimeSec: Double
     public let renderStartSec: Double
     public let durationSec: Double
     public let size: Int
@@ -37,10 +36,9 @@ public struct DanmakuBullet: Identifiable, Equatable, Sendable {
         colorRGB: UInt32,
         kind: DanmakuKind,
         lane: Int,
-        startTimeSec: Double,
+        renderStartSec: Double,
         durationSec: Double,
         size: Int,
-        renderStartSec: Double? = nil,
         widthPx: CGFloat = 0
     ) {
         self.id = id
@@ -48,8 +46,7 @@ public struct DanmakuBullet: Identifiable, Equatable, Sendable {
         self.colorRGB = colorRGB
         self.kind = kind
         self.lane = lane
-        self.startTimeSec = startTimeSec
-        self.renderStartSec = renderStartSec ?? startTimeSec
+        self.renderStartSec = renderStartSec
         self.durationSec = durationSec
         self.size = size
         self.widthPx = widthPx
@@ -66,6 +63,7 @@ public final class DanmakuEngine: ObservableObject {
     public static let fixedDurationSec: Double = 4.0
     public static let catchUpWindowSec: Double = 1.0
     private static let maxRecentItems: Int = 200
+    private static let maxItemsPerSegment: Int = 3_000
     private static let maxSegmentRetries: Int = 3
     private static let segmentRetryBackoffs: [CFTimeInterval] = [2.0, 6.0, 15.0]
     private static let recentPublishIntervalSec: CFTimeInterval = 1.0
@@ -98,12 +96,16 @@ public final class DanmakuEngine: ObservableObject {
 
     public private(set) var isLiveMode: Bool = false
 
+    /// True when a VOD danmaku endpoint is configured (even while segment 0 is still loading or empty).
+    public var hasActiveVODEndpoint: Bool {
+        !isLiveMode && !vodEndpoint.isEmpty
+    }
+
     // High-frequency scheduling state kept non-@Published to prevent 60fps SwiftUI re-diffing.
     private var normalizedBlockKeywords: [String] = []
     private var entries: [DanmakuItem] = []
     private var vodSegments: [Int: [DanmakuItem]] = [:]
     private var manualEntries: [DanmakuItem] = []
-    private var seenKeys: Set<String> = []
     private var cursor: Int = 0
     private var lastTickSec: Double = -.infinity
     private var lastSyncTimeSec: Double = 0
@@ -122,6 +124,7 @@ public final class DanmakuEngine: ObservableObject {
     private var textWidthCache: [String: CGFloat] = [:]
     private var cachedWidthFontScale: Double = 1.0
     private var uiFontCache: [Int: UIFont] = [:]
+    private var swiftUIFontCache: [Int: Font] = [:]
 
     // Smooth media clock anchor + wall-clock bullet travel clock (freezes during pause/buffering).
     private var clockWallAnchor: CFTimeInterval = 0
@@ -167,9 +170,23 @@ public final class DanmakuEngine: ObservableObject {
             activeBullets.removeAll { isBlocked($0.text) }
         }
         if cachedWidthFontScale != fontScale {
-            textWidthCache.removeAll(keepingCapacity: true)
-            uiFontCache.removeAll(keepingCapacity: true)
-            cachedWidthFontScale = fontScale
+            invalidateFontCachesForScaleChange()
+            if !activeBullets.isEmpty {
+                activeBullets = activeBullets.map { bullet in
+                    let refreshedWidth = measureBulletWidth(text: bullet.text, rawSize: bullet.size)
+                    return DanmakuBullet(
+                        id: bullet.id,
+                        text: bullet.text,
+                        colorRGB: bullet.colorRGB,
+                        kind: bullet.kind,
+                        lane: bullet.lane,
+                        renderStartSec: bullet.renderStartSec,
+                        durationSec: bullet.durationSec,
+                        size: bullet.size,
+                        widthPx: refreshedWidth
+                    )
+                }
+            }
         }
         syncRecentItems(currentTimeSec: lastSyncTimeSec, force: true)
         renderRevision &+= 1
@@ -279,14 +296,30 @@ public final class DanmakuEngine: ObservableObject {
         }
 
         if let segment {
+            if cleaned.count > Self.maxItemsPerSegment {
+                cleaned.sort { $0.timeSec < $1.timeSec }
+                var sampled: [DanmakuItem] = []
+                sampled.reserveCapacity(Self.maxItemsPerSegment)
+                let step = Double(cleaned.count) / Double(Self.maxItemsPerSegment)
+                for i in 0..<Self.maxItemsPerSegment {
+                    let idx = min(cleaned.count - 1, Int(Double(i) * step))
+                    sampled.append(cleaned[idx])
+                }
+                cleaned = sampled
+            }
             vodSegments[segment] = cleaned
             rebuildVODEntries()
         } else {
+            var existingKeys = Set<String>()
+            existingKeys.reserveCapacity(entries.count + cleaned.count)
+            for item in entries {
+                existingKeys.insert(dedupeKey(for: item))
+            }
             var added: [DanmakuItem] = []
             added.reserveCapacity(cleaned.count)
             for item in cleaned {
                 let key = dedupeKey(for: item)
-                if seenKeys.insert(key).inserted {
+                if existingKeys.insert(key).inserted {
                     added.append(item)
                 }
             }
@@ -302,9 +335,7 @@ public final class DanmakuEngine: ObservableObject {
         }
 
         if cachedWidthFontScale != fontScale {
-            textWidthCache.removeAll(keepingCapacity: true)
-            uiFontCache.removeAll(keepingCapacity: true)
-            cachedWidthFontScale = fontScale
+            invalidateFontCachesForScaleChange()
         }
         syncRecentItems(currentTimeSec: lastSyncTimeSec, force: true)
         renderRevision &+= 1
@@ -355,9 +386,10 @@ public final class DanmakuEngine: ObservableObject {
             lastSyncTimeSec = currentTimeSec
         }
 
+        guard isRecentPanelVisible else { return }
+
         let nowUptime = ProcessInfo.processInfo.systemUptime
         if !force {
-            guard isRecentPanelVisible else { return }
             guard nowUptime - lastRecentPublishClock >= Self.recentPublishIntervalSec else { return }
         }
         lastRecentPublishClock = nowUptime
@@ -449,13 +481,33 @@ public final class DanmakuEngine: ObservableObject {
         return adjusted
     }
 
+    private func invalidateFontCachesForScaleChange() {
+        textWidthCache.removeAll(keepingCapacity: true)
+        uiFontCache.removeAll(keepingCapacity: true)
+        swiftUIFontCache.removeAll(keepingCapacity: true)
+        cachedWidthFontScale = fontScale
+    }
+
+    /// Returns a cached SwiftUI `Font` for a bullet size at the active `fontScale`, avoiding per-frame allocations in `Canvas`.
+    func swiftUIFont(for rawSize: Int) -> Font {
+        let clampedSize = min(max(rawSize, 18), 32)
+        if cachedWidthFontScale != fontScale {
+            invalidateFontCachesForScaleChange()
+        }
+        if let cached = swiftUIFontCache[clampedSize] {
+            return cached
+        }
+        let pt = Self.bulletFontPointSize(rawSize: clampedSize, fontScale: fontScale)
+        let created = Font.system(size: pt, weight: .semibold)
+        swiftUIFontCache[clampedSize] = created
+        return created
+    }
+
     /// Measures and caches exact pixel width for a bullet's actual font size & `fontScale`.
     func measureBulletWidth(text: String, rawSize: Int) -> CGFloat {
         let clampedSize = min(max(rawSize, 18), 32)
         if cachedWidthFontScale != fontScale {
-            textWidthCache.removeAll(keepingCapacity: true)
-            uiFontCache.removeAll(keepingCapacity: true)
-            cachedWidthFontScale = fontScale
+            invalidateFontCachesForScaleChange()
         }
         let key = "\(clampedSize)|\(text)"
         if let cached = textWidthCache[key] {
@@ -478,26 +530,6 @@ public final class DanmakuEngine: ObservableObject {
         return measured
     }
 
-    /// Returns the cached pixel width for `bullet`, refining with `Canvas` measurement if wider.
-    func cachedWidth(for bullet: DanmakuBullet, measure: () -> CGFloat) -> CGFloat {
-        let clampedSize = min(max(bullet.size, 18), 32)
-        if cachedWidthFontScale != fontScale {
-            textWidthCache.removeAll(keepingCapacity: true)
-            uiFontCache.removeAll(keepingCapacity: true)
-            cachedWidthFontScale = fontScale
-        }
-        let key = "\(clampedSize)|\(bullet.text)"
-        if let cached = textWidthCache[key] {
-            return cached
-        }
-        let measured = max(bullet.widthPx, ceil(measure()))
-        if textWidthCache.count > 512 {
-            textWidthCache.removeAll(keepingCapacity: true)
-        }
-        textWidthCache[key] = measured
-        return measured
-    }
-
     /// Cancels all network tasks and clears all queued and active danmaku.
     public func clear() {
         sessionToken = UUID()
@@ -511,7 +543,6 @@ public final class DanmakuEngine: ObservableObject {
         activeClient = nil
         isLiveMode = false
         entries.removeAll()
-        seenKeys.removeAll()
         recentItems.removeAll()
         internalLoadedCount = 0
         loadedCount = 0
@@ -520,13 +551,12 @@ public final class DanmakuEngine: ObservableObject {
         clockAnchored = false
         renderClockValue = 0
         lastRenderWallTime = nil
-        textWidthCache.removeAll(keepingCapacity: true)
+        textWidthCache.removeAll(keepingCapacity: false)
+        uiFontCache.removeAll(keepingCapacity: false)
+        swiftUIFontCache.removeAll(keepingCapacity: false)
         resetLanes(for: -.infinity)
         renderRevision &+= 1
     }
-
-    public func reset() { clear() }
-    public func stop() { clear() }
 
     /// Advances the lane scheduler to `timeSec` and returns the active on-screen bullets.
     /// - Parameters:
@@ -690,22 +720,23 @@ public final class DanmakuEngine: ObservableObject {
     }
 
     private func rebuildVODEntries() {
-        seenKeys.removeAll(keepingCapacity: true)
-        var merged: [DanmakuItem] = []
         let estimated = manualEntries.count + vodSegments.values.reduce(0) { $0 + $1.count }
+        var seen = Set<String>()
+        seen.reserveCapacity(estimated)
+        var merged: [DanmakuItem] = []
         merged.reserveCapacity(estimated)
 
         for seg in vodSegments.keys.sorted() {
             if let items = vodSegments[seg] {
                 for item in items {
-                    if seenKeys.insert(dedupeKey(for: item)).inserted {
+                    if seen.insert(dedupeKey(for: item)).inserted {
                         merged.append(item)
                     }
                 }
             }
         }
         for item in manualEntries {
-            if seenKeys.insert(dedupeKey(for: item)).inserted {
+            if seen.insert(dedupeKey(for: item)).inserted {
                 merged.append(item)
             }
         }
@@ -863,10 +894,9 @@ public final class DanmakuEngine: ObservableObject {
             colorRGB: Self.parseColorRGB(item.color),
             kind: kind,
             lane: lane,
-            startTimeSec: item.timeSec,
+            renderStartSec: spawnRenderSec,
             durationSec: duration,
             size: item.size,
-            renderStartSec: spawnRenderSec,
             widthPx: bulletWidth
         )
         activeBullets.append(bullet)
@@ -1119,41 +1149,10 @@ public struct DanmakuOverlay: View {
                     var clippedContext = context
                     clippedContext.clip(to: Path(videoRect))
 
-                    var fontCache: [Int: Font] = [:]
-
                     for bullet in bullets {
-                        let clampedSize = min(max(bullet.size, 18), 32)
-                        let font: Font
-                        if let cached = fontCache[clampedSize] {
-                            font = cached
-                        } else {
-                            let pt = DanmakuEngine.bulletFontPointSize(rawSize: clampedSize, fontScale: engine.fontScale)
-                            let created = Font.system(size: pt, weight: .semibold)
-                            fontCache[clampedSize] = created
-                            font = created
-                        }
-
-                        let rgb = bullet.colorRGB
-                        let mainColor = Color(
-                            .sRGB,
-                            red: Double((rgb >> 16) & 0xFF) / 255.0,
-                            green: Double((rgb >> 8) & 0xFF) / 255.0,
-                            blue: Double(rgb & 0xFF) / 255.0,
-                            opacity: opacity
-                        )
-
-                        let mainResolved = clippedContext.resolve(Text(bullet.text).font(font).foregroundStyle(mainColor))
-                        let measuredWidth = engine.cachedWidth(for: bullet) {
-                            mainResolved.measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: rowHeight)).width
-                        }
-
-                        let y: CGFloat
-                        switch bullet.kind {
-                        case .scroll, .top:
-                            y = videoRect.minY + localTopInset + (CGFloat(bullet.lane) + 0.5) * rowHeight
-                        case .bottom:
-                            y = videoRect.maxY - bottomMargin - (CGFloat(bullet.lane) + 0.5) * rowHeight
-                        }
+                        let measuredWidth = bullet.widthPx > 0
+                            ? bullet.widthPx
+                            : engine.measureBulletWidth(text: bullet.text, rawSize: bullet.size)
 
                         let x: CGFloat
                         switch bullet.kind {
@@ -1168,8 +1167,28 @@ public struct DanmakuOverlay: View {
                             x = videoRect.minX + (videoRect.width - measuredWidth) * 0.5
                         }
 
+                        let y: CGFloat
+                        switch bullet.kind {
+                        case .scroll, .top:
+                            y = videoRect.minY + localTopInset + (CGFloat(bullet.lane) + 0.5) * rowHeight
+                        case .bottom:
+                            y = videoRect.maxY - bottomMargin - (CGFloat(bullet.lane) + 0.5) * rowHeight
+                        }
+
+                        let font = engine.swiftUIFont(for: bullet.size)
+                        let rgb = bullet.colorRGB
+                        let mainColor = Color(
+                            .sRGB,
+                            red: Double((rgb >> 16) & 0xFF) / 255.0,
+                            green: Double((rgb >> 8) & 0xFF) / 255.0,
+                            blue: Double(rgb & 0xFF) / 255.0,
+                            opacity: opacity
+                        )
+
+                        // Zero-blur 1pt offset drop shadow avoids full-canvas offscreen Gaussian blur passes at 60/120fps.
                         let shadowResolved = clippedContext.resolve(Text(bullet.text).font(font).foregroundStyle(shadowColor))
                         clippedContext.draw(shadowResolved, at: CGPoint(x: x + 1, y: y + 1), anchor: .leading)
+                        let mainResolved = clippedContext.resolve(Text(bullet.text).font(font).foregroundStyle(mainColor))
                         clippedContext.draw(mainResolved, at: CGPoint(x: x, y: y), anchor: .leading)
                     }
                 }

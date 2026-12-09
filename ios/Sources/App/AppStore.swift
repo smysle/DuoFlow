@@ -24,6 +24,27 @@ public enum LoginSheetRequest: Identifiable, Equatable {
 }
 
 @MainActor
+public final class ToastHostState: ObservableObject {
+    @Published public var message: String?
+
+    public init(message: String? = nil) {
+        self.message = message
+    }
+}
+
+@MainActor
+private final class BackgroundTaskHandle {
+    var id: UIBackgroundTaskIdentifier = .invalid
+
+    func endIfNeeded() {
+        guard id != .invalid else { return }
+        let current = id
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(current)
+    }
+}
+
+@MainActor
 public final class AppStore: ObservableObject {
     @Published public private(set) var bootState: AppBootState = .booting
     @Published public private(set) var modeInfos: [ModeInfo] = []
@@ -41,9 +62,9 @@ public final class AppStore: ObservableObject {
     /// so SwiftUI player/detail/reader stages never reuse stale `@State` across transitions.
     @Published public private(set) var destinationTransitionID: Int = 0
     @Published public var loginSheet: LoginSheetRequest?
-    @Published public var toastMessage: String?
     @Published public var pendingCrashReport: CoreCrashReport?
 
+    public let toastState = ToastHostState()
     public let postureStore = DuoPostureStore()
     public let feedCache = FeedCacheStore()
     public let runtime = CoreRuntime()
@@ -54,18 +75,23 @@ public final class AppStore: ObservableObject {
     private let proxyMonitor = SystemProxyMonitor()
 
     private var destinationStack: [AppDestination] = []
+    private var suspendedPiPDestination: AppDestination?
     private static let maxNavigationStackDepth = 8
 
     private var eventsTask: Task<Void, Never>?
+    private var eventLoopGeneration: UInt64 = 0
+    private var skipNextEventConnectRefresh = false
     private var toastTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
     private var deferredSuspendTask: Task<Void, Never>?
-    private var deferredSuspendBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var deferredSuspendBgTask: BackgroundTaskHandle?
     private var inlineSettingsTask: Task<Void, Never>?
     private var delayedHistoryRefreshTask: Task<Void, Never>?
+    private var lastConfirmedSettings: CoreSettings = CoreSettings()
     private var isCoreSuspended = false
     private var isInBackground = false
     private var hasBootstrapped = false
+    private let hasSavedLastMode: Bool
     private var userSelectedModeSinceLaunch = false
 
     private static let lastModeKey = "duoflow.ios.lastMode"
@@ -75,6 +101,9 @@ public final class AppStore: ObservableObject {
         let defaults = UserDefaults.standard
         if let saved = defaults.string(forKey: Self.lastModeKey), !saved.isEmpty {
             currentMode = CoreMode(saved)
+            hasSavedLastMode = true
+        } else {
+            hasSavedLastMode = false
         }
         groupMemory = ModeGroupMemory.decode(defaults.string(forKey: Self.groupMemoryKey))
     }
@@ -145,6 +174,12 @@ public final class AppStore: ObservableObject {
                 controller.onPiPStateEndedOrFailedInBackground = { [weak self] in
                     self?.suspendIfStillBackgrounded()
                 }
+                controller.onPiPStoppedWhileOffStage = { [weak self] in
+                    self?.handlePiPStoppedWhileOffStage()
+                }
+                controller.onPiPRestoreRequested = { [weak self] in
+                    self?.restorePiPPlayerStage()
+                }
 
                 self.client = coreClient
                 self.imageLoader = loader
@@ -155,9 +190,13 @@ public final class AppStore: ObservableObject {
 
                 bridge.start()
                 self.startProxyMonitoring(initialProxy: sysProxy)
-                self.startEventLoop()
                 await self.loadInitialMetadata()
                 self.bootState = .ready
+                if self.isInBackground {
+                    self.performBackgroundSuspend()
+                } else {
+                    self.startEventLoop(refreshOnFirstConnect: false)
+                }
             } catch {
                 self.bootState = .failed(error.localizedDescription)
             }
@@ -184,13 +223,21 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    private func startEventLoop() {
+    private func startEventLoop(refreshOnFirstConnect: Bool) {
         eventsTask?.cancel()
         guard let client else { return }
+        eventLoopGeneration &+= 1
+        let generation = eventLoopGeneration
+        skipNextEventConnectRefresh = !refreshOnFirstConnect
         eventsTask = Task { [weak self] in
             let stream = client.eventStream { [weak self] in
                 Task { @MainActor [weak self] in
-                    await self?.refreshCompanionAndAuth()
+                    guard let self, self.eventLoopGeneration == generation else { return }
+                    if self.skipNextEventConnectRefresh {
+                        self.skipNextEventConnectRefresh = false
+                        return
+                    }
+                    await self.refreshCompanionAndAuth()
                 }
             }
             for await event in stream {
@@ -227,16 +274,18 @@ public final class AppStore: ObservableObject {
         do {
             let loadedSettings = try await settingsTask
             settings = loadedSettings
+            lastConfirmedSettings = loadedSettings
             playbackController?.applySettings(loadedSettings, autoSelectSubtitleIfNeeded: false)
             applyEffectiveWebViewProxy()
-            reconcileCurrentMode(applyDefaultOnBoot: !userSelectedModeSinceLaunch)
+            reconcileCurrentMode(applyDefaultOnBoot: !hasSavedLastMode && !userSelectedModeSinceLaunch)
         } catch {
             failedCritical = true
             if let retried = try? await client.settings() {
                 settings = retried
+                lastConfirmedSettings = retried
                 playbackController?.applySettings(retried, autoSelectSubtitleIfNeeded: false)
                 applyEffectiveWebViewProxy()
-                reconcileCurrentMode(applyDefaultOnBoot: !userSelectedModeSinceLaunch)
+                reconcileCurrentMode(applyDefaultOnBoot: !hasSavedLastMode && !userSelectedModeSinceLaunch)
                 failedCritical = false
             }
         }
@@ -260,7 +309,9 @@ public final class AppStore: ObservableObject {
             return
         }
         if !visible.contains(currentMode) {
-            let fallback = !hidden.contains(settings.defaultMode) ? settings.defaultMode : (visible.first ?? .tvbox)
+            let fallback = (!hidden.contains(settings.defaultMode) && visible.contains(settings.defaultMode))
+                ? settings.defaultMode
+                : (visible.first ?? .tvbox)
             applyModeSelection(fallback, userInitiated: false)
         }
     }
@@ -281,11 +332,17 @@ public final class AppStore: ObservableObject {
     }
 
     public func applySavedSettings(_ newSettings: CoreSettings) {
-        let previous = settings
+        inlineSettingsTask?.cancel()
+        inlineSettingsTask = nil
+        let previous = lastConfirmedSettings
         settings = newSettings
+        lastConfirmedSettings = newSettings
         playbackController?.applySettings(newSettings)
         applyEffectiveWebViewProxy()
         reconcileCurrentMode()
+        if previous.defaultMode != newSettings.defaultMode {
+            UserDefaults.standard.removeObject(forKey: Self.lastModeKey)
+        }
         if previous.proxyUrl != newSettings.proxyUrl
             || previous.tiktokRegion != newSettings.tiktokRegion
             || previous.skipLive != newSettings.skipLive {
@@ -295,23 +352,29 @@ public final class AppStore: ObservableObject {
     }
 
     public func saveInlineSettings(_ updated: CoreSettings) {
-        let previous = settings
         settings = updated
         playbackController?.applySettings(updated)
         inlineSettingsTask?.cancel()
-        guard let client else { return }
+        guard let client else {
+            inlineSettingsTask = nil
+            return
+        }
         inlineSettingsTask = Task { [weak self] in
             do {
                 let saved = try await client.saveSettings(updated)
                 guard !Task.isCancelled, let self else { return }
                 self.settings = saved
+                self.lastConfirmedSettings = saved
                 self.playbackController?.applySettings(saved)
+                self.inlineSettingsTask = nil
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                self.settings = previous
-                self.playbackController?.applySettings(previous)
+                let rollback = self.lastConfirmedSettings
+                self.settings = rollback
+                self.playbackController?.applySettings(rollback)
+                self.inlineSettingsTask = nil
                 self.showToast("保存设置失败：\(error.localizedDescription)")
             }
         }
@@ -348,6 +411,7 @@ public final class AppStore: ObservableObject {
         if let loadedSettings = try? await settingsTask {
             let proxyChanged = loadedSettings.proxyUrl != settings.proxyUrl
             settings = loadedSettings
+            lastConfirmedSettings = loadedSettings
             playbackController?.applySettings(loadedSettings)
             if proxyChanged {
                 applyEffectiveWebViewProxy()
@@ -372,10 +436,11 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    public func pushDestination(_ next: AppDestination, replaceStack: Bool = false) {
-        if replaceStack {
-            destinationStack.removeAll()
-        } else if destination != .browse {
+    public func pushDestination(_ next: AppDestination) {
+        if isPlayerDestination(next) {
+            suspendedPiPDestination = nil
+        }
+        if destination != .browse {
             // Replace player-to-player directly so Back returns cleanly to Detail or Browse.
             if !(isPlayerDestination(destination) && isPlayerDestination(next)) {
                 destinationStack.append(destination)
@@ -398,12 +463,12 @@ public final class AppStore: ObservableObject {
     }
 
     public func openSettingsTab() {
-        if isPlayerDestination(destination),
-           let playbackController,
-           !playbackController.isAudioBackgroundActive,
-           !playbackController.isPiPActive
-        {
-            playbackController.stop()
+        if isPlayerDestination(destination), let playbackController {
+            if !playbackController.isAudioBackgroundActive && !playbackController.isPiPActive {
+                playbackController.stop()
+            } else if playbackController.isPiPActive {
+                suspendedPiPDestination = destination
+            }
         }
         destinationStack.removeAll()
         destinationTransitionID &+= 1
@@ -428,7 +493,7 @@ public final class AppStore: ObservableObject {
         queue: [MediaCard],
         modeInfos: [ModeInfo]
     ) -> AppDestination? {
-        if card.isReservationOnly {
+        if card.isReservationOnly || card.isUserCard {
             return nil
         }
 
@@ -522,6 +587,10 @@ public final class AppStore: ObservableObject {
             showToast("该剧尚未上线（预约中）")
             return
         }
+        if card.isUserCard {
+            showToast("创作者主页功能敬请期待")
+            return
+        }
         guard let target = Self.resolveCardDestination(card, queue: queue, modeInfos: modeInfos) else {
             return
         }
@@ -566,8 +635,12 @@ public final class AppStore: ObservableObject {
     }
 
     public func openDetailFromShortFeed(_ card: MediaCard) {
-        if let playbackController, !playbackController.isAudioBackgroundActive, !playbackController.isPiPActive {
-            playbackController.stop()
+        if let playbackController {
+            if !playbackController.isAudioBackgroundActive && !playbackController.isPiPActive {
+                playbackController.stop()
+            } else if playbackController.isPiPActive {
+                suspendedPiPDestination = destination
+            }
         }
         pushDestination(.detail(card))
     }
@@ -610,10 +683,73 @@ public final class AppStore: ObservableObject {
             let keepAlive = playbackController.isAudioBackgroundActive || playbackController.isPiPActive
             if !keepAlive {
                 playbackController.stop()
+            } else if playbackController.isPiPActive {
+                suspendedPiPDestination = destination
             }
         }
         scheduleHistoryRefresh()
         popDestination()
+    }
+
+    private func handlePiPStoppedWhileOffStage() {
+        suspendedPiPDestination = nil
+        guard !isPlayerDestination(destination) else { return }
+        guard let playbackController, !playbackController.isAudioBackgroundActive else { return }
+        playbackController.stop()
+        scheduleHistoryRefresh()
+    }
+
+    private func restorePiPPlayerStage() {
+        let saved = suspendedPiPDestination
+        suspendedPiPDestination = nil
+        guard !isPlayerDestination(destination) else { return }
+        guard let controller = playbackController else { return }
+
+        let hasActiveItem = controller.session != nil
+            && controller.player.currentItem != nil
+            && controller.errorMessage == nil
+        let resumeSec: Double? = (hasActiveItem || controller.session?.isLive == true)
+            ? nil
+            : (controller.currentTimeSec > 0 ? controller.currentTimeSec : nil)
+
+        if let saved {
+            switch saved {
+            case .longPlayer(let savedCard, let savedReq, let queue, _):
+                let card = controller.currentCard ?? savedCard
+                let req = controller.lastRequest ?? savedReq
+                pushDestination(.longPlayer(card: card, initialRequest: req, queue: queue, startAtSec: resumeSec))
+                return
+            case .shortFeed(let cards, let startIndex, let savedReq, _):
+                let activeCard = controller.currentCard
+                let idx = activeCard.flatMap { active in
+                    cards.firstIndex(where: { $0.id == active.id && $0.source == active.source })
+                } ?? startIndex
+                let req = controller.lastRequest ?? savedReq
+                pushDestination(.shortFeed(cards: cards, startIndex: idx, initialRequest: req, startAtSec: resumeSec))
+                return
+            case .audioPlayer(let savedCard, let savedReq, _):
+                let card = controller.currentCard ?? savedCard
+                let req = controller.lastRequest ?? savedReq
+                pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
+                return
+            case .browse, .detail, .reader:
+                break
+            }
+        }
+
+        guard let card = controller.currentCard,
+              let req = controller.lastRequest else {
+            return
+        }
+        let modeInfo = modeInfos.first(where: { $0.id == card.source })
+        if card.source.isAudioMode || (card.id.hasPrefix("remote:") && card.isAudioFile) {
+            pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
+        } else if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo)
+            && !(controller.session?.isLive ?? card.isLive) {
+            pushDestination(.shortFeed(cards: [card], startIndex: 0, initialRequest: req, startAtSec: resumeSec))
+        } else {
+            pushDestination(.longPlayer(card: card, initialRequest: req, queue: [], startAtSec: resumeSec))
+        }
     }
 
     private func scheduleHistoryRefresh() {
@@ -667,10 +803,8 @@ public final class AppStore: ObservableObject {
     // MARK: - Scene Lifecycle & Memory Pressure
 
     private func endDeferredSuspendBgTask() {
-        if deferredSuspendBgTask != .invalid {
-            UIApplication.shared.endBackgroundTask(deferredSuspendBgTask)
-            deferredSuspendBgTask = .invalid
-        }
+        deferredSuspendBgTask?.endIfNeeded()
+        deferredSuspendBgTask = nil
     }
 
     private func performBackgroundSuspend(finishBgTaskAfterSuspend: Bool = true) {
@@ -681,19 +815,30 @@ public final class AppStore: ObservableObject {
         deferredSuspendTask?.cancel()
         deferredSuspendTask = nil
 
-        let ownedBgTask: UIBackgroundTaskIdentifier
+        let ownedBgTaskHandle: BackgroundTaskHandle?
         if finishBgTaskAfterSuspend {
-            ownedBgTask = deferredSuspendBgTask
-            deferredSuspendBgTask = .invalid
+            if let existing = deferredSuspendBgTask {
+                ownedBgTaskHandle = existing
+                deferredSuspendBgTask = nil
+            } else {
+                let handle = BackgroundTaskHandle()
+                handle.id = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowCoreSuspend") {
+                    Task { @MainActor in
+                        handle.endIfNeeded()
+                    }
+                }
+                ownedBgTaskHandle = handle
+            }
         } else {
             endDeferredSuspendBgTask()
-            ownedBgTask = .invalid
+            ownedBgTaskHandle = nil
         }
 
         // Pause AVPlayer cleanly before closing loopback listeners so it doesn't hit ECONNREFUSED.
         playbackController?.pauseForBackgroundSuspend()
 
         isCoreSuspended = true
+        eventLoopGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
         reverseBridge?.stop()
@@ -705,11 +850,7 @@ public final class AppStore: ObservableObject {
             await Task.detached(priority: .utility) {
                 runtime.suspend()
             }.value
-            if ownedBgTask != .invalid {
-                await MainActor.run {
-                    UIApplication.shared.endBackgroundTask(ownedBgTask)
-                }
-            }
+            ownedBgTaskHandle?.endIfNeeded()
         }
     }
 
@@ -738,11 +879,14 @@ public final class AppStore: ObservableObject {
                 // If screen lock / disabled Auto-PiP prevented PiP from starting, suspend Go core cleanly before iOS reclaims sockets.
                 deferredSuspendTask?.cancel()
                 endDeferredSuspendBgTask()
-                deferredSuspendBgTask = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowAutoPiPGrace") { [weak self] in
+                let graceHandle = BackgroundTaskHandle()
+                graceHandle.id = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowAutoPiPGrace") { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.suspendIfStillBackgrounded(fromExpirationHandler: true)
+                        graceHandle.endIfNeeded()
                     }
                 }
+                deferredSuspendBgTask = graceHandle
                 deferredSuspendTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 1_800_000_000)
                     guard !Task.isCancelled else { return }
@@ -780,7 +924,7 @@ public final class AppStore: ObservableObject {
                     guard !self.isCoreSuspended else { return }
                     self.client?.updateEndpoint(resumed)
                     self.reverseBridge?.start()
-                    self.startEventLoop()
+                    self.startEventLoop(refreshOnFirstConnect: true)
                     // Report system proxy AFTER Go core listener is back up.
                     _ = await self.proxyMonitor.reportCurrentProxy(force: true)
                     await self.playbackController?.handleCoreResumed(
@@ -790,6 +934,7 @@ public final class AppStore: ObservableObject {
                     )
                 } catch {
                     if !self.isCoreSuspended {
+                        self.isCoreSuspended = true
                         self.showToast("恢复内核失败：\(error.localizedDescription)")
                     }
                 }
@@ -847,6 +992,7 @@ public final class AppStore: ObservableObject {
         case .remoteProxyUpdated:
             if let s = try? await client?.settings() {
                 settings = s
+                lastConfirmedSettings = s
                 playbackController?.applySettings(s)
                 applyEffectiveWebViewProxy()
                 feedCache.invalidateAll()
@@ -869,11 +1015,11 @@ public final class AppStore: ObservableObject {
 
     public func showToast(_ text: String) {
         toastTask?.cancel()
-        toastMessage = text
+        toastState.message = text
         toastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_600_000_000)
             if !Task.isCancelled {
-                self?.toastMessage = nil
+                self?.toastState.message = nil
             }
         }
     }
