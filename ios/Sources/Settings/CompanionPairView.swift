@@ -1,0 +1,1107 @@
+import Darwin
+import Network
+import SwiftUI
+
+// MARK: - Native iOS Bonjour Companion Discovery (_mydouyin-companion._tcp)
+
+/// Discovers desktop/NAS MyDouyin Companions over Bonjour (`_mydouyin-companion._tcp`)
+/// using `Network.framework` (`NWBrowser` + short-lived `NWConnection` endpoint resolution),
+/// which works cleanly with `NSBonjourServices` without requiring Apple's restricted multicast entitlement.
+@MainActor
+private final class CompanionBonjourScanner: ObservableObject {
+    @Published private(set) var peers: [CompanionPeer] = []
+    @Published private(set) var isScanning: Bool = false
+    @Published private(set) var notice: String = ""
+
+    private let worker: BonjourBrowserWorker
+
+    init() {
+        self.worker = BonjourBrowserWorker()
+        self.worker.onUpdate = { [weak self] peers in
+            Task { @MainActor in
+                self?.peers = peers
+            }
+        }
+        self.worker.onNotice = { [weak self] message in
+            Task { @MainActor in
+                self?.notice = message
+            }
+        }
+    }
+
+    deinit {
+        worker.stop()
+    }
+
+    func start() {
+        isScanning = true
+        notice = ""
+        worker.start()
+    }
+
+    func stop() {
+        isScanning = false
+        worker.stop()
+    }
+}
+
+private final class BonjourBrowserWorker: @unchecked Sendable {
+    static let serviceType = "_mydouyin-companion._tcp"
+
+    var onUpdate: (([CompanionPeer]) -> Void)?
+    var onNotice: ((String) -> Void)?
+
+    private let queue = DispatchQueue(label: "com.smysle.duoflow.companion.bonjour")
+    private var browser: NWBrowser?
+    private var resolvers: [String: NWConnection] = [:]
+    private var resolvedPeers: [String: CompanionPeer] = [:]
+
+    deinit {
+        browser?.stateUpdateHandler = nil
+        browser?.browseResultsChangedHandler = nil
+        browser?.cancel()
+        browser = nil
+        for (_, conn) in resolvers {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+        }
+        resolvers.removeAll()
+        resolvedPeers.removeAll()
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopLocked()
+            let params = NWParameters()
+            params.includePeerToPeer = false
+            let browser = NWBrowser(
+                for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil),
+                using: params
+            )
+            browser.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .failed(let error):
+                    self.onNotice?("Bonjour 局域网发现受限（\(error.localizedDescription)），已回退到 Core 探测与手动输入。")
+                case .waiting(let error):
+                    self.onNotice?("等待局域网权限或网络就绪（\(error.localizedDescription)）…")
+                case .ready:
+                    self.onNotice?("")
+                default:
+                    break
+                }
+            }
+            browser.browseResultsChangedHandler = { [weak self] results, _ in
+                self?.handleResultsLocked(results)
+            }
+            self.browser = browser
+            browser.start(queue: self.queue)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        browser?.stateUpdateHandler = nil
+        browser?.browseResultsChangedHandler = nil
+        browser?.cancel()
+        browser = nil
+        for (_, conn) in resolvers {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+        }
+        resolvers.removeAll()
+        resolvedPeers.removeAll()
+        onUpdate?([])
+    }
+
+    private func handleResultsLocked(_ results: Set<NWBrowser.Result>) {
+        var activeKeys = Set<String>()
+
+        for result in results {
+            guard case .service(let serviceName, let type, let domain, _) = result.endpoint else {
+                continue
+            }
+            let key = "\(serviceName)|\(type)|\(domain)"
+            activeKeys.insert(key)
+
+            var txtDict: [String: String] = [:]
+            if case .bonjour(let txtRecord) = result.metadata {
+                txtDict = txtRecord.dictionary
+            }
+
+            let peerId = txtDict["id"] ?? ""
+            let peerName = (txtDict["name"]?.isEmpty == false) ? (txtDict["name"] ?? serviceName) : serviceName
+            let peerVersion = txtDict["ver"] ?? ""
+
+            if var existing = resolvedPeers[key] {
+                if !peerId.isEmpty { existing.id = peerId }
+                if !peerName.isEmpty { existing.name = peerName }
+                if !peerVersion.isEmpty { existing.version = peerVersion }
+                resolvedPeers[key] = existing
+                emitPeersLocked()
+                continue
+            }
+
+            guard resolvers[key] == nil else { continue }
+            resolveEndpointLocked(
+                key: key,
+                endpoint: result.endpoint,
+                peerId: peerId,
+                peerName: peerName,
+                peerVersion: peerVersion
+            )
+        }
+
+        // Remove vanished services
+        let staleKeys = Set(resolvedPeers.keys).subtracting(activeKeys)
+        for key in staleKeys {
+            resolvedPeers.removeValue(forKey: key)
+            resolvers.removeValue(forKey: key)?.cancel()
+        }
+        emitPeersLocked()
+    }
+
+    private func resolveEndpointLocked(
+        key: String,
+        endpoint: NWEndpoint,
+        peerId: String,
+        peerName: String,
+        peerVersion: String
+    ) {
+        let tcpParams = NWParameters.tcp
+        tcpParams.includePeerToPeer = false
+        let conn = NWConnection(to: endpoint, using: tcpParams)
+        resolvers[key] = conn
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            switch state {
+            case .ready:
+                if let remote = conn.currentPath?.remoteEndpoint,
+                   let (host, port) = Self.extractHostPort(from: remote) {
+                    let peer = CompanionPeer(
+                        id: peerId.isEmpty ? "\(host):\(port)" : peerId,
+                        name: peerName,
+                        host: host,
+                        port: port,
+                        version: peerVersion
+                    )
+                    self.resolvedPeers[key] = peer
+                    self.emitPeersLocked()
+                }
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+                if self.resolvers[key] === conn {
+                    self.resolvers.removeValue(forKey: key)
+                }
+            case .failed, .cancelled:
+                conn.stateUpdateHandler = nil
+                if self.resolvers[key] === conn {
+                    self.resolvers.removeValue(forKey: key)
+                }
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: queue)
+
+        // Safety timeout so unresolved services do not hold sockets open
+        queue.asyncAfter(deadline: .now() + 3.0) { [weak self, weak conn] in
+            guard let self, let conn, self.resolvers[key] === conn else { return }
+            self.resolvers.removeValue(forKey: key)
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+        }
+    }
+
+    private func emitPeersLocked() {
+        let sorted = resolvedPeers.values.sorted { lhs, rhs in
+            lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        onUpdate?(sorted)
+    }
+
+    private static func extractHostPort(from endpoint: NWEndpoint) -> (String, Int)? {
+        guard case .hostPort(let host, let port) = endpoint else { return nil }
+        let portInt = Int(port.rawValue)
+        guard portInt > 0 else { return nil }
+
+        switch host {
+        case .ipv4(let v4):
+            guard let str = ipv4String(from: v4.rawValue) else { return nil }
+            return (str, portInt)
+        case .ipv6(let v6):
+            let raw = v6.rawValue
+            // Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) to clean IPv4
+            if raw.count == 16 {
+                let bytes = [UInt8](raw)
+                let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+                if isIPv4Mapped, let v4 = ipv4String(from: Data(bytes[12..<16])) {
+                    return (v4, portInt)
+                }
+            }
+            guard let str = ipv6String(from: raw) else { return nil }
+            // Preserve scope ID (%interface) on link-local IPv6 addresses so URL construction never drops it.
+            if v6.isLinkLocal, let ifaceName = v6.interface?.name, !ifaceName.isEmpty {
+                return ("\(str)%\(ifaceName)", portInt)
+            }
+            return (str, portInt)
+        case .name(let hostname, _):
+            return (hostname, portInt)
+        @unknown default:
+            return nil
+        }
+    }
+
+    private static func ipv4String(from data: Data) -> String? {
+        guard data.count == 4 else { return nil }
+        var addr = in_addr()
+        _ = withUnsafeMutableBytes(of: &addr) { dst in
+            data.copyBytes(to: dst)
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buffer)
+    }
+
+    private static func ipv6String(from data: Data) -> String? {
+        guard data.count == 16 else { return nil }
+        var addr = in6_addr()
+        _ = withUnsafeMutableBytes(of: &addr) { dst in
+            data.copyBytes(to: dst)
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buffer)
+    }
+}
+
+// MARK: - Companion Pairing & Sync View
+
+/// Companion discovery (Bonjour + Go Core probe), manual `host:port` pairing,
+/// 6-digit PIN entry, paired device card, sync, and unpair controls.
+public struct CompanionPairView: View {
+    public let client: any CoreClientProtocol
+    public let status: CompanionStatus
+    public let onCompanionChanged: () -> Void
+    public let isEmbedded: Bool
+    public let accent: Color
+    public let oledBlack: Bool
+    public let autoScanOnAppear: Bool
+    public let onToast: ((String) -> Void)?
+
+    @StateObject private var bonjourScanner = CompanionBonjourScanner()
+
+    @State private var goDiscoveredPeers: [CompanionPeer] = []
+    @State private var isGoDiscovering: Bool = false
+    @State private var discoveryTask: Task<Void, Never>?
+    @State private var discoveryGeneration: Int = 0
+    @State private var discoveryError: String = ""
+    @State private var hasSearchedOnce: Bool = false
+
+    @State private var showManualEntry: Bool = false
+    @State private var manualInput: String = ""
+    @State private var manualError: String = ""
+
+    @State private var pairingTarget: CompanionPeer?
+    @State private var pinCode: String = ""
+    @State private var isPairing: Bool = false
+    @State private var pairingError: String = ""
+    @FocusState private var pinFieldFocused: Bool
+
+    @State private var isSyncing: Bool = false
+    @State private var isUnpairing: Bool = false
+    @State private var confirmUnpair: Bool = false
+    @State private var feedbackMessage: String = ""
+    @State private var feedbackIsError: Bool = false
+
+    public init(
+        client: any CoreClientProtocol,
+        status: CompanionStatus,
+        onCompanionChanged: @escaping () -> Void,
+        isEmbedded: Bool = false,
+        accent: Color = DuoTheme.accent,
+        oledBlack: Bool = false,
+        autoScanOnAppear: Bool = true,
+        onToast: ((String) -> Void)? = nil
+    ) {
+        self.client = client
+        self.status = status
+        self.onCompanionChanged = onCompanionChanged
+        self.isEmbedded = isEmbedded
+        self.accent = accent
+        self.oledBlack = oledBlack
+        self.autoScanOnAppear = autoScanOnAppear
+        self.onToast = onToast
+    }
+
+    private var canvasBackground: Color {
+        DuoTheme.canvasBackground(oledBlack: oledBlack)
+    }
+
+    private var mergedPeers: [CompanionPeer] {
+        Self.mergePeers(bonjour: bonjourScanner.peers, corePeers: goDiscoveredPeers)
+    }
+
+    private var needsInitialManualScanPrompt: Bool {
+        !autoScanOnAppear
+            && !hasSearchedOnce
+            && !isGoDiscovering
+            && !bonjourScanner.isScanning
+            && mergedPeers.isEmpty
+            && !showManualEntry
+    }
+
+    public var body: some View {
+        Group {
+            if isEmbedded {
+                contentStack
+            } else {
+                ScrollView {
+                    contentStack
+                        .padding(16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .background(canvasBackground)
+            }
+        }
+        .onAppear {
+            if autoScanOnAppear && !status.paired {
+                startCombinedDiscovery()
+            }
+        }
+        .onDisappear {
+            stopDiscovery()
+        }
+        .alert("确认解除配对？", isPresented: $confirmUnpair) {
+            Button("取消", role: .cancel) {}
+            Button("解除配对", role: .destructive) {
+                Task { await performUnpair() }
+            }
+        } message: {
+            Text("解除配对后将不再与「\(status.peerName.isEmpty ? "桌面伴侣" : status.peerName)」同步记录与签名能力，可随时重新配对。")
+        }
+    }
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("电脑或 NAS 上的 DuoFlow / MyDouyin 开启「客厅伴侣服务」后，可一键同步片源、账号与观看记录，并将 YouTube/抖音/TikTok 签名与 MyTV Type-3 引擎交给伴侣协同处理。")
+                .font(.footnote)
+                .foregroundStyle(DuoTheme.textSecondary)
+
+            pairedStatusCard
+
+            if !feedbackMessage.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(feedbackIsError ? DuoTheme.danger : DuoTheme.ok)
+                    Text(feedbackMessage)
+                        .font(.footnote)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(feedbackIsError ? DuoTheme.danger.opacity(0.16) : DuoTheme.ok.opacity(0.14))
+                )
+            }
+
+            if let target = pairingTarget {
+                pinEntryCard(for: target)
+            } else if needsInitialManualScanPrompt {
+                manualScanPromptCard
+            } else {
+                discoveryControls
+                if showManualEntry {
+                    manualAddressCard
+                }
+                discoveredPeersSection
+            }
+        }
+    }
+
+    private var manualScanPromptCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("点击下方按钮扫描同一 Wi-Fi 下的桌面端或 NAS 客厅伴侣，也可直接手动输入 IP 地址。")
+                .font(.caption)
+                .foregroundStyle(DuoTheme.textSecondary)
+
+            HStack(spacing: 10) {
+                Button {
+                    showManualEntry = false
+                    startCombinedDiscovery()
+                } label: {
+                    Label("扫描局域网伴侣", systemImage: "dot.radiowaves.left.and.right")
+                }
+                .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+
+                Button {
+                    manualError = ""
+                    showManualEntry = true
+                } label: {
+                    Label("手动输入地址", systemImage: "keyboard")
+                }
+                .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surfaceElevated.opacity(0.55)))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+    }
+
+    private var pairedStatusCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(status.online ? DuoTheme.ok : (status.paired ? Color.orange : DuoTheme.textTertiary))
+                    .frame(width: 12, height: 12)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(statusHeadline)
+                        .font(.headline)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                    if !status.host.isEmpty {
+                        Text("地址：\(Self.formatHostPort(host: status.host, port: status.port))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if !status.lastSyncAt.isEmpty {
+                        Text("上次同步：\(Self.formatSyncTimestamp(status.lastSyncAt))")
+                            .font(.caption)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                if status.paired {
+                    Text(status.online ? "在线" : "离线")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(status.online ? DuoTheme.ok : .orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill((status.online ? DuoTheme.ok : Color.orange).opacity(0.16))
+                        )
+                }
+            }
+
+            if !status.capabilities.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(status.capabilities, id: \.self) { cap in
+                            Text(cap)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DuoTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(DuoTheme.surfaceElevated))
+                        }
+                    }
+                }
+            }
+
+            if status.paired {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(accent)
+                        .padding(.top, 1)
+                    Text("配对后抖音网页签名将优先由已配对桌面端代签，以保护桌面登录态不被挤下线。")
+                        .font(.caption)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated.opacity(0.65)))
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await performSync() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isSyncing {
+                                ProgressView().controlSize(.small).tint(DuoTheme.textPrimary)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(isSyncing ? "同步中…" : "立即同步")
+                        }
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                    .disabled(isSyncing || isUnpairing)
+
+                    Button {
+                        confirmUnpair = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isUnpairing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "link.badge.minus")
+                            }
+                            Text("解除配对")
+                        }
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                    .disabled(isSyncing || isUnpairing)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+    }
+
+    private var statusHeadline: String {
+        if status.online {
+            return "已连接 \(status.peerName.isEmpty ? "客厅伴侣" : status.peerName)"
+        }
+        if status.paired {
+            return "已配对 \(status.peerName.isEmpty ? "客厅伴侣" : status.peerName)"
+        }
+        return "未配对伴侣设备"
+    }
+
+    private var discoveryControls: some View {
+        HStack(spacing: 10) {
+            Button {
+                showManualEntry = false
+                startCombinedDiscovery()
+            } label: {
+                HStack(spacing: 6) {
+                    if isGoDiscovering {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                    }
+                    Text(isGoDiscovering ? "搜索中…" : "扫描局域网伴侣")
+                }
+            }
+            .buttonStyle(DuoPillButtonStyle(active: !showManualEntry, accent: accent))
+            .disabled(isGoDiscovering)
+
+            Button {
+                manualError = ""
+                showManualEntry.toggle()
+            } label: {
+                Label("手动输入地址", systemImage: "keyboard")
+            }
+            .buttonStyle(DuoPillButtonStyle(active: showManualEntry, accent: accent))
+        }
+    }
+
+    private var manualAddressCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("输入桌面端显示的 IP:端口（如 192.168.1.10:43220，留空端口则自动探测）")
+                .font(.caption)
+                .foregroundStyle(DuoTheme.textSecondary)
+
+            HStack(spacing: 8) {
+                TextField("192.168.1.10:43220", text: $manualInput)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(.URL)
+                    .submitLabel(.next)
+                    .onSubmit {
+                        beginManualPairing()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(DuoTheme.stroke, lineWidth: 1))
+
+                Button("下一步") {
+                    beginManualPairing()
+                }
+                .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+            }
+
+            if !manualError.isEmpty {
+                Text(manualError)
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.danger)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(DuoTheme.stroke, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var discoveredPeersSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !bonjourScanner.notice.isEmpty {
+                Text(bonjourScanner.notice)
+                    .font(.caption2)
+                    .foregroundStyle(DuoTheme.textTertiary)
+            }
+
+            if !discoveryError.isEmpty {
+                Text(discoveryError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if !mergedPeers.isEmpty {
+                Text("发现的伴侣设备（轻点开始 6 位码配对）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(DuoTheme.textSecondary)
+
+                VStack(spacing: 8) {
+                    ForEach(mergedPeers) { peer in
+                        Button {
+                            beginPairing(with: peer)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.title3)
+                                    .foregroundStyle(accent)
+                                    .frame(width: 36, height: 36)
+                                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(peer.name.isEmpty ? peer.host : peer.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(DuoTheme.textPrimary)
+                                    Text(Self.formatHostPort(host: peer.host, port: peer.port) + (peer.version.isEmpty ? "" : " · \(peer.version)"))
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(DuoTheme.textSecondary)
+                                }
+
+                                Spacer(minLength: 0)
+
+                                Text("配对")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(DuoTheme.textTertiary)
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(DuoTheme.stroke, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else if hasSearchedOnce && !isGoDiscovering {
+                Text("暂未发现局域网伴侣。请确认电脑/NAS 与 iPhone 在同一 Wi-Fi 并开启「客厅伴侣服务」，或点「手动输入地址」输入 IP:端口。")
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textSecondary)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+            }
+        }
+    }
+
+    private func pinEntryCard(for peer: CompanionPeer) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("与「\(peer.name.isEmpty ? peer.host : peer.name)」配对")
+                        .font(.headline)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                    Text(peer.port > 0 ? Self.formatHostPort(host: peer.host, port: peer.port) : "\(peer.host)（自动探测端口）")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(DuoTheme.textSecondary)
+                }
+                Spacer()
+                Button("取消") {
+                    pairingTarget = nil
+                    pinCode = ""
+                    pairingError = ""
+                    pinFieldFocused = false
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(DuoTheme.textSecondary)
+            }
+
+            Text("请输入电脑/NAS 上显示的 6 位配对码：")
+                .font(.footnote)
+                .foregroundStyle(DuoTheme.textSecondary)
+
+            ZStack {
+                // Visual 6-digit PIN boxes
+                HStack(spacing: 8) {
+                    ForEach(0..<6, id: \.self) { index in
+                        let digit = digitAt(index)
+                        Text(digit)
+                            .font(.system(size: 24, weight: .bold, design: .monospaced))
+                            .foregroundStyle(DuoTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(DuoTheme.surfaceElevated))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(
+                                        index == pinCode.count && pinFieldFocused ? accent : DuoTheme.stroke,
+                                        lineWidth: index == pinCode.count && pinFieldFocused ? 1.5 : 1
+                                    )
+                            )
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    pinFieldFocused = true
+                }
+
+                // Transparent native numeric TextField for system keyboard / paste support
+                TextField("", text: $pinCode)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .focused($pinFieldFocused)
+                    .opacity(0.01)
+                    .frame(height: 52)
+                    .onChange(of: pinCode) { _, newValue in
+                        let digitsOnly = newValue.filter { $0.isASCII && $0.isNumber }
+                        let clipped = String(digitsOnly.prefix(6))
+                        if clipped != pinCode {
+                            pinCode = clipped
+                        }
+                    }
+            }
+
+            if !pairingError.isEmpty {
+                Label(pairingError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.danger)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await submitPairing(peer: peer) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isPairing {
+                            ProgressView().controlSize(.small).tint(DuoTheme.textPrimary)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                        }
+                        Text(isPairing ? "正在配对…" : "确认配对")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                .disabled(isPairing || pinCode.count != 6)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 14).fill(DuoTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent.opacity(0.45), lineWidth: 1))
+        .onAppear {
+            pinFieldFocused = true
+        }
+    }
+
+    private func digitAt(_ index: Int) -> String {
+        guard index < pinCode.count else { return "" }
+        let idx = pinCode.index(pinCode.startIndex, offsetBy: index)
+        return String(pinCode[idx])
+    }
+
+    // MARK: - Actions
+
+    private func startCombinedDiscovery() {
+        discoveryTask?.cancel()
+        discoveryGeneration += 1
+        let generation = discoveryGeneration
+        discoveryError = ""
+        feedbackMessage = ""
+        isGoDiscovering = true
+        bonjourScanner.start()
+
+        discoveryTask = Task {
+            await runCoreDiscovery(generation: generation)
+        }
+    }
+
+    private func stopDiscovery() {
+        discoveryTask?.cancel()
+        discoveryTask = nil
+        discoveryGeneration += 1
+        isGoDiscovering = false
+        bonjourScanner.stop()
+    }
+
+    @MainActor
+    private func runCoreDiscovery(generation: Int) async {
+        do {
+            let peers = try await client.discoverCompanions()
+            guard !Task.isCancelled, discoveryGeneration == generation else { return }
+            goDiscoveredPeers = peers
+        } catch {
+            guard !Task.isCancelled, discoveryGeneration == generation else { return }
+            if !(error is CancellationError), bonjourScanner.peers.isEmpty {
+                discoveryError = "Core 局域网探测未返回结果：\(error.localizedDescription)"
+            }
+        }
+        if discoveryGeneration == generation {
+            isGoDiscovering = false
+            hasSearchedOnce = true
+        }
+    }
+
+    private func beginManualPairing() {
+        manualError = ""
+        guard let parsed = Self.parseManualAddress(manualInput) else {
+            manualError = "地址格式无效，请输入如 192.168.1.10:43220 或 192.168.1.10"
+            return
+        }
+        let peer = CompanionPeer(
+            id: "\(parsed.host):\(parsed.port)",
+            name: parsed.host,
+            host: parsed.host,
+            port: parsed.port,
+            version: ""
+        )
+        showManualEntry = false
+        beginPairing(with: peer)
+    }
+
+    private func beginPairing(with peer: CompanionPeer) {
+        pairingTarget = peer
+        pinCode = ""
+        pairingError = ""
+        feedbackMessage = ""
+        pinFieldFocused = true
+    }
+
+    @MainActor
+    private func submitPairing(peer: CompanionPeer) async {
+        guard !isPairing, pinCode.count == 6 else { return }
+        isPairing = true
+        pairingError = ""
+        defer { isPairing = false }
+
+        do {
+            let result = try await client.pair(PairRequest(host: peer.host, port: peer.port, code: pinCode))
+            if result.paired {
+                stopDiscovery()
+                pairingTarget = nil
+                pinCode = ""
+                pinFieldFocused = false
+                let name = result.peerName.isEmpty ? peer.name : result.peerName
+                reportFeedback("已成功配对「\(name)」，正在同步配置…", isError: false)
+                let synced: Bool
+                do {
+                    try await client.companionSync()
+                    synced = true
+                } catch {
+                    synced = false
+                }
+                reportFeedback(
+                    synced ? "已配对「\(name)」并完成同步。" : "已成功配对「\(name)」，可稍后点击立即同步。",
+                    isError: false
+                )
+                onCompanionChanged()
+            } else {
+                pairingError = "配对未完成，请核对 6 位配对码后重试。"
+            }
+        } catch {
+            pairingError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performSync() async {
+        guard !isSyncing else { return }
+        isSyncing = true
+        feedbackMessage = ""
+        defer { isSyncing = false }
+
+        do {
+            try await client.companionSync()
+            reportFeedback("已与客厅伴侣完成同步。", isError: false)
+            onCompanionChanged()
+        } catch {
+            reportFeedback("同步失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func performUnpair() async {
+        guard !isUnpairing else { return }
+        isUnpairing = true
+        feedbackMessage = ""
+        defer { isUnpairing = false }
+
+        do {
+            try await client.unpair()
+            reportFeedback("已解除与客厅伴侣的配对。", isError: false)
+            onCompanionChanged()
+        } catch {
+            reportFeedback("解除配对失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func reportFeedback(_ message: String, isError: Bool) {
+        if let onToast {
+            onToast(message)
+            if isError {
+                feedbackIsError = true
+                feedbackMessage = message
+            } else {
+                feedbackMessage = ""
+            }
+        } else {
+            feedbackIsError = isError
+            feedbackMessage = message
+        }
+    }
+
+    // MARK: - Pure Helpers
+
+    /// Parses `"host:port"`, `"host"`, `"[ipv6]:port"`, unbracketed IPv6 (`"::1"` / `"fe80::1%en0"`),
+    /// or `"http://host:port"`, normalizing fullwidth Chinese punctuation (`：` / `。`).
+    public static func parseManualAddress(_ raw: String) -> (host: String, port: Int)? {
+        var text = raw
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: "［", with: "[")
+            .replacingOccurrences(of: "］", with: "]")
+            .replacingOccurrences(of: "【", with: "[")
+            .replacingOccurrences(of: "】", with: "]")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        if text.lowercased().hasPrefix("http://") {
+            text = String(text.dropFirst("http://".count))
+        } else if text.lowercased().hasPrefix("https://") {
+            text = String(text.dropFirst("https://".count))
+        }
+        if let slashIdx = text.firstIndex(of: "/") {
+            text = String(text[..<slashIdx])
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        // Bracketed IPv6: [::1]:43220 or [fe80::1%en0]
+        if text.hasPrefix("[") {
+            guard let closeIdx = text.firstIndex(of: "]") else { return nil }
+            let host = String(text[text.index(after: text.startIndex)..<closeIdx])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty else { return nil }
+            let rest = String(text[text.index(after: closeIdx)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.isEmpty { return (host, 0) }
+            guard rest.hasPrefix(":"),
+                  let port = Int(rest.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (1...65535).contains(port) else {
+                return nil
+            }
+            return (host, port)
+        }
+
+        // Standard host, host:port, or unbracketed IPv6 literal
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count == 1 {
+            let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty, host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+                return nil
+            }
+            return (host, 0)
+        }
+        if parts.count == 2 {
+            let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let portStr = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty,
+                  host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  let port = Int(portStr),
+                  (1...65535).contains(port) else {
+                return nil
+            }
+            return (host, port)
+        }
+        // Unbracketed IPv6 address (e.g. "::1", "fe80::1%en0", "2001:db8::1")
+        if isValidIPv6Literal(text) {
+            return (text, 0)
+        }
+        return nil
+    }
+
+    private static func isValidIPv6Literal(_ raw: String) -> Bool {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let zoneIndex = candidate.firstIndex(of: "%") {
+            candidate = String(candidate[..<zoneIndex])
+        }
+        guard !candidate.isEmpty else { return false }
+        var addr6 = in6_addr()
+        return inet_pton(AF_INET6, candidate, &addr6) == 1
+    }
+
+    private static func formatHostPort(host: String, port: Int) -> String {
+        guard port > 0 else { return host }
+        if host.contains(":") && !host.hasPrefix("[") {
+            return "[\(host)]:\(port)"
+        }
+        return "\(host):\(port)"
+    }
+
+    private static func formatSyncTimestamp(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = iso.date(from: trimmed) ?? {
+            let plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
+            return plain.date(from: trimmed)
+        }()
+        guard let date else { return trimmed }
+        let display = DateFormatter()
+        display.locale = Locale(identifier: "zh_CN")
+        display.dateFormat = "MM-dd HH:mm:ss"
+        return display.string(from: date)
+    }
+
+    /// Deduplicates Bonjour peers and Go core probe peers by peer ID or `host:port`.
+    public static func mergePeers(bonjour: [CompanionPeer], corePeers: [CompanionPeer]) -> [CompanionPeer] {
+        var byKey: [String: CompanionPeer] = [:]
+        var order: [String] = []
+
+        func upsert(_ peer: CompanionPeer) {
+            let key = peer.id.isEmpty ? "\(peer.host):\(peer.port)" : peer.id
+            if var existing = byKey[key] {
+                if existing.name.isEmpty || existing.name == existing.host, !peer.name.isEmpty {
+                    existing.name = peer.name
+                }
+                if existing.version.isEmpty && !peer.version.isEmpty {
+                    existing.version = peer.version
+                }
+                if existing.host.contains(":") && !peer.host.contains(":") {
+                    existing.host = peer.host
+                    existing.port = peer.port
+                }
+                byKey[key] = existing
+            } else {
+                byKey[key] = peer
+                order.append(key)
+            }
+        }
+
+        for peer in corePeers { upsert(peer) }
+        for peer in bonjour { upsert(peer) }
+
+        return order.compactMap { byKey[$0] }
+    }
+}

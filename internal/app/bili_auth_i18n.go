@@ -1,0 +1,25 @@
+package app
+
+func init() {
+	enText["登录 bilibili"] = "Sign in to Bilibili"
+	enText["Cookie 登录"] = "Cookie"
+	enText["正在打开 B 站网页登录…"] = "Opening Bilibili web sign-in…"
+	enText["正在准备 B 站网页登录…"] = "Preparing Bilibili web sign-in…"
+	enText["当前环境不支持内置网页登录，请切换至 Cookie 登录或扫码登录"] = "Built-in web sign-in is unavailable here; use Cookie or QR sign-in"
+	enText["需要桌面窗口才能打开内置网页登录，请切换至 Cookie 登录或扫码登录"] = "A desktop window is required for built-in web sign-in; use Cookie or QR sign-in"
+	enText["打开内置网页登录失败，请切换至 Cookie 登录或扫码登录"] = "Failed to open built-in web sign-in; use Cookie or QR sign-in"
+	enText["请在下方页面登录 B 站（支持密码、短信或国际版账号），成功后将自动导入"] = "Sign in below (password, SMS, or international Bilibili); credentials import automatically"
+	enText["网页登录加载失败，可稍后重试或切换至 Cookie 登录"] = "Web sign-in failed to load; retry or switch to Cookie sign-in"
+	enText["登录凭证验证未通过，请重新登录"] = "Sign-in credentials failed verification; please sign in again"
+	enText["尚未检测到 SESSDATA，请先在网页中完成登录"] = "No SESSDATA detected yet; finish signing in on the page first"
+	enText["改用 Cookie 登录"] = "Use Cookie sign-in"
+	enText["返回扫码登录"] = "Back to QR sign-in"
+	enText["粘贴包含 SESSDATA 与 bili_jct 的 Cookie（支持 Header 或 JSON 格式）"] = "Paste cookies containing SESSDATA and bili_jct (HTTP Header or JSON format)"
+	enText["B 站 Cookie 输入框"] = "Bilibili Cookie input"
+	enText["粘贴"] = "Paste"
+	enText["导入并验证"] = "Import & Verify"
+	enText["请先粘贴包含 SESSDATA 的 B 站 Cookie"] = "Please paste a Bilibili Cookie containing SESSDATA first"
+	enText["未在 Cookie 中找到 SESSDATA，请检查粘贴内容"] = "SESSDATA not found in pasted cookies; please check your input"
+	enText["Cookie 无效或已过期，请重新获取并包含有效的 SESSDATA"] = "Cookie is invalid or expired; please provide a valid SESSDATA"
+	enText["验证 Cookie 失败：%s"] = "Failed to verify Cookie: %s"
+}

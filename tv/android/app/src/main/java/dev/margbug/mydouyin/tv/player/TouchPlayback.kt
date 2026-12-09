@@ -1,0 +1,357 @@
+package dev.margbug.mydouyin.tv.player
+
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import androidx.activity.compose.LocalActivity
+import androidx.annotation.OptIn
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import dev.margbug.mydouyin.tv.ui.theme.TvIcons
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.tv.material3.MaterialTheme
+import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.ui.PillButton
+import dev.margbug.mydouyin.tv.ui.formatTime
+import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
+import kotlinx.coroutines.delay
+import kotlin.math.roundToLong
+
+internal enum class TouchVideoScale { FIT, ZOOM }
+
+/**
+ * Picks [TouchVideoScale.ZOOM] vs [TouchVideoScale.FIT] for the mobile short-video stage (#407).
+ *
+ * On portrait phones (e.g. 9:18..9:21), vertical short dramas (~9:16) are close enough in aspect
+ * ratio that center-cropping fills the screen edge-to-edge behind the translucent status bar
+ * without top, bottom, or side black bars. Landscape screens, wider videos (3:4, 1:1, 16:9), and
+ * wide portrait tablets stay [TouchVideoScale.FIT] so picture content and subtitles stay uncropped.
+ */
+internal fun touchShortVideoScale(stageWidth: Dp, stageHeight: Dp, videoAspect: Float): TouchVideoScale {
+    if (stageWidth <= 0.dp || stageHeight <= 0.dp) return TouchVideoScale.FIT
+    if (!videoAspect.isFinite() || videoAspect <= 0f) return TouchVideoScale.FIT
+    val stageAspect = stageWidth.value / stageHeight.value
+    if (stageAspect >= 1f || videoAspect >= 0.7f) return TouchVideoScale.FIT
+    val zoom = if (videoAspect >= stageAspect) {
+        videoAspect / stageAspect <= 1.38f
+    } else {
+        stageAspect / videoAspect <= 1.15f
+    }
+    return if (zoom) TouchVideoScale.ZOOM else TouchVideoScale.FIT
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun TouchPlayerSurface(
+    pb: PlaybackController,
+    modifier: Modifier,
+    scale: TouchVideoScale = TouchVideoScale.FIT,
+) {
+    val targetResizeMode = when (scale) {
+        TouchVideoScale.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        TouchVideoScale.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    }
+    AndroidView(
+        factory = { context -> PlayerView(context).apply {
+            useController = false
+            resizeMode = targetResizeMode
+            setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setEnableComposeSurfaceSyncWorkaround(true)
+        } },
+        modifier = modifier,
+        onRelease = { it.player = null },
+        update = { view ->
+            if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
+            if (view.player !== pb.player) view.player = pb.player
+        },
+    )
+}
+
+@Composable
+internal fun TouchPlayerHeader(title: String, visible: Boolean, modifier: Modifier, onBack: () -> Unit) {
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
+        val previous = activity?.requestedOrientation
+        onDispose {
+            if (activity != null && previous != null && activity.requestedOrientation != previous) {
+                activity.requestedOrientation = previous
+            }
+        }
+    }
+    if (!visible) {
+        Box(
+            modifier.fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color(0x40000000), Color.Transparent)))
+                .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+                .height(12.dp),
+        )
+        return
+    }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    Row(
+        modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color(0xA6000000), Color(0x4D000000), Color.Transparent)))
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PillButton("‹ 返回", onBack)
+        Box(Modifier.weight(1f)) {
+            if (title.isNotEmpty()) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (activity != null) {
+            PillButton(if (landscape) "竖屏" else "横屏", {
+                activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            })
+        }
+    }
+}
+
+internal fun touchSeekPosition(fraction: Float, durationMs: Long): Long =
+    (fraction.coerceIn(0f, 1f).toDouble() * durationMs.coerceAtLeast(0)).roundToLong()
+
+/** Where a press [x] px across a seek bar [width] px wide lands, its track [inset] px in from each end. */
+internal fun seekBarPosition(x: Float, width: Float, inset: Float, durationMs: Long): Long =
+    touchSeekPosition((x - inset) / (width - 2 * inset).coerceAtLeast(1f), durationMs)
+
+/**
+ * A seek bar under a finger or a pointer (#365): a press anywhere jumps there, and a drag follows
+ * it. [onPreview] gets where the press is until it lifts, then null; [onSeek] gets where it lifted.
+ * The press is taken even with no duration to seek in, so it never reaches the picture behind; a
+ * mouse's other buttons pass through, as [dev.margbug.mydouyin.tv.ui.tvPointerClick] lets them.
+ */
+@Composable
+internal fun Modifier.seekBarInput(durationMs: Long, inset: Dp, onPreview: (Long?) -> Unit, onSeek: (Long) -> Unit): Modifier {
+    val preview by rememberUpdatedState(onPreview)
+    val seek by rememberUpdatedState(onSeek)
+    return pointerInput(durationMs) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            down.consume()
+            if (durationMs <= 0) return@awaitEachGesture
+            fun positionAt(x: Float) = seekBarPosition(x, size.width.toFloat(), inset.toPx(), durationMs)
+            var at = positionAt(down.position.x)
+            preview(at)
+            try {
+                if (horizontalDrag(down.id) { change ->
+                        at = positionAt(change.position.x)
+                        preview(at)
+                        change.consume()
+                    }
+                ) seek(at)
+            } finally {
+                preview(null)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TouchSeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit) {
+    var previewMs by remember { mutableStateOf<Long?>(null) }
+    val displayMs = previewMs ?: positionMs
+    val fraction = (displayMs.toFloat() / durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val accent = LocalAccent.current
+    Canvas(
+        Modifier.fillMaxWidth().height(48.dp)
+            .semantics {
+                contentDescription = "播放进度"
+                progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                if (durationMs > 0) setProgress {
+                    onSeek(touchSeekPosition(it, durationMs))
+                    true
+                }
+            }
+            .seekBarInput(durationMs, 8.dp, { previewMs = it }, onSeek),
+    ) {
+        val inset = 8.dp.toPx()
+        val start = Offset(inset, center.y)
+        val end = Offset(size.width - inset, center.y)
+        val thumb = Offset(inset + (end.x - inset) * fraction, center.y)
+        drawLine(Color(0x66FFFFFF), start, end, 4.dp.toPx(), StrokeCap.Round)
+        drawLine(accent, start, thumb, 4.dp.toPx(), StrokeCap.Round)
+        drawCircle(accent, 7.dp.toPx(), thumb)
+    }
+    Text("${formatTime(displayMs / 1000)} / ${formatTime(durationMs / 1000)}", style = MaterialTheme.typography.labelLarge, color = Color.White)
+}
+
+/**
+ * The touch players' lock against stray touches (#164). Locked, a tap on the picture only brings the
+ * lock icon up; the icon unlocks. The state lives in the player screen, so leaving it unlocks.
+ */
+internal enum class TouchLock {
+    OPEN, LOCKED, LOCKED_ICON;
+
+    val locked get() = this != OPEN
+    fun screenTapped() = if (locked) LOCKED_ICON else OPEN
+    fun iconTapped() = if (locked) OPEN else LOCKED_ICON
+    fun iconTimedOut() = if (this == LOCKED_ICON) LOCKED else this
+
+    companion object {
+        const val ICON_MS = 3_000L
+    }
+}
+
+/**
+ * The lock button, shown with the player's controls. Locked, a layer over the whole player takes every
+ * touch (taps, double taps, long presses, swipes) and only shows the icon for [TouchLock.ICON_MS].
+ */
+@Composable
+internal fun BoxScope.TouchLockLayer(lock: TouchLock, controlsShown: Boolean, onChange: (TouchLock) -> Unit) {
+    val current by rememberUpdatedState(lock)
+    val change by rememberUpdatedState(onChange)
+    var taps by remember { mutableIntStateOf(0) }
+    if (lock.locked) {
+        Box(Modifier.matchParentSize().pointerInput(Unit) {
+            detectTapGestures {
+                taps++
+                change(current.screenTapped())
+            }
+        })
+    }
+    LaunchedEffect(lock, taps) {
+        if (lock == TouchLock.LOCKED_ICON) {
+            delay(TouchLock.ICON_MS)
+            change(current.iconTimedOut())
+        }
+    }
+    if (lock == TouchLock.LOCKED_ICON || (lock == TouchLock.OPEN && controlsShown)) {
+        Row(
+            Modifier.align(Alignment.CenterStart)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                .padding(start = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier.size(48.dp).clip(CircleShape).background(Color(0x99000000))
+                    .clickable { change(current.iconTapped()) }
+                    .semantics { contentDescription = if (lock.locked) "解锁屏幕" else "锁定屏幕" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    if (lock.locked) TvIcons.Lock else TvIcons.LockOpen, null,
+                    colorFilter = ColorFilter.tint(Color.White), modifier = Modifier.size(24.dp),
+                )
+            }
+            if (lock.locked) {
+                Text(
+                    "已锁屏，点锁头解锁", style = MaterialTheme.typography.labelLarge, color = Color.White,
+                    modifier = Modifier.background(Color(0x99000000), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+/** A swipe up of [thresholdPx] or more is the next item (+1), down the one before (-1). */
+internal fun swipeStep(dragPx: Float, thresholdPx: Float): Int? = when {
+    dragPx <= -thresholdPx -> 1
+    dragPx >= thresholdPx -> -1
+    else -> null
+}
+
+/** Vertical swipes as [swipeStep]s: the short feed's videos, live channels (#352). */
+@Composable
+internal fun Modifier.verticalSwipeSteps(key: Any?, onStep: (Int) -> Unit): Modifier {
+    val step by rememberUpdatedState(onStep)
+    return pointerInput(key) {
+        var distance = 0f
+        val threshold = 40.dp.toPx()
+        detectVerticalDragGestures(
+            onDragStart = { distance = 0f },
+            onDragEnd = { swipeStep(distance, threshold)?.let(step) },
+        ) { _, delta -> distance += delta }
+    }
+}
+
+@Composable
+internal fun Modifier.shortFeedTouchGestures(
+    pb: PlaybackController,
+    sessionId: String?,
+    onTap: () -> Unit,
+    onStep: (Int) -> Unit,
+): Modifier {
+    val tap by rememberUpdatedState(onTap)
+    return verticalSwipeSteps(sessionId, onStep).pointerInput(pb, sessionId) {
+        var boosted = false
+        detectTapGestures(
+            onTap = { tap() },
+            onLongPress = if (sessionId != null) {
+                {
+                    boosted = true
+                    pb.boost(true)
+                }
+            } else null,
+            onPress = {
+                try {
+                    tryAwaitRelease()
+                } finally {
+                    if (boosted) {
+                        boosted = false
+                        pb.boost(false)
+                    }
+                }
+            },
+        )
+    }
+}

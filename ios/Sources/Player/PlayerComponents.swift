@@ -1,0 +1,934 @@
+import AVFoundation
+import MediaPlayer
+import SwiftUI
+import UIKit
+
+// MARK: - Video Aspect Scaling (TouchPlayback.kt parity)
+
+internal enum PlayerVideoScale {
+    /// Picks `.resizeAspectFill` vs `.resizeAspect` for portrait short-video stages,
+    /// matching `touchShortVideoScale` in `TouchPlayback.kt`:
+    /// - Portrait short clips (~9:16) fill tall portrait phone stages edge-to-edge.
+    /// - Landscape clips (16:9, 4:3), square/3:4 videos, and wide/landscape stages stay `.resizeAspect`.
+    static func shortFeedGravity(stageSize: CGSize, videoAspect: CGFloat) -> AVLayerVideoGravity {
+        guard stageSize.width > 0, stageSize.height > 0, videoAspect.isFinite, videoAspect > 0 else {
+            return .resizeAspect
+        }
+        let stageAspect = stageSize.width / stageSize.height
+        if stageAspect >= 1.0 || videoAspect >= 0.7 {
+            return .resizeAspect
+        }
+        let zoom: Bool
+        if videoAspect >= stageAspect {
+            zoom = (videoAspect / stageAspect) <= 1.38
+        } else {
+            zoom = (stageAspect / videoAspect) <= 1.15
+        }
+        return zoom ? .resizeAspectFill : .resizeAspect
+    }
+}
+
+// MARK: - Touch Screen Lock State Machine (TouchPlayback.kt parity)
+
+internal enum PlayerTouchLock: Equatable {
+    case open
+    case locked
+    case lockedIconVisible
+
+    var isLocked: Bool { self != .open }
+
+    func screenTapped() -> PlayerTouchLock {
+        isLocked ? .lockedIconVisible : .open
+    }
+
+    func iconTapped() -> PlayerTouchLock {
+        isLocked ? .open : .lockedIconVisible
+    }
+
+    func iconTimedOut() -> PlayerTouchLock {
+        self == .lockedIconVisible ? .locked : self
+    }
+}
+
+/// Touch lock layer matching `TouchLockLayer` in `TouchPlayback.kt`:
+/// - When unlocked and controls are shown, displays a subtle lock button on the leading edge.
+/// - When locked, captures all touches over the stage and shows the unlock pill for 3s on tap.
+internal struct PlayerTouchLockOverlay: View {
+    @Binding var lock: PlayerTouchLock
+    let controlsVisible: Bool
+    var onUnlock: (() -> Void)? = nil
+
+    @State private var tapNonce: Int = 0
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if lock.isLocked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        tapNonce &+= 1
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            lock = lock.screenTapped()
+                        }
+                    }
+            }
+
+            if lock == .lockedIconVisible || (lock == .open && controlsVisible) {
+                HStack(spacing: 10) {
+                    Button {
+                        let wasLocked = lock.isLocked
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            lock = lock.iconTapped()
+                        }
+                        if wasLocked {
+                            onUnlock?()
+                        }
+                    } label: {
+                        Image(systemName: lock.isLocked ? "lock.fill" : "lock.open")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(
+                                Circle()
+                                    .fill(Color.black.opacity(0.58))
+                                    .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(lock.isLocked ? "解锁屏幕" : "锁定屏幕")
+
+                    if lock.isLocked {
+                        Text("已锁屏，点锁头解锁")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule()
+                                    .fill(Color.black.opacity(0.64))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            )
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.leading, 14)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .task(id: "\(lock)-\(tapNonce)") {
+            guard lock == .lockedIconVisible else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                lock = lock.iconTimedOut()
+            }
+        }
+    }
+}
+
+// MARK: - Interactive Scrub Bar
+
+/// Shared interactive scrub bar using `@GestureState` so interrupted gestures or Duo posture
+/// transitions can never leave drag state stuck. Provides a 44pt minimum vertical hit target,
+/// accent-colored active track, and glowing thumb (`TouchPlayback.kt` style).
+internal struct PlayerScrubBar: View {
+    let currentSec: Double
+    let durationSec: Double
+    let accent: Color
+    var compact: Bool = false
+    let onSeek: (Double) -> Void
+    var onDraggingChanged: ((Bool) -> Void)? = nil
+
+    @GestureState private var dragSec: Double? = nil
+
+    private var isDragging: Bool { dragSec != nil }
+
+    private var displaySec: Double {
+        dragSec ?? currentSec
+    }
+
+    private var safeDuration: Double {
+        max(durationSec, 1.0)
+    }
+
+    private var progress: Double {
+        min(max(displaySec / safeDuration, 0.0), 1.0)
+    }
+
+    var body: some View {
+        VStack(spacing: compact ? 0 : 2) {
+            GeometryReader { geo in
+                let totalWidth = max(geo.size.width, 1)
+                let horizontalInset: CGFloat = 8
+                let trackWidth = max(totalWidth - horizontalInset * 2, 1)
+                let trackHeight: CGFloat = isDragging ? 5.5 : (compact ? 3.5 : 4.5)
+                let thumbSize: CGFloat = isDragging ? 16 : (compact ? 11 : 14)
+                let activeWidth = trackWidth * progress
+                let thumbCenterX = horizontalInset + activeWidth
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(width: trackWidth, height: trackHeight)
+                        .offset(x: horizontalInset)
+
+                    Capsule()
+                        .fill(accent)
+                        .frame(width: max(0, activeWidth), height: trackHeight)
+                        .offset(x: horizontalInset)
+
+                    Circle()
+                        .fill(accent)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.white.opacity(0.92), lineWidth: isDragging ? 2.5 : 1.8)
+                        )
+                        .shadow(color: accent.opacity(isDragging ? 0.85 : 0.55), radius: isDragging ? 8 : 5, y: 0)
+                        .frame(width: thumbSize, height: thumbSize)
+                        .offset(x: thumbCenterX - thumbSize * 0.5)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($dragSec) { value, state, _ in
+                            guard durationSec > 0 else { return }
+                            let ratio = min(max((value.location.x - horizontalInset) / trackWidth, 0), 1)
+                            state = ratio * durationSec
+                        }
+                        .onEnded { value in
+                            guard durationSec > 0 else { return }
+                            let ratio = min(max((value.location.x - horizontalInset) / trackWidth, 0), 1)
+                            onSeek(ratio * durationSec)
+                        }
+                )
+            }
+            .frame(minHeight: 44, maxHeight: 44)
+            .onChange(of: isDragging) { _, dragging in
+                onDraggingChanged?(dragging)
+            }
+
+            HStack {
+                Text(DuoFormatters.duration(Int(displaySec)))
+                    .foregroundStyle(isDragging ? DuoTheme.textPrimary : DuoTheme.textSecondary)
+                Spacer()
+                Text(DuoFormatters.duration(Int(durationSec)))
+                    .foregroundStyle(DuoTheme.textSecondary)
+            }
+            .font((compact ? Font.caption2 : Font.caption).monospacedDigit())
+            .padding(.horizontal, 4)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(DuoFormatters.duration(Int(displaySec))) / \(DuoFormatters.duration(Int(durationSec)))")
+        .accessibilityAdjustableAction { direction in
+            guard durationSec > 0 else { return }
+            let step = max(5.0, min(15.0, durationSec * 0.05))
+            switch direction {
+            case .increment:
+                onSeek(min(durationSec, currentSec + step))
+            case .decrement:
+                onSeek(max(0, currentSec - step))
+            @unknown default:
+                break
+            }
+        }
+    }
+}
+
+// MARK: - Segmented Translucent-Accent Panel Tabs
+
+/// Shared capsule tab strip styled with MyDouyin's translucent accent tint (`DuoPillButtonStyle` language).
+internal struct PlayerPanelTabs<Tab: Hashable & Identifiable>: View {
+    let tabs: [Tab]
+    @Binding var selection: Tab
+    let accent: Color
+    var compact: Bool = false
+    let title: (Tab) -> String
+
+    var body: some View {
+        HStack(spacing: compact ? 6 : 8) {
+            ForEach(tabs) { tab in
+                let active = selection == tab
+                Button {
+                    selection = tab
+                } label: {
+                    Text(title(tab))
+                        .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, compact ? 8 : 9)
+                        .background(
+                            Capsule()
+                                .fill(active ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
+                                .overlay(
+                                    Capsule().stroke(
+                                        active ? accent.opacity(0.65) : DuoTheme.stroke,
+                                        lineWidth: 1
+                                    )
+                                )
+                        )
+                        .foregroundStyle(active ? DuoTheme.textPrimary : DuoTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+// MARK: - Shared Sheet Chrome
+
+/// Unified NavigationStack sheet container used by all player stages.
+internal struct PlayerSheetChrome<Content: View>: View {
+    let title: String
+    let onDismiss: () -> Void
+    let content: Content
+
+    init(title: String, onDismiss: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.onDismiss = onDismiss
+        self.content = content()
+    }
+
+    var body: some View {
+        NavigationStack {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DuoTheme.surface)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成", action: onDismiss)
+                            .foregroundStyle(DuoTheme.textPrimary)
+                    }
+                }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Shared Episode Grid
+
+/// Adaptive episode grid shared across ShortFeedStage and LongPlayerStage.
+internal struct PlayerEpisodeGrid: View {
+    let episodes: [Episode]
+    let currentEpisodeIndex: Int?
+    let accent: Color
+    var minimumItemWidth: CGFloat = 84
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
+            ForEach(episodes) { ep in
+                let isCurrent = ep.index == currentEpisodeIndex
+                Button {
+                    onSelect(ep.index)
+                } label: {
+                    Text(ep.title.isEmpty ? "第 \(ep.index + 1) 集" : ep.title)
+                        .font(.caption.weight(isCurrent ? .semibold : .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isCurrent ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(isCurrent ? accent.opacity(0.65) : DuoTheme.stroke, lineWidth: 1)
+                                )
+                        )
+                        .foregroundStyle(isCurrent ? DuoTheme.textPrimary : DuoTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+// MARK: - Shared Quality, Route & Speed Pickers
+
+internal struct PlayerQualityPicker: View {
+    enum LayoutStyle {
+        case grid
+        case list
+    }
+
+    let qualities: [Quality]
+    let accent: Color
+    var style: LayoutStyle = .grid
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        switch style {
+        case .grid:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], spacing: 8) {
+                ForEach(qualities) { q in
+                    Button {
+                        onSelect(q.id)
+                    } label: {
+                        Text(q.label)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: q.active, accent: accent))
+                }
+            }
+        case .list:
+            VStack(spacing: 10) {
+                ForEach(qualities) { q in
+                    Button {
+                        onSelect(q.id)
+                    } label: {
+                        HStack {
+                            Text(q.label)
+                            Spacer()
+                            if q.active {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: q.active, accent: accent))
+                }
+            }
+        }
+    }
+}
+
+internal struct PlayerRoutePicker: View {
+    enum LayoutStyle {
+        case grid
+        case list
+    }
+
+    let routes: [RouteRef]
+    let accent: Color
+    var style: LayoutStyle = .grid
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        switch style {
+        case .grid:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
+                ForEach(routes) { route in
+                    Button {
+                        onSelect(route.id)
+                    } label: {
+                        Text(route.name)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: route.active, accent: accent))
+                }
+            }
+        case .list:
+            VStack(spacing: 10) {
+                ForEach(routes) { route in
+                    Button {
+                        onSelect(route.id)
+                    } label: {
+                        HStack {
+                            Text(route.name)
+                            Spacer()
+                            if route.active {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: route.active, accent: accent))
+                }
+            }
+        }
+    }
+}
+
+internal struct PlayerSpeedPicker: View {
+    let speeds: [Float]
+    let currentRate: Float
+    let accent: Color
+    var minimumItemWidth: CGFloat = 72
+    let onSelect: (Float) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
+            ForEach(speeds, id: \.self) { rate in
+                let active = abs(currentRate - rate) < 0.01
+                Button {
+                    onSelect(rate)
+                } label: {
+                    Text(String(format: "%.2g×", rate))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DuoPillButtonStyle(active: active, accent: accent))
+            }
+        }
+    }
+}
+
+// MARK: - Shared Live Comments Panel
+
+/// Reusable live comments list shared by `ShortFeedStage` and `LongPlayerStage`.
+internal struct PlayerCommentsPanel: View {
+    @ObservedObject var controller: PlaybackController
+    let imageLoader: any CoverImageLoaderProtocol
+    let source: CoreMode
+    var accent: Color = DuoTheme.accent
+
+    var body: some View {
+        Group {
+            if controller.comments.isEmpty && controller.isLoadingComments {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("加载评论中...")
+                        .font(.footnote)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if controller.comments.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.title2)
+                        .foregroundStyle(DuoTheme.textTertiary)
+                    Text("暂无评论")
+                        .font(.subheadline)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    Button("刷新评论") {
+                        Task { await controller.loadComments(reset: true) }
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(controller.comments) { item in
+                            HStack(alignment: .top, spacing: 10) {
+                                if !item.avatar.isEmpty {
+                                    CoverAsyncImage(
+                                        urlString: item.avatar,
+                                        source: source,
+                                        loader: imageLoader,
+                                        contentMode: .fill
+                                    )
+                                    .frame(width: 32, height: 32)
+                                    .clipShape(Circle())
+                                } else {
+                                    Circle()
+                                        .fill(DuoTheme.surfaceElevated)
+                                        .frame(width: 32, height: 32)
+                                        .overlay(
+                                            Text(String(item.author.prefix(1)))
+                                                .font(.caption.bold())
+                                                .foregroundStyle(DuoTheme.textSecondary)
+                                        )
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(item.author.isEmpty ? "匿名用户" : item.author)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(DuoTheme.textSecondary)
+                                        Spacer()
+                                        if !item.timeText.isEmpty {
+                                            Text(item.timeText)
+                                                .font(.caption2)
+                                                .foregroundStyle(DuoTheme.textTertiary)
+                                        }
+                                    }
+
+                                    Text(item.text)
+                                        .font(.subheadline)
+                                        .foregroundStyle(DuoTheme.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    HStack(spacing: 14) {
+                                        if item.likeCount > 0 {
+                                            Label(DuoFormatters.count(item.likeCount), systemImage: "hand.thumbsup")
+                                                .font(.caption2)
+                                                .foregroundStyle(DuoTheme.textTertiary)
+                                        }
+                                        if item.replyCount > 0 {
+                                            Label("\(item.replyCount) 回复", systemImage: "arrowshape.turn.up.left")
+                                                .font(.caption2)
+                                                .foregroundStyle(DuoTheme.textTertiary)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(DuoTheme.surfaceElevated.opacity(0.75))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(DuoTheme.stroke, lineWidth: 1)
+                                    )
+                            )
+                        }
+
+                        if controller.commentsHasMore {
+                            Button {
+                                Task { await controller.loadComments(reset: false) }
+                            } label: {
+                                HStack {
+                                    if controller.isLoadingComments {
+                                        ProgressView().tint(.white)
+                                    }
+                                    Text(controller.isLoadingComments ? "加载中..." : "加载更多评论")
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                            .padding(.top, 4)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Shared External Player Picker (Installed First)
+
+internal struct PlayerExternalPlayerPicker: View {
+    @ObservedObject var controller: PlaybackController
+    let accent: Color
+    var onPicked: (() -> Void)? = nil
+
+    var body: some View {
+        let apps = controller.sortedExternalPlayerApps
+        VStack(spacing: 10) {
+            ForEach(apps) { app in
+                let installed = controller.isExternalPlayerInstalled(app)
+                Button {
+                    controller.openInExternalPlayer(scheme: app.rawValue)
+                    onPicked?()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: app.symbolName)
+                        Text("在 \(app.displayName) 中打开")
+                        if installed {
+                            Text("已安装")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(DuoTheme.ok)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(DuoTheme.ok.opacity(0.18)))
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.forward")
+                            .font(.caption)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DuoPillButtonStyle(active: installed, accent: accent))
+            }
+        }
+    }
+}
+
+// MARK: - Shared Subtitle Settings Content
+
+internal struct PlayerSubtitleSettingsContent: View {
+    @ObservedObject var controller: PlaybackController
+    let tracks: [SubtitleTrack]
+    let settings: CoreSettings
+    let accent: Color
+    let onImmediateChange: (_ autoSelectSubtitle: Bool, _ mutate: (inout CoreSettings) -> Void) -> Void
+    let onDebouncedSliderChange: ((inout CoreSettings) -> Void) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle(
+                "显示字幕",
+                isOn: Binding(
+                    get: { settings.subtitles },
+                    set: { val in onImmediateChange(true) { $0.subtitles = val } }
+                )
+            )
+            .tint(accent)
+
+            Toggle(
+                "双语字幕",
+                isOn: Binding(
+                    get: { settings.subtitleBilingual },
+                    set: { val in onImmediateChange(true) { $0.subtitleBilingual = val } }
+                )
+            )
+            .tint(accent)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("字幕大小")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    Spacer()
+                    Text(String(format: "%.2g×", settings.subtitleSize))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(DuoTheme.textPrimary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
+                        set: { val in onDebouncedSliderChange { $0.subtitleSize = val } }
+                    ),
+                    in: DuoPlaybackLimits.subtitleSize
+                )
+                .tint(accent)
+            }
+
+            if let err = controller.subtitleErrorMessage, !err.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.orange.opacity(0.14))
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("字幕轨道")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textSecondary)
+
+                let isOff = !settings.subtitles || controller.selectedSubtitleTrack == nil
+                Button {
+                    onImmediateChange(false) { $0.subtitles = false }
+                    Task { await controller.selectSubtitleTrack(nil) }
+                } label: {
+                    HStack {
+                        Text("关闭字幕")
+                        Spacer()
+                        if isOff {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(accent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DuoPillButtonStyle(active: isOff, accent: accent))
+
+                ForEach(tracks) { track in
+                    let isSelected = settings.subtitles && controller.selectedSubtitleTrack?.id == track.id
+                    Button {
+                        if !settings.subtitles {
+                            onImmediateChange(false) { $0.subtitles = true }
+                        }
+                        Task { await controller.selectSubtitleTrack(track) }
+                    } label: {
+                        HStack {
+                            Text(track.label)
+                            if track.bilingual {
+                                Text("双语")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.16)))
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: isSelected, accent: accent))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Brightness & System Volume Gesture Controller
+
+@MainActor
+internal final class PlayerHardwareAdjuster {
+    static let shared = PlayerHardwareAdjuster()
+
+    private lazy var hiddenVolumeView: MPVolumeView = {
+        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        return view
+    }()
+
+    private var activeWindowScene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    }
+
+    private var activeScreen: UIScreen? {
+        activeWindowScene?.screen
+    }
+
+    private func ensureVolumeViewAttached() {
+        guard hiddenVolumeView.window == nil else { return }
+        guard let window = activeWindowScene?.windows.first(where: { $0.isKeyWindow }) ?? activeWindowScene?.windows.first else {
+            return
+        }
+        window.insertSubview(hiddenVolumeView, at: 0)
+    }
+
+    func currentBrightness() -> CGFloat {
+        activeScreen?.brightness ?? 0.5
+    }
+
+    func setBrightness(_ value: CGFloat) {
+        let clamped = min(max(value, 0.02), 1.0)
+        activeScreen?.brightness = clamped
+    }
+
+    func currentVolume() -> Float {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    func setVolume(_ value: Float) {
+        ensureVolumeViewAttached()
+        let clamped = min(max(value, 0.0), 1.0)
+        if let slider = hiddenVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
+            slider.value = clamped
+        }
+    }
+}
+
+// MARK: - Gesture HUD Feedback Pill
+
+internal enum PlayerGestureOverlayState: Equatable {
+    case scrub(targetSec: Double, durationSec: Double, deltaSec: Double)
+    case brightness(Double)
+    case volume(Double)
+    case seekStep(Int)
+}
+
+internal struct PlayerGestureOverlayBadge: View {
+    let state: PlayerGestureOverlayState
+    let accent: Color
+
+    var body: some View {
+        Group {
+            switch state {
+            case .scrub(let targetSec, let durationSec, let deltaSec):
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: deltaSec >= 0 ? "goforward" : "gobackward")
+                            .foregroundStyle(accent)
+                        Text("\(DuoFormatters.duration(Int(targetSec))) / \(DuoFormatters.duration(Int(durationSec)))")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    let sign = deltaSec >= 0 ? "+" : "-"
+                    Text("\(sign)\(Int(abs(deltaSec).rounded())) 秒")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.76))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                )
+
+            case .brightness(let level):
+                meterPill(icon: level < 0.35 ? "sun.min.fill" : "sun.max.fill", label: "亮度", level: level)
+
+            case .volume(let level):
+                let icon = level <= 0.01 ? "speaker.slash.fill" : (level < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
+                meterPill(icon: icon, label: "音量", level: level)
+
+            case .seekStep(let delta):
+                HStack(spacing: 6) {
+                    Image(systemName: delta >= 0 ? "goforward.10" : "gobackward.10")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(accent)
+                    Text(delta >= 0 ? "快进 \(delta) 秒" : "快退 \(abs(delta)) 秒")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule()
+                        .fill(Color.black.opacity(0.76))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func meterPill(icon: String, label: String, level: Double) -> some View {
+        let clamped = min(max(level, 0), 1)
+        return HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(accent)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                    Text("\(Int((clamped * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.24))
+                        Capsule().fill(accent).frame(width: geo.size.width * clamped)
+                    }
+                }
+                .frame(height: 5)
+            }
+            .frame(width: 112)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.black.opacity(0.76))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+        )
+    }
+}
+
+// MARK: - Stage Local Toast Fallback
+
+internal struct PlayerStageToastOverlay: View {
+    @ObservedObject var controller: PlaybackController
+
+    var body: some View {
+        if controller.onToast == nil, let message = controller.transientToast, !message.isEmpty {
+            VStack {
+                DuoToastBanner(text: message)
+                    .padding(.top, 58)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .animation(.easeInOut(duration: 0.2), value: controller.transientToast)
+        }
+    }
+}

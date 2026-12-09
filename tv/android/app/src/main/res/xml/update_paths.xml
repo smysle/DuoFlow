@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The core downloads update APKs to cache/core/update/ (#304). -->
+<paths>
+    <cache-path name="update" path="core/update/" />
+</paths>

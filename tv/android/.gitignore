@@ -1,0 +1,8 @@
+.gradle/
+build/
+local.properties
+keystore.properties
+*.jks
+.kotlin/
+# Go core .so files are produced by scripts/build-android-tv-core.sh
+app/src/main/jniLibs/

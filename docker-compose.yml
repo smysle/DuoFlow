@@ -1,0 +1,28 @@
+services:
+  mydouyin-companion:
+    build: .
+    image: mydouyin-companion:latest
+    container_name: mydouyin-companion
+    restart: unless-stopped
+    # Linux NAS zero-config LAN mDNS + UDP broadcast discovery option:
+    # Uncomment `network_mode: host` below and comment out the `ports:` block
+    # so multicast mDNS (_mydouyin-companion._tcp) reaches the LAN directly.
+    # network_mode: host
+    ports:
+      # Companion X25519+AES-GCM sync port for Android TV
+      - "43220:43220/tcp"
+      # LAN UDP broadcast/unicast discovery probe
+      - "43219:43219/udp"
+      # Admin WebUI & REST API (LAN-only!).
+      # WARNING: NEVER port-forward 43221 to public WAN when exposing 43220 for remote TVs.
+      # Behind a local reverse proxy, bind loopback only: "127.0.0.1:43221:43221/tcp"
+      - "43221:43221/tcp"
+    environment:
+      TZ: Asia/Shanghai
+      MYDOUYIN_SERVER_NAME: "MyDouyin NAS"
+      # Set a strong fixed admin token, or leave empty to auto-generate into /data/admin-token
+      MYDOUYIN_ADMIN_TOKEN: ""
+    volumes:
+      # Create ./data owned by uid 10001 (`mkdir -p data && chown 10001:10001 data`) before first start,
+      # or set `user: "1000:1000"` to match your NAS shared-folder owner UID:GID.
+      - ./data:/data

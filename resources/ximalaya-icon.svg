@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+  <defs>
+    <clipPath id="sqClip">
+      <rect x="64" y="64" width="896" height="896" rx="206" />
+    </clipPath>
+
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#D7E0EC" />
+      <stop offset="42%" stop-color="#EEF2F8" />
+      <stop offset="100%" stop-color="#DCE4F0" />
+    </linearGradient>
+
+    <linearGradient id="sqRim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.55" />
+    </linearGradient>
+
+    <!-- Sculpted porcelain-white cushion matching MyBili & MyYouTube -->
+    <linearGradient id="porcelainCushion" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="74%" stop-color="#FCFDFE" />
+      <stop offset="100%" stop-color="#F1F5FB" />
+    </linearGradient>
+
+    <!-- Obsidian headphone headband echoing MyHongguo leaves & MyBili antennas -->
+    <linearGradient id="obsidianBand" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#354361" />
+      <stop offset="54%" stop-color="#161D2E" />
+      <stop offset="100%" stop-color="#070A12" />
+    </linearGradient>
+
+    <!-- Signature Ximalaya coral-orange -->
+    <linearGradient id="coralGrad" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#FF8C69" />
+      <stop offset="50%" stop-color="#F86442" />
+      <stop offset="100%" stop-color="#E03D19" />
+    </linearGradient>
+
+    <filter id="cushionShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.16" />
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+    <filter id="coralShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#DC3B18" flood-opacity="0.28" />
+    </filter>
+    <filter id="bandShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.18" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sqClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bgGrad)" />
+
+    <!-- Elevated sculptural porcelain-white acoustic tile -->
+    <g filter="url(#cushionShadow)">
+      <rect x="202" y="202" width="620" height="620" rx="152" fill="url(#porcelainCushion)" stroke="#FFFFFF" stroke-width="3" />
+    </g>
+
+    <!-- Obsidian headphone headband -->
+    <g filter="url(#bandShadow)">
+      <path d="M 332 528 A 180 180 0 0 1 692 528" fill="none" stroke="url(#obsidianBand)" stroke-width="48" stroke-linecap="round" />
+    </g>
+
+    <!-- Warm coral-orange earcups & central soundwave equalizer -->
+    <g filter="url(#coralShadow)">
+      <rect x="284" y="482" width="92" height="196" rx="46" fill="url(#coralGrad)" />
+      <rect x="648" y="482" width="92" height="196" rx="46" fill="url(#coralGrad)" />
+
+      <rect x="420" y="544" width="42" height="114" rx="21" fill="url(#coralGrad)" />
+      <rect x="491" y="476" width="42" height="212" rx="21" fill="url(#coralGrad)" />
+      <rect x="562" y="518" width="42" height="150" rx="21" fill="url(#coralGrad)" />
+    </g>
+  </g>
+
+  <rect x="66.5" y="66.5" width="891" height="891" rx="203.5" fill="none" stroke="url(#sqRim)" stroke-width="5" />
+</svg>

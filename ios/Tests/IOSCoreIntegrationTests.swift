@@ -1,0 +1,93 @@
+import XCTest
+@testable import DuoFlow
+
+final class IOSCoreIntegrationTests: XCTestCase {
+    func testEmbeddedGoCoreStartsServesAPIsAndSuspendsResumes() async throws {
+        let suiteName = "com.smysle.duoflow.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("duoflow-ios-test-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = tempRoot.appendingPathComponent("data", isDirectory: true)
+        let cacheDir = tempRoot.appendingPathComponent("cache", isDirectory: true)
+
+        let runtime = CoreRuntime(dataDir: dataDir, cacheDir: cacheDir, userDefaults: defaults)
+        defer {
+            runtime.stop()
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+
+        let endpoint = try runtime.start(systemProxy: "", supportsAV1: CoreRuntime.detectAV1HardwareSupport())
+        XCTAssertTrue(endpoint.error.isEmpty, "Core start error: \(endpoint.error)")
+        XCTAssertTrue(endpoint.apiBaseUrl.hasPrefix("http://127.0.0.1:"))
+        XCTAssertTrue(endpoint.mediaBaseUrl.hasPrefix("http://127.0.0.1:"))
+        XCTAssertFalse(endpoint.token.isEmpty)
+
+        let client = CoreClient(endpoint: endpoint)
+
+        // Health returns ok + non-empty version.
+        let health = try await client.health()
+        XCTAssertTrue(health.ok)
+        XCTAssertFalse(health.version.isEmpty)
+
+        // Built-in modes are registered and exposed cleanly.
+        let modes = try await client.modes()
+        XCTAssertGreaterThanOrEqual(modes.count, 10)
+        XCTAssertTrue(modes.contains(where: { $0.id == .douyin }))
+        XCTAssertTrue(modes.contains(where: { $0.id == .bili }))
+        XCTAssertTrue(modes.contains(where: { $0.id == .fanqie }))
+        XCTAssertTrue(modes.contains(where: { $0.id == .ximalaya }))
+
+        // Settings decode with valid defaults.
+        let settings = try await client.settings()
+        XCTAssertFalse(settings.theme.isEmpty)
+        XCTAssertGreaterThan(settings.danmakuOpacity, 0)
+
+        // Auth status returns mode entries and keeps omitted needsLogin as nil.
+        let auth = try await client.authStatus()
+        XCTAssertFalse(auth.modes.isEmpty)
+        let biliAuth = try XCTUnwrap(auth.modes[CoreMode.bili.id])
+        XCTAssertFalse(biliAuth.signedIn)
+        XCTAssertNil(biliAuth.needsLogin)
+
+        // Companion status on a clean dataDir is unpaired and offline.
+        let companion = try await client.companionStatus()
+        XCTAssertFalse(companion.paired)
+        XCTAssertFalse(companion.online)
+
+        // Plugins list decodes cleanly (built-in plugins carry non-empty IDs).
+        let plugins = try await client.plugins()
+        for plugin in plugins {
+            XCTAssertFalse(plugin.id.isEmpty)
+        }
+
+        // TVBox sources endpoint returns valid empty configuration on clean dataDir.
+        let tvSources = try await client.tvboxSources()
+        XCTAssertTrue(tvSources.subscriptions.isEmpty)
+        XCTAssertTrue(tvSources.disks.isEmpty)
+
+        // Clearing all history succeeds with 200 OK and leaves history empty.
+        try await client.clearAllHistory()
+        let historyAfterClear = try await client.history(limit: 20)
+        XCTAssertTrue(historyAfterClear.isEmpty)
+
+        // Verify Suspend -> Resume returns valid loopback endpoint (with sessionsInvalidated decoded)
+        // and subsequent health() succeeds.
+        runtime.suspend()
+        let resumed = try runtime.resume()
+        XCTAssertTrue(resumed.error.isEmpty, "Core resume error: \(resumed.error)")
+        XCTAssertTrue(resumed.apiBaseUrl.hasPrefix("http://127.0.0.1:"))
+        XCTAssertTrue(resumed.mediaBaseUrl.hasPrefix("http://127.0.0.1:"))
+        XCTAssertFalse(resumed.token.isEmpty)
+        XCTAssertFalse(resumed.sessionsInvalidated)
+        client.updateEndpoint(resumed)
+
+        let postResumeHealth = try await client.health()
+        XCTAssertTrue(postResumeHealth.ok)
+        XCTAssertFalse(postResumeHealth.version.isEmpty)
+
+        runtime.trimMemory(level: 1)
+        let postTrimSettings = try await client.settings()
+        XCTAssertFalse(postTrimSettings.theme.isEmpty)
+    }
+}

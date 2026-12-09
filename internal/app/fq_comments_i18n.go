@@ -1,0 +1,65 @@
+// Copyright 2026 MyDouyin Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package app
+
+func init() {
+	add := func(zh, en string) {
+		if _, exists := enText[zh]; !exists {
+			enText[zh] = en
+		}
+	}
+	add("评论", "Comments")
+	add("评论（快捷键 C）", "Comments (Shortcut C)")
+	add("段评", "Paragraph")
+	add("书评", "Reviews")
+	add("段评气泡", "Comment bubbles")
+	add("开关段评气泡", "Toggle paragraph comment bubbles")
+	add("显示或隐藏正文段尾评论数气泡", "Show or hide inline paragraph comment count bubbles")
+	add("气泡开", "Bubbles On")
+	add("气泡关", "Bubbles Off")
+	add("段评 %d", "Comments %d")
+	add("查看第 %d 段想法（%d 条）", "View Paragraph %d comments (%d)")
+	add("收起评论", "Close comments")
+	add("关闭书评", "Close reviews")
+	add("本章 %s", "Chapter %s")
+	add("仅内置番茄小说书源支持同步 App 评论", "App comments sync is only supported on the built-in Fanqie source")
+	add("定位段落", "Locate")
+	add("上一段评", "Previous commented paragraph")
+	add("下一段评", "Next commented paragraph")
+	add("本章热评段落", "Hot Paragraphs")
+	add("%d 段有评论", "%d commented")
+	add("P%d", "P%d")
+	add("收起段落列表", "Collapse list")
+	add("展开全部热评段落", "Show all commented paragraphs")
+	add("最热", "Hot")
+	add("最新", "Latest")
+	add("刷新评论", "Refresh comments")
+	add("共 %s 条", "%s total")
+	add("请先登录番茄账号后再点赞评论", "Sign in to your Fanqie account to like comments")
+	add("登录账号", "Sign in")
+	add("正在加载评论…", "Loading comments...")
+	add("暂无评论", "No comments yet")
+	add("正在加载更多评论…", "Loading more comments...")
+	add("没有更多评论了", "No more comments")
+	add("作者", "Author")
+	add("置顶", "Pinned")
+	add("作者赞过", "Liked by author")
+	add("展开全文", "Read more")
+	add("收起", "Collapse")
+	add("图片", "Image")
+	add("展开 %d 条回复", "View %d replies")
+	add("收起回复", "Hide replies")
+	add("点赞", "Like")
+	add("取消点赞", "Unlike")
+	add("赞", "Like")
+	add("回复", "replied to")
+	add("正在加载回复…", "Loading replies...")
+	add("加载更多回复", "Load more replies")
+	add("暂无回复", "No replies yet")
+	add("查看本章评论", "Chapter Comments")
+	add("%s亿", "%s00M")
+	add("%s万", "%s0k")
+	add("点赞失败：%s", "Like failed: %s")
+	add("友", "U")
+}

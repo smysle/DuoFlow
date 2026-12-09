@@ -1,0 +1,193 @@
+package plugin
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const maxHistoryEntries = 300
+
+// HistoryStore is a thread-safe JSON watch-history store persisted on disk or
+// kept in memory when path == "".
+type HistoryStore struct {
+	mu      sync.Mutex
+	path    string
+	entries []HistoryEntry
+}
+
+func NewHistoryStore(path string) (*HistoryStore, error) {
+	path = strings.TrimSpace(path)
+	s := &HistoryStore{path: path}
+	if path == "" {
+		return s, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return s, nil
+	}
+	var list []HistoryEntry
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	for _, e := range list {
+		if strings.TrimSpace(e.VariantID) != "" {
+			s.entries = append(s.entries, e)
+		}
+	}
+	sortAndCapHistory(&s.entries)
+	return s, nil
+}
+
+func (s *HistoryStore) List() []HistoryEntry {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]HistoryEntry, len(s.entries))
+	copy(out, s.entries)
+	return out
+}
+
+func (s *HistoryStore) Get(variantID string) (HistoryEntry, bool) {
+	if s == nil {
+		return HistoryEntry{}, false
+	}
+	variantID = strings.TrimSpace(variantID)
+	if variantID == "" {
+		return HistoryEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.entries {
+		if e.VariantID == variantID {
+			return e, true
+		}
+	}
+	return HistoryEntry{}, false
+}
+
+func (s *HistoryStore) Put(e HistoryEntry) {
+	if s == nil {
+		return
+	}
+	e.VariantID = strings.TrimSpace(e.VariantID)
+	if e.VariantID == "" {
+		return
+	}
+	if e.UpdatedAt.IsZero() {
+		e.UpdatedAt = time.Now().UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	replaced := false
+	for i := range s.entries {
+		if s.entries[i].VariantID == e.VariantID {
+			s.entries[i] = e
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.entries = append(s.entries, e)
+	}
+	sortAndCapHistory(&s.entries)
+	_ = s.flushLocked()
+}
+
+func (s *HistoryStore) Remove(variantID string) {
+	if s == nil {
+		return
+	}
+	variantID = strings.TrimSpace(variantID)
+	if variantID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, e := range s.entries {
+		if e.VariantID != variantID {
+			s.entries[n] = e
+			n++
+		}
+	}
+	if n == len(s.entries) {
+		return
+	}
+	s.entries = s.entries[:n]
+	_ = s.flushLocked()
+}
+
+func (s *HistoryStore) Flush() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushLocked()
+}
+
+func (s *HistoryStore) flushLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	raw, err := json.MarshalIndent(s.entries, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic0600(s.path, raw)
+}
+
+func sortAndCapHistory(entries *[]HistoryEntry) {
+	list := *entries
+	slices.SortStableFunc(list, func(a, b HistoryEntry) int {
+		return b.UpdatedAt.Compare(a.UpdatedAt)
+	})
+	if len(list) > maxHistoryEntries {
+		list = list[:maxHistoryEntries]
+	}
+	*entries = list
+}
+
+func randomHex16() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	if path == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.%s.tmp", filepath.Base(path), randomHex16()))
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}

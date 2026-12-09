@@ -1,0 +1,2311 @@
+import AVFoundation
+import AVKit
+import Combine
+import Foundation
+import MediaPlayer
+import SwiftUI
+import UIKit
+
+/// Supported iOS external player handoff targets declared in Info.plist (`LSApplicationQueriesSchemes`).
+public enum ExternalPlayerApp: String, CaseIterable, Identifiable, Sendable {
+    case infuse = "infuse"
+    case vlc = "vlc-x-callback"
+    case senplayer = "senplayer"
+    case nplayer = "nplayer-http"
+
+    /// Strict RFC 3986 unreserved character set for query parameter values
+    /// (percent-encodes `&`, `=`, `+`, `#`, `?`, `%`, `/`, `:`, spaces, and UTF-8 bytes).
+    private static let rfc3986QueryValueAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .infuse: return "Infuse"
+        case .vlc: return "VLC"
+        case .senplayer: return "SenPlayer"
+        case .nplayer: return "nPlayer"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .infuse: return "film.circle.fill"
+        case .vlc: return "cone.fill"
+        case .senplayer: return "play.square.stack.fill"
+        case .nplayer: return "play.circle.fill"
+        }
+    }
+
+    public static func encodeQueryValue(_ value: String) -> String? {
+        value.addingPercentEncoding(withAllowedCharacters: rfc3986QueryValueAllowed)
+    }
+
+    public func handoffURL(for streamURL: String, title: String = "") -> URL? {
+        guard let encoded = Self.encodeQueryValue(streamURL) else {
+            return nil
+        }
+        switch self {
+        case .infuse:
+            return URL(string: "infuse://x-callback-url/play?url=\(encoded)")
+        case .vlc:
+            let encodedTitle = Self.encodeQueryValue(title) ?? ""
+            if encodedTitle.isEmpty {
+                return URL(string: "vlc-x-callback://x-callback-url/stream?url=\(encoded)")
+            }
+            return URL(string: "vlc-x-callback://x-callback-url/stream?url=\(encoded)&filename=\(encodedTitle)")
+        case .senplayer:
+            return URL(string: "senplayer://x-callback-url/play?url=\(encoded)")
+        case .nplayer:
+            if streamURL.hasPrefix("https://") {
+                return URL(string: "nplayer-https://" + streamURL.dropFirst("https://".count))
+            } else if streamURL.hasPrefix("http://") {
+                return URL(string: "nplayer-http://" + streamURL.dropFirst("http://".count))
+            }
+            return URL(string: "nplayer-http://\(streamURL)")
+        }
+    }
+}
+
+/// Persistent AVPlayer + synchronized split-audio AVPlayer + danmaku + subtitle + Now Playing coordinator
+/// shared across all iPhone Duo postures (Folded / Unfolded / Tabletop) so geometry changes never reset playback.
+@MainActor
+public final class PlaybackController: ObservableObject {
+    public static let availableVideoSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    public static let availableAudioSpeeds: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5]
+    private static let progressReportIntervalSec: Double = 15.0
+    private static let maxCommentsCount: Int = 500
+    private static let maxTransientRetries: Int = 2
+    private static let audioDriftThresholdSec: Double = 0.15
+    private static let unsupportedExtensions: Set<String> = ["mkv", "flv", "avi", "rmvb", "wmv", "webm", "ogg"]
+    private static let unsupportedSchemes: Set<String> = ["rtmp", "rtmps", "rtsp", "mms"]
+
+    // Single persistent AVPlayer and DanmakuEngine owned for the lifetime of the controller.
+    public let player = AVPlayer()
+    public let danmakuEngine = DanmakuEngine()
+
+    // MARK: - Published State
+
+    @Published public var session: PlaySession?
+    @Published public var currentCard: MediaCard?
+    @Published public var isLoading: Bool = false
+    @Published public var isPlaying: Bool = false
+    @Published public var isBuffering: Bool = false
+    @Published public var currentTimeSec: Double = 0
+    @Published public var durationSec: Double = 0
+    @Published public var playbackRate: Float = 1.0
+    @Published public var errorMessage: String?
+    @Published public var errorAction: ErrorAction = .none
+    @Published public var needsExternalPlayer: Bool = false
+    @Published public var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
+    @Published public var isPiPActive: Bool = false
+    @Published public var isAudioBackgroundActive: Bool = false
+    @Published public private(set) var isExternalPlayerHandoffActive: Bool = false
+    @Published public private(set) var miniPlayerCard: MediaCard?
+    @Published public private(set) var miniPlayerRequest: PlayRequest?
+    @Published public private(set) var videoNaturalSize: CGSize = .zero
+    @Published public private(set) var hasRenderedFirstFrame: Bool = false
+    @Published public var subtitleCues: [SubtitleCue] = []
+    @Published public var selectedSubtitleTrack: SubtitleTrack?
+    @Published public private(set) var subtitleErrorMessage: String?
+    @Published public var comments: [Comment] = []
+    @Published public var commentsHasMore: Bool = false
+    @Published public var isLoadingComments: Bool = false
+    @Published public var transientToast: String?
+
+    // Supplemental stage state.
+    @Published public var isBoosted2x: Bool = false
+    @Published public var sleepTimerRemainingSec: Int?
+    @Published public var sleepAfterCurrentTrack: Bool = false
+
+    /// Strictly true only when `AVPlayer` is actively advancing frames (never true during stall/buffering).
+    public var isActivelyAdvancing: Bool {
+        player.timeControlStatus == .playing && !isBuffering
+    }
+
+    /// True when transport UI should render a Pause icon (actively playing OR buffering with play intent).
+    public var showsPauseControl: Bool {
+        isPlaying || (shouldAutoPlayWhenReady && (isBuffering || pendingSeekSec != nil))
+    }
+
+    /// True when iOS Automatic Inline PiP can start on backgrounding, eliminating the Auto-PiP suspend race.
+    public var isAutoPiPEligible: Bool {
+        AVPictureInPictureController.isPictureInPictureSupported()
+            && (isPlaying || (shouldAutoPlayWhenReady && isBuffering))
+            && !isAudioBackgroundActive
+            && session != nil
+    }
+
+    /// True when active background audio, active PiP, or an in-flight external player handoff is confirmed running.
+    public var hasActiveBackgroundKeepAlive: Bool {
+        (isAudioBackgroundActive && (isPlaying || isBuffering))
+            || isPiPActive
+            || isExternalPlayerHandoffActive
+    }
+
+    /// True when the local Go HTTP/media proxy core MUST stay alive while the app moves to background
+    /// (including the brief Auto-PiP startup grace window).
+    public var shouldKeepCoreAliveInBackground: Bool {
+        hasActiveBackgroundKeepAlive || isAutoPiPEligible
+    }
+
+    public var activeSubtitleTrackId: String? {
+        selectedSubtitleTrack?.id
+    }
+
+    /// External player apps sorted with installed players first.
+    public var sortedExternalPlayerApps: [ExternalPlayerApp] {
+        let installed = ExternalPlayerApp.allCases.filter { isExternalPlayerInstalled($0) }
+        let uninstalled = ExternalPlayerApp.allCases.filter { !isExternalPlayerInstalled($0) }
+        return installed + uninstalled
+    }
+
+    // Background audio chapter queue & stage callbacks (wired by active stage or handled natively in background).
+    public var backgroundEpisodeQueue: [Episode] = []
+    public var onBackgroundAdvance: ((Episode) -> Void)?
+    public var onPlaybackEnded: (() -> Void)?
+    public var onRemoteNextTrack: (() -> Void)?
+    public var onRemotePreviousTrack: (() -> Void)?
+    public var onToast: ((String) -> Void)?
+    /// Invoked when PiP stops or fails to start so `AppStore` can suspend the Go core if the app is still backgrounded.
+    public var onPiPStateEndedOrFailedInBackground: (() -> Void)?
+
+    public private(set) var lastRequest: PlayRequest?
+    /// Latest settings snapshot exposed for callers; internal `lastAppliedSettings` tracks what was actually applied.
+    public var currentSettings: CoreSettings = CoreSettings()
+
+    // MARK: - Private Internals
+
+    private let client: any CoreClientProtocol
+    private let imageLoader: (any CoverImageLoaderProtocol)?
+    private var lastAppliedSettings: CoreSettings?
+    private var playGeneration: UInt64 = 0
+    private var endedFired: Bool = false
+    private var pendingSeekSec: Double?
+    private var shouldAutoPlayWhenReady: Bool = true
+    private var wasPlayingBeforeInterruption: Bool = false
+    private var lastProgressReportClock: Double = 0
+    private var lastSleepTimerTickClock: Double = 0
+    private var playbackHealthySinceClock: Double?
+    private var commentsCursor: String = ""
+    private var transientRetryCount: Int = 0
+    private var isSurfaceReadyForDisplay: Bool = false
+
+    // Synchronized secondary audio player for split video+audio streams (`PlaySession.audioUrl`).
+    private var audioPlayer: AVPlayer?
+    private var audioPendingSeekSec: Double?
+
+    // Background task keeping `127.0.0.1` alive during Infuse/VLC external player handoff.
+    private var externalHandoffBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var externalHandoffClearTask: Task<Void, Never>?
+
+    private var activePlayTask: Task<PlaySession, Error>?
+    private var retryTask: Task<Void, Never>?
+    private var stallRecoveryTask: Task<Void, Never>?
+    private var subtitleTask: Task<Void, Never>?
+    private var artworkTask: Task<Void, Never>?
+    private var commentsTask: Task<Void, Never>?
+    private var toastClearTask: Task<Void, Never>?
+    private var cachedArtwork: MPMediaItemArtwork?
+
+    private var pipController: AVPictureInPictureController?
+    private var pipDelegateBridge: PiPDelegateBridge?
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private let observerBag = ObserverBag()
+
+    public init(
+        client: any CoreClientProtocol,
+        imageLoader: (any CoverImageLoaderProtocol)? = nil
+    ) {
+        self.client = client
+        self.imageLoader = imageLoader
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.allowsExternalPlayback = true
+        player.preventsDisplaySleepDuringVideoPlayback = true
+
+        configureAudioSession(isAudioMode: false)
+        setupPlayerObservers()
+        setupAudioSessionNotifications()
+        setupForegroundNotifications()
+        setupRemoteCommandCenter()
+    }
+
+    deinit {
+        observerBag.teardown()
+    }
+
+    /// Removes all NotificationCenter, KVO, remote command, and AVPlayer time observers.
+    public func teardownObservers() {
+        activePlayTask?.cancel()
+        activePlayTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        subtitleTask?.cancel()
+        subtitleTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        commentsTask?.cancel()
+        commentsTask = nil
+        toastClearTask?.cancel()
+        toastClearTask = nil
+        clearExternalPlayerHandoff()
+        teardownAudioPlayer()
+        pipPossibleObservation?.invalidate()
+        pipPossibleObservation = nil
+        pipController?.delegate = nil
+        pipController = nil
+        observerBag.teardown()
+    }
+
+    // MARK: - Surface Readiness
+
+    /// Called by `AVPlayerSurface` when `AVPlayerLayer.isReadyForDisplay` changes.
+    public func setSurfaceReadyForDisplay(_ ready: Bool) {
+        isSurfaceReadyForDisplay = ready
+        if ready && session != nil && player.currentItem != nil && !isLoading {
+            hasRenderedFirstFrame = true
+        }
+    }
+
+    // MARK: - Playback Lifecycle
+
+    /// Resolves a `PlaySession` from Go core and begins playback on the persistent `AVPlayer`.
+    public func play(
+        card: MediaCard,
+        request: PlayRequest,
+        settings: CoreSettings,
+        startAtSec: Double? = nil,
+        autoPlay: Bool = true
+    ) async {
+        await startPlayInternal(
+            card: card,
+            request: request,
+            settings: settings,
+            startAtSec: startAtSec,
+            autoPlay: autoPlay,
+            resetRetryCount: true
+        )
+    }
+
+    private func startPlayInternal(
+        card: MediaCard,
+        request: PlayRequest,
+        settings: CoreSettings,
+        startAtSec: Double?,
+        autoPlay: Bool,
+        resetRetryCount: Bool
+    ) async {
+        // Persist progress of the outgoing stream before clearing state.
+        if session != nil {
+            reportProgress(finished: false)
+        }
+
+        playGeneration &+= 1
+        let generation = playGeneration
+        if resetRetryCount {
+            transientRetryCount = 0
+        }
+
+        // Cancel in-flight tasks from previous playback immediately.
+        activePlayTask?.cancel()
+        activePlayTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        subtitleTask?.cancel()
+        subtitleTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        commentsTask?.cancel()
+        commentsTask = nil
+
+        // Immediately clear stale state & detach previous AVPlayerItem + secondary audio BEFORE awaiting network I/O
+        // so old video/audio/subtitles/comments never bleed into the incoming item.
+        let targetIsAudio = request.source.isAudioMode || (request.id.hasPrefix("remote:") && card.isAudioFile)
+        if !targetIsAudio {
+            isAudioBackgroundActive = false
+            miniPlayerCard = nil
+            miniPlayerRequest = nil
+            backgroundEpisodeQueue = []
+        }
+        player.pause()
+        teardownAudioPlayer()
+        clearCurrentItemObservers()
+        observerBag.clearPeriodicObserver(on: player)
+        player.replaceCurrentItem(with: nil)
+
+        session = nil
+        currentCard = card
+        lastRequest = request
+        currentSettings = settings
+        lastAppliedSettings = settings
+        currentTimeSec = 0
+        durationSec = 0
+        videoNaturalSize = .zero
+        hasRenderedFirstFrame = false
+        playbackHealthySinceClock = nil
+        subtitleCues = []
+        selectedSubtitleTrack = nil
+        subtitleErrorMessage = nil
+        comments = []
+        commentsCursor = ""
+        commentsHasMore = true
+        isLoadingComments = false
+        cachedArtwork = nil
+        pendingSeekSec = nil
+        shouldAutoPlayWhenReady = autoPlay
+        wasPlayingBeforeInterruption = false
+        isPlaying = false
+        isLoading = true
+        isBuffering = true
+        errorMessage = nil
+        errorAction = .none
+        needsExternalPlayer = false
+        endedFired = false
+        isBoosted2x = false
+
+        danmakuEngine.clear()
+        danmakuEngine.apply(settings: settings)
+
+        let fetchTask = Task { [client] in
+            try await client.play(request: request)
+        }
+        activePlayTask = fetchTask
+        defer {
+            if playGeneration == generation {
+                activePlayTask = nil
+            }
+        }
+
+        do {
+            let resolved = try await fetchTask.value
+            guard !Task.isCancelled, generation == playGeneration else { return }
+
+            applyResolvedSession(
+                resolved,
+                card: card,
+                request: request,
+                settings: settings,
+                startAtSec: startAtSec,
+                autoPlay: autoPlay,
+                generation: generation
+            )
+        } catch {
+            guard !Task.isCancelled, generation == playGeneration else { return }
+            isLoading = false
+            isBuffering = false
+            isPlaying = false
+            shouldAutoPlayWhenReady = false
+            if let apiError = error as? CoreAPIError {
+                errorMessage = apiError.errorDescription ?? "加载播放地址失败"
+                errorAction = apiError.detail.action
+            } else if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+                errorAction = .retry
+            }
+        }
+    }
+
+    /// Pauses active AVPlayer/audioPlayer right before Go core loopback suspension without clearing `shouldAutoPlayWhenReady`.
+    public func pauseForBackgroundSuspend() {
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        if player.timeControlStatus != .paused {
+            player.pause()
+        }
+        audioPlayer?.pause()
+        isPlaying = false
+        isBuffering = false
+        danmakuEngine.stopLive()
+    }
+
+    /// Recovers active playback after the app returns from background suspension.
+    /// Always reloads live streams, invalidated sessions, port changes, or failed items while preserving play/pause intent.
+    public func handleCoreResumed(
+        portsChanged: Bool,
+        sessionsInvalidated: Bool = false,
+        settings: CoreSettings? = nil
+    ) async {
+        clearExternalPlayerHandoff()
+        let effectiveSettings = settings ?? currentSettings
+        applySettings(effectiveSettings)
+
+        if activePlayTask != nil {
+            if (portsChanged || sessionsInvalidated), let card = currentCard, let req = lastRequest {
+                await play(
+                    card: card,
+                    request: req,
+                    settings: effectiveSettings,
+                    startAtSec: nil,
+                    autoPlay: shouldAutoPlayWhenReady
+                )
+            }
+            return
+        }
+
+        guard let currentSession = session,
+              let card = currentCard,
+              let req = lastRequest
+        else {
+            return
+        }
+
+        let shouldAutoPlay = isPlaying || shouldAutoPlayWhenReady
+        let itemFailed = player.currentItem == nil || player.currentItem?.status == .failed
+        if portsChanged || sessionsInvalidated || currentSession.isLive || itemFailed || errorMessage != nil {
+            let savedPos = currentSession.isLive ? nil : max(0, currentTimeSec)
+            await play(
+                card: card,
+                request: req,
+                settings: effectiveSettings,
+                startAtSec: savedPos,
+                autoPlay: shouldAutoPlay
+            )
+        } else {
+            if shouldAutoPlay && player.timeControlStatus == .paused {
+                player.defaultRate = effectiveRate
+                player.play()
+                if player.rate != effectiveRate {
+                    player.rate = effectiveRate
+                }
+                isPlaying = (player.timeControlStatus == .playing)
+                isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                syncAudioPlayerPlayState()
+                updateNowPlayingInfo()
+            }
+            if currentSession.danmaku.supported,
+               currentSession.danmaku.mode.lowercased() == "live",
+               effectiveSettings.danmaku
+            {
+                danmakuEngine.startLive(wsEndpoint: currentSession.danmaku.wsEndpoint, client: client)
+            }
+        }
+    }
+
+    /// Stops playback, reports final progress, clears overlays, resets speed & mini-player, and clears Now Playing.
+    public func stop() {
+        if session != nil {
+            reportProgress(finished: false)
+        }
+        playGeneration &+= 1
+        activePlayTask?.cancel()
+        activePlayTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        subtitleTask?.cancel()
+        subtitleTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        commentsTask?.cancel()
+        commentsTask = nil
+        clearExternalPlayerHandoff()
+
+        clearCurrentItemObservers()
+        observerBag.clearPeriodicObserver(on: player)
+        teardownAudioPlayer()
+
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        playbackRate = 1.0
+        player.defaultRate = 1.0
+        danmakuEngine.clear()
+
+        session = nil
+        currentCard = nil
+        lastRequest = nil
+        miniPlayerCard = nil
+        miniPlayerRequest = nil
+        backgroundEpisodeQueue = []
+        cachedArtwork = nil
+        pendingSeekSec = nil
+        shouldAutoPlayWhenReady = true
+        wasPlayingBeforeInterruption = false
+        playbackHealthySinceClock = nil
+        transientRetryCount = 0
+        isLoading = false
+        isPlaying = false
+        isBuffering = false
+        currentTimeSec = 0
+        durationSec = 0
+        videoNaturalSize = .zero
+        hasRenderedFirstFrame = false
+        errorMessage = nil
+        errorAction = .none
+        needsExternalPlayer = false
+        isBoosted2x = false
+        isAudioBackgroundActive = false
+        subtitleCues = []
+        selectedSubtitleTrack = nil
+        subtitleErrorMessage = nil
+        comments = []
+        commentsCursor = ""
+        commentsHasMore = false
+        isLoadingComments = false
+        sleepTimerRemainingSec = nil
+        sleepAfterCurrentTrack = false
+        endedFired = false
+
+        updateRemoteCommandStates(isLive: false)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    // MARK: - Transport & Controls
+
+    public func togglePlayPause() {
+        let wantsToPause = isPlaying
+            || player.timeControlStatus == .playing
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || ((pendingSeekSec != nil || isBuffering) && shouldAutoPlayWhenReady)
+
+        if wantsToPause {
+            shouldAutoPlayWhenReady = false
+            stallRecoveryTask?.cancel()
+            stallRecoveryTask = nil
+            player.pause()
+            audioPlayer?.pause()
+            isPlaying = false
+            isBuffering = false
+            reportProgress(finished: false)
+            updateNowPlayingInfo()
+        } else {
+            guard let item = player.currentItem else { return }
+            shouldAutoPlayWhenReady = true
+            if item.status != .readyToPlay && pendingSeekSec != nil {
+                // Seek will apply automatically on `.readyToPlay` and resume playback.
+                isBuffering = true
+                updateNowPlayingInfo()
+                return
+            }
+            if let currentSession = session,
+               !currentSession.isLive,
+               durationSec > 1,
+               currentTimeSec >= durationSec - 0.5
+            {
+                seek(to: 0)
+            }
+            endedFired = false
+            player.defaultRate = effectiveRate
+            player.play()
+            if player.rate != effectiveRate {
+                player.rate = effectiveRate
+            }
+            // Do not falsely claim playback is advancing before AVPlayer reaches `.playing`.
+            isPlaying = (player.timeControlStatus == .playing)
+            isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+            syncAudioPlayerPlayState()
+            updateNowPlayingInfo()
+        }
+    }
+
+    /// Explicitly restarts the current VOD stream from 0:00 and begins playback without racing `isPlaying`.
+    public func replayFromStart() {
+        guard let currentSession = session, !currentSession.isLive else { return }
+        endedFired = false
+        shouldAutoPlayWhenReady = true
+        pendingSeekSec = nil
+        currentTimeSec = 0
+        danmakuEngine.handleSeek(to: 0)
+        danmakuEngine.ensureSegmentsLoaded(around: 0)
+
+        let target = CMTime.zero
+        audioPlayer?.pause()
+        audioPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+
+        let sessionId = currentSession.sessionId
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.session?.sessionId == sessionId, self.shouldAutoPlayWhenReady else { return }
+                self.player.defaultRate = self.effectiveRate
+                self.player.play()
+                if self.player.rate != self.effectiveRate {
+                    self.player.rate = self.effectiveRate
+                }
+                self.isPlaying = (self.player.timeControlStatus == .playing)
+                self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                self.syncAudioPlayerPlayState()
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    public func seek(to seconds: Double) {
+        guard session?.isLive != true, seconds.isFinite else { return }
+        let upper = durationSec > 0 ? durationSec : max(0, seconds)
+        let clamped = min(max(0, seconds), upper)
+        endedFired = false
+        currentTimeSec = clamped
+
+        if player.currentItem?.status != .readyToPlay {
+            pendingSeekSec = clamped
+            audioPendingSeekSec = clamped
+            danmakuEngine.handleSeek(to: clamped)
+            updateNowPlayingInfo()
+            return
+        }
+
+        pendingSeekSec = nil
+        audioPendingSeekSec = nil
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        if let audioPlayer {
+            if audioPlayer.currentItem?.status == .readyToPlay {
+                audioPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            } else {
+                audioPendingSeekSec = clamped
+            }
+        }
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncAudioPlayerPlayState()
+                self?.updateNowPlayingInfo()
+            }
+        }
+        danmakuEngine.handleSeek(to: clamped)
+        danmakuEngine.ensureSegmentsLoaded(around: clamped)
+        updateNowPlayingInfo()
+    }
+
+    public func seekBy(_ deltaSeconds: Double) {
+        seek(to: currentTimeSec + deltaSeconds)
+    }
+
+    public func setRate(_ rate: Float) {
+        let maxRate: Float = isAudioBackgroundActive ? 2.5 : 2.0
+        let clamped = min(max(rate, 0.5), maxRate)
+        playbackRate = clamped
+        player.defaultRate = effectiveRate
+        audioPlayer?.defaultRate = effectiveRate
+        if player.timeControlStatus != .paused {
+            player.rate = effectiveRate
+        }
+        if let audioPlayer, audioPlayer.timeControlStatus != .paused {
+            audioPlayer.rate = effectiveRate
+        }
+        updateNowPlayingInfo()
+    }
+
+    public func setBoost2x(_ active: Bool) {
+        guard isBoosted2x != active else { return }
+        isBoosted2x = active
+        player.defaultRate = effectiveRate
+        audioPlayer?.defaultRate = effectiveRate
+        if player.timeControlStatus != .paused {
+            player.rate = effectiveRate
+        }
+        if let audioPlayer, audioPlayer.timeControlStatus != .paused {
+            audioPlayer.rate = effectiveRate
+        }
+        updateNowPlayingInfo()
+    }
+
+    public func selectQuality(_ qualityId: String) async {
+        guard var req = lastRequest, let card = currentCard else { return }
+        req.quality = qualityId
+        let resumePos = (session?.isLive == true) ? nil : currentTimeSec
+        await play(card: card, request: req, settings: currentSettings, startAtSec: resumePos)
+    }
+
+    public func selectRoute(_ routeId: String) async {
+        guard var req = lastRequest, let card = currentCard else { return }
+        req.routeId = routeId
+        // Clear episodeId/quality and restart at 0 when switching routes so Bili 选集->合集
+        // or plugin route tokens never leak across mismatched routes.
+        req.episodeId = ""
+        req.quality = ""
+        let startSec: Double? = (session?.isLive == true) ? nil : 0
+        await play(card: card, request: req, settings: currentSettings, startAtSec: startSec)
+    }
+
+    public func selectEpisode(_ index: Int) async {
+        guard var req = lastRequest, let card = currentCard else { return }
+        let episodes = (session?.episodes.isEmpty == false ? session?.episodes : nil) ?? backgroundEpisodeQueue
+        let matched = episodes.first(where: { $0.index == index })
+            ?? (episodes.indices.contains(index) ? episodes[index] : nil)
+        req.episodeIndex = matched?.index ?? index
+        req.episodeId = matched?.id ?? ""
+        if let epExtra = matched?.extra, !epExtra.isEmpty {
+            var merged = card.extra
+            for (key, value) in epExtra {
+                merged[key] = value
+            }
+            req.extra = merged
+        } else {
+            req.extra = card.extra
+        }
+        await play(card: card, request: req, settings: currentSettings, startAtSec: 0)
+    }
+
+    /// Advances to the next (`delta = +1`) or previous (`delta = -1`) episode using active session or
+    /// stored `backgroundEpisodeQueue`, enabling background audio auto-next even after `AudioPlayerStage` closes.
+    @discardableResult
+    public func advanceBackgroundEpisode(delta: Int) -> Bool {
+        let episodes = (session?.episodes.isEmpty == false ? session?.episodes : nil) ?? backgroundEpisodeQueue
+        guard !episodes.isEmpty else { return false }
+        let currentIdx = session?.currentEpisodeIndex ?? lastRequest?.episodeIndex ?? 0
+        guard let pos = episodes.firstIndex(where: { $0.index == currentIdx }),
+              episodes.indices.contains(pos + delta)
+        else {
+            return false
+        }
+        let targetEp = episodes[pos + delta]
+        onBackgroundAdvance?(targetEp)
+        Task { await selectEpisode(targetEp.index) }
+        return true
+    }
+
+    public func selectSubtitleTrack(_ track: SubtitleTrack?) async {
+        subtitleTask?.cancel()
+        subtitleTask = nil
+        selectedSubtitleTrack = track
+        subtitleCues = []
+        subtitleErrorMessage = nil
+
+        guard let track, !track.url.isEmpty else { return }
+        let trackId = track.id
+        let url = track.url
+        let isBilingualTrack = track.bilingual
+        let generation = playGeneration
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let raw = try await self.client.subtitleText(url: url)
+                guard !Task.isCancelled else { return }
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    SubtitleParser.parse(raw, isBilingualTrack: isBilingualTrack)
+                }.value
+                guard !Task.isCancelled,
+                      self.playGeneration == generation,
+                      self.selectedSubtitleTrack?.id == trackId
+                else {
+                    return
+                }
+                self.subtitleCues = parsed
+                self.subtitleErrorMessage = nil
+            } catch {
+                guard !Task.isCancelled,
+                      self.playGeneration == generation,
+                      self.selectedSubtitleTrack?.id == trackId
+                else {
+                    return
+                }
+                self.selectedSubtitleTrack = nil
+                self.subtitleCues = []
+                let detail = (error as? CoreAPIError)?.errorDescription ?? error.localizedDescription
+                self.subtitleErrorMessage = "字幕加载失败：\(detail)"
+                self.emitToast("字幕加载失败")
+            }
+        }
+        subtitleTask = task
+        await task.value
+    }
+
+    public func toggleInteraction(_ action: InteractAction) async {
+        guard let currentSession = session else { return }
+        let desiredOn: Bool
+        switch action {
+        case .like: desiredOn = !currentSession.actions.liked
+        case .collect: desiredOn = !currentSession.actions.collected
+        case .follow: desiredOn = !currentSession.actions.followed
+        case .coin, .triple: desiredOn = true
+        }
+
+        let request = InteractRequest(
+            source: currentSession.source,
+            id: currentSession.id,
+            action: action,
+            on: desiredOn,
+            authorId: currentCard?.authorId ?? ""
+        )
+
+        do {
+            let updated = try await client.interact(request)
+            if session?.sessionId == currentSession.sessionId {
+                session?.actions = updated
+            }
+            switch action {
+            case .coin:
+                emitToast("投币成功")
+            case .triple:
+                emitToast("一键三连成功")
+            default:
+                break
+            }
+        } catch {
+            let detail = (error as? CoreAPIError)?.errorDescription ?? error.localizedDescription
+            emitToast("操作失败：\(detail)")
+        }
+    }
+
+    public func loadComments(reset: Bool = false) async {
+        guard let currentSession = session else { return }
+        if !reset {
+            if isLoadingComments || comments.count >= Self.maxCommentsCount || (!commentsHasMore && !comments.isEmpty) {
+                if comments.count >= Self.maxCommentsCount {
+                    commentsHasMore = false
+                }
+                return
+            }
+        } else {
+            commentsTask?.cancel()
+            commentsTask = nil
+            comments = []
+            commentsCursor = ""
+            commentsHasMore = true
+        }
+
+        let expectedId = currentSession.id
+        let expectedSource = currentSession.source
+        let cursorToFetch = commentsCursor
+        let generation = playGeneration
+        isLoadingComments = true
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.playGeneration == generation {
+                    self.isLoadingComments = false
+                    self.commentsTask = nil
+                }
+            }
+            do {
+                let page = try await self.client.comments(mode: expectedSource, id: expectedId, cursor: cursorToFetch)
+                guard !Task.isCancelled,
+                      self.playGeneration == generation,
+                      self.session?.id == expectedId,
+                      self.session?.source == expectedSource
+                else {
+                    return
+                }
+                let existingIds = Set(self.comments.map(\.id))
+                let fresh = page.items.filter { !existingIds.contains($0.id) }
+                let remaining = max(0, Self.maxCommentsCount - self.comments.count)
+                if remaining > 0 {
+                    self.comments.append(contentsOf: fresh.prefix(remaining))
+                }
+                self.commentsCursor = page.nextCursor
+                self.commentsHasMore = page.hasMore
+                    && !page.nextCursor.isEmpty
+                    && self.comments.count < Self.maxCommentsCount
+            } catch {
+                guard !Task.isCancelled, self.playGeneration == generation else { return }
+                self.commentsHasMore = false
+            }
+        }
+        commentsTask = task
+        await task.value
+    }
+
+    /// Synchronizes live settings updates (danmaku styling, subtitle toggles, bilingual switch, skip intro/outro).
+    /// Always compares against internal `lastAppliedSettings` rather than externally mutated `currentSettings`.
+    public func applySettings(_ settings: CoreSettings, autoSelectSubtitleIfNeeded: Bool = true) {
+        let previous = lastAppliedSettings
+        let wasDanmakuOn = previous?.danmaku ?? false
+        let wereSubtitlesOn = previous?.subtitles ?? false
+        let wasBilingual = previous?.subtitleBilingual ?? settings.subtitleBilingual
+
+        currentSettings = settings
+        lastAppliedSettings = settings
+        danmakuEngine.apply(settings: settings)
+
+        if let currentSession = session {
+            if settings.danmaku && currentSession.danmaku.supported {
+                let isLiveDanmaku = currentSession.danmaku.mode.lowercased() == "live"
+                let needsStart = !wasDanmakuOn
+                    || (isLiveDanmaku && !danmakuEngine.isLiveMode)
+                    || (!isLiveDanmaku && danmakuEngine.loadedCount == 0 && !danmakuEngine.isLiveMode)
+                if needsStart {
+                    startDanmaku(for: currentSession, startSec: currentTimeSec)
+                }
+            } else if !settings.danmaku {
+                danmakuEngine.clear()
+            }
+
+            if !settings.subtitles {
+                subtitleTask?.cancel()
+                subtitleTask = nil
+                selectedSubtitleTrack = nil
+                subtitleCues = []
+                subtitleErrorMessage = nil
+            } else if !currentSession.subtitles.isEmpty {
+                let bilingualToggled = (previous != nil && wasBilingual != settings.subtitleBilingual)
+                let needsInitialSelect = (!wereSubtitlesOn || selectedSubtitleTrack == nil) && autoSelectSubtitleIfNeeded
+                if needsInitialSelect || bilingualToggled {
+                    let preferred = bestSubtitleTrack(in: currentSession.subtitles, preferBilingual: settings.subtitleBilingual)
+                    if let preferred, preferred.id != selectedSubtitleTrack?.id {
+                        Task { [weak self] in
+                            await self?.selectSubtitleTrack(preferred)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frame-accurate media time read directly from `AVPlayer` for 60fps Canvas danmaku & 10Hz subtitle rendering.
+    public func livePlaybackTimeSec() -> Double {
+        if let pending = pendingSeekSec {
+            return pending
+        }
+        let seconds = player.currentTime().seconds
+        if seconds.isFinite && seconds >= 0 {
+            return seconds
+        }
+        return currentTimeSec
+    }
+
+    /// Configures a sleep timer (in minutes) or stop-after-current-episode mode for AudioPlayerStage.
+    public func setSleepTimer(minutes: Int?, stopAfterCurrent: Bool = false) {
+        sleepAfterCurrentTrack = stopAfterCurrent
+        if let minutes, minutes > 0 {
+            sleepTimerRemainingSec = minutes * 60
+            lastSleepTimerTickClock = ProcessInfo.processInfo.systemUptime
+        } else {
+            sleepTimerRemainingSec = nil
+        }
+    }
+
+    // MARK: - Picture in Picture
+
+    public func attachPiPController(_ controller: AVPictureInPictureController?) {
+        pipPossibleObservation?.invalidate()
+        pipPossibleObservation = nil
+        pipController?.delegate = nil
+        pipController = controller
+
+        guard let controller else {
+            isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
+            isPiPActive = false
+            return
+        }
+
+        let bridge = PiPDelegateBridge(owner: self)
+        pipDelegateBridge = bridge
+        controller.delegate = bridge
+        isPiPActive = controller.isPictureInPictureActive
+        isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported() && controller.isPictureInPicturePossible
+
+        pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] pip, _ in
+            let possible = pip.isPictureInPicturePossible
+            Task { @MainActor [weak self] in
+                self?.isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported() && possible
+            }
+        }
+    }
+
+    public func detachPiPController(_ controller: AVPictureInPictureController) {
+        guard pipController === controller else { return }
+        attachPiPController(nil)
+    }
+
+    public func togglePiP() {
+        guard let pip = pipController, isPiPSupported else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        }
+    }
+
+    // MARK: - External Player Handoff
+
+    /// Opens the active stream URL in a third-party iOS player (Infuse, VLC, SenPlayer, nPlayer)
+    /// while holding a background task so iOS does not suspend `127.0.0.1` before the external app connects.
+    @discardableResult
+    public func openInExternalPlayer(scheme: String) -> Bool {
+        guard let streamUrl = session?.streamUrl, !streamUrl.isEmpty else { return false }
+        let title = session?.title ?? currentCard?.title ?? ""
+        let lower = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let handoffURL: URL?
+        switch lower {
+        case "infuse":
+            handoffURL = ExternalPlayerApp.infuse.handoffURL(for: streamUrl, title: title)
+        case "vlc", "vlc-x-callback":
+            handoffURL = ExternalPlayerApp.vlc.handoffURL(for: streamUrl, title: title)
+        case "senplayer":
+            handoffURL = ExternalPlayerApp.senplayer.handoffURL(for: streamUrl, title: title)
+        case "nplayer", "nplayer-http", "nplayer-https":
+            handoffURL = ExternalPlayerApp.nplayer.handoffURL(for: streamUrl, title: title)
+        default:
+            if let encoded = ExternalPlayerApp.encodeQueryValue(streamUrl) {
+                handoffURL = URL(string: "\(lower)://\(encoded)")
+            } else {
+                handoffURL = nil
+            }
+        }
+
+        guard let url = handoffURL else { return false }
+
+        // Pause local playback & mark handoff active with a 60s background task guard.
+        shouldAutoPlayWhenReady = false
+        player.pause()
+        audioPlayer?.pause()
+        isPlaying = false
+        isBuffering = false
+        beginExternalPlayerHandoff()
+
+        UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !opened {
+                    self.clearExternalPlayerHandoff()
+                    self.emitToast("未安装该外部播放器或无法打开链接")
+                }
+            }
+        }
+        return true
+    }
+
+    public func clearExternalPlayerHandoff() {
+        externalHandoffClearTask?.cancel()
+        externalHandoffClearTask = nil
+        isExternalPlayerHandoffActive = false
+        if externalHandoffBgTask != .invalid {
+            let taskId = externalHandoffBgTask
+            externalHandoffBgTask = .invalid
+            UIApplication.shared.endBackgroundTask(taskId)
+        }
+    }
+
+    public func isExternalPlayerInstalled(_ app: ExternalPlayerApp) -> Bool {
+        guard let probe = URL(string: "\(app.rawValue)://") else { return false }
+        return UIApplication.shared.canOpenURL(probe)
+    }
+
+    private func beginExternalPlayerHandoff() {
+        clearExternalPlayerHandoff()
+        isExternalPlayerHandoffActive = true
+        externalHandoffBgTask = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowExternalPlayerHandoff") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.clearExternalPlayerHandoff()
+            }
+        }
+        externalHandoffClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.clearExternalPlayerHandoff()
+        }
+    }
+
+    // MARK: - Private Session Setup
+
+    private var effectiveRate: Float {
+        isBoosted2x ? 2.0 : playbackRate
+    }
+
+    private func bestSubtitleTrack(in tracks: [SubtitleTrack], preferBilingual: Bool) -> SubtitleTrack? {
+        tracks.first(where: { $0.bilingual == preferBilingual }) ?? tracks.first
+    }
+
+    private func buildAssetOptions(for url: URL, headers: [String: String]) -> [String: Any]? {
+        guard !headers.isEmpty else { return nil }
+        var options: [String: Any] = [:]
+        var remainingHeaders: [String: String] = [:]
+        var parsedCookies: [HTTPCookie] = []
+
+        for (rawKey, rawValue) in headers {
+            let lower = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { continue }
+
+            if lower == "user-agent" {
+                options[AVURLAssetHTTPUserAgentKey] = val
+            } else if lower == "cookie", let host = url.host, !host.isEmpty {
+                let pairs = val.split(separator: ";")
+                for pair in pairs {
+                    let parts = pair.split(separator: "=", maxSplits: 1)
+                    guard parts.count == 2 else { continue }
+                    let name = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let value = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    var props: [HTTPCookiePropertyKey: Any] = [
+                        .domain: host,
+                        .path: "/",
+                        .name: name,
+                        .value: value,
+                    ]
+                    if url.scheme?.lowercased() == "https" {
+                        props[.secure] = "TRUE"
+                    }
+                    if let cookie = HTTPCookie(properties: props) {
+                        parsedCookies.append(cookie)
+                    }
+                }
+                // Also preserve raw Cookie header for streams that rely on AVURLAssetHTTPHeaderFieldsKey.
+                remainingHeaders[rawKey] = val
+            } else {
+                remainingHeaders[rawKey] = val
+            }
+        }
+
+        if !parsedCookies.isEmpty {
+            options[AVURLAssetHTTPCookiesKey] = parsedCookies
+        }
+        if !remainingHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = remainingHeaders
+        }
+        return options.isEmpty ? nil : options
+    }
+
+    private func applyResolvedSession(
+        _ resolved: PlaySession,
+        card: MediaCard,
+        request: PlayRequest,
+        settings: CoreSettings,
+        startAtSec: Double?,
+        autoPlay: Bool,
+        generation: UInt64
+    ) {
+        session = resolved
+        durationSec = Double(max(0, resolved.durationSec))
+
+        let isAudioMode = card.source.isAudioMode || resolved.source.isAudioMode || card.isAudioFile
+        configureAudioSession(isAudioMode: isAudioMode)
+        isAudioBackgroundActive = isAudioMode
+        player.preventsDisplaySleepDuringVideoPlayback = !isAudioMode
+        updateRemoteCommandStates(isLive: resolved.isLive)
+
+        if isAudioMode {
+            miniPlayerCard = card
+            miniPlayerRequest = request
+            if !resolved.episodes.isEmpty {
+                backgroundEpisodeQueue = resolved.episodes
+            }
+        } else {
+            miniPlayerCard = nil
+            miniPlayerRequest = nil
+            backgroundEpisodeQueue = []
+            // Reset audio-only (> 2.0×) playback rate back to 1.0× when switching to video/HLS.
+            if playbackRate > 2.0 {
+                playbackRate = 1.0
+                player.defaultRate = 1.0
+            }
+        }
+
+        guard !resolved.streamUrl.isEmpty, let streamURL = URL(string: resolved.streamUrl) else {
+            isLoading = false
+            isBuffering = false
+            shouldAutoPlayWhenReady = false
+            errorMessage = "未获取到有效的播放地址"
+            errorAction = .retry
+            return
+        }
+
+        if requiresExternalPlayer(session: resolved, url: streamURL) {
+            isLoading = false
+            isBuffering = false
+            isPlaying = false
+            shouldAutoPlayWhenReady = false
+            needsExternalPlayer = true
+            errorMessage = "当前流格式暂不支持内置播放器，请点击使用 Infuse / VLC 等外部播放器打开"
+            errorAction = .none
+            updateNowPlayingInfo()
+            return
+        }
+
+        var startSec: Double = 0
+        if !resolved.isLive {
+            startSec = startAtSec ?? Double(max(0, resolved.resumePositionSec))
+            if settings.skipIntroOutro && resolved.skipIntroSec > 0 && startSec < Double(resolved.skipIntroSec) {
+                startSec = Double(resolved.skipIntroSec)
+            }
+        }
+
+        loadPlayerItems(
+            for: resolved,
+            streamURL: streamURL,
+            startSec: startSec,
+            autoPlay: autoPlay,
+            generation: generation
+        )
+
+        isLoading = false
+        lastProgressReportClock = ProcessInfo.processInfo.systemUptime
+        startPeriodicObserver()
+
+        // Configure danmaku and subtitles.
+        if resolved.danmaku.supported && settings.danmaku {
+            startDanmaku(for: resolved, startSec: startSec)
+        } else {
+            danmakuEngine.clear()
+        }
+
+        if settings.subtitles && !resolved.subtitles.isEmpty {
+            if let preferred = bestSubtitleTrack(in: resolved.subtitles, preferBilingual: settings.subtitleBilingual) {
+                Task { [weak self] in
+                    await self?.selectSubtitleTrack(preferred)
+                }
+            }
+        } else {
+            selectedSubtitleTrack = nil
+            subtitleCues = []
+            subtitleErrorMessage = nil
+        }
+
+        updateNowPlayingInfo()
+        fetchNowPlayingArtwork(
+            coverURL: resolved.cover.isEmpty ? card.cover : resolved.cover,
+            source: resolved.source,
+            generation: generation
+        )
+    }
+
+    private func loadPlayerItems(
+        for resolved: PlaySession,
+        streamURL: URL,
+        startSec: Double,
+        autoPlay: Bool,
+        generation: UInt64
+    ) {
+        teardownAudioPlayer()
+        clearCurrentItemObservers()
+
+        let assetOptions = buildAssetOptions(for: streamURL, headers: resolved.headers)
+        let asset = AVURLAsset(url: streamURL, options: assetOptions)
+        let item = AVPlayerItem(asset: asset)
+        if resolved.isLive {
+            item.preferredForwardBufferDuration = 4.0
+        }
+
+        currentTimeSec = startSec
+        pendingSeekSec = startSec > 0 ? startSec : nil
+        shouldAutoPlayWhenReady = autoPlay
+        hasRenderedFirstFrame = false
+
+        // Set up synchronized secondary audio track when Go returns split video + audio URLs.
+        setupSecondaryAudioPlayerIfNeeded(
+            for: resolved,
+            startSec: startSec,
+            generation: generation
+        )
+
+        attachItemObservers(to: item, sessionId: resolved.sessionId, generation: generation)
+        player.replaceCurrentItem(with: item)
+
+        player.defaultRate = effectiveRate
+        // When `pendingSeekSec` is set, defer playback start until `.readyToPlay` completes the seek
+        // so the stream does not flash 0:00 before jumping to the resume point.
+        if autoPlay && pendingSeekSec == nil {
+            player.play()
+            isPlaying = (player.timeControlStatus == .playing)
+            isBuffering = (player.timeControlStatus != .playing)
+        } else if !autoPlay {
+            player.pause()
+            audioPlayer?.pause()
+            isPlaying = false
+            isBuffering = false
+        } else {
+            isPlaying = false
+            isBuffering = true
+        }
+    }
+
+    // MARK: - Split Video + Audio Synchronization (`PlaySession.audioUrl`)
+
+    private func setupSecondaryAudioPlayerIfNeeded(
+        for resolved: PlaySession,
+        startSec: Double,
+        generation: UInt64
+    ) {
+        let trimmedAudio = resolved.audioUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAudio.isEmpty,
+              trimmedAudio != resolved.streamUrl,
+              let audioURL = URL(string: trimmedAudio)
+        else {
+            return
+        }
+
+        let audioOptions = buildAssetOptions(for: audioURL, headers: resolved.headers)
+        let audioAsset = AVURLAsset(url: audioURL, options: audioOptions)
+        let audioItem = AVPlayerItem(asset: audioAsset)
+        if resolved.isLive {
+            audioItem.preferredForwardBufferDuration = 4.0
+        }
+
+        let secondary = AVPlayer(playerItem: audioItem)
+        secondary.automaticallyWaitsToMinimizeStalling = true
+        secondary.defaultRate = effectiveRate
+        audioPendingSeekSec = startSec > 0 ? startSec : nil
+        audioPlayer = secondary
+
+        let obs = audioItem.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let status = observedItem.status
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playGeneration == generation,
+                      self.audioPlayer === secondary
+                else {
+                    return
+                }
+                if status == .readyToPlay {
+                    let targetSec = self.audioPendingSeekSec ?? self.livePlaybackTimeSec()
+                    self.audioPendingSeekSec = nil
+                    if targetSec > 0.05 && self.session?.isLive != true {
+                        let cmTime = CMTime(seconds: targetSec, preferredTimescale: 600)
+                        secondary.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                self?.syncAudioPlayerPlayState()
+                            }
+                        }
+                    } else {
+                        self.syncAudioPlayerPlayState()
+                    }
+                }
+            }
+        }
+        observerBag.setAudioItemObservation(obs)
+    }
+
+    private func teardownAudioPlayer() {
+        observerBag.clearAudioItemObservation()
+        audioPendingSeekSec = nil
+        if let secondary = audioPlayer {
+            secondary.pause()
+            secondary.replaceCurrentItem(with: nil)
+            audioPlayer = nil
+        }
+    }
+
+    private func syncAudioPlayerPlayState() {
+        guard let secondary = audioPlayer else { return }
+        if player.timeControlStatus == .playing && !isBuffering {
+            if secondary.currentItem?.status == .readyToPlay {
+                syncAudioDriftIfNeeded(force: false)
+                secondary.defaultRate = effectiveRate
+                if secondary.timeControlStatus != .playing {
+                    secondary.play()
+                }
+                if secondary.rate != effectiveRate {
+                    secondary.rate = effectiveRate
+                }
+            }
+        } else {
+            if secondary.timeControlStatus != .paused {
+                secondary.pause()
+            }
+        }
+    }
+
+    private func syncAudioDriftIfNeeded(force: Bool) {
+        guard let secondary = audioPlayer,
+              secondary.currentItem?.status == .readyToPlay,
+              session?.isLive != true,
+              pendingSeekSec == nil
+        else {
+            return
+        }
+        let videoSec = player.currentTime().seconds
+        let audioSec = secondary.currentTime().seconds
+        guard videoSec.isFinite && videoSec >= 0 else { return }
+        let drift = audioSec.isFinite ? abs(videoSec - audioSec) : Double.greatestFiniteMagnitude
+        if force || drift > Self.audioDriftThresholdSec {
+            let target = CMTime(seconds: videoSec, preferredTimescale: 600)
+            secondary.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    private func requiresExternalPlayer(session: PlaySession, url: URL) -> Bool {
+        let typeLower = session.streamType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if typeLower == "dash" {
+            return true
+        }
+        if let scheme = url.scheme?.lowercased(), Self.unsupportedSchemes.contains(scheme) {
+            return true
+        }
+        let ext = url.pathExtension.lowercased()
+        if !ext.isEmpty && Self.unsupportedExtensions.contains(ext) {
+            return true
+        }
+        return false
+    }
+
+    private func startDanmaku(for resolved: PlaySession, startSec: Double) {
+        switch resolved.danmaku.mode.lowercased() {
+        case "vod":
+            danmakuEngine.startVOD(endpoint: resolved.danmaku.endpoint, client: client, initialTimeSec: startSec)
+        case "live":
+            danmakuEngine.startLive(wsEndpoint: resolved.danmaku.wsEndpoint, client: client)
+        default:
+            danmakuEngine.clear()
+        }
+    }
+
+    private func emitToast(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        onToast?(cleaned)
+        transientToast = cleaned
+        toastClearTask?.cancel()
+        toastClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            if self?.transientToast == cleaned {
+                self?.transientToast = nil
+            }
+        }
+    }
+
+    // MARK: - Audio Session, Foreground & Remote Command Center
+
+    private static let audioSessionQueue = DispatchQueue(label: "com.smysle.duoflow.audioSession", qos: .userInitiated)
+
+    private func configureAudioSession(isAudioMode: Bool) {
+        let mode: AVAudioSession.Mode = isAudioMode ? .spokenAudio : .moviePlayback
+        Self.audioSessionQueue.async {
+            let audioSession = AVAudioSession.sharedInstance()
+            do {
+                try audioSession.setCategory(.playback, mode: mode)
+                try audioSession.setActive(true)
+            } catch {
+                // Best-effort configuration (Simulator or background restrictions may fail silently).
+            }
+        }
+    }
+
+    private func setupForegroundNotifications() {
+        let fgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clearExternalPlayerHandoff()
+            }
+        }
+        observerBag.addNotificationToken(fgToken)
+    }
+
+    private func setupAudioSessionNotifications() {
+        let interruptionToken = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw)
+            else {
+                return
+            }
+            let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                        || self.player.timeControlStatus == .playing
+                        || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    self.player.pause()
+                    self.audioPlayer?.pause()
+                    self.isPlaying = false
+                case .ended:
+                    let shouldResume = self.wasPlayingBeforeInterruption
+                    self.wasPlayingBeforeInterruption = false
+                    if shouldResume, options.contains(.shouldResume), self.player.currentItem != nil {
+                        self.shouldAutoPlayWhenReady = true
+                        self.player.defaultRate = self.effectiveRate
+                        self.player.play()
+                        if self.player.rate != self.effectiveRate {
+                            self.player.rate = self.effectiveRate
+                        }
+                        self.syncAudioPlayerPlayState()
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+        observerBag.addNotificationToken(interruptionToken)
+
+        let routeToken = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+                  reason == .oldDeviceUnavailable
+            else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.shouldAutoPlayWhenReady = false
+                self.player.pause()
+                self.audioPlayer?.pause()
+                self.isPlaying = false
+                self.isBuffering = false
+            }
+        }
+        observerBag.addNotificationToken(routeToken)
+    }
+
+    private func setupRemoteCommandCenter() {
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.playCommand, target: center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.showsPauseControl else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        })
+
+        center.pauseCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.pauseCommand, target: center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.showsPauseControl else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        })
+
+        center.togglePlayPauseCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.togglePlayPauseCommand, target: center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.togglePlayPause()
+            }
+            return .success
+        })
+
+        center.nextTrackCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.nextTrackCommand, target: center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleRemoteNextTrack()
+            }
+            return .success
+        })
+
+        center.previousTrackCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.previousTrackCommand, target: center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleRemotePreviousTrack()
+            }
+            return .success
+        })
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        observerBag.addRemoteCommand(center.changePlaybackPositionCommand, target: center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor [weak self] in
+                self?.seek(to: target)
+            }
+            return .success
+        })
+
+        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [15]
+        observerBag.addRemoteCommand(center.skipForwardCommand, target: center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor [weak self] in
+                self?.seekBy(interval)
+            }
+            return .success
+        })
+
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [15]
+        observerBag.addRemoteCommand(center.skipBackwardCommand, target: center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor [weak self] in
+                self?.seekBy(-interval)
+            }
+            return .success
+        })
+    }
+
+    private func updateRemoteCommandStates(isLive: Bool) {
+        let center = MPRemoteCommandCenter.shared()
+        center.changePlaybackPositionCommand.isEnabled = !isLive
+        center.skipForwardCommand.isEnabled = !isLive
+        center.skipBackwardCommand.isEnabled = !isLive
+    }
+
+    private func handleRemoteNextTrack() {
+        if let onRemoteNextTrack {
+            onRemoteNextTrack()
+            return
+        }
+        advanceBackgroundEpisode(delta: 1)
+    }
+
+    private func handleRemotePreviousTrack() {
+        if let onRemotePreviousTrack {
+            onRemotePreviousTrack()
+            return
+        }
+        advanceBackgroundEpisode(delta: -1)
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let currentSession = session else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: currentSession.title.isEmpty ? (currentCard?.title ?? "正在播放") : currentSession.title,
+            MPMediaItemPropertyArtist: currentSession.author.isEmpty ? (currentCard?.author ?? currentSession.source.fallbackLabel) : currentSession.author,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTimeSec,
+            MPNowPlayingInfoPropertyPlaybackRate: isActivelyAdvancing ? Double(effectiveRate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(effectiveRate),
+            MPNowPlayingInfoPropertyIsLiveStream: currentSession.isLive
+        ]
+        if !currentSession.isLive && durationSec > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = durationSec
+        }
+        if !currentSession.subtitle.isEmpty {
+            info[MPMediaItemPropertyAlbumTitle] = currentSession.subtitle
+        }
+        if let cachedArtwork {
+            info[MPMediaItemPropertyArtwork] = cachedArtwork
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func fetchNowPlayingArtwork(coverURL: String, source: CoreMode, generation: UInt64) {
+        artworkTask?.cancel()
+        artworkTask = nil
+        guard !coverURL.isEmpty, let loader = imageLoader else { return }
+
+        artworkTask = Task { @MainActor [weak self] in
+            guard let uiImage = await loader.loadImage(rawURL: coverURL, source: source),
+                  !Task.isCancelled,
+                  let self,
+                  self.playGeneration == generation
+            else {
+                return
+            }
+            let artwork = MPMediaItemArtwork(boundsSize: uiImage.size) { _ in uiImage }
+            self.cachedArtwork = artwork
+            self.updateNowPlayingInfo()
+        }
+    }
+
+    // MARK: - Observers, Stall Recovery, Transient Retry & Progress Reporting
+
+    private func setupPlayerObservers() {
+        let statusObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch status {
+                case .playing:
+                    self.stallRecoveryTask?.cancel()
+                    self.stallRecoveryTask = nil
+                    self.isPlaying = true
+                    self.isBuffering = false
+                    if self.playbackHealthySinceClock == nil {
+                        self.playbackHealthySinceClock = ProcessInfo.processInfo.systemUptime
+                    }
+                    if self.isSurfaceReadyForDisplay {
+                        self.hasRenderedFirstFrame = true
+                    }
+                    self.syncAudioPlayerPlayState()
+                case .waitingToPlayAtSpecifiedRate:
+                    // Strictly mark buffering and pause advancing state so Danmaku & secondary audio freeze cleanly.
+                    self.isPlaying = false
+                    self.isBuffering = true
+                    self.audioPlayer?.pause()
+                case .paused:
+                    self.isPlaying = false
+                    self.audioPlayer?.pause()
+                    if self.pendingSeekSec == nil {
+                        self.isBuffering = false
+                    }
+                @unknown default:
+                    break
+                }
+                self.updateNowPlayingInfo()
+            }
+        }
+        observerBag.addPlayerObservation(statusObs)
+    }
+
+    private func clearCurrentItemObservers() {
+        observerBag.clearItemObservers()
+    }
+
+    private func attachItemObservers(to item: AVPlayerItem, sessionId: String, generation: UInt64) {
+        clearCurrentItemObservers()
+
+        let statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let status = observedItem.status
+            let itemError = observedItem.error
+            let naturalSize = observedItem.presentationSize
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                if naturalSize.width > 0 && naturalSize.height > 0 {
+                    self.videoNaturalSize = naturalSize
+                }
+                switch status {
+                case .readyToPlay:
+                    let dur = observedItem.duration.seconds
+                    if dur.isFinite && dur > 0 {
+                        self.durationSec = dur
+                    }
+                    if let targetSec = self.pendingSeekSec {
+                        self.pendingSeekSec = nil
+                        let clamped = self.durationSec > 0 ? min(max(0, targetSec), self.durationSec) : max(0, targetSec)
+                        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+                        self.currentTimeSec = clamped
+                        self.audioPlayer?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                                if finished {
+                                    self.danmakuEngine.handleSeek(to: clamped)
+                                }
+                                if self.shouldAutoPlayWhenReady {
+                                    self.player.defaultRate = self.effectiveRate
+                                    self.player.play()
+                                    if self.player.rate != self.effectiveRate {
+                                        self.player.rate = self.effectiveRate
+                                    }
+                                    self.isPlaying = (self.player.timeControlStatus == .playing)
+                                    self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                                    self.syncAudioPlayerPlayState()
+                                } else {
+                                    self.isBuffering = false
+                                    self.isPlaying = false
+                                }
+                                self.updateNowPlayingInfo()
+                            }
+                        }
+                    } else {
+                        if self.shouldAutoPlayWhenReady && self.player.timeControlStatus == .paused {
+                            self.player.defaultRate = self.effectiveRate
+                            self.player.play()
+                        }
+                        if self.player.timeControlStatus == .playing {
+                            self.isBuffering = false
+                            self.isPlaying = true
+                            self.syncAudioPlayerPlayState()
+                        } else if !self.shouldAutoPlayWhenReady {
+                            self.isBuffering = false
+                        }
+                        self.updateNowPlayingInfo()
+                    }
+                case .failed:
+                    self.handleTransientPlaybackFailure(
+                        error: itemError,
+                        fallbackMessage: "视频解码或加载失败，可尝试重试或使用外部播放器打开",
+                        sessionId: sessionId,
+                        generation: generation
+                    )
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+        observerBag.addItemObservation(statusObs)
+
+        let sizeObs = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let size = observedItem.presentationSize
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                if size.width > 0 && size.height > 0 && self.videoNaturalSize != size {
+                    self.videoNaturalSize = size
+                }
+            }
+        }
+        observerBag.addItemObservation(sizeObs)
+
+        let bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observedItem, _ in
+            let empty = observedItem.isPlaybackBufferEmpty
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                if empty && self.shouldAutoPlayWhenReady {
+                    self.isBuffering = true
+                    self.isPlaying = false
+                    self.audioPlayer?.pause()
+                }
+            }
+        }
+        observerBag.addItemObservation(bufferEmptyObs)
+
+        let keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observedItem, _ in
+            let keepUp = observedItem.isPlaybackLikelyToKeepUp
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                if keepUp && self.pendingSeekSec == nil {
+                    if self.shouldAutoPlayWhenReady && self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        self.player.playImmediately(atRate: self.effectiveRate)
+                    }
+                    if self.player.timeControlStatus == .playing {
+                        self.isBuffering = false
+                        self.isPlaying = true
+                        self.syncAudioPlayerPlayState()
+                    }
+                }
+            }
+        }
+        observerBag.addItemObservation(keepUpObs)
+
+        let stallToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                self.handlePlaybackStalled(sessionId: sessionId, generation: generation)
+            }
+        }
+        observerBag.addItemNotificationToken(stallToken)
+
+        let endToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                self.handlePlaybackEnded()
+            }
+        }
+        observerBag.addItemNotificationToken(endToken)
+
+        let failToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
+                self.handleTransientPlaybackFailure(
+                    error: err,
+                    fallbackMessage: "播放中断，可重试或使用外部播放器",
+                    sessionId: sessionId,
+                    generation: generation
+                )
+            }
+        }
+        observerBag.addItemNotificationToken(failToken)
+    }
+
+    private func handlePlaybackStalled(sessionId: String, generation: UInt64) {
+        guard shouldAutoPlayWhenReady else { return }
+        isBuffering = true
+        isPlaying = false
+        audioPlayer?.pause()
+
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = Task { @MainActor [weak self] in
+            // Attempt gentle resume after 1.5s if buffer recovers; for live streams, reconnect if still stalled after 8s.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.playGeneration == generation,
+                  self.session?.sessionId == sessionId,
+                  self.shouldAutoPlayWhenReady
+            else {
+                return
+            }
+
+            if self.player.timeControlStatus != .playing,
+               let item = self.player.currentItem,
+               item.status != .failed
+            {
+                self.player.defaultRate = self.effectiveRate
+                if item.isPlaybackLikelyToKeepUp {
+                    self.player.playImmediately(atRate: self.effectiveRate)
+                } else {
+                    self.player.play()
+                }
+            }
+
+            guard self.session?.isLive == true else { return }
+            try? await Task.sleep(nanoseconds: 6_500_000_000)
+            guard !Task.isCancelled,
+                  self.playGeneration == generation,
+                  self.session?.sessionId == sessionId,
+                  self.shouldAutoPlayWhenReady,
+                  self.player.timeControlStatus != .playing,
+                  let card = self.currentCard,
+                  let req = self.lastRequest
+            else {
+                return
+            }
+            // Live stream remained stalled > 8s: silently reconnect via fresh `/api/v1/play`.
+            await self.startPlayInternal(
+                card: card,
+                request: req,
+                settings: self.currentSettings,
+                startAtSec: nil,
+                autoPlay: true,
+                resetRetryCount: true
+            )
+        }
+    }
+
+    private func handleTransientPlaybackFailure(
+        error: Error?,
+        fallbackMessage: String,
+        sessionId: String,
+        generation: UInt64
+    ) {
+        pendingSeekSec = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        audioPlayer?.pause()
+
+        if transientRetryCount < Self.maxTransientRetries,
+           let currentSession = session,
+           let card = currentCard,
+           let req = lastRequest
+        {
+            transientRetryCount += 1
+            let attempt = transientRetryCount
+            let resumeSec: Double? = currentSession.isLive ? nil : max(0, currentTimeSec)
+            let wantPlay = shouldAutoPlayWhenReady
+            let backoffNs: UInt64 = attempt == 1 ? 1_000_000_000 : 2_000_000_000
+
+            isPlaying = false
+            isBuffering = true
+            errorMessage = nil
+
+            retryTask?.cancel()
+            retryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: backoffNs)
+                guard !Task.isCancelled,
+                      let self,
+                      self.playGeneration == generation,
+                      self.session?.sessionId == sessionId
+                else {
+                    return
+                }
+
+                if attempt == 1, let streamURL = URL(string: currentSession.streamUrl) {
+                    // Retry 1: fast local AVPlayerItem reload on the same resolved stream URL.
+                    self.loadPlayerItems(
+                        for: currentSession,
+                        streamURL: streamURL,
+                        startSec: resumeSec ?? 0,
+                        autoPlay: wantPlay,
+                        generation: generation
+                    )
+                } else {
+                    // Retry 2: re-fetch `/api/v1/play` to obtain fresh CDN URLs/tokens before failing.
+                    await self.startPlayInternal(
+                        card: card,
+                        request: req,
+                        settings: self.currentSettings,
+                        startAtSec: resumeSec,
+                        autoPlay: wantPlay,
+                        resetRetryCount: false
+                    )
+                }
+            }
+            return
+        }
+
+        // Retries exhausted: surface actionable error & external player fallback.
+        isBuffering = false
+        isPlaying = false
+        shouldAutoPlayWhenReady = false
+        needsExternalPlayer = true
+        errorMessage = error?.localizedDescription ?? fallbackMessage
+        errorAction = .retry
+        updateNowPlayingInfo()
+    }
+
+    private func startPeriodicObserver() {
+        observerBag.clearPeriodicObserver(on: player)
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
+            let seconds = cmTime.seconds
+            Task { @MainActor [weak self] in
+                self?.onPeriodicTick(seconds: seconds)
+            }
+        }
+        observerBag.setPeriodicObserver(token, player: player)
+    }
+
+    private func onPeriodicTick(seconds: Double) {
+        guard let currentSession = session else { return }
+
+        if pendingSeekSec == nil && seconds.isFinite && seconds >= 0 {
+            currentTimeSec = seconds
+        }
+
+        if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+            durationSec = itemDur
+        }
+
+        let nowClock = ProcessInfo.processInfo.systemUptime
+
+        // First-frame shutter fallback if layer was already ready across `replaceCurrentItem`.
+        if !hasRenderedFirstFrame && player.timeControlStatus == .playing && (seconds > 0.02 || currentSession.isLive) {
+            hasRenderedFirstFrame = true
+        }
+
+        // Reset transient retry counter once playback runs cleanly for > 3 seconds.
+        if isActivelyAdvancing, let healthySince = playbackHealthySinceClock, nowClock - healthySince >= 3.0 {
+            transientRetryCount = 0
+        }
+
+        // Keep split video+audio players tightly synchronized within 150ms.
+        if isActivelyAdvancing && audioPlayer != nil {
+            syncAudioDriftIfNeeded(force: false)
+            if let secondary = audioPlayer,
+               secondary.timeControlStatus == .paused,
+               secondary.currentItem?.status == .readyToPlay
+            {
+                syncAudioPlayerPlayState()
+            }
+        }
+
+        if currentSession.danmaku.supported && currentSession.danmaku.mode.lowercased() == "vod" {
+            danmakuEngine.ensureSegmentsLoaded(around: currentTimeSec)
+            danmakuEngine.syncRecentItems(currentTimeSec: currentTimeSec, force: false)
+        }
+
+        // Skip-outro check: only skip outro early when `autoNext` is enabled so `autoNext == false`
+        // does not prematurely report `finished: true` while the video continues playing.
+        if !currentSession.isLive,
+           pendingSeekSec == nil,
+           currentSettings.skipIntroOutro,
+           currentSettings.autoNext,
+           currentSession.skipOutroSec > 0,
+           durationSec > Double(currentSession.skipOutroSec) + 2,
+           currentTimeSec >= durationSec - Double(currentSession.skipOutroSec)
+        {
+            handlePlaybackEnded()
+            return
+        }
+
+        // Sleep timer countdown (for AudioPlayerStage).
+        if let remaining = sleepTimerRemainingSec, isActivelyAdvancing {
+            let delta = Int(nowClock - lastSleepTimerTickClock)
+            if delta >= 1 {
+                lastSleepTimerTickClock = nowClock
+                let nextRemaining = remaining - delta
+                if nextRemaining <= 0 {
+                    sleepTimerRemainingSec = nil
+                    shouldAutoPlayWhenReady = false
+                    player.pause()
+                    audioPlayer?.pause()
+                    isPlaying = false
+                    isBuffering = false
+                    updateNowPlayingInfo()
+                } else {
+                    sleepTimerRemainingSec = nextRemaining
+                }
+            }
+        } else if sleepTimerRemainingSec != nil {
+            lastSleepTimerTickClock = nowClock
+        }
+
+        // Periodic progress report every 15 seconds while playing.
+        if isActivelyAdvancing && (nowClock - lastProgressReportClock >= Self.progressReportIntervalSec) {
+            lastProgressReportClock = nowClock
+            reportProgress(finished: false)
+        }
+    }
+
+    private func handlePlaybackEnded() {
+        guard !endedFired else { return }
+        endedFired = true
+        audioPlayer?.pause()
+        reportProgress(finished: true)
+
+        if sleepAfterCurrentTrack {
+            sleepAfterCurrentTrack = false
+            shouldAutoPlayWhenReady = false
+            player.pause()
+            isPlaying = false
+            isBuffering = false
+            updateNowPlayingInfo()
+            return
+        }
+
+        if let onPlaybackEnded {
+            onPlaybackEnded()
+            return
+        }
+
+        // Background audio auto-next continues seamlessly even after `AudioPlayerStage` is dismissed.
+        if isAudioBackgroundActive && currentSettings.autoNext {
+            advanceBackgroundEpisode(delta: 1)
+        }
+    }
+
+    private func reportProgress(finished: Bool) {
+        guard let currentSession = session, !currentSession.isLive else { return }
+        let pos = max(0, Int(currentTimeSec))
+        let dur = max(0, Int(durationSec > 0 ? durationSec : Double(currentSession.durationSec)))
+
+        var card = currentCard ?? MediaCard(source: currentSession.source, id: currentSession.id)
+        if !currentSession.title.isEmpty { card.title = currentSession.title }
+        if !currentSession.subtitle.isEmpty { card.subtitle = currentSession.subtitle }
+        if !currentSession.author.isEmpty { card.author = currentSession.author }
+        if !currentSession.cover.isEmpty { card.cover = currentSession.cover }
+        card.isLive = currentSession.isLive
+        card.isVertical = currentSession.isVertical
+        card.durationSec = dur
+        card.progressSec = pos
+        if !currentSession.episodes.isEmpty {
+            card.episode = currentSession.currentEpisodeIndex + 1
+            card.totalEpisodes = currentSession.episodes.count
+        }
+
+        let epIndex = currentSession.episodes.isEmpty
+            ? (lastRequest?.episodeIndex ?? 0)
+            : currentSession.currentEpisodeIndex
+        let epRef = currentSession.episodes.first(where: { $0.index == currentSession.currentEpisodeIndex })?.ref ?? 0
+
+        let report = ProgressReport(
+            sessionId: currentSession.sessionId,
+            source: currentSession.source,
+            id: currentSession.id,
+            episodeIndex: epIndex,
+            ref: epRef,
+            positionSec: pos,
+            durationSec: dur,
+            finished: finished,
+            card: card
+        )
+
+        let apiClient = client
+        Task {
+            try? await apiClient.reportProgress(report)
+        }
+    }
+
+    // MARK: - PiP Delegate Bridge
+
+    private final class PiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate {
+        weak var owner: PlaybackController?
+
+        init(owner: PlaybackController) {
+            self.owner = owner
+        }
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                self?.owner?.isPiPActive = true
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                guard let owner = self?.owner else { return }
+                owner.isPiPActive = false
+                owner.onPiPStateEndedOrFailedInBackground?()
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            Task { @MainActor [weak self] in
+                guard let owner = self?.owner else { return }
+                owner.isPiPActive = false
+                owner.onPiPStateEndedOrFailedInBackground?()
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            completionHandler(true)
+        }
+    }
+
+    // MARK: - Non-isolated Observer Cleanup Bag
+
+    private final class ObserverBag {
+        private var notificationTokens: [NSObjectProtocol] = []
+        private var itemNotificationTokens: [NSObjectProtocol] = []
+        private var playerObservations: [NSKeyValueObservation] = []
+        private var itemObservations: [NSKeyValueObservation] = []
+        private var audioItemObservation: NSKeyValueObservation?
+        private var remoteTargets: [(MPRemoteCommand, Any)] = []
+        private var periodicObserver: Any?
+        private weak var periodicPlayer: AVPlayer?
+
+        func addNotificationToken(_ token: NSObjectProtocol) {
+            notificationTokens.append(token)
+        }
+
+        func addItemNotificationToken(_ token: NSObjectProtocol) {
+            itemNotificationTokens.append(token)
+        }
+
+        func addPlayerObservation(_ observation: NSKeyValueObservation) {
+            playerObservations.append(observation)
+        }
+
+        func addItemObservation(_ observation: NSKeyValueObservation) {
+            itemObservations.append(observation)
+        }
+
+        func setAudioItemObservation(_ observation: NSKeyValueObservation) {
+            audioItemObservation?.invalidate()
+            audioItemObservation = observation
+        }
+
+        func clearAudioItemObservation() {
+            audioItemObservation?.invalidate()
+            audioItemObservation = nil
+        }
+
+        func clearItemObservers() {
+            itemObservations.forEach { $0.invalidate() }
+            itemObservations.removeAll()
+            itemNotificationTokens.forEach { NotificationCenter.default.removeObserver($0) }
+            itemNotificationTokens.removeAll()
+        }
+
+        func addRemoteCommand(_ command: MPRemoteCommand, target: Any) {
+            remoteTargets.append((command, target))
+        }
+
+        func setPeriodicObserver(_ token: Any, player: AVPlayer) {
+            clearPeriodicObserver(on: player)
+            periodicObserver = token
+            periodicPlayer = player
+        }
+
+        func clearPeriodicObserver(on player: AVPlayer?) {
+            if let token = periodicObserver {
+                (player ?? periodicPlayer)?.removeTimeObserver(token)
+                periodicObserver = nil
+                periodicPlayer = nil
+            }
+        }
+
+        func teardown() {
+            clearPeriodicObserver(on: periodicPlayer)
+            clearItemObservers()
+            clearAudioItemObservation()
+            playerObservations.forEach { $0.invalidate() }
+            playerObservations.removeAll()
+            notificationTokens.forEach { NotificationCenter.default.removeObserver($0) }
+            notificationTokens.removeAll()
+            for (command, target) in remoteTargets {
+                command.removeTarget(target)
+            }
+            remoteTargets.removeAll()
+        }
+
+        deinit {
+            teardown()
+        }
+    }
+}

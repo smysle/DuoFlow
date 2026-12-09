@@ -1,0 +1,626 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"douyin/internal/fq"
+	"douyin/internal/hub"
+	"douyin/internal/tiktok"
+)
+
+func init() { constructors[ModeFanqie] = newFanqieMode }
+
+// newFQService builds MyFanqie's service; tests swap in one on a fake site.
+var newFQService = fq.NewService
+
+// fanqieMode is MyFanqie: 番茄小说 through internal/fq, its shelf kept where
+// the desktop keeps it (Douyin/fanqie). Books open a detail page whose one
+// route is the table of contents; a chapter opens the TV's reader, which reads
+// through /api/v1/fanqie/* rather than Play.
+type fanqieMode struct {
+	base
+	e   *env
+	svc *fq.Service
+
+	books *adaptCache[fq.BookDetail]
+	dirs  *adaptCache[fq.Directory]
+
+	syncMu        sync.Mutex
+	lastCloudSync time.Time
+}
+
+const (
+	fqCloudSyncCooldown = 60 * time.Second
+	fqCloudSyncTimeout  = 30 * time.Second
+)
+
+func newFanqieMode(e *env) (adapter, error) {
+	dir := ""
+	if e.profileDir != "" {
+		dir = filepath.Join(e.profileDir, "fanqie")
+	}
+	cfg := fq.DefaultConfig(dir)
+	if dir != "" {
+		cfg.Secrets = fq.NewFileSecretStore(filepath.Join(dir, "fanqie-session.json"))
+	}
+	svc, err := newFQService(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &fanqieMode{e: e, svc: svc, books: newAdaptCache[fq.BookDetail](16), dirs: newAdaptCache[fq.Directory](8)}, nil
+}
+
+func (f *fanqieMode) Info(ctx context.Context) ModeInfo {
+	return ModeInfo{Ready: true, SignedIn: f.Auth(ctx).SignedIn}
+}
+
+func (f *fanqieMode) Auth(context.Context) AuthState {
+	st := f.svc.AuthStatus()
+	signedIn := st.Authenticated && !st.Expired
+	account := ""
+	if signedIn {
+		account = firstNonEmptyString(st.Nickname, st.UserID)
+	}
+	return AuthState{
+		SignedIn:  signedIn,
+		Account:   account,
+		CanQR:     false,
+		CanImport: true,
+	}
+}
+
+func (f *fanqieMode) QRStart(context.Context) (QRStart, error) {
+	return QRStart{}, ErrUnsupported("番茄小说不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+}
+
+// ImportAuth accepts a JSON cookie array, wrapped {"cookie"/"cookies"} object,
+// flat name->value JSON object, Netscape cookies.txt / cURL, or raw Cookie header.
+func (f *fanqieMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
+	cookies, err := parseFanqieImportCookies(raw)
+	if err != nil {
+		return AuthState{}, errBadRequest(err.Error())
+	}
+	st, err := f.svc.SetAuthCookies(cookies)
+	if err != nil {
+		return AuthState{}, errBadRequest("Cookie 格式不对或不含番茄小说登录凭证：" + err.Error())
+	}
+	if !st.Authenticated {
+		_ = f.svc.ClearAuth()
+		return AuthState{}, errBadRequest("这份 Cookie 里没有有效的番茄小说登录凭证，请确认已登录后再导出")
+	}
+	if _, verr := f.svc.VerifyWebSession(ctx); errors.Is(verr, fq.ErrSessionExpired) {
+		_ = f.svc.ClearAuth()
+		return AuthState{}, ErrNeedLogin("这份番茄小说 Cookie 已失效，请重新登录后再导入")
+	}
+	f.Trim()
+	f.syncCloudShelf(ctx, true)
+	return f.Auth(ctx), nil
+}
+
+func (f *fanqieMode) Logout(context.Context) error {
+	f.syncMu.Lock()
+	f.lastCloudSync = time.Time{}
+	f.syncMu.Unlock()
+	f.Trim()
+	return f.svc.ClearAuth()
+}
+
+func (f *fanqieMode) syncCloudShelf(ctx context.Context, force bool) {
+	st := f.svc.AuthStatus()
+	if !st.Authenticated || st.Expired {
+		return
+	}
+	f.syncMu.Lock()
+	if !force && !f.lastCloudSync.IsZero() && time.Since(f.lastCloudSync) < fqCloudSyncCooldown {
+		f.syncMu.Unlock()
+		return
+	}
+	f.syncMu.Unlock()
+
+	sctx, cancel := context.WithTimeout(ctx, fqCloudSyncTimeout)
+	defer cancel()
+	if _, err := f.svc.SyncCloudShelf(sctx); err == nil {
+		f.syncMu.Lock()
+		f.lastCloudSync = time.Now()
+		f.syncMu.Unlock()
+	}
+}
+
+func parseFanqieImportCookies(raw []byte) (map[string]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, errors.New("缺少登录凭证")
+	}
+	type jsonCookie struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	collectList := func(list []jsonCookie) map[string]string {
+		out := make(map[string]string, len(list))
+		for _, c := range list {
+			k, v := strings.TrimSpace(c.Name), strings.TrimSpace(c.Value)
+			if k != "" && v != "" {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	if strings.HasPrefix(trimmed, "[") {
+		var list []jsonCookie
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return nil, fmt.Errorf("Cookie JSON 格式不对：%w", err)
+		}
+		if out := collectList(list); len(out) > 0 {
+			return out, nil
+		}
+		return nil, errors.New("Cookie JSON 数组为空")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) > 0 {
+			if rawStr, ok := obj["cookie"]; ok {
+				var s string
+				if json.Unmarshal(rawStr, &s) == nil && strings.TrimSpace(s) != "" {
+					return parseFanqieImportCookies([]byte(s))
+				}
+			}
+			if rawCookies, ok := obj["cookies"]; ok {
+				if out, err := parseFanqieImportCookies(rawCookies); err == nil {
+					return out, nil
+				}
+			}
+			out := make(map[string]string, len(obj))
+			for k, v := range obj {
+				var s string
+				if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+					out[strings.TrimSpace(k)] = strings.TrimSpace(s)
+				}
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+	if parsed, err := fq.ParseCookieString(trimmed); err == nil && len(parsed) > 0 {
+		return parsed, nil
+	}
+	if cs, err := tiktok.ParseImportedCookies(trimmed); err == nil && len(cs) > 0 {
+		out := make(map[string]string, len(cs))
+		for _, c := range cs {
+			k, v := strings.TrimSpace(c.Name), strings.TrimSpace(c.Value)
+			if k != "" && v != "" {
+				out[k] = v
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	return nil, errors.New("未识别到有效的番茄小说 Cookie")
+}
+
+func (f *fanqieMode) Close() { _ = f.svc.Close() }
+
+func (f *fanqieMode) Trim() {
+	f.books.clear()
+	f.dirs.clear()
+}
+
+const (
+	fqChShelf    = "shelf"
+	fqChRecent   = "recent"
+	fqChDiscover = "discover"
+	fqChRank     = "rank"
+	fqTOCRoute   = "toc"
+)
+
+func (f *fanqieMode) Channels(context.Context) ([]ChannelTab, error) {
+	// 推荐 first: a new reader's shelf is empty, and the TV remembers the channel last used.
+	return []ChannelTab{
+		{ID: fqChDiscover, Title: "推荐", Kind: "grid"},
+		{ID: fqChShelf, Title: "书架", Kind: "grid"},
+		{ID: fqChRecent, Title: "最近在读", Kind: "grid"},
+		{ID: fqChRank, Title: "排行", Kind: "shelves"},
+	}, nil
+}
+
+func (f *fanqieMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	switch q.Channel {
+	case fqChShelf:
+		f.syncCloudShelf(ctx, false)
+		return FeedPage{Items: f.shelfCards(f.svc.ListShelf())}, nil
+	case fqChRecent:
+		return FeedPage{Items: f.shelfCards(f.svc.ListRecent(60))}, nil
+	case fqChDiscover, "":
+		res, err := f.svc.Discover(ctx, q.Cursor)
+		if err != nil {
+			return FeedPage{}, err
+		}
+		out := FeedPage{Items: f.bookCards(res.Items)}
+		if res.HasMore && res.Cursor != "" && res.Cursor != q.Cursor {
+			out.NextCursor, out.HasMore = res.Cursor, true
+		}
+		return out, nil
+	case fqChRank:
+		res, err := f.svc.Ranks(ctx)
+		if err != nil {
+			return FeedPage{}, err
+		}
+		var out FeedPage
+		for i, b := range res.Boards {
+			// A board whose titles kept the site's private-use glyphs would show boxes.
+			if b.FontUnmapped || len(b.Items) == 0 {
+				continue
+			}
+			out.Shelves = append(out.Shelves, Shelf{ID: "rank" + strconv.Itoa(i), Title: b.Name, Aspect: Aspect3x4, Items: f.bookCards(b.Items)})
+		}
+		return out, nil
+	}
+	return FeedPage{}, errNotFound("番茄小说没有这个频道：" + q.Channel)
+}
+
+func (f *fanqieMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
+	const pageSize = 20
+	offset := adaptAtoi(cursor)
+	res, err := f.svc.Search(ctx, q, offset, pageSize)
+	if err != nil {
+		return SearchSection{}, err
+	}
+	out := SearchSection{Items: f.bookCards(res.Items)}
+	if res.HasMore && len(res.Items) > 0 {
+		out.NextCursor = strconv.Itoa(offset + len(res.Items))
+	}
+	return out, nil
+}
+
+func (f *fanqieMode) bookCards(bs []fq.BookSummary) []MediaCard {
+	out := make([]MediaCard, 0, len(bs))
+	for _, b := range bs {
+		if b.BookID == "" || (b.SourceID != "" && b.SourceID != fq.BuiltinSourceID) {
+			continue
+		}
+		out = append(out, MediaCard{
+			Source: ModeFanqie, ID: b.BookID, Title: b.Title, Author: b.Author,
+			Subtitle: joinNonEmpty(" · ", b.Category, fqStatus(b.CreationStatus, "")), Score: b.Score,
+			Cover: f.e.ImageURL(ModeFanqie, b.CoverURL), Aspect: Aspect3x4, TotalEpisodes: b.ChapterCount,
+		})
+	}
+	return out
+}
+
+// shelfCards puts where each book was left in Subtitle (读到 …).
+func (f *fanqieMode) shelfCards(items []fq.ShelfItem) []MediaCard {
+	out := make([]MediaCard, 0, len(items))
+	for _, it := range items {
+		if !fqBuiltin(it.SourceID) {
+			continue
+		}
+		c := MediaCard{
+			Source: ModeFanqie, ID: it.BookID, Title: it.Title, Author: it.Author,
+			Cover: f.e.ImageURL(ModeFanqie, it.CoverURL), Aspect: Aspect3x4,
+			Episode: it.LastOrder, TotalEpisodes: it.ChapterTotal, Subtitle: "未开始",
+		}
+		if it.LastTitle != "" {
+			c.Subtitle = "读到 " + it.LastTitle
+		} else if it.LastOrder > 0 {
+			c.Subtitle = fmt.Sprintf("读到 第%d章", it.LastOrder)
+		}
+		if !it.LastReadAt.IsZero() {
+			t := it.LastReadAt
+			c.WatchedAt = &t
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func fqBuiltin(sourceID string) bool { return sourceID == "" || sourceID == fq.BuiltinSourceID }
+
+func (f *fanqieMode) book(ctx context.Context, id string) (fq.BookDetail, error) {
+	if b, ok := f.books.get(id); ok {
+		return b, nil
+	}
+	b, err := f.svc.BookDetail(ctx, fq.BuiltinSourceID, id)
+	if err != nil {
+		return fq.BookDetail{}, err
+	}
+	f.books.put(id, *b)
+	return *b, nil
+}
+
+func (f *fanqieMode) directory(ctx context.Context, id string) (fq.Directory, error) {
+	if d, ok := f.dirs.get(id); ok {
+		return d, nil
+	}
+	d, err := f.svc.Directory(ctx, fq.BuiltinSourceID, id, false)
+	if err != nil {
+		return fq.Directory{}, err
+	}
+	if len(d.Chapters) == 0 {
+		return fq.Directory{}, errNotFound("这本书还没有可读的章节")
+	}
+	f.dirs.put(id, *d)
+	return *d, nil
+}
+
+// Detail is the book: its blurb, 加入书架, and its table of contents as the
+// one route's episodes. ResumeRouteID is set only when the book has been read,
+// and ResumeEpisodeIndex is then the chapter it was left on.
+func (f *fanqieMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
+	b, err := f.book(ctx, q.ID)
+	if err != nil {
+		return Detail{}, err
+	}
+	d, err := f.directory(ctx, q.ID)
+	if err != nil {
+		return Detail{}, err
+	}
+	eps := make([]Episode, len(d.Chapters))
+	for i, ch := range d.Chapters {
+		title := ch.Title
+		if ch.Locked {
+			title += " 🔒"
+		}
+		eps[i] = Episode{Index: i, ID: ch.ItemID, Title: title}
+	}
+	card := f.bookCards([]fq.BookSummary{b.BookSummary})
+	if len(card) == 0 {
+		return Detail{}, errNotFound("找不到这本书")
+	}
+	card[0].TotalEpisodes = len(eps)
+	det := Detail{
+		Card: card[0], Description: b.Abstract, Tags: nonEmpty(b.Category, fqStatus(b.CreationStatus, b.Status), fqWords(b.WordCount)),
+		Routes:     []Route{{ID: fqTOCRoute, Name: "目录", Episodes: eps}},
+		CanCollect: true,
+	}
+	if it, ok := f.svc.GetShelfItem(fq.BuiltinSourceID, q.ID); ok {
+		det.Collected = it.InShelf
+		if i := chapterIndex(d, it.LastItemID); i >= 0 {
+			det.ResumeRouteID, det.ResumeEpisodeIndex = fqTOCRoute, i
+		}
+	}
+	return det, nil
+}
+
+func nonEmpty(ss ...string) []string {
+	var out []string
+	for _, s := range ss {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// fqStatus is the desktop's fqStatusLabel: the site sends codes or words.
+func fqStatus(creation, status string) string {
+	switch firstNonEmptyString(creation, status) {
+	case "0", "完结", "已完结", "完本":
+		return "已完结"
+	case "1", "连载", "连载中", "更新中":
+		return "连载中"
+	}
+	return ""
+}
+
+func fqWords(n int64) string {
+	switch {
+	case n >= 10000:
+		return fmt.Sprintf("%.1f 万字", float64(n)/10000)
+	case n > 0:
+		return fmt.Sprintf("%d 字", n)
+	}
+	return ""
+}
+
+func chapterIndex(d fq.Directory, itemID string) int {
+	if itemID == "" {
+		return -1
+	}
+	for i, ch := range d.Chapters {
+		if ch.ItemID == itemID {
+			return i
+		}
+	}
+	return -1
+}
+
+// Interact's collect puts the book on the shelf or takes it off.
+func (f *fanqieMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
+	if in.Action != "collect" {
+		return PlayActions{}, ErrUnsupported("番茄小说只能加入书架")
+	}
+	if !in.On {
+		if err := f.svc.RemoveFromShelf(fq.BuiltinSourceID, in.ID); err != nil {
+			return PlayActions{}, err
+		}
+		return PlayActions{CanCollect: true}, nil
+	}
+	b, err := f.book(ctx, in.ID)
+	if err != nil {
+		return PlayActions{}, err
+	}
+	if _, err := f.svc.AddToShelf(f.shelfMeta(b)); err != nil {
+		return PlayActions{}, err
+	}
+	return PlayActions{CanCollect: true, Collected: true}, nil
+}
+
+func (f *fanqieMode) shelfMeta(b fq.BookDetail) fq.ShelfItem {
+	n := b.ChapterCount
+	if d, ok := f.dirs.get(b.BookID); ok {
+		n = len(d.Chapters)
+	}
+	return fq.ShelfItem{
+		BookID: b.BookID, SourceID: fq.BuiltinSourceID, Title: b.Title, Author: b.Author,
+		CoverURL: b.CoverURL, Category: b.Category, ChapterTotal: n,
+	}
+}
+
+// ReadChapter is GET /api/v1/fanqie/chapter: one chapter as paragraphs, where
+// it sits in the book, and (for the chapter the book was left on) the
+// paragraph to resume at.
+type ReadChapter struct {
+	BookID     string   `json:"bookId"`
+	BookTitle  string   `json:"bookTitle"`
+	ItemID     string   `json:"itemId"`
+	Title      string   `json:"title"`
+	Index      int      `json:"index"`
+	Total      int      `json:"total"`
+	PrevID     string   `json:"prevId"`
+	NextID     string   `json:"nextId"`
+	Paragraphs []string `json:"paragraphs"`
+	Paragraph  int      `json:"paragraph"`
+	// Locked chapters carry no text; Notice says why. Notice also warns when
+	// the site's private-use font left glyphs undecoded.
+	Locked bool   `json:"locked"`
+	Notice string `json:"notice"`
+}
+
+// ReadProgress is POST /api/v1/fanqie/progress.
+type ReadProgress struct {
+	BookID    string `json:"bookId"`
+	ItemID    string `json:"itemId"`
+	Paragraph int    `json:"paragraph"`
+}
+
+// Chapter reads itemID of bookID; an empty itemID is where the book was
+// left, else its first chapter.
+func (f *fanqieMode) Chapter(ctx context.Context, bookID, itemID string) (ReadChapter, error) {
+	if bookID == "" {
+		return ReadChapter{}, errBadRequest("缺少 book")
+	}
+	d, err := f.directory(ctx, bookID)
+	if err != nil {
+		return ReadChapter{}, err
+	}
+	resume := -1
+	if it, ok := f.svc.GetShelfItem(fq.BuiltinSourceID, bookID); ok && it.LastItemID != "" && (itemID == "" || itemID == it.LastItemID) {
+		itemID, resume = it.LastItemID, it.ParagraphIndex
+	}
+	i := chapterIndex(d, itemID)
+	if itemID == "" {
+		i = 0
+	}
+	if i < 0 {
+		return ReadChapter{}, errNotFound("目录里没有这一章")
+	}
+	meta := d.Chapters[i]
+	out := ReadChapter{BookID: bookID, ItemID: meta.ItemID, Title: meta.Title, Index: i, Total: len(d.Chapters), Paragraph: max(resume, 0)}
+	if b, ok := f.books.get(bookID); ok {
+		out.BookTitle = b.Title
+	}
+	if i > 0 {
+		out.PrevID = d.Chapters[i-1].ItemID
+	}
+	if i+1 < len(d.Chapters) {
+		out.NextID = d.Chapters[i+1].ItemID
+	}
+	ch, err := f.svc.Chapter(ctx, fq.BuiltinSourceID, bookID, meta.ItemID, false)
+	if err != nil {
+		return ReadChapter{}, err
+	}
+	out.Title = firstNonEmptyString(ch.Title, meta.Title)
+	switch {
+	case ch.Locked || len(ch.Paragraphs) == 0:
+		out.Locked = true
+		out.Notice = "这一章需要在番茄小说 App 里购买或登录后才能读"
+	default:
+		out.Paragraphs = ch.Paragraphs
+		if ch.FontUnmapped {
+			out.Notice = "这一章用了番茄的加密字体，有些字显示不出来"
+		}
+	}
+	if out.Paragraph >= len(out.Paragraphs) {
+		out.Paragraph = 0
+	}
+	return out, nil
+}
+
+// SaveProgress records the chapter and paragraph the reader is on, which
+// also puts the book in 最近在读.
+func (f *fanqieMode) SaveProgress(ctx context.Context, p ReadProgress) error {
+	if p.BookID == "" || p.ItemID == "" {
+		return errBadRequest("缺少 bookId 或 itemId")
+	}
+	item := fq.ShelfItem{BookID: p.BookID, SourceID: fq.BuiltinSourceID, ParagraphIndex: max(p.Paragraph, 0), LastItemID: p.ItemID}
+	if b, err := f.book(ctx, p.BookID); err == nil {
+		meta := f.shelfMeta(b)
+		item.Title, item.Author, item.CoverURL, item.Category, item.ChapterTotal = meta.Title, meta.Author, meta.CoverURL, meta.Category, meta.ChapterTotal
+	}
+	if d, ok := f.dirs.get(p.BookID); ok {
+		if i := chapterIndex(d, p.ItemID); i >= 0 {
+			item.LastTitle, item.LastOrder = d.Chapters[i].Title, i+1
+		}
+	}
+	if _, err := f.svc.SetProgress(item); err != nil {
+		return err
+	}
+	if st := f.svc.AuthStatus(); st.Authenticated && !st.Expired {
+		f.svc.UploadCloudProgressAsync(fq.CloudProgressUpload{
+			SourceID:       fq.BuiltinSourceID,
+			BookID:         p.BookID,
+			BookTitle:      item.Title,
+			CoverURL:       item.CoverURL,
+			ItemID:         p.ItemID,
+			ChapterTitle:   item.LastTitle,
+			ChapterOrder:   item.LastOrder,
+			ChapterTotal:   item.ChapterTotal,
+			ParagraphIndex: item.ParagraphIndex,
+			ReadAt:         time.Now().UTC(),
+		}, 10*time.Second, nil)
+	}
+	// As the desktop records it (fqRecordHubProgress), so 继续观看 lists the book on both.
+	ref, _ := strconv.ParseInt(p.ItemID, 10, 64)
+	f.e.hub.Record(hub.Item{
+		Source: hub.Fanqie, ID: p.BookID, Episode: item.LastOrder, Ref: ref,
+		Title: item.Title, Author: item.Author, Cover: item.CoverURL, WatchedAt: time.Now(),
+	})
+	return nil
+}
+
+func (c *Core) fanqie() (*fanqieMode, error) {
+	a, err := c.modeLocked(ModeFanqie)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := a.(*fanqieMode)
+	if !ok {
+		return nil, ErrUnsupported("番茄小说尚未接入")
+	}
+	return f, nil
+}
+
+func (c *Core) fqChapter(r *http.Request) (any, error) {
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	return f.Chapter(r.Context(), q.Get("book"), q.Get("item"))
+}
+
+func (c *Core) fqProgress(r *http.Request) (any, error) {
+	var p ReadProgress
+	if err := decodeBody(r, &p); err != nil {
+		return nil, err
+	}
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	if err := f.SaveProgress(r.Context(), p); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}

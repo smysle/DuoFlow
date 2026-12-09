@@ -1,0 +1,641 @@
+import Foundation
+import XCTest
+@testable import DuoFlow
+
+final class AppRoutingAndStateTests: XCTestCase {
+    // MARK: - AppStore.resolveCardDestination Matrix
+
+    @MainActor
+    func testDouyinVerticalAndLandscapeBothRouteToShortFeedWithResume() {
+        let vertical = MediaCard(
+            source: .douyin,
+            id: "dy-v1",
+            title: "竖屏抖音",
+            aspect: "9:16",
+            progressSec: 18,
+            isVertical: true
+        )
+        let landscape = MediaCard(
+            source: .douyin,
+            id: "dy-h1",
+            title: "横屏抖音",
+            aspect: "16:9",
+            progressSec: 45,
+            isVertical: false
+        )
+        let liveRoom = MediaCard(
+            source: .douyin,
+            id: "dy-live",
+            title: "抖音直播",
+            isLive: true,
+            isVertical: true
+        )
+        let queue = [vertical, landscape, liveRoom]
+
+        let verticalDest = AppStore.resolveCardDestination(vertical, queue: queue, modeInfos: [])
+        if case .shortFeed(let cards, let idx, let req, let startSec)? = verticalDest {
+            XCTAssertEqual(cards.map(\.id), ["dy-v1", "dy-h1"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(req?.id, "dy-v1")
+            XCTAssertEqual(startSec, 18.0)
+        } else {
+            XCTFail("Expected vertical Douyin card to route to .shortFeed, got \(String(describing: verticalDest))")
+        }
+
+        let landscapeDest = AppStore.resolveCardDestination(landscape, queue: queue, modeInfos: [])
+        if case .shortFeed(let cards, let idx, let req, let startSec)? = landscapeDest {
+            XCTAssertEqual(cards.map(\.id), ["dy-v1", "dy-h1"])
+            XCTAssertEqual(idx, 1)
+            XCTAssertEqual(req?.id, "dy-h1")
+            XCTAssertEqual(startSec, 45.0)
+        } else {
+            XCTFail("Expected landscape Douyin card to route to .shortFeed, got \(String(describing: landscapeDest))")
+        }
+    }
+
+    @MainActor
+    func testHongguoRoutingForFeedHistoryAndReservation() {
+        let feedDrama = MediaCard(
+            source: .hongguo,
+            id: "hg-feed",
+            title: "热播短剧",
+            totalEpisodes: 60,
+            isVertical: true
+        )
+        let otherDrama = MediaCard(
+            source: .hongguo,
+            id: "hg-other",
+            title: "另一部短剧",
+            totalEpisodes: 40,
+            isVertical: true
+        )
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(feedDrama, queue: [feedDrama, otherDrama], modeInfos: []),
+            .detail(feedDrama)
+        )
+
+        // Vertical history resume -> single-drama ShortFeedStage so swiping steps episodes, not other dramas.
+        let verticalResume = MediaCard(
+            source: .hongguo,
+            id: "hg-v-resume",
+            title: "竖屏续播短剧",
+            progressSec: 25,
+            episode: 4,
+            totalEpisodes: 80,
+            isVertical: true
+        )
+        let vResumeDest = AppStore.resolveCardDestination(
+            verticalResume,
+            queue: [verticalResume, otherDrama],
+            modeInfos: []
+        )
+        if case .shortFeed(let cards, let idx, let req, let startSec)? = vResumeDest {
+            XCTAssertEqual(cards, [verticalResume])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(req?.episodeIndex, 3)
+            XCTAssertEqual(startSec, 25.0)
+        } else {
+            XCTFail("Expected vertical Hongguo resume to route to single-card .shortFeed, got \(String(describing: vResumeDest))")
+        }
+
+        // Landscape history resume -> LongPlayerStage with resume timestamp and episode index.
+        let landscapeResume = MediaCard(
+            source: .hongguo,
+            id: "hg-h-resume",
+            title: "横屏短剧",
+            progressSec: 120,
+            episode: 2,
+            totalEpisodes: 24,
+            isVertical: false
+        )
+        let hResumeDest = AppStore.resolveCardDestination(
+            landscapeResume,
+            queue: [landscapeResume, otherDrama],
+            modeInfos: []
+        )
+        if case .longPlayer(let card, let req, let queue, let startSec)? = hResumeDest {
+            XCTAssertEqual(card, landscapeResume)
+            XCTAssertEqual(req.episodeIndex, 1)
+            XCTAssertTrue(queue.isEmpty)
+            XCTAssertEqual(startSec, 120.0)
+        } else {
+            XCTFail("Expected landscape Hongguo resume to route to .longPlayer, got \(String(describing: hResumeDest))")
+        }
+
+        // Unreleased reservation -> nil (blocked from playback/detail).
+        let reservation = MediaCard(
+            source: .hongguo,
+            id: "hg-upcoming",
+            title: "预约新剧",
+            isVertical: true,
+            extra: ["reservationOnly": .bool(true)]
+        )
+        XCTAssertNil(AppStore.resolveCardDestination(reservation, queue: [reservation], modeInfos: []))
+    }
+
+    @MainActor
+    func testYouTubeNormalVideoAndShortsRouting() {
+        let video1 = MediaCard(
+            source: .youtube,
+            id: "yt-v1",
+            title: "4K Documentary",
+            progressSec: 90,
+            isVertical: false
+        )
+        let video2 = MediaCard(
+            source: .youtube,
+            id: "yt-v2",
+            title: "Next Video",
+            isVertical: false
+        )
+        let short1 = MediaCard(
+            source: .youtube,
+            id: "yt-s1",
+            title: "Short Clip 1",
+            progressSec: 12,
+            isVertical: true
+        )
+        let short2 = MediaCard(
+            source: .youtube,
+            id: "yt-s2",
+            title: "Short Clip 2",
+            isVertical: true
+        )
+        let mixedQueue = [video1, short1, video2, short2]
+
+        let videoDest = AppStore.resolveCardDestination(video1, queue: mixedQueue, modeInfos: [])
+        if case .longPlayer(let card, let req, let queue, let startSec)? = videoDest {
+            XCTAssertEqual(card.id, "yt-v1")
+            XCTAssertEqual(req.source, .youtube)
+            XCTAssertEqual(queue.map(\.id), ["yt-v1", "yt-v2"])
+            XCTAssertEqual(startSec, 90.0)
+        } else {
+            XCTFail("Expected YouTube normal video to route to .longPlayer, got \(String(describing: videoDest))")
+        }
+
+        let shortDest = AppStore.resolveCardDestination(short1, queue: mixedQueue, modeInfos: [])
+        if case .shortFeed(let cards, let idx, let req, let startSec)? = shortDest {
+            XCTAssertEqual(cards.map(\.id), ["yt-s1", "yt-s2"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(req?.id, "yt-s1")
+            XCTAssertEqual(startSec, 12.0)
+        } else {
+            XCTFail("Expected YouTube Short to route to .shortFeed, got \(String(describing: shortDest))")
+        }
+    }
+
+    @MainActor
+    func testDiskVideoAndAudioRouting() {
+        let folder = MediaCard(
+            source: .tvbox,
+            id: "remote:d1:/movies",
+            title: "movies",
+            extra: ["folder": .bool(true)]
+        )
+        let videoA = MediaCard(
+            source: .tvbox,
+            id: "remote:d1:/movies/ep01.mp4",
+            title: "ep01.mp4",
+            progressSec: 300
+        )
+        let videoB = MediaCard(
+            source: .tvbox,
+            id: "remote:d1:/movies/ep02.mkv",
+            title: "ep02.mkv"
+        )
+        let audioMP3 = MediaCard(
+            source: .tvbox,
+            id: "remote:d1:/music/track01.mp3",
+            title: "track01.mp3",
+            progressSec: 65
+        )
+        let audioFLAC = MediaCard(
+            source: .tvbox,
+            id: "remote:d1:/music/hires.flac",
+            title: "hires.flac",
+            progressSec: 120
+        )
+        let folderItems = [folder, videoA, audioMP3, videoB, audioFLAC]
+
+        let videoDest = AppStore.resolveCardDestination(videoA, queue: folderItems, modeInfos: [])
+        if case .longPlayer(let card, let req, let queue, let startSec)? = videoDest {
+            XCTAssertEqual(card.id, videoA.id)
+            XCTAssertEqual(req.id, videoA.id)
+            XCTAssertEqual(queue.map(\.id), [videoA.id, videoB.id])
+            XCTAssertEqual(startSec, 300.0)
+        } else {
+            XCTFail("Expected remote disk video to route to .longPlayer, got \(String(describing: videoDest))")
+        }
+
+        for audioCard in [audioMP3, audioFLAC] {
+            let audioDest = AppStore.resolveCardDestination(audioCard, queue: folderItems, modeInfos: [])
+            if case .audioPlayer(let card, let req, let startSec)? = audioDest {
+                XCTAssertEqual(card.id, audioCard.id)
+                XCTAssertEqual(req.id, audioCard.id)
+                XCTAssertEqual(startSec, Double(audioCard.progressSec))
+            } else {
+                XCTFail("Expected remote disk audio \(audioCard.title) to route to .audioPlayer, got \(String(describing: audioDest))")
+            }
+        }
+    }
+
+    @MainActor
+    func testPluginShortDramaFanqieAndLiveRouting() {
+        let singleDongpian = MediaCard(
+            source: .dongpian,
+            id: "dp-short-1",
+            title: "竖屏单集短片",
+            totalEpisodes: 1,
+            isVertical: true
+        )
+        let multiDongpian = MediaCard(
+            source: .dongpian,
+            id: "dp-drama-2",
+            title: "竖屏多集短剧",
+            totalEpisodes: 24,
+            isVertical: true
+        )
+
+        if case .shortFeed(let cards, let idx, _, _)? = AppStore.resolveCardDestination(
+            singleDongpian,
+            queue: [singleDongpian, multiDongpian],
+            modeInfos: []
+        ) {
+            XCTAssertEqual(cards, [singleDongpian])
+            XCTAssertEqual(idx, 0)
+        } else {
+            XCTFail("Expected single-ep vertical dongpian card to route to .shortFeed")
+        }
+
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(multiDongpian, queue: [multiDongpian], modeInfos: []),
+            .detail(multiDongpian)
+        )
+
+        // Fanqie novel -> .detail
+        let novel = MediaCard(source: .fanqie, id: "book-720001", title: "四季")
+        XCTAssertEqual(AppStore.resolveCardDestination(novel, queue: [novel], modeInfos: []), .detail(novel))
+
+        // Live room -> .longPlayer with nil startAtSec
+        let liveRoom = MediaCard(source: .live, id: "room-888", title: "游戏直播", isLive: true)
+        if case .longPlayer(let card, let req, let queue, let startSec)? = AppStore.resolveCardDestination(
+            liveRoom,
+            queue: [liveRoom],
+            modeInfos: []
+        ) {
+            XCTAssertEqual(card, liveRoom)
+            XCTAssertEqual(req.source, .live)
+            XCTAssertEqual(queue, [liveRoom])
+            XCTAssertNil(startSec)
+        } else {
+            XCTFail("Expected live room to route to .longPlayer")
+        }
+    }
+
+    // MARK: - AppStore Navigation Stack
+
+    @MainActor
+    func testAppStoreNavigationStackPushPopAndTransitionID() {
+        let store = AppStore()
+        let cardA = MediaCard(source: .bili, id: "BV1A", title: "视频 A")
+        let reqA = PlayRequest(source: .bili, id: "BV1A")
+        let initialID = store.destinationTransitionID
+
+        XCTAssertEqual(store.destination, .browse)
+
+        store.pushDestination(.detail(cardA))
+        XCTAssertEqual(store.destination, .detail(cardA))
+        XCTAssertEqual(store.destinationTransitionID, initialID + 1)
+
+        store.pushDestination(.longPlayer(card: cardA, initialRequest: reqA, queue: [], startAtSec: nil))
+        XCTAssertEqual(store.destination, .longPlayer(card: cardA, initialRequest: reqA, queue: [], startAtSec: nil))
+        XCTAssertEqual(store.destinationTransitionID, initialID + 2)
+
+        store.popDestination()
+        XCTAssertEqual(store.destination, .detail(cardA))
+        XCTAssertEqual(store.destinationTransitionID, initialID + 3)
+
+        store.popDestination()
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(store.destinationTransitionID, initialID + 4)
+    }
+
+    // MARK: - FeedCacheStore Invalidation Epoch
+
+    @MainActor
+    func testFeedCacheStoreInvalidationEpochIncrementsOnAllMutations() {
+        let cache = FeedCacheStore()
+        XCTAssertEqual(cache.invalidationEpoch, 0)
+
+        cache.invalidate(mode: .douyin)
+        XCTAssertEqual(cache.invalidationEpoch, 1)
+
+        cache.invalidateAll()
+        XCTAssertEqual(cache.invalidationEpoch, 2)
+
+        cache.trimMemory()
+        XCTAssertEqual(cache.invalidationEpoch, 3)
+
+        cache.trimMemory(keepingActiveKey: "bili/discover")
+        XCTAssertEqual(cache.invalidationEpoch, 4)
+    }
+
+    // MARK: - WebLoginSheet Cookie Filtering
+
+    func testWebLoginFilterCookiesExcludesExpiredAndCrossDomainSSOCookies() throws {
+        let fanqieSite = try XCTUnwrap(WebLoginSite.site(for: .fanqie))
+        let now = Date()
+
+        func makeCookie(name: String, value: String, domain: String, expires: Date? = nil) throws -> HTTPCookie {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: "/",
+            ]
+            if let expires {
+                props[.expires] = expires
+            } else {
+                props[.discard] = "TRUE"
+            }
+            return try XCTUnwrap(HTTPCookie(properties: props))
+        }
+
+        let validFanqie = try makeCookie(
+            name: "sessionid",
+            value: "fq-session-ok",
+            domain: ".fanqienovel.com",
+            expires: now.addingTimeInterval(3600)
+        )
+        let sessionFanqie = try makeCookie(
+            name: "sid_tt",
+            value: "fq-sid-session",
+            domain: "fanqienovel.com",
+            expires: nil
+        )
+        let expiredFanqie = try makeCookie(
+            name: "uid_tt",
+            value: "expired-uid",
+            domain: ".fanqienovel.com",
+            expires: now.addingTimeInterval(-120)
+        )
+        let douyinSSO = try makeCookie(
+            name: "sessionid",
+            value: "douyin-sso-must-not-leak",
+            domain: ".douyin.com",
+            expires: now.addingTimeInterval(3600)
+        )
+        let bytedanceSSO = try makeCookie(
+            name: "ttwid",
+            value: "bd-sso",
+            domain: ".bytedance.com",
+            expires: now.addingTimeInterval(3600)
+        )
+
+        let filtered = WebLoginSheet.filterCookies(
+            [validFanqie, sessionFanqie, expiredFanqie, douyinSSO, bytedanceSSO],
+            for: fanqieSite,
+            now: now
+        )
+
+        XCTAssertEqual(filtered.count, 2)
+        XCTAssertEqual(Set(filtered.map(\.name)), ["sessionid", "sid_tt"])
+        XCTAssertEqual(filtered.first(where: { $0.name == "sessionid" })?.value, "fq-session-ok")
+        XCTAssertFalse(filtered.contains(where: { $0.name == "uid_tt" }))
+        XCTAssertFalse(filtered.contains(where: { $0.domain?.contains("douyin.com") == true }))
+        XCTAssertTrue(WebLoginSheet.hasRequiredCookies(filtered, for: fanqieSite))
+    }
+
+    // MARK: - CompanionPairView Manual Address Parsing
+
+    func testCompanionParseManualAddressHandlesFullwidthChinesePunctuationAndIPv6() {
+        // Fullwidth Chinese colon and period.
+        let fullwidthIPv4 = CompanionPairView.parseManualAddress("192。168。1。10：43220")
+        XCTAssertEqual(fullwidthIPv4?.host, "192.168.1.10")
+        XCTAssertEqual(fullwidthIPv4?.port, 43220)
+
+        let fullwidthHTTP = CompanionPairView.parseManualAddress("  http://192。168。1。20：43221/remote  ")
+        XCTAssertEqual(fullwidthHTTP?.host, "192.168.1.20")
+        XCTAssertEqual(fullwidthHTTP?.port, 43221)
+
+        let fullwidthHostOnly = CompanionPairView.parseManualAddress("192。168。1。10")
+        XCTAssertEqual(fullwidthHostOnly?.host, "192.168.1.10")
+        XCTAssertEqual(fullwidthHostOnly?.port, 0)
+
+        // Bracketed IPv6 (ASCII and Chinese brackets / colons).
+        let bracketedIPv6 = CompanionPairView.parseManualAddress("[::1]:43220")
+        XCTAssertEqual(bracketedIPv6?.host, "::1")
+        XCTAssertEqual(bracketedIPv6?.port, 43220)
+
+        let fullwidthBracketedIPv6 = CompanionPairView.parseManualAddress("【2001：db8：：1】：43220")
+        XCTAssertEqual(fullwidthBracketedIPv6?.host, "2001:db8::1")
+        XCTAssertEqual(fullwidthBracketedIPv6?.port, 43220)
+
+        let bracketedZoneIPv6 = CompanionPairView.parseManualAddress("[fe80::1%en0]")
+        XCTAssertEqual(bracketedZoneIPv6?.host, "fe80::1%en0")
+        XCTAssertEqual(bracketedZoneIPv6?.port, 0)
+
+        // Unbracketed IPv6 literals.
+        let bareLoopback = CompanionPairView.parseManualAddress("::1")
+        XCTAssertEqual(bareLoopback?.host, "::1")
+        XCTAssertEqual(bareLoopback?.port, 0)
+
+        let bareGlobal = CompanionPairView.parseManualAddress("2001:db8::42")
+        XCTAssertEqual(bareGlobal?.host, "2001:db8::42")
+        XCTAssertEqual(bareGlobal?.port, 0)
+
+        let bareZone = CompanionPairView.parseManualAddress("fe80::1%en0")
+        XCTAssertEqual(bareZone?.host, "fe80::1%en0")
+        XCTAssertEqual(bareZone?.port, 0)
+
+        // Invalid addresses return nil.
+        XCTAssertNil(CompanionPairView.parseManualAddress(""))
+        XCTAssertNil(CompanionPairView.parseManualAddress("192.168.1.10:0"))
+        XCTAssertNil(CompanionPairView.parseManualAddress("192.168.1.10:70000"))
+        XCTAssertNil(CompanionPairView.parseManualAddress("[::1"))
+        XCTAssertNil(CompanionPairView.parseManualAddress("not:a:valid:ipv6"))
+    }
+
+    // MARK: - ShortFeed Pagination Guard & WebLogin Proxy Isolation
+
+    @MainActor
+    func testShortFeedPaginationGuardProtectsEpisodeSteppingAndSingleDramaLaunches() {
+        // Multi-card Discover short feed -> allowed.
+        XCTAssertTrue(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 10,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: false
+            )
+        )
+        // Single-card Hongguo / dongpian multi-episode launch -> MUST NOT paginate unrelated dramas!
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: true,
+                hasEpisodes: true,
+                hasInitialRequest: true
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: false,
+                hasEpisodes: true,
+                hasInitialRequest: false
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: false
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 5,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: true
+            )
+        )
+    }
+
+    @MainActor
+    func testWebLoginProxyIsolatesOverseasPlatformsFromDomesticLogins() {
+        let store = AppStore()
+        store.settings.proxyUrl = "http://127.0.0.1:7890"
+
+        XCTAssertEqual(store.webLoginProxy(for: .tiktok), "http://127.0.0.1:7890")
+        XCTAssertEqual(store.webLoginProxy(for: .youtube), "http://127.0.0.1:7890")
+        XCTAssertEqual(store.webLoginProxy(for: .douyin), "")
+        XCTAssertEqual(store.webLoginProxy(for: .fanqie), "")
+        XCTAssertEqual(store.webLoginProxy(for: .bili), "")
+        XCTAssertEqual(store.webLoginProxy(for: .ximalaya), "")
+    }
+
+    // MARK: - PlaybackController Background Audio, Rate Reset & Live Invalidation
+
+    @MainActor
+    func testPlaybackControllerAudioToVideoFailureClearsMiniBarAndSessionsInvalidatedReloads() async {
+        final class StubPlaybackClient: CoreClientProtocol, @unchecked Sendable {
+            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
+            var playCallCount: Int = 0
+            var nextPlayResult: Result<PlaySession, Error> = .failure(
+                CoreAPIError(status: 500, detail: ErrorDetail(code: "upstream", message: "boom"))
+            )
+
+            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
+            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
+            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
+            func modes() async throws -> [ModeInfo] { [] }
+            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
+            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
+            func detail(card: MediaCard) async throws -> Detail { Detail() }
+            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
+            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
+            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
+            func deleteRecent(query: String) async throws {}
+            func play(request: PlayRequest) async throws -> PlaySession {
+                playCallCount += 1
+                return try nextPlayResult.get()
+            }
+            func reportProgress(_ report: ProgressReport) async throws {}
+            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
+            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
+            func subtitleText(url: String) async throws -> String { "" }
+            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
+            func history(limit: Int) async throws -> [MediaCard] { [] }
+            func deleteHistory(source: CoreMode, id: String) async throws {}
+            func clearAllHistory() async throws {}
+            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
+            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
+            func deleteTVBoxSource(id: String, kind: String) async throws {}
+            func activateTVBoxSource(id: String) async throws {}
+            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
+            func liveGroups() async throws -> [LiveGroup] { [] }
+            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
+            func saveReadProgress(_ progress: ReadProgress) async throws {}
+            func authStatus() async throws -> AuthStatus { AuthStatus() }
+            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
+            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
+            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
+            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
+            func logout(mode: CoreMode) async throws {}
+            func plugins() async throws -> [PluginInfo] { [] }
+            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
+            func deletePlugin(id: String) async throws {}
+            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
+            func settings() async throws -> CoreSettings { CoreSettings() }
+            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
+            func reportProxy(_ proxyURL: String) async throws {}
+            func discoverCompanions() async throws -> [CompanionPeer] { [] }
+            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
+            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
+            func companionSync() async throws {}
+            func unpair() async throws {}
+            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
+        }
+
+        let client = StubPlaybackClient()
+        let controller = PlaybackController(client: client, imageLoader: nil)
+
+        // 1. Start a Ximalaya audio session at 2.5× speed.
+        let audioCard = MediaCard(source: .ximalaya, id: "xm-1", title: "三体有声书")
+        let audioReq = PlayRequest(source: .ximalaya, id: "xm-1", episodeIndex: 0)
+        client.nextPlayResult = .success(
+            PlaySession(
+                sessionId: "s-audio",
+                source: .ximalaya,
+                id: "xm-1",
+                title: "三体有声书",
+                streamUrl: "http://127.0.0.1:1/audio.m4a",
+                streamType: "progressive"
+            )
+        )
+        await controller.play(card: audioCard, request: audioReq, settings: CoreSettings(), autoPlay: false)
+        controller.setRate(2.5)
+        XCTAssertTrue(controller.isAudioBackgroundActive)
+        XCTAssertEqual(controller.miniPlayerCard?.id, "xm-1")
+        XCTAssertEqual(controller.playbackRate, 2.5, accuracy: 0.01)
+
+        // 2. Switching to a video whose /play fails must clear stale GlobalAudioMiniBar state immediately.
+        let videoCard = MediaCard(source: .bili, id: "BVfail", title: "失败视频")
+        let videoReq = PlayRequest(source: .bili, id: "BVfail")
+        client.nextPlayResult = .failure(
+            CoreAPIError(status: 500, detail: ErrorDetail(code: "upstream", message: "boom"))
+        )
+        await controller.play(card: videoCard, request: videoReq, settings: CoreSettings(), autoPlay: false)
+        XCTAssertFalse(controller.isAudioBackgroundActive)
+        XCTAssertNil(controller.miniPlayerCard)
+        XCTAssertNotNil(controller.errorMessage)
+
+        // 3. Successful video playback resets audio 2.5× rate back to 1.0×, and sessionsInvalidated triggers reload.
+        client.nextPlayResult = .success(
+            PlaySession(
+                sessionId: "s-live",
+                source: .live,
+                id: "room-1",
+                title: "直播间",
+                isLive: true,
+                streamUrl: "http://127.0.0.1:1/live.m3u8",
+                streamType: "hls"
+            )
+        )
+        await controller.play(card: MediaCard(source: .live, id: "room-1", title: "直播间", isLive: true), request: PlayRequest(source: .live, id: "room-1"), settings: CoreSettings(), autoPlay: false)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.01)
+
+        let beforeResumeCalls = client.playCallCount
+        await controller.handleCoreResumed(portsChanged: false, sessionsInvalidated: true, settings: CoreSettings())
+        XCTAssertEqual(client.playCallCount, beforeResumeCalls + 1)
+
+        // 4. Explicit stop resets rate and clears active background keep-alive.
+        controller.setRate(1.5)
+        controller.stop()
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.01)
+        XCTAssertFalse(controller.hasActiveBackgroundKeepAlive)
+    }
+}

@@ -1,0 +1,1254 @@
+import Darwin
+import Foundation
+import Network
+import UIKit
+import WebKit
+
+/// Handles Go core reverse-bridge requests arriving over `WS /api/v1/native/bridge`,
+/// executing `webview.eval` calls inside domain-split, window-attached hidden desktop `WKWebView`s.
+@MainActor
+public final class NativeReverseBridge: NSObject, NativeReverseBridgeProtocol {
+    public static let desktopChromeUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private static let blankDocumentHTML = "<!doctype html><html><head></head><body></body></html>"
+    private static let webViewFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
+    private static let pingIntervalNanoseconds: UInt64 = 20_000_000_000
+    private static let idleTeardownNanoseconds: UInt64 = 90_000_000_000
+    private static let defaultEvalTimeoutMs: Int64 = 20_000
+    private static let defaultCookieLifetimeSeconds: TimeInterval = 180 * 24 * 60 * 60
+
+    private static let domesticDirectHostSuffixes: [String] = [
+        "douyin.com", "iesdouyin.com", "bytedance.com", "snssdk.com", "zijieapi.com",
+        "bilibili.com", "b23.tv", "biligame.com", "biliapi.net", "biliapi.com", "hdslb.com",
+        "fanqienovel.com",
+        "ximalaya.com", "xmcdn.com",
+    ]
+
+    private static let overseasHostSuffixes: [String] = [
+        "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokw.us", "byteoversea.com", "musical.ly",
+        "youtube.com", "youtu.be", "googlevideo.com", "google.com", "gstatic.com", "ytimg.com", "googleapis.com",
+    ]
+
+    private static let youtubeUserAgentHostSuffixes: [String] = [
+        "youtube.com", "youtu.be", "googlevideo.com", "google.com",
+    ]
+
+    private final class WebViewSlot {
+        var webView: WKWebView?
+        var currentPageKey: String?
+    }
+
+    private let client: CoreClient
+    private var isRunning = false
+    private var activeBridgeSessionID: UUID?
+    private var bridgeTask: Task<Void, Never>?
+    private var activeWebSocket: URLSessionWebSocketTask?
+    private var frameTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Persistent direct pool (`WKWebsiteDataStore.default()`) for domestic platforms and unproxied loads.
+    private let directSlot = WebViewSlot()
+    /// Proxy-isolated pool (`proxyDataStore`) exclusively for overseas platforms when a custom proxy is active.
+    private let proxySlot = WebViewSlot()
+    private weak var activeEvalWebView: WKWebView?
+
+    private var proxyDataStore: WKWebsiteDataStore?
+    private var proxyStoreNeedsCookieSync = false
+    private var proxyCookieSyncTask: Task<Void, Never>?
+    private var cachedCookiesByMode: [CoreMode: [WebAuthCookie]] = [:]
+
+    private var pendingNavigation: WKNavigation?
+    private var navigationID: UUID?
+    private var navigationContinuation: CheckedContinuation<Void, Error>?
+    private var navigationTimeoutTask: Task<Void, Never>?
+
+    private var activeEvalID: UUID?
+    private var activeEvalContinuation: CheckedContinuation<String, Error>?
+    private var activeEvalTimeoutTask: Task<Void, Never>?
+
+    private var idleTeardownTask: Task<Void, Never>?
+
+    private var isEvaluating = false
+    private var evalWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var lastAppliedProxyURL: String = ""
+
+    public init(client: CoreClient) {
+        self.client = client
+        super.init()
+    }
+
+    public func start() {
+        guard !isRunning else { return }
+        isRunning = true
+        let sessionID = UUID()
+        activeBridgeSessionID = sessionID
+        launchBridgeLoop(sessionID: sessionID)
+    }
+
+    public func stop() {
+        isRunning = false
+        activeBridgeSessionID = nil
+        bridgeTask?.cancel()
+        bridgeTask = nil
+
+        proxyCookieSyncTask?.cancel()
+        proxyCookieSyncTask = nil
+
+        activeWebSocket?.cancel(with: .goingAway, reason: nil)
+        activeWebSocket?.delegate = nil
+        activeWebSocket = nil
+
+        cancelAllFrameTasks()
+        cancelAllEvalWaiters()
+        tearDownAllWebViews(reason: BridgeError.cancelled)
+    }
+
+    /// Destroys and detaches all hidden `WKWebView` instances immediately when iOS reports memory pressure.
+    public func trimMemory() {
+        tearDownAllWebViews(reason: BridgeError.cancelled)
+    }
+
+    /// Configures an isolated non-default `WKWebsiteDataStore` for overseas domains when an explicit proxy is set,
+    /// without ever mutating `WKWebsiteDataStore.default().proxyConfigurations` or disturbing domestic WebViews.
+    public func updateProxy(_ proxyURL: String) {
+        let trimmed = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != lastAppliedProxyURL else { return }
+        lastAppliedProxyURL = trimmed
+
+        proxyCookieSyncTask?.cancel()
+        proxyCookieSyncTask = nil
+
+        if !trimmed.isEmpty, let configuration = Self.makeProxyConfiguration(from: trimmed) {
+            let store = WKWebsiteDataStore.nonPersistent()
+            store.proxyConfigurations = [configuration]
+            proxyDataStore = store
+            proxyStoreNeedsCookieSync = true
+            proxyCookieSyncTask = Task { @MainActor [weak self, weak store] in
+                guard let self, let store else { return }
+                await self.reinjectOverseasCookies(into: store)
+            }
+        } else {
+            proxyDataStore = nil
+            proxyStoreNeedsCookieSync = false
+        }
+
+        proxySlot.currentPageKey = nil
+        if !isEvaluating || activeEvalWebView !== proxySlot.webView {
+            tearDownSlot(proxySlot, reason: BridgeError.cancelled)
+        }
+    }
+
+    /// Injects logged-in or manually imported cookies into `.default()` and any active `proxyDataStore`,
+    /// and caches them in memory so recreating `proxyDataStore` after a proxy change automatically re-injects them.
+    public func syncCookies(_ cookies: [WebAuthCookie], for mode: CoreMode) async {
+        guard !cookies.isEmpty else { return }
+
+        if mode == .live {
+            var merged = cachedCookiesByMode[mode] ?? []
+            for cookie in cookies {
+                merged.removeAll {
+                    $0.name == cookie.name
+                        && ($0.domain ?? "") == (cookie.domain ?? "")
+                        && ($0.path ?? "/") == (cookie.path ?? "/")
+                }
+                merged.append(cookie)
+            }
+            cachedCookiesByMode[mode] = merged
+        } else {
+            cachedCookiesByMode[mode] = cookies
+        }
+
+        if let syncTask = proxyCookieSyncTask {
+            await syncTask.value
+        }
+
+        let httpCookies = Self.makeHTTPCookies(from: cookies, for: mode)
+        guard !httpCookies.isEmpty else { return }
+
+        await Self.injectCookies(httpCookies, into: WKWebsiteDataStore.default())
+        if let proxyStore = proxyDataStore {
+            await Self.injectCookies(httpCookies, into: proxyStore)
+        }
+    }
+
+    /// Deletes matching domain cookies for `mode` from both `.default()` and `proxyDataStore`,
+    /// clears in-memory cached cookies, and tears down any active `WKWebView` loaded on that mode's host.
+    public func clearCookies(for mode: CoreMode) async {
+        let removedCached = cachedCookiesByMode.removeValue(forKey: mode) ?? []
+        if let syncTask = proxyCookieSyncTask {
+            await syncTask.value
+        }
+
+        var targetDomains = Self.cookieClearDomains(for: mode)
+        if targetDomains.isEmpty {
+            let extraDomains = removedCached.compactMap { cookie -> String? in
+                let cleaned = cookie.domain?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+                    .lowercased() ?? ""
+                return cleaned.isEmpty ? nil : cleaned
+            }
+            targetDomains.append(contentsOf: extraDomains)
+        }
+
+        guard !targetDomains.isEmpty else { return }
+
+        await Self.deleteMatchingCookies(domains: targetDomains, from: WKWebsiteDataStore.default())
+        if let proxyStore = proxyDataStore {
+            await Self.deleteMatchingCookies(domains: targetDomains, from: proxyStore)
+        }
+        tearDownWebViewsMatching(domains: targetDomains)
+    }
+
+    // MARK: - WebSocket Loop
+
+    private func launchBridgeLoop(sessionID: UUID) {
+        bridgeTask = Task { [weak self] in
+            await self?.runBridgeLoop(sessionID: sessionID)
+        }
+    }
+
+    private func runBridgeLoop(sessionID: UUID) async {
+        let attemptCounter = BackoffAttemptCounter()
+
+        while isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled {
+            if let wsTask = client.makeBridgeWebSocketTask() {
+                wsTask.delegate = WebSocketOpenDelegate {
+                    attemptCounter.reset()
+                }
+                activeWebSocket = wsTask
+                wsTask.resume()
+
+                let pingTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: Self.pingIntervalNanoseconds)
+                        guard !Task.isCancelled else { break }
+                        let failed: Bool = await withCheckedContinuation { cont in
+                            wsTask.sendPing { error in
+                                cont.resume(returning: error != nil)
+                            }
+                        }
+                        if failed {
+                            wsTask.cancel(with: .goingAway, reason: nil)
+                            break
+                        }
+                    }
+                }
+
+                do {
+                    while isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled {
+                        let message = try await withTaskCancellationHandler {
+                            try await wsTask.receive()
+                        } onCancel: {
+                            wsTask.cancel(with: .goingAway, reason: nil)
+                        }
+
+                        let frameData: Data
+                        switch message {
+                        case .string(let text):
+                            frameData = Data(text.utf8)
+                        case .data(let raw):
+                            frameData = raw
+                        @unknown default:
+                            continue
+                        }
+
+                        let taskID = UUID()
+                        let frameTask = Task { [weak self, weak wsTask] in
+                            defer {
+                                self?.frameTasks.removeValue(forKey: taskID)
+                            }
+                            guard let self, let wsTask, !Task.isCancelled else { return }
+                            let replyJSON = await self.handleFrame(frameData)
+                            guard !Task.isCancelled, self.isRunning, self.activeBridgeSessionID == sessionID else { return }
+                            try? await wsTask.send(.string(replyJSON))
+                        }
+                        frameTasks[taskID] = frameTask
+                    }
+                } catch {
+                    // Fall through to reconnect with exponential backoff.
+                }
+
+                pingTask.cancel()
+                wsTask.cancel(with: .goingAway, reason: nil)
+                wsTask.delegate = nil
+                if activeWebSocket === wsTask {
+                    activeWebSocket = nil
+                }
+                if activeBridgeSessionID == sessionID {
+                    cancelAllFrameTasks()
+                }
+            }
+
+            guard isRunning && activeBridgeSessionID == sessionID && !Task.isCancelled else { break }
+            let delaySeconds = attemptCounter.nextDelaySeconds()
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+        }
+    }
+
+    private func cancelAllFrameTasks() {
+        let tasks = frameTasks
+        frameTasks.removeAll()
+        for task in tasks.values {
+            task.cancel()
+        }
+    }
+
+    // MARK: - Frame Handling
+
+    private func handleFrame(_ data: Data) async -> String {
+        guard let envelope = try? JSONDecoder().decode(BridgeEnvelope.self, from: data) else {
+            return encodeReply(BridgeReply(id: "", result: nil, error: "bad request frame"))
+        }
+
+        switch envelope.method {
+        case "webview.eval":
+            do {
+                let request = try JSONDecoder().decode(WebEvalRequest.self, from: data)
+                let result = try await evalInWebView(request.params)
+                return encodeReply(BridgeReply(id: envelope.id, result: result, error: ""))
+            } catch {
+                return encodeReply(BridgeReply(id: envelope.id, result: nil, error: error.localizedDescription))
+            }
+        default:
+            return encodeReply(BridgeReply(id: envelope.id, result: nil, error: "unsupported method: \(envelope.method)"))
+        }
+    }
+
+    private func encodeReply(_ reply: BridgeReply) -> String {
+        guard let encoded = try? JSONEncoder().encode(reply),
+              let text = String(data: encoded, encoding: .utf8) else {
+            return #"{"id":"","result":null,"error":"failed to encode bridge reply"}"#
+        }
+        return text
+    }
+
+    // MARK: - Serialized WKWebView Evaluation & Idle Teardown
+
+    private func acquireEvalLock() async throws {
+        guard isRunning, !Task.isCancelled else {
+            throw BridgeError.cancelled
+        }
+        if !isEvaluating {
+            isEvaluating = true
+            cancelIdleTeardownTimer()
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard isRunning, !Task.isCancelled else {
+                    continuation.resume(throwing: BridgeError.cancelled)
+                    return
+                }
+                evalWaiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelEvalWaiter(id: waiterID)
+            }
+        }
+        cancelIdleTeardownTimer()
+    }
+
+    private func cancelEvalWaiter(id: UUID) {
+        guard let index = evalWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = evalWaiters.remove(at: index)
+        waiter.continuation.resume(throwing: BridgeError.cancelled)
+    }
+
+    private func cancelAllEvalWaiters() {
+        let waiters = evalWaiters
+        evalWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: BridgeError.cancelled)
+        }
+    }
+
+    private func releaseEvalLock() {
+        while !evalWaiters.isEmpty {
+            let next = evalWaiters.removeFirst()
+            if isRunning {
+                next.continuation.resume()
+                return
+            }
+            next.continuation.resume(throwing: BridgeError.cancelled)
+        }
+        isEvaluating = false
+        if proxyDataStore == nil, proxySlot.webView != nil {
+            tearDownSlot(proxySlot, reason: BridgeError.cancelled)
+        }
+        if isRunning {
+            scheduleIdleTeardownTimer()
+        }
+    }
+
+    private func cancelIdleTeardownTimer() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
+    private func scheduleIdleTeardownTimer() {
+        idleTeardownTask?.cancel()
+        guard directSlot.webView != nil || proxySlot.webView != nil else {
+            idleTeardownTask = nil
+            return
+        }
+        idleTeardownTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleTeardownNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            guard !self.isEvaluating, self.evalWaiters.isEmpty else { return }
+            self.tearDownAllWebViews(reason: BridgeError.cancelled)
+        }
+    }
+
+    private func tearDownAllWebViews(reason: Error) {
+        cancelIdleTeardownTimer()
+        finishNavigation(with: .failure(reason))
+        finishActiveEval(with: .failure(reason))
+        activeEvalWebView = nil
+        tearDownSlot(directSlot, reason: reason)
+        tearDownSlot(proxySlot, reason: reason)
+    }
+
+    private func tearDownSlot(_ slot: WebViewSlot, reason: Error) {
+        if let existing = slot.webView {
+            if activeEvalWebView === existing {
+                finishNavigation(with: .failure(reason))
+                finishActiveEval(with: .failure(reason))
+                activeEvalWebView = nil
+            }
+            existing.stopLoading()
+            existing.navigationDelegate = nil
+            existing.removeFromSuperview()
+        }
+        slot.webView = nil
+        slot.currentPageKey = nil
+    }
+
+    private func tearDownWebViewsMatching(domains: [String]) {
+        for slot in [directSlot, proxySlot] {
+            if slotMatches(slot, domains: domains) {
+                tearDownSlot(slot, reason: BridgeError.cancelled)
+            }
+        }
+    }
+
+    private func slotMatches(_ slot: WebViewSlot, domains: [String]) -> Bool {
+        if let currentHost = slot.webView?.url?.host,
+           Self.hostMatches(currentHost, suffixes: domains) {
+            return true
+        }
+        if let key = slot.currentPageKey {
+            let rawURL = key.hasPrefix("blank:") ? String(key.dropFirst("blank:".count)) : key
+            if let keyHost = URL(string: rawURL)?.host,
+               Self.hostMatches(keyHost, suffixes: domains) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func slot(for webView: WKWebView) -> WebViewSlot? {
+        if directSlot.webView === webView { return directSlot }
+        if proxySlot.webView === webView { return proxySlot }
+        return nil
+    }
+
+    private func clearCurrentPageKey(for webView: WKWebView) {
+        slot(for: webView)?.currentPageKey = nil
+    }
+
+    private func evalInWebView(_ params: WebEvalParams) async throws -> WebEvalResult {
+        try await acquireEvalLock()
+        defer { releaseEvalLock() }
+
+        guard isRunning, !Task.isCancelled else {
+            throw BridgeError.cancelled
+        }
+
+        guard let targetURL = URL(string: params.url) else {
+            throw BridgeError.invalidURL(params.url)
+        }
+
+        let timeoutMs = params.timeoutMs > 0 ? params.timeoutMs : Self.defaultEvalTimeoutMs
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+
+        if proxyDataStore != nil && Self.shouldUseProxyPool(for: targetURL) {
+            await ensureProxyCookiesSynced()
+            guard isRunning, !Task.isCancelled else {
+                throw BridgeError.cancelled
+            }
+        }
+
+        let useProxyPool = (proxyDataStore != nil) && Self.shouldUseProxyPool(for: targetURL)
+        let targetSlot = useProxyPool ? proxySlot : directSlot
+        let targetStore = useProxyPool ? (proxyDataStore ?? WKWebsiteDataStore.default()) : WKWebsiteDataStore.default()
+
+        let view = ensureWebView(in: targetSlot, dataStore: targetStore)
+        activeEvalWebView = view
+        defer {
+            if activeEvalWebView === view {
+                activeEvalWebView = nil
+            }
+        }
+
+        try await ensurePageLoaded(in: view, slot: targetSlot, url: targetURL, blank: params.blank, deadline: deadline)
+
+        guard isRunning, !Task.isCancelled, targetSlot.webView === view else {
+            throw BridgeError.cancelled
+        }
+
+        let remainingMs = Int64(max(100, deadline.timeIntervalSinceNow * 1000.0))
+        if deadline.timeIntervalSinceNow <= 0 {
+            throw BridgeError.timedOut
+        }
+
+        let value = try await evaluateScript(in: view, js: params.js, timeoutMs: remainingMs)
+        let cookies = await Self.matchingCookies(for: targetURL, from: view.configuration.websiteDataStore)
+        return WebEvalResult(value: value, cookies: cookies)
+    }
+
+    private func ensureWebView(in slot: WebViewSlot, dataStore: WKWebsiteDataStore) -> WKWebView {
+        if let existing = slot.webView, existing.configuration.websiteDataStore === dataStore {
+            attachWebViewIfPossible(existing)
+            return existing
+        }
+        if slot.webView != nil {
+            tearDownSlot(slot, reason: BridgeError.cancelled)
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = dataStore
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+
+        let view = WKWebView(frame: Self.webViewFrame, configuration: configuration)
+        view.navigationDelegate = self
+        attachWebViewIfPossible(view)
+        slot.webView = view
+        return view
+    }
+
+    /// Attaches the hidden desktop `WKWebView` behind the root view of the active key `UIWindow` when available
+    /// so iOS WebKit keeps `document.visibilityState == "visible"` and computes real 1280x800 layout geometry.
+    private func attachWebViewIfPossible(_ view: WKWebView) {
+        view.autoresizingMask = []
+        if view.frame != Self.webViewFrame {
+            view.frame = Self.webViewFrame
+        }
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.isScrollEnabled = false
+
+        guard let window = Self.activeKeyWindow() else { return }
+        if view.superview !== window {
+            view.removeFromSuperview()
+            window.insertSubview(view, at: 0)
+        } else {
+            window.sendSubviewToBack(view)
+        }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+    }
+
+    private static func activeKeyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { scenePriority($0.activationState) < scenePriority($1.activationState) }
+        for scene in scenes {
+            if let keyWindow = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
+                return keyWindow
+            }
+            if let visibleWindow = scene.windows.first(where: { !$0.isHidden }) {
+                return visibleWindow
+            }
+        }
+        return nil
+    }
+
+    private static func scenePriority(_ state: UIScene.ActivationState) -> Int {
+        switch state {
+        case .foregroundActive: return 0
+        case .foregroundInactive: return 1
+        case .background: return 2
+        case .unattached: return 3
+        @unknown default: return 4
+        }
+    }
+
+    private func ensurePageLoaded(
+        in view: WKWebView,
+        slot: WebViewSlot,
+        url: URL,
+        blank: Bool,
+        deadline: Date
+    ) async throws {
+        let pageKey = blank ? "blank:\(url.absoluteString)" : url.absoluteString
+        if slot.currentPageKey == pageKey {
+            return
+        }
+
+        let desiredUserAgent = Self.usesDesktopChromeUserAgent(for: url) ? Self.desktopChromeUserAgent : nil
+        if view.customUserAgent != desiredUserAgent {
+            view.customUserAgent = desiredUserAgent
+        }
+        if view.frame != Self.webViewFrame {
+            view.frame = Self.webViewFrame
+        }
+
+        finishNavigation(with: .failure(BridgeError.cancelled))
+        view.stopLoading()
+        slot.currentPageKey = pageKey
+
+        let remainingSeconds = deadline.timeIntervalSinceNow
+        guard remainingSeconds > 0 else {
+            slot.currentPageKey = nil
+            throw BridgeError.timedOut
+        }
+
+        let navID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard isRunning, !Task.isCancelled else {
+                    slot.currentPageKey = nil
+                    continuation.resume(throwing: BridgeError.cancelled)
+                    return
+                }
+
+                navigationID = navID
+                navigationContinuation = continuation
+                pendingNavigation = nil
+
+                let nav: WKNavigation?
+                if blank {
+                    nav = view.loadHTMLString(Self.blankDocumentHTML, baseURL: url)
+                } else {
+                    nav = view.load(URLRequest(url: url))
+                }
+                guard let nav else {
+                    slot.currentPageKey = nil
+                    finishNavigation(id: navID, with: .failure(BridgeError.navigationFailed("无法发起页面加载")))
+                    return
+                }
+                if pendingNavigation == nil, navigationID == navID {
+                    pendingNavigation = nav
+                }
+                guard navigationID == navID else { return }
+
+                navigationTimeoutTask = Task { [weak self, weak view, weak slot] in
+                    let ns = UInt64(max(0.05, remainingSeconds) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: ns)
+                    guard !Task.isCancelled, let self, self.navigationID == navID else { return }
+                    slot?.currentPageKey = nil
+                    self.finishNavigation(id: navID, with: .failure(BridgeError.timedOut))
+                    view?.stopLoading()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, weak view, weak slot] in
+                guard let self, self.navigationID == navID else { return }
+                slot?.currentPageKey = nil
+                self.finishNavigation(id: navID, with: .failure(BridgeError.cancelled))
+                view?.stopLoading()
+            }
+        }
+    }
+
+    private func finishNavigation(id: UUID? = nil, with result: Result<Void, Error>) {
+        if let id, navigationID != id { return }
+        navigationID = nil
+        pendingNavigation = nil
+        navigationTimeoutTask?.cancel()
+        navigationTimeoutTask = nil
+        guard let continuation = navigationContinuation else { return }
+        navigationContinuation = nil
+        switch result {
+        case .success:
+            continuation.resume()
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func evaluateScript(
+        in view: WKWebView,
+        js: String,
+        timeoutMs: Int64
+    ) async throws -> String {
+        guard isRunning, !Task.isCancelled else {
+            throw BridgeError.cancelled
+        }
+
+        var expr = js.trimmingCharacters(in: .whitespacesAndNewlines)
+        while expr.hasSuffix(";") {
+            expr.removeLast()
+            expr = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let wrapperBody = """
+        try {
+            const __evalPromise = Promise.resolve().then(function() {
+                return (
+        \(expr)
+                );
+            });
+            const __timerPromise = new Promise(function(_, reject) {
+                setTimeout(function() { reject(new Error("webview.eval timed out")); }, __argTimeoutMs);
+            });
+            const __v = await Promise.race([__evalPromise, __timerPromise]);
+            const __serialized = (typeof __v === "string") ? __v : JSON.stringify(__v === undefined ? null : __v);
+            return { ok: true, value: __serialized };
+        } catch (e) {
+            return { ok: false, error: String((e && e.message) || e) };
+        }
+        """
+
+        let effectiveTimeoutMs = max(100, timeoutMs)
+        let evalID = UUID()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                guard isRunning, !Task.isCancelled else {
+                    continuation.resume(throwing: BridgeError.cancelled)
+                    return
+                }
+
+                activeEvalID = evalID
+                activeEvalContinuation = continuation
+                activeEvalTimeoutTask = Task { [weak self] in
+                    // Give JS-side setTimeout a tiny 250ms head start before forcibly settling from Swift.
+                    let ns = UInt64(effectiveTimeoutMs + 250) * 1_000_000
+                    try? await Task.sleep(nanoseconds: ns)
+                    guard !Task.isCancelled, let self else { return }
+                    self.finishActiveEval(id: evalID, with: .failure(BridgeError.timedOut))
+                }
+
+                view.callAsyncJavaScript(
+                    wrapperBody,
+                    arguments: ["__argTimeoutMs": effectiveTimeoutMs],
+                    in: nil,
+                    in: .page
+                ) { [weak self] result in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        switch result {
+                        case .success(let rawValue):
+                            if let dict = rawValue as? [String: Any] {
+                                let ok = dict["ok"] as? Bool ?? false
+                                if ok {
+                                    self.finishActiveEval(id: evalID, with: .success(dict["value"] as? String ?? ""))
+                                } else {
+                                    let message = dict["error"] as? String ?? "script failed"
+                                    self.finishActiveEval(id: evalID, with: .failure(BridgeError.scriptFailed(message)))
+                                }
+                            } else if let str = rawValue as? String {
+                                self.finishActiveEval(id: evalID, with: .success(str))
+                            } else {
+                                self.finishActiveEval(id: evalID, with: .success(""))
+                            }
+                        case .failure(let error):
+                            let nsError = error as NSError
+                            let jsMessage = nsError.userInfo["WKJavaScriptExceptionMessage"] as? String
+                            self.finishActiveEval(
+                                id: evalID,
+                                with: .failure(BridgeError.scriptFailed(jsMessage ?? error.localizedDescription))
+                            )
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishActiveEval(id: evalID, with: .failure(BridgeError.cancelled))
+            }
+        }
+    }
+
+    private func finishActiveEval(id: UUID? = nil, with result: Result<String, Error>) {
+        if let id, activeEvalID != id { return }
+        activeEvalID = nil
+        activeEvalTimeoutTask?.cancel()
+        activeEvalTimeoutTask = nil
+        guard let continuation = activeEvalContinuation else { return }
+        activeEvalContinuation = nil
+        switch result {
+        case .success(let value):
+            continuation.resume(returning: value)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    // MARK: - Cookie Sync, Extraction & Proxy Helpers
+
+    private func ensureProxyCookiesSynced() async {
+        if let task = proxyCookieSyncTask {
+            await task.value
+        }
+        if proxyStoreNeedsCookieSync, let store = proxyDataStore {
+            await reinjectOverseasCookies(into: store)
+        }
+    }
+
+    private func reinjectOverseasCookies(into store: WKWebsiteDataStore) async {
+        guard proxyDataStore === store else { return }
+
+        let defaultCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        guard !Task.isCancelled, proxyDataStore === store else { return }
+
+        let now = Date()
+        let persistedOverseas = defaultCookies.filter { cookie in
+            if let expires = cookie.expiresDate, expires < now {
+                return false
+            }
+            return Self.isOverseasCookieDomain(cookie.domain)
+        }
+        await Self.injectCookies(persistedOverseas, into: store)
+        guard !Task.isCancelled, proxyDataStore === store else { return }
+
+        for (mode, cookies) in cachedCookiesByMode {
+            let httpCookies = Self.makeHTTPCookies(from: cookies, for: mode)
+            let overseasCookies = Self.isOverseasMode(mode)
+                ? httpCookies
+                : httpCookies.filter { Self.isOverseasCookieDomain($0.domain) }
+            guard !overseasCookies.isEmpty else { continue }
+            await Self.injectCookies(overseasCookies, into: store)
+            guard !Task.isCancelled, proxyDataStore === store else { return }
+        }
+
+        if proxyDataStore === store {
+            proxyStoreNeedsCookieSync = false
+        }
+    }
+
+    private static func injectCookies(_ cookies: [HTTPCookie], into dataStore: WKWebsiteDataStore) async {
+        for cookie in cookies {
+            await dataStore.httpCookieStore.setCookie(cookie)
+        }
+    }
+
+    private static func deleteMatchingCookies(domains: [String], from dataStore: WKWebsiteDataStore) async {
+        let allCookies = await dataStore.httpCookieStore.allCookies()
+        for cookie in allCookies {
+            if hostMatches(cookie.domain, suffixes: domains) {
+                await dataStore.httpCookieStore.deleteCookie(cookie)
+            }
+        }
+    }
+
+    static func makeHTTPCookies(from cookies: [WebAuthCookie], for mode: CoreMode) -> [HTTPCookie] {
+        let fallbackDomain = defaultCookieDomain(for: mode)
+        let barePrimary = fallbackDomain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let expires = Date().addingTimeInterval(defaultCookieLifetimeSeconds)
+
+        return cookies.compactMap { item in
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+
+            let rawDomain = (item.domain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedDomain: String
+            if rawDomain.isEmpty {
+                resolvedDomain = fallbackDomain
+            } else if !rawDomain.hasPrefix("."), !barePrimary.isEmpty, rawDomain.lowercased() == barePrimary {
+                resolvedDomain = "." + rawDomain
+            } else {
+                resolvedDomain = rawDomain
+            }
+            guard !resolvedDomain.isEmpty else { return nil }
+
+            let rawPath = (item.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedPath: String
+            if rawPath.isEmpty {
+                resolvedPath = "/"
+            } else if rawPath.hasPrefix("/") {
+                resolvedPath = rawPath
+            } else {
+                resolvedPath = "/" + rawPath
+            }
+
+            let properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: item.value,
+                .domain: resolvedDomain,
+                .path: resolvedPath,
+                .secure: "TRUE",
+                .expires: expires,
+            ]
+            return HTTPCookie(properties: properties)
+        }
+    }
+
+    private static func defaultCookieDomain(for mode: CoreMode) -> String {
+        switch mode {
+        case .douyin: return ".douyin.com"
+        case .tiktok: return ".tiktok.com"
+        case .fanqie: return ".fanqienovel.com"
+        case .ximalaya: return ".ximalaya.com"
+        case .bili: return ".bilibili.com"
+        case .youtube: return ".youtube.com"
+        default:
+            if let site = WebLoginSite.site(for: mode), !site.primaryCookieDomain.isEmpty {
+                let cleaned = site.primaryCookieDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return cleaned.isEmpty ? "" : "." + cleaned
+            }
+            return ""
+        }
+    }
+
+    static func cookieClearDomains(for mode: CoreMode) -> [String] {
+        switch mode {
+        case .douyin:
+            return ["douyin.com", "iesdouyin.com"]
+        case .tiktok:
+            return ["tiktok.com", "tiktokv.com", "tiktokw.us", "byteoversea.com", "musical.ly"]
+        case .fanqie:
+            // Scoped strictly to fanqienovel.com so Fanqie logout never wipes Douyin SSO cookies.
+            return ["fanqienovel.com"]
+        case .ximalaya:
+            return ["ximalaya.com", "xmcdn.com"]
+        case .bili:
+            return ["bilibili.com", "b23.tv", "biligame.com", "biliapi.net", "biliapi.com"]
+        case .youtube:
+            return ["youtube.com", "youtu.be", "googlevideo.com", "google.com"]
+        case .live:
+            return ["huya.com", "douyu.com"]
+        case .hongguo:
+            return ["novelquickapp.com", "hongguoduanju.com"]
+        case .renren:
+            return ["rr.tv", "rrsp.com.cn"]
+        default:
+            if let site = WebLoginSite.site(for: mode), !site.primaryCookieDomain.isEmpty {
+                return [site.primaryCookieDomain.lowercased()]
+            }
+            return []
+        }
+    }
+
+    static func isDomesticDirectHost(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return hostMatches(host, suffixes: domesticDirectHostSuffixes)
+    }
+
+    static func isOverseasHost(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return hostMatches(host, suffixes: overseasHostSuffixes)
+    }
+
+    static func shouldUseProxyPool(for url: URL) -> Bool {
+        guard !isDomesticDirectHost(url) else { return false }
+        return isOverseasHost(url)
+    }
+
+    private static func isOverseasMode(_ mode: CoreMode) -> Bool {
+        mode == .tiktok || mode == .youtube
+    }
+
+    private static func isOverseasCookieDomain(_ rawDomain: String) -> Bool {
+        hostMatches(rawDomain, suffixes: overseasHostSuffixes)
+    }
+
+    private static func hostMatches(_ rawHost: String, suffixes: [String]) -> Bool {
+        let normalized = stripIPv6Brackets(
+            rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        )
+        guard !normalized.isEmpty else { return false }
+        for suffix in suffixes {
+            let lower = suffix.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+            guard !lower.isEmpty else { continue }
+            if normalized == lower || normalized.hasSuffix("." + lower) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchingCookies(
+        for url: URL,
+        from dataStore: WKWebsiteDataStore
+    ) async -> [BridgeCookie] {
+        let allCookies = await dataStore.httpCookieStore.allCookies()
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            return []
+        }
+        let urlPath = url.path.isEmpty ? "/" : url.path
+        let isHTTPS = url.scheme?.lowercased() == "https"
+        let now = Date()
+
+        return allCookies.compactMap { cookie in
+            if let expires = cookie.expiresDate, expires < now {
+                return nil
+            }
+            if cookie.isSecure && !isHTTPS {
+                return nil
+            }
+            guard domainMatches(host: host, cookieDomain: cookie.domain.lowercased()) else {
+                return nil
+            }
+            guard pathMatches(urlPath: urlPath, cookiePath: cookie.path) else {
+                return nil
+            }
+            return BridgeCookie(
+                name: cookie.name,
+                value: cookie.value,
+                domain: cookie.domain,
+                path: cookie.path.isEmpty ? "/" : cookie.path
+            )
+        }
+    }
+
+    /// RFC 6265 §5.1.3 domain matching:
+    /// - Host-only cookies (no leading `.`) require exact host match.
+    /// - Domain cookies (leading `.`) match the domain or subdomains, except IPv4/IPv6 literals
+    ///   which never allow suffix matching.
+    static func domainMatches(host: String, cookieDomain: String) -> Bool {
+        let normalizedHost = stripIPv6Brackets(host.lowercased())
+        let rawDomain = cookieDomain.lowercased()
+        guard !normalizedHost.isEmpty, !rawDomain.isEmpty else { return false }
+
+        guard rawDomain.hasPrefix(".") else {
+            return normalizedHost == stripIPv6Brackets(rawDomain)
+        }
+
+        let domain = stripIPv6Brackets(String(rawDomain.dropFirst()))
+        guard !domain.isEmpty, !domain.hasPrefix(".") else { return false }
+
+        if isIPAddress(normalizedHost) || isIPAddress(domain) {
+            return normalizedHost == domain
+        }
+
+        return normalizedHost == domain || normalizedHost.hasSuffix("." + domain)
+    }
+
+    private static func stripIPv6Brackets(_ host: String) -> String {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            return String(host.dropFirst().dropLast())
+        }
+        return host
+    }
+
+    private static func isIPAddress(_ host: String) -> Bool {
+        var candidate = stripIPv6Brackets(host)
+        if let zoneIndex = candidate.firstIndex(of: "%") {
+            candidate = String(candidate[..<zoneIndex])
+        }
+        guard !candidate.isEmpty else { return false }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, candidate, &addr4) == 1 {
+            return true
+        }
+        var addr6 = in6_addr()
+        return inet_pton(AF_INET6, candidate, &addr6) == 1
+    }
+
+    private static func pathMatches(urlPath: String, cookiePath: String) -> Bool {
+        let normalized = cookiePath.isEmpty ? "/" : cookiePath
+        if normalized == "/" || urlPath == normalized {
+            return true
+        }
+        guard urlPath.hasPrefix(normalized) else { return false }
+        if normalized.hasSuffix("/") {
+            return true
+        }
+        let nextIndex = urlPath.index(urlPath.startIndex, offsetBy: normalized.count)
+        return urlPath[nextIndex] == "/"
+    }
+
+    static func usesDesktopChromeUserAgent(for url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if hostMatches(host, suffixes: youtubeUserAgentHostSuffixes) {
+            return true
+        }
+        for site in WebLoginSite.all {
+            if hostMatches(host, suffixes: site.allowedHostSuffixes) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func makeProxyConfiguration(from rawProxyURL: String) -> ProxyConfiguration? {
+        let normalized = rawProxyURL.contains("://") ? rawProxyURL : "http://\(rawProxyURL)"
+        guard let components = URLComponents(string: normalized),
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "http").lowercased()
+        let defaultPort: Int
+        switch scheme {
+        case "https": defaultPort = 443
+        case "socks5", "socks5h", "socks": defaultPort = 1080
+        default: defaultPort = 80
+        }
+        let portValue = components.port ?? defaultPort
+        guard portValue > 0, portValue <= 65535,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(portValue)) else {
+            return nil
+        }
+
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let config: ProxyConfiguration
+        switch scheme {
+        case "socks5", "socks5h", "socks":
+            config = ProxyConfiguration(socksv5Proxy: endpoint)
+        case "https":
+            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
+        case "http":
+            config = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        default:
+            return nil
+        }
+
+        if let user = components.user, !user.isEmpty, let password = components.password {
+            config.applyCredential(username: user, password: password)
+        }
+        return config
+    }
+
+    private func handleNavigationFailure(_ webView: WKWebView, navigation: WKNavigation?, error: Error) {
+        guard webView === activeEvalWebView, navigationContinuation != nil else {
+            return
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        // WebKit frame-load-interrupted (code 102) occurs during client/policy redirects.
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return
+        }
+        // Ignore superseded navigations when a newer redirect/client navigation is already active.
+        if let pendingNavigation, let navigation, navigation !== pendingNavigation {
+            return
+        }
+        clearCurrentPageKey(for: webView)
+        finishNavigation(with: .failure(BridgeError.navigationFailed(error.localizedDescription)))
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension NativeReverseBridge: WKNavigationDelegate {
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
+            return
+        }
+        pendingNavigation = navigation
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!
+    ) {
+        guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
+            return
+        }
+        pendingNavigation = navigation
+    }
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
+            return
+        }
+        pendingNavigation = navigation
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === activeEvalWebView, navigationContinuation != nil else {
+            return
+        }
+        finishNavigation(with: .success(()))
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(webView, navigation: navigation, error: error)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleNavigationFailure(webView, navigation: navigation, error: error)
+    }
+
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        clearCurrentPageKey(for: webView)
+        guard webView === activeEvalWebView else { return }
+        finishNavigation(with: .failure(BridgeError.navigationFailed("WebContent process terminated")))
+        finishActiveEval(with: .failure(BridgeError.navigationFailed("WebContent process terminated")))
+    }
+}
+
+// MARK: - Bridge Wire DTOs
+
+private enum BridgeError: LocalizedError {
+    case invalidURL(String)
+    case navigationFailed(String)
+    case scriptFailed(String)
+    case timedOut
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw): return "页面地址无效：\(raw)"
+        case .navigationFailed(let reason): return "页面打不开：\(reason)"
+        case .scriptFailed(let reason): return reason
+        case .timedOut: return "网页脚本执行超时"
+        case .cancelled: return "网页桥接已停止"
+        }
+    }
+}
+
+private struct BridgeEnvelope: Decodable {
+    let id: String
+    let method: String
+}
+
+private struct WebEvalRequest: Decodable {
+    let id: String
+    let method: String
+    let params: WebEvalParams
+}
+
+private struct WebEvalParams: Decodable {
+    let url: String
+    let js: String
+    let timeoutMs: Int64
+    let blank: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case url, js, timeoutMs, blank
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decode(String.self, forKey: .url)
+        js = try c.decode(String.self, forKey: .js)
+        timeoutMs = try c.decodeIfPresent(Int64.self, forKey: .timeoutMs) ?? 20_000
+        blank = try c.decodeIfPresent(Bool.self, forKey: .blank) ?? false
+    }
+}
+
+private struct BridgeCookie: Encodable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String
+}
+
+private struct WebEvalResult: Encodable {
+    let value: String
+    let cookies: [BridgeCookie]
+}
+
+private struct BridgeReply: Encodable {
+    let id: String
+    let result: WebEvalResult?
+    let error: String
+}

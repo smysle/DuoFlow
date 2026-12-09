@@ -1,0 +1,607 @@
+import SwiftUI
+import UIKit
+
+/// Non-publishing owner so `DuoFlowApp.body` does not re-evaluate `DuoHingeHost`
+/// on every `AppStore` toast, mode, or navigation update.
+@MainActor
+private final class AppStoreOwner: ObservableObject {
+    let store = AppStore()
+}
+
+@main
+public struct DuoFlowApp: App {
+    @StateObject private var owner = AppStoreOwner()
+    @Environment(\.scenePhase) private var scenePhase
+
+    public init() {}
+
+    public var body: some Scene {
+        WindowGroup {
+            DuoHingeHost(postureStore: owner.store.postureStore) {
+                RootContentView(store: owner.store)
+            }
+            .ignoresSafeArea()
+            .preferredColorScheme(.dark)
+            .onAppear {
+                owner.store.bootstrapIfNeeded()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                owner.store.handleScenePhase(newPhase)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                owner.store.handleMemoryWarning()
+            }
+        }
+    }
+}
+
+private struct RootContentView: View {
+    @ObservedObject var store: AppStore
+    @State private var activeDisk: SourceEntry?
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            DuoTheme.canvasBackground(oledBlack: store.settings.oledBlack)
+                .ignoresSafeArea()
+
+            switch store.bootState {
+            case .booting:
+                BootingView()
+            case .crashed(let report):
+                CrashDiagnosticView(
+                    report: report,
+                    onStartAnyway: { store.ignoreCrashAndStart() }
+                )
+            case .failed(let message):
+                VStack(spacing: 16) {
+                    DuoErrorBanner(
+                        message: "内核启动失败：\(message)",
+                        action: .retry,
+                        accent: DuoTheme.accentColor(for: store.currentMode, modeInfos: store.modeInfos),
+                        onRetry: { store.retryStart() }
+                    )
+                }
+                .padding()
+            case .ready:
+                if let client = store.client,
+                   let imageLoader = store.imageLoader,
+                   let playbackController = store.playbackController {
+                    readyContent(client: client, imageLoader: imageLoader, playbackController: playbackController)
+                }
+            }
+
+            if let toast = store.toastMessage {
+                DuoToastBanner(text: toast)
+                    .padding(.bottom, 28)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(100)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
+        .sheet(item: $store.loginSheet) { req in
+            if let client = store.client {
+                loginSheetView(for: req, client: client)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func readyContent(
+        client: CoreClient,
+        imageLoader: CoverImageLoader,
+        playbackController: PlaybackController
+    ) -> some View {
+        ZStack {
+            AppShellView(
+                client: client,
+                imageLoader: imageLoader,
+                postureStore: store.postureStore,
+                modeInfos: store.modeInfos,
+                settings: store.settings,
+                currentMode: Binding(
+                    get: { store.currentMode },
+                    set: { store.selectMode($0) }
+                ),
+                activeTab: $store.activeTab,
+                feedCache: store.feedCache,
+                groupMemory: store.groupMemory,
+                requestedChannelKind: store.requestedChannelKind,
+                onConsumeRequestedChannelKind: { store.consumeRequestedChannelKind() },
+                historyRefreshToken: store.historyRefreshToken,
+                onToast: { store.showToast($0) },
+                onSelectMode: { store.selectMode($0) },
+                onOpenCard: { card, queue in
+                    store.openCard(card, queue: queue)
+                },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettingsTab: {
+                    Task { await store.refreshCompanionAndAuth() }
+                },
+                onLaunchShortFeed: { cards, idx in
+                    store.launchShortFeed(cards: cards, startIndex: idx)
+                },
+                settingsContent: {
+                    SettingsView(
+                        client: client,
+                        postureStore: store.postureStore,
+                        modeInfos: store.modeInfos,
+                        currentMode: store.currentMode,
+                        settings: $store.settings,
+                        authStatus: store.authStatus,
+                        companionStatus: store.companionStatus,
+                        crashReport: store.pendingCrashReport,
+                        coreVersion: store.coreVersion,
+                        onSettingsSaved: { store.applySavedSettings($0) },
+                        onAuthChanged: {
+                            Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
+                        },
+                        onCompanionChanged: {
+                            Task {
+                                await store.refreshCompanionAndAuth(invalidateAllFeeds: true)
+                                store.historyRefreshToken &+= 1
+                            }
+                        },
+                        onOpenWebLogin: { store.openWebLogin(for: $0) },
+                        onOpenQRLogin: { store.openQRLogin(for: $0) },
+                        onDismissCrashReport: { store.dismissCrashReport() },
+                        onClearModeCookies: { mode in
+                            await store.clearCookiesFromBridge(for: mode)
+                        },
+                        onCookiesImported: { mode, cookies in
+                            await store.syncCookiesToBridge(cookies, for: mode)
+                        },
+                        onModesChanged: {
+                            Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
+                        },
+                        onToast: { store.showToast($0) }
+                    )
+                },
+                sourcesContent: {
+                    TVBoxSourcesView(
+                        client: client,
+                        modeInfos: store.modeInfos,
+                        oledBlack: store.settings.oledBlack,
+                        onOpenDisk: { entry in
+                            activeDisk = entry
+                            store.requestTVBoxChannel("disk")
+                        },
+                        onOpenLive: {
+                            store.requestTVBoxChannel("live")
+                        },
+                        onOpenLogin: { mode in
+                            store.openPreferredLogin(for: mode)
+                        },
+                        onOpenSettings: {
+                            store.openSettingsTab()
+                        },
+                        onSourcesChanged: {
+                            store.feedCache.invalidate(mode: .tvbox)
+                        },
+                        onToast: { store.showToast($0) }
+                    )
+                },
+                diskContent: {
+                    DiskBrowserView(
+                        client: client,
+                        imageLoader: imageLoader,
+                        initialDisk: activeDisk,
+                        modeInfos: store.modeInfos,
+                        oledBlack: store.settings.oledBlack,
+                        onOpenSources: {
+                            store.requestTVBoxChannel("sources")
+                        },
+                        onOpenLogin: { mode in
+                            store.openPreferredLogin(for: mode)
+                        },
+                        onOpenSettings: {
+                            store.openSettingsTab()
+                        },
+                        onClearInitialDisk: {
+                            activeDisk = nil
+                        },
+                        onToast: { store.showToast($0) },
+                        onPlayCardWithQueue: { card, queue in
+                            store.openCard(card, queue: queue)
+                        }
+                    )
+                },
+                liveContent: {
+                    LiveGroupsView(
+                        client: client,
+                        postureStore: store.postureStore,
+                        imageLoader: imageLoader,
+                        modeInfos: store.modeInfos,
+                        oledBlack: store.settings.oledBlack,
+                        onOpenSources: {
+                            store.requestTVBoxChannel("sources")
+                        },
+                        onOpenLogin: { mode in
+                            store.openPreferredLogin(for: mode)
+                        },
+                        onOpenSettings: {
+                            store.openSettingsTab()
+                        },
+                        onPlayChannel: { channel, all in
+                            store.playLiveChannel(channel, allChannels: all)
+                        }
+                    )
+                },
+                miniAudioBar: {
+                    GlobalAudioMiniBar(
+                        controller: playbackController,
+                        imageLoader: imageLoader,
+                        modeInfos: store.modeInfos,
+                        onOpenPlayer: { store.reopenMiniAudioPlayer() },
+                        onDismiss: { store.dismissMiniAudioPlayer() }
+                    )
+                }
+            )
+
+            destinationOverlay(client: client, imageLoader: imageLoader, playbackController: playbackController)
+        }
+    }
+
+    @ViewBuilder
+    private func destinationOverlay(
+        client: CoreClient,
+        imageLoader: CoverImageLoader,
+        playbackController: PlaybackController
+    ) -> some View {
+        switch store.destination {
+        case .browse:
+            EmptyView()
+        case .detail(let card):
+            DetailView(
+                card: card,
+                client: client,
+                imageLoader: imageLoader,
+                postureStore: store.postureStore,
+                modeInfos: store.modeInfos,
+                oledBlack: store.settings.oledBlack,
+                onPlay: { targetCard, req, startAtSec in
+                    store.playFromDetail(card: targetCard, request: req, startAtSec: startAtSec)
+                },
+                onRead: { book, itemId in
+                    store.openReader(book: book, itemId: itemId)
+                },
+                onSelectRelated: { related in
+                    store.openCard(related, queue: [related])
+                },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                },
+                onToast: { store.showToast($0) },
+                onDidMutateCollection: { mode in
+                    store.feedCache.invalidate(mode: mode)
+                },
+                onClose: {
+                    store.popDestination()
+                }
+            )
+            .id("detail-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
+            .transition(.opacity)
+            .zIndex(20)
+        case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec):
+            ShortFeedStage(
+                cards: cards,
+                startIndex: startIndex,
+                initialRequest: initialRequest,
+                startAtSec: startAtSec,
+                controller: playbackController,
+                postureStore: store.postureStore,
+                imageLoader: imageLoader,
+                modeInfos: store.modeInfos,
+                settings: store.settings,
+                onClose: { store.closeStage() },
+                onSelectCard: { selected in
+                    store.openDetailFromShortFeed(selected)
+                },
+                onSettingsChange: { store.saveInlineSettings($0) },
+                onLoadMoreCards: (initialRequest == nil && cards.count > 1) ? {
+                    guard let mode = cards.first?.source else { return [] }
+                    return await store.feedCache.loadMoreForShortFeed(mode: mode, channelId: "", client: client)
+                } : nil,
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                }
+            )
+            .id("short-\(store.destinationTransitionID)")
+            .transition(.opacity)
+            .zIndex(30)
+        case .longPlayer(let card, let initialRequest, let queue, let startAtSec):
+            LongPlayerStage(
+                card: card,
+                initialRequest: initialRequest,
+                queue: queue,
+                startAtSec: startAtSec,
+                controller: playbackController,
+                postureStore: store.postureStore,
+                imageLoader: imageLoader,
+                modeInfos: store.modeInfos,
+                settings: store.settings,
+                onClose: { store.closeStage() },
+                onSettingsChange: { store.saveInlineSettings($0) },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                }
+            )
+            .id("long-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
+            .transition(.opacity)
+            .zIndex(30)
+        case .audioPlayer(let card, let initialRequest, let startAtSec):
+            AudioPlayerStage(
+                card: card,
+                initialRequest: initialRequest,
+                startAtSec: startAtSec,
+                controller: playbackController,
+                postureStore: store.postureStore,
+                imageLoader: imageLoader,
+                modeInfos: store.modeInfos,
+                settings: store.settings,
+                onClose: { store.closeStage() },
+                onSettingsChange: { store.saveInlineSettings($0) },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                }
+            )
+            .id("audio-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
+            .transition(.opacity)
+            .zIndex(30)
+        case .reader(let book, let initialItemId):
+            ReaderView(
+                book: book,
+                initialItemId: initialItemId,
+                client: client,
+                postureStore: store.postureStore,
+                oledBlack: store.settings.oledBlack,
+                onOpenTOC: {
+                    store.feedCache.invalidate(mode: .fanqie)
+                    store.openTOCFromReader(book: book)
+                },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                },
+                onToast: { store.showToast($0) },
+                onClose: {
+                    store.feedCache.invalidate(mode: .fanqie)
+                    store.closeStage()
+                }
+            )
+            .id("reader-\(store.destinationTransitionID)-\(book.id)")
+            .transition(.opacity)
+            .zIndex(30)
+        }
+    }
+
+    @ViewBuilder
+    private func loginSheetView(for req: LoginSheetRequest, client: CoreClient) -> some View {
+        switch req {
+        case .web(let site):
+            WebLoginSheet(
+                site: site,
+                client: client,
+                modeInfos: store.modeInfos,
+                oledBlack: store.settings.oledBlack,
+                proxyURL: store.webLoginProxy(for: site.mode),
+                onCookiesCaptured: { cookies in
+                    await store.syncCookiesToBridge(cookies, for: site.mode)
+                },
+                onSuccess: {
+                    store.loginSheet = nil
+                    Task { await store.refreshCompanionAndAuth(invalidateMode: site.mode) }
+                    store.showToast("\(site.mode.fallbackLabel) 登录成功")
+                },
+                onDismiss: { store.loginSheet = nil }
+            )
+        case .qr(let mode, let label):
+            QRLoginSheet(
+                mode: mode,
+                modeLabel: label,
+                client: client,
+                modeInfos: store.modeInfos,
+                oledBlack: store.settings.oledBlack,
+                onSuccess: {
+                    store.loginSheet = nil
+                    Task { await store.refreshCompanionAndAuth(invalidateMode: mode) }
+                    store.showToast("\(label) 登录成功")
+                },
+                onDismiss: { store.loginSheet = nil }
+            )
+        case .cookie(let mode, let label):
+            CookieImportSheet(
+                mode: mode,
+                modeLabel: label,
+                client: client,
+                modeInfos: store.modeInfos,
+                oledBlack: store.settings.oledBlack,
+                onCookiesImported: { cookies in
+                    await store.syncCookiesToBridge(cookies, for: mode)
+                },
+                onSuccess: {
+                    store.loginSheet = nil
+                    Task { await store.refreshCompanionAndAuth(invalidateMode: mode) }
+                    store.showToast("\(label) Cookie 导入成功")
+                },
+                onDismiss: { store.loginSheet = nil }
+            )
+        }
+    }
+}
+
+private struct GlobalAudioMiniBar: View {
+    @ObservedObject var controller: PlaybackController
+    let imageLoader: any CoverImageLoaderProtocol
+    let modeInfos: [ModeInfo]
+    let onOpenPlayer: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        if controller.isAudioBackgroundActive, let card = controller.miniPlayerCard {
+            let accent = DuoTheme.accentColor(for: card.source, modeInfos: modeInfos)
+            HStack(spacing: 10) {
+                Button(action: onOpenPlayer) {
+                    HStack(spacing: 10) {
+                        CoverAsyncImage(
+                            urlString: card.cover,
+                            source: card.source,
+                            loader: imageLoader
+                        )
+                        .frame(width: 38, height: 38)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(controller.session?.title.isEmpty == false ? (controller.session?.title ?? card.title) : card.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(subtitleText(card: card))
+                                .font(.caption2)
+                                .foregroundStyle(DuoTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    controller.togglePlayPause()
+                } label: {
+                    Image(systemName: controller.showsPauseControl ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(accent.opacity(0.24)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.showsPauseControl ? "暂停" : "播放")
+
+                if !controller.backgroundEpisodeQueue.isEmpty {
+                    Button {
+                        controller.advanceBackgroundEpisode(delta: 1)
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(DuoTheme.textPrimary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("下一集")
+                }
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭后台播放")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DuoTheme.surfaceElevated)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(accent.opacity(0.35), lineWidth: 1)
+                    )
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func subtitleText(card: MediaCard) -> String {
+        if let sub = controller.session?.subtitle, !sub.isEmpty {
+            return sub
+        }
+        if !card.author.isEmpty {
+            return card.author
+        }
+        return controller.showsPauseControl ? "后台播放中" : "已暂停"
+    }
+}
+
+private struct BootingView: View {
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "play.rectangle.on.rectangle.fill")
+                .font(.system(size: 46))
+                .foregroundStyle(DuoTheme.accent)
+            Text("DuoFlow")
+                .font(.title2.bold())
+                .foregroundStyle(DuoTheme.textPrimary)
+            ProgressView()
+                .tint(DuoTheme.accent)
+            Text("正在启动本地纯 Go 核心…")
+                .font(.footnote)
+                .foregroundStyle(DuoTheme.textSecondary)
+        }
+    }
+}
+
+private struct CrashDiagnosticView: View {
+    let report: CoreCrashReport
+    let onStartAnyway: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("上次启动在「\(report.stage)」阶段异常退出，已拦截防止反复闪退。")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+
+                    if !report.crashLog.isEmpty {
+                        Text("Go Crash Log")
+                            .font(.headline)
+                        Text(report.crashLog)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                    }
+
+                    if !report.stderrTail.isEmpty {
+                        Text("Stderr Tail")
+                            .font(.headline)
+                        Text(report.stderrTail)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(DuoTheme.surface))
+                    }
+
+                    Button("清除诊断标记并继续启动", action: onStartAnyway)
+                        .buttonStyle(DuoPillButtonStyle(active: true))
+                        .padding(.top, 8)
+                }
+                .padding()
+            }
+            .navigationTitle("启动崩溃诊断")
+        }
+    }
+}

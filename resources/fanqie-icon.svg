@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+  <defs>
+    <clipPath id="sqClip">
+      <rect x="64" y="64" width="896" height="896" rx="206" />
+    </clipPath>
+
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#D7E0EC" />
+      <stop offset="42%" stop-color="#EEF2F8" />
+      <stop offset="100%" stop-color="#DCE4F0" />
+    </linearGradient>
+
+    <linearGradient id="sqRim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.55" />
+    </linearGradient>
+
+    <linearGradient id="leafLeft" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#354361" />
+      <stop offset="52%" stop-color="#171E30" />
+      <stop offset="100%" stop-color="#070A12" />
+    </linearGradient>
+    <linearGradient id="leafRight" x1="0.85" y1="0.05" x2="0.15" y2="0.95">
+      <stop offset="0%" stop-color="#2E3B56" />
+      <stop offset="55%" stop-color="#141A29" />
+      <stop offset="100%" stop-color="#06080E" />
+    </linearGradient>
+
+    <linearGradient id="porcelainBody" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="72%" stop-color="#FCFDFE" />
+      <stop offset="100%" stop-color="#F1F5FB" />
+    </linearGradient>
+
+    <linearGradient id="bookOrange" x1="0.18" y1="0.05" x2="0.82" y2="0.95">
+      <stop offset="0%" stop-color="#FF8748" />
+      <stop offset="52%" stop-color="#FA541C" />
+      <stop offset="100%" stop-color="#DB360D" />
+    </linearGradient>
+
+    <filter id="leafShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.18" />
+    </filter>
+    <filter id="bodyShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.16" />
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+    <filter id="bookShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="10" stdDeviation="13" flood-color="#D9380E" flood-opacity="0.28" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sqClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bgGrad)" />
+
+    <!-- Sculpted obsidian twin leaves echoing MyHongguo & MyBili -->
+    <g filter="url(#leafShadow)">
+      <path d="M 510 342 C 484 268 426 228 358 228 C 376 282 432 324 504 346 Z" fill="url(#leafLeft)" />
+      <path d="M 506 346 C 518 258 588 200 680 198 C 664 276 598 334 514 350 Z" fill="url(#leafRight)" />
+    </g>
+
+    <!-- Pure sculptural porcelain-white tomato body (sister to MyHongguo) -->
+    <g filter="url(#bodyShadow)">
+      <path
+        d="M 512 328 C 684 328 796 430 796 578 C 796 728 680 830 512 830 C 344 830 228 728 228 578 C 228 430 340 328 512 328 Z"
+        fill="url(#porcelainBody)"
+        stroke="#FFFFFF"
+        stroke-width="3"
+      />
+    </g>
+
+    <!-- Crisp luminous tomato-orange open book mark -->
+    <g filter="url(#bookShadow)">
+      <path d="M 356 480 C 408 460 464 468 496 494 L 496 686 C 462 662 408 654 356 674 C 346 678 338 671 338 660 L 338 496 C 338 487 345 483 356 480 Z" fill="url(#bookOrange)" />
+      <path d="M 668 480 C 616 460 560 468 528 494 L 528 686 C 562 662 616 654 668 674 C 678 678 686 671 686 660 L 686 496 C 686 487 679 483 668 480 Z" fill="url(#bookOrange)" />
+    </g>
+  </g>
+
+  <rect x="66.5" y="66.5" width="891" height="891" rx="203.5" fill="none" stroke="url(#sqRim)" stroke-width="5" />
+</svg>

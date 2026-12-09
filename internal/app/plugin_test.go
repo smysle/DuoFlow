@@ -1,0 +1,1703 @@
+package app
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/companion"
+	"douyin/internal/hub"
+	"douyin/internal/media"
+	"douyin/internal/plugin"
+)
+
+type emptyPluginInstance struct {
+	plugin.BaseInstance
+}
+
+func (e *emptyPluginInstance) HomeFeed(context.Context, string) (plugin.HomeFeed, error) {
+	return plugin.HomeFeed{}, nil
+}
+func (e *emptyPluginInstance) BrowseCatalog(context.Context, plugin.BrowseQuery) (plugin.BrowsePage, error) {
+	return plugin.BrowsePage{}, nil
+}
+func (e *emptyPluginInstance) ShortDramaFeed(context.Context, string, string, int) (plugin.ShortDramaFeed, error) {
+	return plugin.ShortDramaFeed{}, nil
+}
+func (e *emptyPluginInstance) WatchCalendar(context.Context, string) ([]plugin.CalendarDay, error) {
+	return nil, nil
+}
+func (e *emptyPluginInstance) Detail(context.Context, string) (plugin.WorkDetail, error) {
+	return plugin.WorkDetail{}, nil
+}
+func (e *emptyPluginInstance) Episodes(context.Context, string, int, int) (plugin.EpisodePage, error) {
+	return plugin.EpisodePage{}, nil
+}
+func (e *emptyPluginInstance) AllEpisodes(context.Context, string) ([]plugin.EpisodeItem, error) {
+	return nil, nil
+}
+func (e *emptyPluginInstance) AISearch(context.Context, string, func(string)) (plugin.AISearchResult, error) {
+	return plugin.AISearchResult{}, nil
+}
+
+func registerEmptyPlugin(a *app, m plugin.Manifest) {
+	reg := a.ensurePluginRegistry()
+	reg.RegisterCustom(m, func(man plugin.Manifest, _ plugin.RuntimeConfig, hist *plugin.HistoryStore) (plugin.Instance, error) {
+		return &emptyPluginInstance{BaseInstance: plugin.BaseInstance{M: man, Hist: hist}}, nil
+	})
+	internPluginManifest(m)
+}
+
+type pluginResolveCall struct {
+	Token      string
+	ProviderID string
+}
+
+type fakeDPPlugin struct {
+	plugin.BaseInstance
+	mu           sync.Mutex
+	calls        int
+	homeCalls    []string
+	browseCalls  []plugin.BrowseQuery
+	shortCalls   []string
+	calCalls     []string
+	detailCalls  []string
+	resolveCalls []pluginResolveCall
+	aiCalls      []string
+	danmakuCalls []string
+	imported     string
+	loggedOut    int
+	auth         plugin.AuthInfo
+	mediaClient  *http.Client
+}
+
+func newFakeDPPlugin() *fakeDPPlugin {
+	return &fakeDPPlugin{
+		mediaClient: &http.Client{},
+		auth: plugin.AuthInfo{
+			SignedIn:  false,
+			IsGuest:   true,
+			QuotaUsed: 30000,
+			QuotaMax:  500000,
+		},
+	}
+}
+
+func registerFakeDPPlugin(a *app) *fakeDPPlugin {
+	fake := newFakeDPPlugin()
+	reg := a.ensurePluginRegistry()
+	dm, ok := reg.Manifest("dongpian")
+	if !ok {
+		dm = plugin.Manifest{
+			ID:          "dongpian",
+			Name:        "MyDongpian",
+			Label:       "懂片帝",
+			Aliases:     []string{"dp", "mydongpian", "懂片帝"},
+			Group:       plugin.GroupVODDrama,
+			AccentColor: "#6366F1",
+			Builtin:     true,
+			Capabilities: []string{
+				plugin.CapHome, plugin.CapCatalog, plugin.CapShortDrama, plugin.CapCalendar,
+				plugin.CapDetail, plugin.CapSearch, plugin.CapSuggest, plugin.CapDanmaku,
+				plugin.CapAISearch, plugin.CapCookieAuth,
+			},
+		}
+	}
+	reg.RegisterCustom(dm, func(m plugin.Manifest, _ plugin.RuntimeConfig, hist *plugin.HistoryStore) (plugin.Instance, error) {
+		fake.BaseInstance = plugin.BaseInstance{M: m, Hist: hist}
+		return fake, nil
+	})
+	internPluginManifest(dm)
+	return fake
+}
+
+func (f *fakeDPPlugin) totalCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeDPPlugin) Reconfigure(plugin.RuntimeConfig) error {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDPPlugin) HomeFeed(_ context.Context, cursor string) (plugin.HomeFeed, error) {
+	f.mu.Lock()
+	f.calls++
+	f.homeCalls = append(f.homeCalls, cursor)
+	f.mu.Unlock()
+	if cursor == "cur_page_2" {
+		return plugin.HomeFeed{
+			Sections: []plugin.FeedSection{
+				{
+					ID:       "sec_more",
+					Title:    "深夜高分影单",
+					Subtitle: "口碑精选电影",
+					Cards: []plugin.CatalogCard{
+						{ID: "av_movie_2", WorkID: "aw_2", Title: "星际穿越", ContentKind: "movie", Year: 2014, Area: "美国", Score: "9.4", Remarks: "4K修复", Playable: true},
+					},
+				},
+			},
+			HasMore: false,
+		}, nil
+	}
+	return plugin.HomeFeed{
+		Sections: []plugin.FeedSection{
+			{
+				ID:       "sec_hot",
+				Title:    "大家都在看",
+				Subtitle: "实时热播剧集与国漫",
+				Cards: []plugin.CatalogCard{
+					{ID: "av_fanren_s1", WorkID: "aw_fanren", Title: "凡人修仙传", ContentKind: "anime", Year: 2020, Area: "中国大陆", Genres: []string{"动画", "奇幻"}, Score: "9.2", Remarks: "更新至65集", Playable: true},
+					{ID: "av_manchang", WorkID: "aw_manchang", Title: "漫长的季节", ContentKind: "series", Year: 2023, Area: "中国大陆", Genres: []string{"悬疑", "家庭"}, Score: "9.4", Remarks: "全12集", Playable: true},
+				},
+			},
+		},
+		NextCursor: "cur_page_2",
+		HasMore:    true,
+	}, nil
+}
+
+func (f *fakeDPPlugin) BrowseCatalog(_ context.Context, q plugin.BrowseQuery) (plugin.BrowsePage, error) {
+	f.mu.Lock()
+	f.calls++
+	f.browseCalls = append(f.browseCalls, q)
+	f.mu.Unlock()
+
+	if strings.TrimSpace(q.Query) != "" {
+		return plugin.BrowsePage{
+			Cards: []plugin.CatalogCard{
+				{ID: "av_fanren_s1", WorkID: "aw_fanren", Title: "凡人修仙传", ContentKind: "anime", Year: 2020, Area: "中国大陆", Remarks: "更新至65集", Score: "9.2", Playable: true},
+			},
+			Page:    max(1, q.Page),
+			HasMore: false,
+		}, nil
+	}
+	return plugin.BrowsePage{
+		Cards: []plugin.CatalogCard{
+			{ID: "av_cat_1", WorkID: "aw_cat_1", Title: "三体动画精选", ContentKind: pluginFirstNonEmpty(q.Kind, "anime"), Year: 2024, Area: pluginFirstNonEmpty(q.Area, "中国大陆"), Remarks: "全集", Score: "8.8", Playable: true},
+		},
+		Page:    max(1, q.Page),
+		HasMore: false,
+	}, nil
+}
+
+func (f *fakeDPPlugin) Suggest(_ context.Context, prefix string) ([]plugin.Suggestion, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	return []plugin.Suggestion{
+		{Label: prefix + "·直达正片", Subtitle: "国漫 2020", VariantID: "av_fanren_s1", Playable: true},
+	}, nil
+}
+
+func (f *fakeDPPlugin) ShortDramaFeed(_ context.Context, sortBy, cursor string, _ int) (plugin.ShortDramaFeed, error) {
+	f.mu.Lock()
+	f.calls++
+	f.shortCalls = append(f.shortCalls, sortBy+":"+cursor)
+	f.mu.Unlock()
+	return plugin.ShortDramaFeed{
+		Items: []plugin.ShortDramaItem{
+			{
+				Card: plugin.CatalogCard{
+					ID:          "av_sd_1",
+					WorkID:      "aw_sd_1",
+					Title:       "小苦瓜勇闯东北",
+					ContentKind: "short_drama",
+					Year:        2026,
+					Area:        "中国大陆",
+					Remarks:     "全80集",
+					Playable:    true,
+				},
+				Entry: plugin.PlaybackEntry{
+					EpisodeID:       "ep_sd_1",
+					Token:           "tok_sd_ep1",
+					DisplayName:     "第1集",
+					EpisodeNumber:   1,
+					ProviderID:      "official-o",
+					PlayFrom:        "hongguo",
+					ResolveRequired: true,
+				},
+			},
+		},
+		HasMore: false,
+	}, nil
+}
+
+func (f *fakeDPPlugin) WatchCalendar(_ context.Context, kind string) ([]plugin.CalendarDay, error) {
+	f.mu.Lock()
+	f.calls++
+	f.calCalls = append(f.calCalls, kind)
+	f.mu.Unlock()
+	return []plugin.CalendarDay{
+		{
+			Day:   "周一",
+			Label: "周一更新档",
+			Cards: []plugin.CatalogCard{
+				{ID: "av_mon_1", Title: "仙逆", ContentKind: "anime", Remarks: "更新至76集", Playable: true},
+			},
+		},
+		{
+			Day:   "周五",
+			Label: "周五黄金档",
+			Cards: []plugin.CatalogCard{
+				{ID: "av_fri_1", Title: "吞噬星空", ContentKind: "anime", Remarks: "更新至160集", Playable: true},
+			},
+		},
+	}, nil
+}
+
+func (f *fakeDPPlugin) Detail(_ context.Context, variantID string) (plugin.WorkDetail, error) {
+	f.mu.Lock()
+	f.calls++
+	f.detailCalls = append(f.detailCalls, variantID)
+	f.mu.Unlock()
+	if variantID == "av_fanren_s2" {
+		return plugin.WorkDetail{
+			Card: plugin.CatalogCard{
+				ID:          "av_fanren_s2",
+				WorkID:      "aw_fanren",
+				Title:       "凡人修仙传 星海飞驰篇",
+				ContentKind: "anime",
+				Year:        2023,
+				Area:        "中国大陆",
+				Score:       "9.5",
+			},
+			Description:         "韩立踏入乱星海开启全新修仙征途。",
+			CurrentEpisodeCount: 3,
+			TotalEpisodeCount:   3,
+			EpisodeProgressText: "全3集",
+			Variants: []plugin.SeasonVariant{
+				{ID: "av_fanren_s1", Title: "凡人修仙传", Season: "第一季"},
+				{ID: "av_fanren_s2", Title: "凡人修仙传 星海飞驰篇", Season: "第二季"},
+			},
+		}, nil
+	}
+	return plugin.WorkDetail{
+		Card: plugin.CatalogCard{
+			ID:          variantID,
+			WorkID:      "aw_fanren",
+			Title:       onOff(variantID == "av_sd_1", "小苦瓜勇闯东北", "凡人修仙传"),
+			ContentKind: onOff(variantID == "av_sd_1", "short_drama", "anime"),
+			Year:        2020,
+			Area:        "中国大陆",
+			Genres:      []string{"动画", "奇幻"},
+			Actors:      []string{"钱文青"},
+			Directors:   []string{"伍镇焯"},
+			Score:       "9.2",
+		},
+		Description:         "一个普通山村穷小子偶然踏入修行之路的故事。",
+		CurrentEpisodeCount: 65,
+		TotalEpisodeCount:   65,
+		EpisodeProgressText: "更新至65集",
+		Variants: []plugin.SeasonVariant{
+			{ID: "av_fanren_s1", Title: "凡人修仙传", Season: "第一季"},
+			{ID: "av_fanren_s2", Title: "凡人修仙传 星海飞驰篇", Season: "第二季"},
+		},
+	}, nil
+}
+
+func (f *fakeDPPlugin) Episodes(ctx context.Context, variantID string, offset, limit int) (plugin.EpisodePage, error) {
+	all, err := f.AllEpisodes(ctx, variantID)
+	if err != nil {
+		return plugin.EpisodePage{}, err
+	}
+	end := min(len(all), offset+max(1, limit))
+	if offset >= len(all) {
+		return plugin.EpisodePage{TotalCount: len(all)}, nil
+	}
+	return plugin.EpisodePage{
+		Episodes:   all[offset:end],
+		Offset:     offset,
+		Limit:      limit,
+		TotalCount: len(all),
+		HasMore:    end < len(all),
+	}, nil
+}
+
+func (f *fakeDPPlugin) AllEpisodes(_ context.Context, variantID string) ([]plugin.EpisodeItem, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if variantID == "av_sd_1" {
+		return []plugin.EpisodeItem{
+			{ID: "ep_sd_1", Number: 1, Title: "第1集", Token: "tok_sd_ep1"},
+			{ID: "ep_sd_2", Number: 2, Title: "第2集", Token: "tok_sd_ep2"},
+		}, nil
+	}
+	count := 65
+	if variantID == "av_fanren_s2" {
+		count = 3
+	}
+	eps := make([]plugin.EpisodeItem, count)
+	for i := range count {
+		no := i + 1
+		eps[i] = plugin.EpisodeItem{
+			ID:     fmt.Sprintf("%s_ep_%d", variantID, no),
+			Number: no,
+			Title:  fmt.Sprintf("第%d集", no),
+			Token:  fmt.Sprintf("tok_%s_%d", variantID, no),
+		}
+	}
+	return eps, nil
+}
+
+func (f *fakeDPPlugin) ResolveEpisode(_ context.Context, episodeToken string) (plugin.EpisodeResolve, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	return plugin.EpisodeResolve{
+		EpisodeID:        "epid_" + episodeToken,
+		EpisodeToken:     episodeToken,
+		DisplayName:      "正片",
+		NextEpisodeToken: episodeToken + "_next",
+		Lines:            fakeDPLines(),
+	}, nil
+}
+
+func (f *fakeDPPlugin) ResolveLine(_ context.Context, ticket string) (plugin.LineOption, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if ticket == "tk_4k" {
+		return plugin.LineOption{
+			ID:         "resolved:" + ticket,
+			ProviderID: "bytevod-lv5",
+			Label:      "专享4K-Y",
+			URL:        "https://cdn.example.com/" + ticket + ".mp4",
+			URLKind:    "mp4",
+		}, nil
+	}
+	return plugin.LineOption{
+		ID:         "resolved:" + ticket,
+		ProviderID: "bytevod-lv3",
+		Label:      "1080P-官方S",
+		URL:        "https://cdn.example.com/" + ticket + ".mp4",
+		URLKind:    "mp4",
+	}, nil
+}
+
+func (f *fakeDPPlugin) MediaClient() *http.Client { return f.mediaClient }
+
+func fakeDPLines() []plugin.LineOption {
+	return []plugin.LineOption{
+		{ID: "l_s", ProviderID: "bytevod-lv3", Label: "1080P-官方S", URL: "resolve://tk_s", URLKind: "resolve_ticket", ResolveRequired: true, PreferenceWeight: 1000, Quality: "1080P"},
+		{ID: "l_4k", ProviderID: "bytevod-lv5", Label: "专享4K-Y", URL: "resolve://tk_4k", URLKind: "resolve_ticket", ResolveRequired: true, PreferenceWeight: 980, Quality: "4K"},
+		{ID: "l_md", ProviderID: "mdzy", Label: "魔都资源", URL: "https://play.example.com/index.m3u8", URLKind: "m3u8", ResolveRequired: false, PreferenceWeight: 600, Quality: "HD"},
+	}
+}
+
+func (f *fakeDPPlugin) ResolvePlayable(_ context.Context, episodeToken, preferredProviderID string) (plugin.ResolvedStream, error) {
+	f.mu.Lock()
+	f.calls++
+	f.resolveCalls = append(f.resolveCalls, pluginResolveCall{Token: episodeToken, ProviderID: preferredProviderID})
+	f.mu.Unlock()
+
+	lines := fakeDPLines()
+	chosen := lines[0]
+	for _, l := range lines {
+		if preferredProviderID != "" && strings.EqualFold(l.ProviderID, preferredProviderID) {
+			chosen = l
+			break
+		}
+	}
+	if preferredProviderID == "official-o" {
+		chosen = plugin.LineOption{ID: "l_o", ProviderID: "official-o", Label: "1080P-专享O", URLKind: "mp4"}
+	}
+	kind := "mp4"
+	if chosen.URLKind == "m3u8" {
+		kind = "m3u8"
+	}
+	return plugin.ResolvedStream{
+		StreamURL:        fmt.Sprintf("https://cdn.example.com/%s/%s.%s", chosen.ProviderID, episodeToken, kind),
+		URLKind:          kind,
+		ProviderID:       chosen.ProviderID,
+		Label:            chosen.Label,
+		EpisodeID:        "epid_" + episodeToken,
+		EpisodeToken:     episodeToken,
+		DisplayName:      "正片",
+		NextEpisodeToken: "tok_sd_ep2",
+		Lines:            lines,
+	}, nil
+}
+
+func (f *fakeDPPlugin) Danmaku(_ context.Context, episodeID string) ([]plugin.DanmakuItem, error) {
+	f.mu.Lock()
+	f.calls++
+	f.danmakuCalls = append(f.danmakuCalls, episodeID)
+	f.mu.Unlock()
+	return []plugin.DanmakuItem{
+		{TimeMs: 1200, Text: "韩天尊名场面来了", Color: 0xFFFFFF, Mode: 1},
+		{TimeMs: 2500, Text: "高燃预警", Color: 0xFF6B6B, Mode: 5},
+	}, nil
+}
+
+func (f *fakeDPPlugin) AISearch(_ context.Context, prompt string, onDelta func(string)) (plugin.AISearchResult, error) {
+	f.mu.Lock()
+	f.calls++
+	f.aiCalls = append(f.aiCalls, prompt)
+	f.mu.Unlock()
+	if onDelta != nil {
+		onDelta("根据你描述的修仙逆袭设定，")
+		onDelta("首推《凡人修仙传》与高分悬疑剧《漫长的季节》。")
+	}
+	return plugin.AISearchResult{
+		Answer: "根据你描述的修仙逆袭设定，首推《凡人修仙传》与高分悬疑剧《漫长的季节》。",
+		Cards: []plugin.CatalogCard{
+			{ID: "av_fanren_s1", WorkID: "aw_fanren", Title: "凡人修仙传", ContentKind: "anime", Year: 2020, Area: "中国大陆", Remarks: "更新至65集", Score: "9.2", Playable: true},
+			{ID: "av_manchang", WorkID: "aw_manchang", Title: "漫长的季节", ContentKind: "series", Year: 2023, Area: "中国大陆", Remarks: "全12集", Score: "9.4", Playable: true},
+		},
+	}, nil
+}
+
+func (f *fakeDPPlugin) AuthStatus(context.Context) (plugin.AuthInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.auth, nil
+}
+
+func (f *fakeDPPlugin) ImportCookie(raw string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.imported = raw
+	f.auth = plugin.AuthInfo{
+		SignedIn:  true,
+		IsGuest:   false,
+		UserID:    "u_dp_1",
+		Nickname:  "影迷阿哲",
+		QuotaUsed: 60000,
+		QuotaMax:  2000000,
+	}
+	return nil
+}
+
+func (f *fakeDPPlugin) Logout(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.loggedOut++
+	f.auth = plugin.AuthInfo{
+		SignedIn:  false,
+		IsGuest:   true,
+		QuotaUsed: 30000,
+		QuotaMax:  500000,
+	}
+	return nil
+}
+
+func novaVODTestManifest() plugin.Manifest {
+	return plugin.Manifest{
+		ID:          "novavod",
+		Version:     "1.0.0",
+		Name:        "MyNova",
+		Label:       "新影视",
+		Aliases:     []string{"nova"},
+		Group:       plugin.GroupVODDrama,
+		AccentColor: "#14B8A6",
+		Capabilities: []string{
+			plugin.CapHome,
+			plugin.CapCatalog,
+			plugin.CapDetail,
+			plugin.CapSearch,
+		},
+		Channels: []plugin.ChannelSpec{
+			{ID: "home", Title: "推荐", Kind: "shelves"},
+			{ID: "catalog", Title: "影视库", Kind: "grid"},
+		},
+		Routes: []plugin.RouteSpec{
+			{ID: "nova-bd", Name: "极速蓝光", ProviderID: "nova-bd"},
+			{ID: "nova-cdn", Name: "海外直连", ProviderID: "nova-cdn"},
+		},
+	}
+}
+
+type fakeNovaPlugin struct {
+	plugin.BaseInstance
+	mu           sync.Mutex
+	browseCalls  []plugin.BrowseQuery
+	resolveCalls []pluginResolveCall
+}
+
+func registerFakeNovaPlugin(a *app) *fakeNovaPlugin {
+	m := novaVODTestManifest()
+	fake := &fakeNovaPlugin{}
+	reg := a.ensurePluginRegistry()
+	reg.RegisterCustom(m, func(man plugin.Manifest, _ plugin.RuntimeConfig, hist *plugin.HistoryStore) (plugin.Instance, error) {
+		fake.BaseInstance = plugin.BaseInstance{M: man, Hist: hist}
+		return fake, nil
+	})
+	internPluginManifest(m)
+	return fake
+}
+
+func (f *fakeNovaPlugin) HomeFeed(context.Context, string) (plugin.HomeFeed, error) {
+	return plugin.HomeFeed{
+		Sections: []plugin.FeedSection{
+			{
+				ID:       "nv_hot",
+				Title:    "新影视热播",
+				Subtitle: "院线大片与独播剧集",
+				Cards: []plugin.CatalogCard{
+					{ID: "nv_dune2", Title: "沙丘2", ContentKind: "movie", Year: 2024, Area: "美国", Score: "8.9", Remarks: "IMAX版", Playable: true},
+					{ID: "nv_qing2", Title: "庆余年第二季", ContentKind: "series", Year: 2024, Area: "中国大陆", Score: "8.6", Remarks: "全36集", Playable: true},
+				},
+			},
+		},
+	}, nil
+}
+
+func (f *fakeNovaPlugin) BrowseCatalog(_ context.Context, q plugin.BrowseQuery) (plugin.BrowsePage, error) {
+	f.mu.Lock()
+	f.browseCalls = append(f.browseCalls, q)
+	f.mu.Unlock()
+	if strings.TrimSpace(q.Query) != "" {
+		return plugin.BrowsePage{
+			Cards: []plugin.CatalogCard{
+				{ID: "nv_dune2", Title: "沙丘2", ContentKind: "movie", Year: 2024, Area: "美国", Remarks: "IMAX版", Score: "8.9", Playable: true},
+			},
+			Page: 1,
+		}, nil
+	}
+	return plugin.BrowsePage{
+		Cards: []plugin.CatalogCard{
+			{ID: "nv_qing2", Title: "庆余年第二季", ContentKind: "series", Year: 2024, Area: "中国大陆", Remarks: "全36集", Score: "8.6", Playable: true},
+		},
+		Page: 1,
+	}, nil
+}
+
+func (f *fakeNovaPlugin) Detail(_ context.Context, variantID string) (plugin.WorkDetail, error) {
+	title := "沙丘2"
+	kind := "movie"
+	if variantID == "nv_qing2" {
+		title = "庆余年第二季"
+		kind = "series"
+	}
+	return plugin.WorkDetail{
+		Card: plugin.CatalogCard{
+			ID:          variantID,
+			Title:       title,
+			ContentKind: kind,
+			Year:        2024,
+			Area:        "美国",
+			Score:       "8.9",
+		},
+		Description:         "保罗·厄崔迪与弗雷曼人并肩作战的史诗旅程。",
+		CurrentEpisodeCount: 4,
+		TotalEpisodeCount:   4,
+		EpisodeProgressText: "全4集",
+	}, nil
+}
+
+func (f *fakeNovaPlugin) AllEpisodes(_ context.Context, variantID string) ([]plugin.EpisodeItem, error) {
+	eps := make([]plugin.EpisodeItem, 4)
+	for i := range 4 {
+		no := i + 1
+		eps[i] = plugin.EpisodeItem{
+			ID:     fmt.Sprintf("%s_ep_%d", variantID, no),
+			Number: no,
+			Title:  fmt.Sprintf("第%d集", no),
+			Token:  fmt.Sprintf("nvtok_%s_%d", variantID, no),
+		}
+	}
+	return eps, nil
+}
+
+func (f *fakeNovaPlugin) Episodes(ctx context.Context, variantID string, offset, limit int) (plugin.EpisodePage, error) {
+	all, _ := f.AllEpisodes(ctx, variantID)
+	end := min(len(all), offset+max(1, limit))
+	if offset >= len(all) {
+		return plugin.EpisodePage{TotalCount: len(all)}, nil
+	}
+	return plugin.EpisodePage{Episodes: all[offset:end], Offset: offset, Limit: limit, TotalCount: len(all)}, nil
+}
+
+func (f *fakeNovaPlugin) ResolvePlayable(_ context.Context, episodeToken, preferredProviderID string) (plugin.ResolvedStream, error) {
+	f.mu.Lock()
+	f.resolveCalls = append(f.resolveCalls, pluginResolveCall{Token: episodeToken, ProviderID: preferredProviderID})
+	f.mu.Unlock()
+	prov := pluginFirstNonEmpty(preferredProviderID, "nova-bd")
+	lines := []plugin.LineOption{
+		{ID: "nv_1", ProviderID: "nova-bd", Label: "极速蓝光", URLKind: "mp4", ResolveRequired: true},
+		{ID: "nv_2", ProviderID: "nova-cdn", Label: "海外直连", URLKind: "mp4", ResolveRequired: true},
+	}
+	lbl := "极速蓝光"
+	if prov == "nova-cdn" {
+		lbl = "海外直连"
+	}
+	return plugin.ResolvedStream{
+		StreamURL:    fmt.Sprintf("https://nova.example.com/%s/%s.mp4", prov, episodeToken),
+		URLKind:      "mp4",
+		ProviderID:   prov,
+		Label:        lbl,
+		EpisodeID:    "nvepid_" + episodeToken,
+		EpisodeToken: episodeToken,
+		DisplayName:  "正片",
+		Lines:        lines,
+	}, nil
+}
+
+type fakePluginClockVideo struct {
+	mu      sync.Mutex
+	playing bool
+	pos     time.Duration
+	dur     time.Duration
+	speed   float64
+	vol     float64
+	muted   bool
+	seeking bool
+	err     error
+}
+
+func newFakePluginClockVideo(dur time.Duration) *fakePluginClockVideo {
+	return &fakePluginClockVideo{dur: dur, speed: 1, vol: 1}
+}
+
+func (v *fakePluginClockVideo) Play() {
+	v.mu.Lock()
+	v.playing = true
+	v.mu.Unlock()
+}
+
+func (v *fakePluginClockVideo) Pause() {
+	v.mu.Lock()
+	v.playing = false
+	v.mu.Unlock()
+}
+
+func (v *fakePluginClockVideo) Playing() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.playing
+}
+
+func (v *fakePluginClockVideo) Err() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.err
+}
+
+func (v *fakePluginClockVideo) Size() (int, int)          { return 1920, 1080 }
+func (v *fakePluginClockVideo) Draw(*ui.Painter, ui.Rect) {}
+func (v *fakePluginClockVideo) Close()                    { v.Pause() }
+func (v *fakePluginClockVideo) Position() time.Duration {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.pos
+}
+func (v *fakePluginClockVideo) Duration() time.Duration {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.dur
+}
+func (v *fakePluginClockVideo) Seek(d time.Duration) {
+	v.mu.Lock()
+	v.pos = d
+	v.seeking = false
+	v.mu.Unlock()
+}
+func (v *fakePluginClockVideo) Seeking() bool          { v.mu.Lock(); defer v.mu.Unlock(); return v.seeking }
+func (v *fakePluginClockVideo) SetVolume(g float64)    { v.mu.Lock(); v.vol = g; v.mu.Unlock() }
+func (v *fakePluginClockVideo) SetMuted(m bool)        { v.mu.Lock(); v.muted = m; v.mu.Unlock() }
+func (v *fakePluginClockVideo) SetSpeed(s float64)     { v.mu.Lock(); v.speed = s; v.mu.Unlock() }
+func (v *fakePluginClockVideo) setPos(d time.Duration) { v.mu.Lock(); v.pos = d; v.mu.Unlock() }
+
+type pluginTestEnv struct {
+	a       *app
+	tt      *ui.Tester
+	dp      *fakeDPPlugin
+	mu      sync.Mutex
+	streams []string
+	videos  []*fakePluginClockVideo
+}
+
+func newPluginTestEnv(t *testing.T) *pluginTestEnv {
+	t.Helper()
+	dir := t.TempDir()
+	env := &pluginTestEnv{}
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 256),
+		settingsFile: filepath.Join(dir, "settings.json"),
+		openPluginStream: func(_ context.Context, rawURL string, _ media.StreamOptions, _ bool) (players, error) {
+			vp := newFakePluginClockVideo(24 * time.Minute)
+			env.mu.Lock()
+			env.streams = append(env.streams, rawURL)
+			env.videos = append(env.videos, vp)
+			env.mu.Unlock()
+			return players{vp: vp}, nil
+		},
+	})
+	env.dp = registerFakeDPPlugin(a)
+	a.openHubLog()
+	tt := newTester(a)
+	tt.SetSize(1280, 820)
+	tt.Frame()
+	env.a = a
+	env.tt = tt
+	return env
+}
+
+func (e *pluginTestEnv) wait(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		e.tt.Frame()
+		if cond() {
+			e.tt.Frame()
+			return
+		}
+		select {
+		case fn := <-e.a.posted:
+			fn()
+		case <-time.After(8 * time.Millisecond):
+		}
+	}
+	t.Fatalf("timed out waiting for %s; texts=%q", what, e.tt.Texts())
+}
+
+func (e *pluginTestEnv) lastVideo() *fakePluginClockVideo {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.videos) == 0 {
+		return nil
+	}
+	return e.videos[len(e.videos)-1]
+}
+
+func (e *pluginTestEnv) lastStreamURL() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.streams) == 0 {
+		return ""
+	}
+	return e.streams[len(e.streams)-1]
+}
+
+func TestPluginDongpianIdentityLazyInitAndSchemeBVODGroup(t *testing.T) {
+	t.Parallel()
+	dpMode := pluginMode("dongpian")
+	for _, alias := range []string{"dongpian", "dp", "mydongpian", "MyDongpian", "懂片帝"} {
+		if got := parseAppMode(alias); got != dpMode {
+			t.Fatalf("parseAppMode(%q) = %v, want %v", alias, got, dpMode)
+		}
+	}
+	if dpMode.String() != "dongpian" || modeTitle(dpMode) != "MyDongpian" || modeLogo(dpMode) == nil {
+		t.Fatalf("dongpian mode identity mismatch: str=%q title=%q logo=%v", dpMode.String(), modeTitle(dpMode), modeLogo(dpMode))
+	}
+	wantAccent := parsePluginAccent("#6366F1")
+	if paletteFor(true, dpMode).accent != wantAccent || paletteFor(false, dpMode).accent != wantAccent {
+		t.Fatal("paletteFor(dongpian) did not apply indigo-violet accent (#6366F1)")
+	}
+	if modeGroupOf(dpMode) != modeGroupVOD || !strings.HasSuffix(modeKeyName(dpMode), "4") {
+		t.Fatalf("dongpian group=%v key=%q, want modeGroupVOD and suffix 4", modeGroupOf(dpMode), modeKeyName(dpMode))
+	}
+
+	env := newPluginTestEnv(t)
+	if len(env.a.plugins) != 0 || env.dp.totalCalls() != 0 {
+		t.Fatalf("expected zero plugin activity before entering dongpian: plugins=%v calls=%d", env.a.plugins, env.dp.totalCalls())
+	}
+
+	env.a.switchMode(dpMode)
+	env.wait(t, "MyDongpian HomeFeed loaded", func() bool {
+		p := env.a.activePlugin()
+		return p != nil && p.homeLoaded
+	})
+	for _, want := range []string{"MyDongpian", "推荐", "影视库", "短剧", "追剧周表", "AI 找片", "大家都在看", "凡人修仙传"} {
+		if !env.tt.HasText(want) {
+			t.Fatalf("MyDongpian home missing %q: %q", want, env.tt.Texts())
+		}
+	}
+
+	if err := env.tt.Click("加载更多"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "HomeFeed page 2 loaded", func() bool {
+		return env.tt.HasText("深夜高分影单") && env.tt.HasText("星际穿越")
+	})
+}
+
+func TestPluginDongpianCatalogCalendarShortDramaAISearchAndAuth(t *testing.T) {
+	t.Parallel()
+	env := newPluginTestEnv(t)
+	dpMode := pluginMode("dongpian")
+	env.a.switchMode(dpMode)
+	env.wait(t, "initial HomeFeed", func() bool {
+		p := env.a.activePlugin()
+		return p != nil && p.homeLoaded
+	})
+	p := env.a.activePlugin()
+
+	// 1. 影视库 tab: filter by 动漫 + 美国 + 最热.
+	if err := env.tt.Click("影视库"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "initial catalog", func() bool { return p.catalog.loaded })
+	for _, pill := range []string{"动漫", "美国", "最热"} {
+		if err := env.tt.Click(pill); err != nil {
+			t.Fatalf("click filter %q: %v", pill, err)
+		}
+		env.wait(t, "catalog reload after "+pill, func() bool { return p.catalog.loaded && !p.catalog.loading })
+	}
+	env.dp.mu.Lock()
+	lastBrowse := env.dp.browseCalls[len(env.dp.browseCalls)-1]
+	env.dp.mu.Unlock()
+	if lastBrowse.Kind != "anime" || lastBrowse.Area != "美国" || lastBrowse.Sort != "heat_desc" {
+		t.Fatalf("BrowseQuery = %+v, want Kind=anime Area=美国 Sort=heat_desc", lastBrowse)
+	}
+
+	// 2. 追剧周表 tab: filter by 周五.
+	if err := env.tt.Click("追剧周表"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "watch calendar loaded", func() bool { return p.calLoaded })
+	if !env.tt.HasText("仙逆") || !env.tt.HasText("吞噬星空") {
+		t.Fatalf("calendar missing weekday cards: %q", env.tt.Texts())
+	}
+	if err := env.tt.Click("周五"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if env.tt.HasText("仙逆") || !env.tt.HasText("吞噬星空") {
+		t.Fatalf("weekday filter 周五 failed: %q", env.tt.Texts())
+	}
+
+	// 3. 短剧 tab: clicking a ShortDramaItem immediately plays Episode 1 via Entry.Token.
+	if err := env.tt.Click("短剧"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "short drama feed loaded", func() bool { return p.shortLoaded })
+	if err := env.tt.Click("小苦瓜勇闯东北"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "short drama instant Ep 1 playback", func() bool {
+		return env.a.pluginPlaying() && p.player != nil && p.player.pl.vp != nil && len(p.player.episodes) == 2
+	})
+	if got := env.lastStreamURL(); !strings.Contains(got, "official-o/tok_sd_ep1") {
+		t.Fatalf("short drama stream URL = %q, want official-o/tok_sd_ep1", got)
+	}
+	if err := env.tt.Click("下一集"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "short drama Ep 2 playback", func() bool {
+		return strings.Contains(env.lastStreamURL(), "tok_sd_ep2")
+	})
+
+	// 4. One-click "AI 智能找片" from top search bar streams prose and renders matched cards.
+	p.searchQuery = "修仙逆袭"
+	env.tt.Frame()
+	if err := env.tt.Click("AI 智能找片"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "AISearch streamed response & cards", func() bool {
+		return p.root == pluginRootAISearch && p.ai.loaded && !p.ai.loading
+	})
+	if !env.tt.HasText("根据你描述的修仙逆袭设定，首推《凡人修仙传》与高分悬疑剧《漫长的季节》。") || !env.tt.HasText("漫长的季节") {
+		t.Fatalf("AI search view missing streamed prose or cards: %q", env.tt.Texts())
+	}
+
+	// 5. Session Cookie import & logout dialog.
+	if err := env.tt.Click("懂片帝会话"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	p.cookieDraft = "ai_movie_session=sess_token_123"
+	if err := env.tt.Click("保存会话"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "cookie imported", func() bool {
+		return !p.authOpen && p.authInfo.SignedIn
+	})
+	if !env.tt.HasText("影迷阿哲") {
+		t.Fatalf("top right did not show imported nickname: %q", env.tt.Texts())
+	}
+	if err := env.tt.Click("懂片帝会话"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if err := env.tt.Click("退出会话"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "logged out", func() bool {
+		return !p.authOpen && !p.authInfo.SignedIn
+	})
+}
+
+func TestPluginDongpianPlayerChunkedEpisodesLineSwitchingVariantsAndHistory(t *testing.T) {
+	t.Parallel()
+	env := newPluginTestEnv(t)
+	env.a.switchMode(pluginMode("dongpian"))
+	env.wait(t, "HomeFeed loaded", func() bool {
+		p := env.a.activePlugin()
+		return p != nil && p.homeLoaded
+	})
+	p := env.a.activePlugin()
+
+	if err := env.tt.Click("凡人修仙传"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "player opened on Ep 1 with 65 episodes and danmaku", func() bool {
+		pl := p.player
+		return pl != nil && pl.pl.vp != nil && len(pl.episodes) == 65 && pl.dmLoaded
+	})
+	pl := p.player
+	if len(pl.danmaku) != 2 || pl.stream.ProviderID != "bytevod-lv3" {
+		t.Fatalf("initial stream/danmaku mismatch: provider=%q dm=%d", pl.stream.ProviderID, len(pl.danmaku))
+	}
+
+	env.lastVideo().setPos(42 * time.Second)
+	if err := env.tt.Click("专享4K-Y"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "switched to 4K line", func() bool {
+		return pl.pl.vp != nil && !pl.loading && pl.stream.ProviderID == "bytevod-lv5"
+	})
+	if got := env.lastVideo().Position(); got != 42*time.Second {
+		t.Fatalf("line switch position = %v, want 42s preserved", got)
+	}
+
+	if err := env.tt.Click("51-65"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if err := env.tt.Click("第52集"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "Episode 52 playing", func() bool {
+		return pl.pl.vp != nil && !pl.loading && pl.epIdx == 51
+	})
+	if !strings.Contains(env.lastStreamURL(), "tok_av_fanren_s1_52") {
+		t.Fatalf("Episode 52 stream URL = %q", env.lastStreamURL())
+	}
+	env.lastVideo().setPos(95 * time.Second)
+	env.a.pluginCheckpointFor(p, true)
+
+	saved, ok := p.hist.Get("av_fanren_s1")
+	if !ok || saved.EpisodeNum != 52 || int(saved.PositionSec) != 95 {
+		t.Fatalf("HistoryStore entry = (%+v, %v), want ep 52 at 95s", saved, ok)
+	}
+
+	if err := env.tt.Click("第二季"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "Season 2 loaded and playing", func() bool {
+		return p.player != nil && p.player.card.ID == "av_fanren_s2" && p.player.pl.vp != nil && !p.player.loading
+	})
+
+	if err := env.tt.Click("返回"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if !env.tt.HasText("继续观看") {
+		t.Fatalf("expected 继续观看 rail on home: %q", env.tt.Texts())
+	}
+}
+
+func TestPluginDongpianHubSearchResumeSplitCompanionCLIAndEnglishUI(t *testing.T) {
+	defer setUILang("")
+	env := newPluginTestEnv(t)
+	dpMode := pluginMode("dongpian")
+
+	// 1. Companion export includes dongpian-session.json and dongpian-history.json.
+	if !slices.Contains(companionFiles[companion.PartSessions], "Douyin/dongpian-session.json") {
+		t.Fatalf("PartSessions missing Douyin/dongpian-session.json: %v", companionFiles[companion.PartSessions])
+	}
+	if !slices.Contains(companionFiles[companion.PartConfig], "Douyin/dongpian-history.json") {
+		t.Fatalf("PartConfig missing Douyin/dongpian-history.json: %v", companionFiles[companion.PartConfig])
+	}
+
+	// 2. CLI aliases and --mode launch MyDongpian and run fast search.
+	for _, args := range [][]string{
+		{"dp", "凡人修仙传"},
+		{"dongpian", "凡人修仙传"},
+		{"mydongpian", "凡人修仙传"},
+		{"/dp", "凡人修仙传"},
+		{"--mode", "dongpian", "凡人修仙传"},
+		{"--mode=dp", "凡人修仙传"},
+	} {
+		cmd, err := ParseCLIWithRegistry(args, env.a.ensurePluginRegistry())
+		if err != nil || cmd.Mode != dpMode || cmd.Query != "凡人修仙传" {
+			t.Fatalf("ParseCLI(%q) = (%+v, %v)", args, cmd, err)
+		}
+	}
+	env.a.executeCLI(CLICommand{Kind: cliKindMode, Mode: dpMode, Query: "凡人修仙传"}, false)
+	env.wait(t, "CLI search results", func() bool {
+		p := env.a.activePlugin()
+		top := p.top()
+		return env.a.mode == dpMode && top != nil && top.kind == pluginPageSearch && top.search.loaded
+	})
+	if !env.tt.HasText("凡人修仙传") {
+		t.Fatalf("CLI search view missing result: %q", env.tt.Texts())
+	}
+
+	// 3. Global Cmd+K Hub search includes hub.Source("dongpian") and opening resumes in MyDongpian.
+	p := env.a.ensurePlugin("dongpian")
+	env.a.switchMode(modeDouyin)
+	p.hist.Put(plugin.HistoryEntry{
+		VariantID:    "av_fanren_s1",
+		Title:        "凡人修仙传",
+		EpisodeToken: "tok_av_fanren_s1_8",
+		EpisodeNum:   8,
+		ProviderID:   "bytevod-lv5",
+		PositionSec:  75,
+		DurationSec:  1200,
+		UpdatedAt:    time.Now(),
+	})
+	env.a.openHubSearch("凡人")
+	env.wait(t, "Hub search section for Dongpian", func() bool {
+		return !env.a.hubUI.pending[hub.Dongpian] && len(env.a.hubUI.sections) > 0
+	})
+	env.a.hubOpenItem(hub.Item{
+		Source:   hub.Dongpian,
+		ID:       "av_fanren_s1",
+		Episode:  8,
+		Title:    "凡人修仙传",
+		Progress: 75 * time.Second,
+	})
+	env.wait(t, "Hub item resumed in MyDongpian", func() bool {
+		return env.a.mode == dpMode && env.a.activePluginID == "dongpian" && p.player != nil && p.player.pl.vp != nil && !p.player.loading
+	})
+	if env.lastVideo().Position() != 75*time.Second || p.player.stream.ProviderID != "bytevod-lv5" {
+		t.Fatalf("Hub resume mismatch: pos=%v provider=%q", env.lastVideo().Position(), p.player.stream.ProviderID)
+	}
+
+	// 4. Split view side-pane playback for dongpian.
+	env.a.splitOpen()
+	if env.a.split.side != dpMode {
+		t.Fatalf("splitOpen from playing MyDongpian: side=%v, want %v", env.a.split.side, dpMode)
+	}
+	sp, playing := env.a.sidePlayback()
+	if !playing || sp.qualities == nil || len(sp.qualities()) < 2 {
+		t.Fatalf("sidePlayback for dongpian: playing=%v hasQualities=%v", playing, sp.qualities != nil)
+	}
+	env.a.splitClose()
+
+	// 5. English UI audit across all 5 tabs + auth dialog + player view.
+	setUILang(langEnglish)
+	env.a.switchMode(dpMode)
+	fixtures := []string{
+		"大家都在看", "实时热播剧集与国漫", "凡人修仙传", "漫长的季节", "更新至65集", "全12集",
+		"2020 · 中国大陆 · 动画", "2023 · 中国大陆 · 悬疑", "2024 · 中国大陆", "2026 · 中国大陆",
+		"正片 · 01:15", "2020 · 中国大陆 · 更新至65集", "钱文青", "伍镇焯",
+		"三体动画精选", "全集", "小苦瓜勇闯东北", "全80集",
+		"周一", "周一更新档", "仙逆", "更新至76集", "周五", "周五黄金档", "吞噬星空", "更新至160集",
+		"第一季", "第二季", "1080P-官方S", "专享4K-Y", "魔都资源", "正片",
+		"一个普通山村穷小子偶然踏入修行之路的故事。", "动画", "奇幻", "中国大陆",
+	}
+	for no := 1; no <= 65; no++ {
+		fixtures = append(fixtures, fmt.Sprintf("第%d集", no))
+	}
+	checkNoChineseChrome := func(where string) {
+		env.tt.Frame()
+		if left := han(env.tt.Texts(), fixtures...); len(left) > 0 {
+			t.Fatalf("MyDongpian %s in English still shows Chinese chrome: %q", where, left)
+		}
+	}
+	for _, root := range []pluginRootKind{pluginRootHome, pluginRootCatalog, pluginRootShortDrama, pluginRootCalendar, pluginRootAISearch} {
+		env.a.pluginSelectRoot(root)
+		env.wait(t, fmt.Sprintf("English root %d", root), func() bool {
+			cur := env.a.activePlugin()
+			switch root {
+			case pluginRootHome:
+				return cur.homeLoaded
+			case pluginRootCatalog:
+				return cur.catalog.loaded
+			case pluginRootShortDrama:
+				return cur.shortLoaded
+			case pluginRootCalendar:
+				return cur.calLoaded
+			default:
+				return true
+			}
+		})
+		checkNoChineseChrome(fmt.Sprintf("root=%d", root))
+	}
+	p.authOpen = true
+	checkNoChineseChrome("auth dialog")
+	p.authOpen = false
+	env.a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "av_fanren_s1", Title: "凡人修仙传"})
+	env.wait(t, "English player", func() bool {
+		return p.player != nil && p.player.pl.vp != nil && len(p.player.episodes) > 0
+	})
+	checkNoChineseChrome("player view")
+}
+
+func TestMultiPluginCapabilityDrivenDockIsolationHubAndBackup(t *testing.T) {
+	env := newPluginTestEnv(t)
+	nova := registerFakeNovaPlugin(env.a)
+	dpMode := pluginMode("dongpian")
+	novaMode := pluginMode("novavod")
+
+	// 1. Both "dongpian" and "novavod" appear in visibleModeGroups() under VOD,
+	// brand switcher menu, Hub providers, and CLI --mode novavod.
+	vodGroup, ok := env.a.visibleModeGroupOf(novaMode)
+	if !ok || vodGroup.id != modeGroupVOD || !slices.Contains(vodGroup.modes, dpMode) || !slices.Contains(vodGroup.modes, novaMode) {
+		t.Fatalf("VOD group modes = %+v, want both dongpian (%v) and novavod (%v)", vodGroup.modes, dpMode, novaMode)
+	}
+	var providerSources []hub.Source
+	for _, hp := range env.a.hubProviders() {
+		providerSources = append(providerSources, hp.Source())
+	}
+	if !slices.Contains(providerSources, hub.Source("dongpian")) || !slices.Contains(providerSources, hub.Source("novavod")) {
+		t.Fatalf("hubProviders sources = %v, want both dongpian and novavod", providerSources)
+	}
+	if env.a.paletteFor(true, dpMode).accent != parsePluginAccent("#6366F1") {
+		t.Fatal("dongpian accent mismatch")
+	}
+	if env.a.paletteFor(true, novaMode).accent != parsePluginAccent("#14B8A6") {
+		t.Fatal("novavod accent (#14B8A6) mismatch")
+	}
+
+	// Brand menu shows both plugins in the VOD group tabs on hover.
+	if err := env.tt.Click("切换模式"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	rrRow, ok := env.tt.Find("切换到 MyRenren")
+	if !ok {
+		t.Fatalf("brand menu missing VOD group row: %q", env.tt.Texts())
+	}
+	env.tt.Move(rrRow.X+rrRow.W/2, rrRow.Y+rrRow.H/2)
+	env.tt.Frame()
+	if _, okDP := env.tt.Find("切换到 MyDongpian"); !okDP {
+		t.Fatalf("brand menu missing MyDongpian tab: %q", env.tt.Texts())
+	}
+	if _, okNV := env.tt.Find("切换到 MyNova"); !okNV {
+		t.Fatalf("brand menu missing MyNova tab: %q", env.tt.Texts())
+	}
+	env.a.brandMenuOpen = false
+
+	// 2. Capability-driven dock:
+	// "dongpian" renders all 5 dock tabs + AI Finder button + Cookie auth pill.
+	env.a.switchMode(dpMode)
+	env.wait(t, "dongpian home loaded", func() bool {
+		return env.a.activePlugin() != nil && env.a.activePlugin().homeLoaded
+	})
+	for _, tab := range []string{"推荐", "影视库", "短剧", "追剧周表", "AI 找片", "AI 智能找片"} {
+		if !env.tt.HasText(tab) {
+			t.Fatalf("dongpian missing capability UI %q: %q", tab, env.tt.Texts())
+		}
+	}
+	if _, hasAuth := env.tt.Find("懂片帝会话"); !hasAuth {
+		t.Fatalf("dongpian missing cookie auth pill: %q", env.tt.Texts())
+	}
+
+	// "novavod" declares only ["home", "catalog", "detail", "search"]:
+	// dock renders ONLY 推荐 and 影视库, hides 短剧/追剧周表/AI 找片, hides AI button & cookie auth.
+	env.a.applyLaunchCLI([]string{"--mode", "novavod"})
+	if env.a.mode != novaMode || env.a.activePluginID != "novavod" {
+		t.Fatalf("--mode novavod resulted in mode=%v activePluginID=%q", env.a.mode, env.a.activePluginID)
+	}
+	env.wait(t, "novavod home loaded", func() bool {
+		return env.a.activePlugin() != nil && env.a.activePlugin().homeLoaded
+	})
+	for _, want := range []string{"MyNova", "推荐", "影视库", "新影视热播", "沙丘2", "庆余年第二季"} {
+		if !env.tt.HasText(want) {
+			t.Fatalf("novavod home missing %q: %q", want, env.tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"短剧", "追剧周表", "AI 找片", "AI 智能找片", "会话 / 额度"} {
+		if env.tt.HasText(forbidden) {
+			t.Fatalf("novavod unexpectedly rendered unsupported capability %q: %q", forbidden, env.tt.Texts())
+		}
+	}
+	if _, hasNovaAuth := env.tt.Find("新影视会话"); hasNovaAuth {
+		t.Fatal("novavod without cookie_auth unexpectedly rendered cookie session button")
+	}
+
+	// 3. State, search, watch history, and episode playback isolation across plugins!
+	dpApp := env.a.ensurePlugin("dongpian")
+	novaApp := env.a.ensurePlugin("novavod")
+
+	env.a.switchMode(dpMode)
+	env.a.pluginSearch("dongpian", "凡人修仙传")
+	env.wait(t, "dongpian search loaded", func() bool {
+		top := dpApp.top()
+		return top != nil && top.kind == pluginPageSearch && top.search.loaded
+	})
+	env.a.pluginOpenWorkAt(dpApp, plugin.CatalogCard{ID: "av_fanren_s1", Title: "凡人修仙传"}, "tok_av_fanren_s1_3", 3, "bytevod-lv5", 50*time.Second)
+	env.wait(t, "dongpian ep 3 playing", func() bool {
+		return dpApp.player != nil && dpApp.player.pl.vp != nil && !dpApp.player.loading
+	})
+	env.lastVideo().setPos(66 * time.Second)
+	env.a.pluginCheckpointFor(dpApp, true)
+
+	// Switch to novavod: searchQuery and stack are completely clean and independent!
+	env.a.switchMode(novaMode)
+	if novaApp.searchQuery != "" || novaApp.top() != nil {
+		t.Fatalf("novavod state polluted by dongpian: query=%q stack=%d", novaApp.searchQuery, len(novaApp.stack))
+	}
+	env.a.pluginSearch("novavod", "沙丘")
+	env.wait(t, "novavod search loaded", func() bool {
+		top := novaApp.top()
+		return top != nil && top.kind == pluginPageSearch && top.search.loaded
+	})
+	if len(nova.browseCalls) == 0 || nova.browseCalls[len(nova.browseCalls)-1].Query != "沙丘" {
+		t.Fatalf("novavod did not receive isolated search query: %+v", nova.browseCalls)
+	}
+	if dpApp.searchQuery != "凡人修仙传" {
+		t.Fatalf("dongpian searchQuery clobbered by novavod: got %q", dpApp.searchQuery)
+	}
+
+	// Global Hub search queries BOTH plugins, and clicking novavod's card in Hub switches
+	// to novavod and starts isolated playback!
+	env.a.switchMode(modeDouyin)
+	env.a.openHubSearch("沙丘")
+	env.wait(t, "Hub search sections for dongpian & novavod", func() bool {
+		return !env.a.hubUI.pending[hub.Source("dongpian")] && !env.a.hubUI.pending[hub.Source("novavod")]
+	})
+	env.a.hubOpenItem(hub.Item{
+		Source:   hub.Source("novavod"),
+		ID:       "nv_dune2",
+		Episode:  2,
+		Title:    "沙丘2",
+		Progress: 33 * time.Second,
+	})
+	env.wait(t, "Hub opened novavod player on Ep 2", func() bool {
+		return env.a.mode == novaMode && env.a.activePluginID == "novavod" && novaApp.player != nil && novaApp.player.pl.vp != nil && !novaApp.player.loading
+	})
+	if !strings.Contains(env.lastStreamURL(), "nova.example.com/nova-bd/nvtok_nv_dune2_2.mp4") || env.lastVideo().Position() != 33*time.Second {
+		t.Fatalf("novavod playback mismatch: url=%q pos=%v", env.lastStreamURL(), env.lastVideo().Position())
+	}
+	env.lastVideo().setPos(88 * time.Second)
+	env.a.pluginCheckpointFor(novaApp, true)
+
+	// Verify histories are isolated on disk and in memory.
+	if _, leaked := novaApp.hist.Get("av_fanren_s1"); leaked {
+		t.Fatal("dongpian history entry leaked into novavod HistoryStore")
+	}
+	if _, leaked := dpApp.hist.Get("nv_dune2"); leaked {
+		t.Fatal("novavod history entry leaked into dongpian HistoryStore")
+	}
+	if nvEntry, ok := novaApp.hist.Get("nv_dune2"); !ok || nvEntry.EpisodeNum != 2 || int(nvEntry.PositionSec) != 88 {
+		t.Fatalf("novavod history entry = (%+v, %v), want ep 2 at 88s", nvEntry, ok)
+	}
+	if dpEntry, ok := dpApp.hist.Get("av_fanren_s1"); !ok || dpEntry.EpisodeNum != 3 || int(dpEntry.PositionSec) != 66 {
+		t.Fatalf("dongpian history entry = (%+v, %v), want ep 3 at 66s", dpEntry, ok)
+	}
+
+	// Switching back to dongpian resumes dongpian at 66s on Episode 3 without touching novavod!
+	env.a.switchMode(dpMode)
+	env.wait(t, "dongpian resumed on Ep 3 at 66s", func() bool {
+		return dpApp.player != nil && dpApp.player.pl.vp != nil && !dpApp.player.loading
+	})
+	if !strings.Contains(env.lastStreamURL(), "cdn.example.com/bytevod-lv5/tok_av_fanren_s1_3") || env.lastVideo().Position() != 66*time.Second {
+		t.Fatalf("dongpian resume after plugin switch mismatch: url=%q pos=%v", env.lastStreamURL(), env.lastVideo().Position())
+	}
+
+	// 4. WebDAV backup & restore round-trips <id>-history.json and <id>-session.json for ALL registered plugins.
+	if err := os.WriteFile(env.a.pluginSessionPath("dongpian"), []byte(`{"cookies":{"dp_sid":"111"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.a.pluginSessionPath("novavod"), []byte(`{"cookies":{"nv_sid":"222"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dav := &fakeDAV{dirs: map[string]bool{"/dav/": true}, files: map[string][]byte{}}
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+	davCfg := webdavConfig{URL: srv.URL + "/dav/MyDouyin", User: "me", Password: "dav-pass"}
+	env.a.backup.dav = davCfg
+	bundle, err := env.a.webdavBackupBundle(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := davClient{cfg: davCfg, http: srv.Client()}
+	ctx := context.Background()
+	if err := client.uploadBundle(ctx, bundle); err != nil {
+		t.Fatal(err)
+	}
+
+	dstDir := t.TempDir()
+	dst := settingsApp(t, `{}`)
+	dst.settingsFile = filepath.Join(dstDir, "settings.json")
+	if err := writeSettings(dst.settingsFile, &defaultSettings); err != nil {
+		t.Fatal(err)
+	}
+	registerFakeDPPlugin(dst)
+	registerFakeNovaPlugin(dst)
+
+	dl, err := client.downloadBundle(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasSiblings, err := dst.restoreWebDAVBundle(dl); err != nil || !hasSiblings {
+		t.Fatalf("restoreWebDAVBundle: hasSiblings=%v err=%v", hasSiblings, err)
+	}
+	nvSessRaw, err := os.ReadFile(dst.pluginSessionPath("novavod"))
+	if err != nil || !strings.Contains(string(nvSessRaw), "nv_sid") {
+		t.Fatalf("restored novavod-session.json = (%q, %v)", string(nvSessRaw), err)
+	}
+	dpSessRaw, err := os.ReadFile(dst.pluginSessionPath("dongpian"))
+	if err != nil || !strings.Contains(string(dpSessRaw), "dp_sid") {
+		t.Fatalf("restored dongpian-session.json = (%q, %v)", string(dpSessRaw), err)
+	}
+	restoredNVHist, err := plugin.NewHistoryStore(dst.pluginHistoryPath("novavod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := restoredNVHist.Get("nv_dune2"); !ok || got.EpisodeNum != 2 || int(got.PositionSec) != 88 {
+		t.Fatalf("restored novavod-history.json = (%+v, %v)", got, ok)
+	}
+}
+
+func TestPluginMarketTabOneClickPullAndUninstall(t *testing.T) {
+	t.Cleanup(func() { hub.UnregisterSource("cinehub") })
+
+	// Build an in-memory .mdp (zip) plugin package served over HTTP alongside a remote market index.
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	writeZipEntry := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeZipEntry("cinehub/manifest.json", `{"id":"cinehub","version":"1.2.0","name":"MyCine","label":"星幕影院","group":"vod_drama","accentColor":"#10B981","entry":"plugin.ts","capabilities":["home","catalog","detail","search"],"channels":[{"id":"home","title":"推荐","kind":"shelves"}]}`)
+	writeZipEntry("cinehub/plugin.ts", `export async function homeFeed(_c: string) { return { sections: [{ id: "s1", title: "星幕热播", cards: [{ id: "ch_1", title: "星际穿越" }] }] }; }
+export async function browseCatalog(_q: { query?: string }) { return { cards: [], page: 1, has_more: false }; }`)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mdpBytes := zipBuf.Bytes()
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/market.json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"plugins":[{"id":"cinehub","name":"MyCine","label":"星幕影院","labelEn":"CineHub","version":"1.2.0","description":"第三方远程市场一键拉取测试插件","descriptionEn":"Remote market one-click pull test plugin","group":"vod_drama","accentColor":"#10B981","tags":["4K直连"],"tagsEn":["4K"],"downloadUrl":%q}]}`, srvURL+"/cinehub.mdp")
+		case "/cinehub.mdp":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(mdpBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "Douyin", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := withRoots(&app{
+		pages:  []*page{stub("推荐", 1)},
+		posted: make(chan func(), 64),
+	})
+	a.loadSettings(settingsPath)
+	t.Cleanup(func() {
+		a.pluginsClose()
+		if a.pluginReg != nil {
+			_ = a.pluginReg.Close()
+		}
+	})
+
+	tt := newTester(a)
+	tt.SetSize(1080, 760)
+	a.openSettings(settingsModes)
+	tt.Frame()
+
+	// 1. Click the dedicated "插件市场" tab in Settings left sidebar.
+	if err := tt.Click("插件市场"); err != nil {
+		t.Fatalf("click 插件市场 tab: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.settingsPage != settingsPlugins || !tt.HasText("直链拉取与市场源") || !tt.HasText("懂片帝") {
+		t.Fatalf("Plugin Market tab did not render expected header/seed item: page=%v texts=%q", a.settingsPage, tt.Texts())
+	}
+
+	// 2. Uninstall built-in seed plugin "懂片帝" in 1 click -> vanishes from active modes, card shows "一键安装".
+	if err := tt.Click("卸载"); err != nil {
+		t.Fatalf("click 卸载 on dongpian: %v", err)
+	}
+	tt.Frame()
+	if _, ok := a.ensurePluginRegistry().Manifest("dongpian"); ok {
+		t.Fatal("expected dongpian to be uninstalled after clicking 卸载")
+	}
+	if !tt.HasText("一键安装") {
+		t.Fatalf("expected 一键安装 button after uninstalling dongpian: %q", tt.Texts())
+	}
+
+	// 3. Click "一键安装" on "懂片帝" -> pulls & compiles on moejs -> re-mounts live without restart!
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatalf("click 一键安装 on dongpian: %v", err)
+	}
+	waitPluginCond(t, a, tt, "dongpian one-click market install", func() bool {
+		_, ok := a.ensurePluginRegistry().Manifest("dongpian")
+		return ok && !a.pluginInstalling["dongpian"]
+	})
+	if !tt.HasText("已安装") || !tt.HasText("打开") {
+		t.Fatalf("dongpian card did not transition to 已安装/打开: %q", tt.Texts())
+	}
+
+	// 4. Add remote market index URL via direct pull bar -> "星幕影院" appears -> 1-click install -> "打开"!
+	a.pluginMarketDraft = srv.URL + "/market.json"
+	tt.Frame()
+	if err := tt.Click("拉取安装"); err != nil {
+		t.Fatalf("click 拉取安装 for market URL: %v", err)
+	}
+	waitPluginCond(t, a, tt, "remote market index loaded", func() bool {
+		return !a.pluginURLPulling && !a.pluginMarketLoading && tt.HasText("星幕影院")
+	})
+
+	if err := tt.Click("一键安装"); err != nil {
+		t.Fatalf("click 一键安装 on 星幕影院: %v; texts=%q", err, tt.Texts())
+	}
+	waitPluginCond(t, a, tt, "cinehub pulled over HTTP and compiled on moejs", func() bool {
+		_, ok := a.ensurePluginRegistry().Manifest("cinehub")
+		return ok && !a.pluginInstalling["cinehub"]
+	})
+	a.settingsOpen = false
+	a.switchMode(pluginMode("cinehub"))
+	tt.Frame()
+	if a.mode != pluginMode("cinehub") || a.activePluginID != "cinehub" {
+		t.Fatalf("failed to enter newly pulled cinehub plugin: mode=%v active=%q", a.mode, a.activePluginID)
+	}
+}
+
+func waitPluginCond(t *testing.T, a *app, tt *ui.Tester, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		drainPosted(t, a.posted)
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s; texts=%q", desc, tt.Texts())
+}
+
+func TestPluginPlayerForwardsMediaClientAndAutoFailsOverOnBrokenCDN(t *testing.T) {
+	dir := t.TempDir()
+	var (
+		mu         sync.Mutex
+		openedURLs []string
+		openedOpts []media.StreamOptions
+	)
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 256),
+		settingsFile: filepath.Join(dir, "settings.json"),
+		openPluginStream: func(_ context.Context, rawURL string, opts media.StreamOptions, _ bool) (players, error) {
+			mu.Lock()
+			idx := len(openedURLs)
+			openedURLs = append(openedURLs, rawURL)
+			openedOpts = append(openedOpts, opts)
+			mu.Unlock()
+			if idx == 0 {
+				return players{}, errors.New("media: simulated broken primary CDN")
+			}
+			return players{vp: newFakePluginClockVideo(20 * time.Minute)}, nil
+		},
+	})
+	dp := registerFakeDPPlugin(a)
+	tt := newTester(a)
+	a.switchMode(pluginMode("dongpian"))
+	tt.Frame()
+
+	p := a.ensurePlugin("dongpian")
+	a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "av_fanren_s1", Title: "凡人修仙传"})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if p.player != nil && p.player.pl.vp != nil {
+			break
+		}
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(8 * time.Millisecond):
+		}
+	}
+	if p.player == nil || p.player.pl.vp == nil {
+		t.Fatalf("expected auto-failover to open backup line, errMsg=%q", p.player.errMsg)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(openedURLs) < 2 {
+		t.Fatalf("openedURLs = %v, want primary failure followed by backup line", openedURLs)
+	}
+	for i, o := range openedOpts {
+		if o.Client != dp.MediaClient() {
+			t.Fatalf("call %d StreamOptions.Client = %p, want dp.MediaClient() %p", i, o.Client, dp.MediaClient())
+		}
+	}
+}
+
+func TestPluginLineActiveDisambiguationAndDirectSwitchDanmaku(t *testing.T) {
+	t.Parallel()
+	pl := &pluginPlayer{
+		stream: plugin.ResolvedStream{
+			ProviderID: "bytevod-cloudflare",
+			Label:      "海外-官方C",
+			StreamURL:  "https://cdn.example.com/c1.m3u8",
+		},
+	}
+	lineSD := plugin.LineOption{ID: "l_c1", ProviderID: "bytevod-cloudflare", Label: "海外-官方C", URL: "resolve://tk_c1", ResolveRequired: true}
+	line4K := plugin.LineOption{ID: "l_c4k", ProviderID: "bytevod-cloudflare", Label: "4K海外-官方C", URL: "resolve://tk_c4k", ResolveRequired: true}
+	if !pluginIsLineActive(pl, lineSD) {
+		t.Fatal("expected 海外-官方C to be active")
+	}
+	if pluginIsLineActive(pl, line4K) {
+		t.Fatal("expected 4K海外-官方C NOT to be active when 海外-官方C is playing on shared ProviderID")
+	}
+
+	env := newPluginTestEnv(t)
+	env.a.dmOff = true
+	env.a.switchMode(pluginMode("dongpian"))
+	env.wait(t, "HomeFeed loaded", func() bool {
+		p := env.a.activePlugin()
+		return p != nil && p.homeLoaded
+	})
+	if err := env.tt.Click("凡人修仙传"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "player opened with dmOff=true", func() bool {
+		p := env.a.activePlugin()
+		return p != nil && p.player != nil && p.player.pl.vp != nil && !p.player.loading && len(p.player.lines) >= 3
+	})
+	player := env.a.activePlugin().player
+	if player.dmLoaded {
+		t.Fatal("expected danmaku unloaded while dmOff=true")
+	}
+	env.a.dmOff = false
+	if err := env.tt.Click("魔都资源"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "direct line switched and danmaku loaded", func() bool {
+		return player.pl.vp != nil && !player.loading && player.stream.ProviderID == "mdzy" && player.dmLoaded
+	})
+	if len(player.danmaku) != 2 {
+		t.Fatalf("direct line switch danmaku = %d, want 2", len(player.danmaku))
+	}
+}
+
+func TestPluginNativeHLSDurationProgressBarSeekAndHistory(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	hlsDir := t.TempDir()
+	out := filepath.Join(hlsDir, "hls")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ffmpeg", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=size=64x64:rate=10",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+		"-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "10",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+		"-hls_segment_filename", filepath.Join(out, "seg%03d.ts"),
+		filepath.Join(out, "index.m3u8"))
+	if rawOut, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg hls fixture: %v\n%s", err, rawOut)
+	}
+	hlsSrv := httptest.NewServer(http.FileServer(http.Dir(out)))
+	defer hlsSrv.Close()
+
+	dir := t.TempDir()
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 256),
+		settingsFile: filepath.Join(dir, "settings.json"),
+		openPluginStream: func(ctx context.Context, _ string, opts media.StreamOptions, _ bool) (players, error) {
+			return openStreamPlayers(ctx, hlsSrv.URL+"/index.m3u8", opts, media.NativeAvailable, true)
+		},
+	})
+	registerFakeDPPlugin(a)
+	defer func() {
+		if p := a.plugins["dongpian"]; p != nil && p.player != nil {
+			p.player.releasePlayer()
+		}
+	}()
+	tt := newTester(a)
+	tt.SetSize(1280, 820)
+	a.switchMode(pluginMode("dongpian"))
+	tt.Frame()
+
+	p := a.ensurePlugin("dongpian")
+	a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "av_fanren_s1", Title: "凡人修仙传"})
+	pump := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if cond() {
+				tt.Frame()
+				return
+			}
+			select {
+			case fn := <-a.posted:
+				fn()
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+		t.Fatalf("timed out waiting for %s; texts=%q", what, tt.Texts())
+	}
+
+	pump("native HLS stream ready with non-zero duration", func() bool {
+		return p.player != nil && p.player.pl.vp != nil && !p.player.loading && p.player.duration() >= 19*time.Second
+	})
+	pl := p.player
+	pl.pauseMedia()
+	pl.paused = true
+	tt.Frame()
+
+	for _, txt := range tt.Texts() {
+		if strings.HasSuffix(txt, "/ 00:00") {
+			t.Fatalf("player clock rendered zero total duration %q", txt)
+		}
+	}
+	if !tt.HasText("00:00 / 00:20") && !tt.HasText("00:01 / 00:20") {
+		t.Fatalf("expected / 00:20 total duration in controls, got texts=%q", tt.Texts())
+	}
+
+	bar, ok := tt.Find("进度")
+	if !ok {
+		t.Fatalf("missing progress element: %q", tt.Texts())
+	}
+	midY := bar.Y + bar.H/2
+	tt.Press(bar.X+bar.W*0.25, midY)
+	tt.Frame()
+	tt.Move(bar.X+bar.W*0.50, midY)
+	tt.Frame()
+	if !pl.dragging || !tt.HasText("00:10 / 00:20") {
+		t.Fatalf("drag preview failed: dragging=%v texts=%q", pl.dragging, tt.Texts())
+	}
+	tt.Release(bar.X+bar.W*0.50, midY)
+	pump("native HLS seek to ~10s complete", func() bool {
+		pos := pl.at()
+		return !pl.isSeeking() && pos >= 8500*time.Millisecond && pos <= 12500*time.Millisecond
+	})
+
+	a.pluginCheckpointFor(p, true)
+	saved, ok := p.hist.Get("av_fanren_s1")
+	if !ok || saved.DurationSec < 19 || saved.PositionSec < 8 {
+		t.Fatalf("checkpoint saved = (%+v, %v), want DurationSec>=19 PositionSec>=8", saved, ok)
+	}
+}

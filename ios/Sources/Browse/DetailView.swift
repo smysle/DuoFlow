@@ -1,0 +1,885 @@
+import SwiftUI
+
+public struct DetailView: View {
+    private static let episodesPerChunk = 30
+
+    private let card: MediaCard
+    private let client: any CoreClientProtocol
+    private let imageLoader: any CoverImageLoaderProtocol
+    @ObservedObject private var postureStore: DuoPostureStore
+    private let modeInfos: [ModeInfo]
+    private let oledBlack: Bool
+    public let onPlay: (MediaCard, PlayRequest, Double?) -> Void
+    private let onRead: (MediaCard, String) -> Void
+    private let onSelectRelated: ((MediaCard) -> Void)?
+    private let onOpenLogin: ((CoreMode) -> Void)?
+    private let onOpenSettings: (() -> Void)?
+    public let onToast: ((String) -> Void)?
+    private let onDidMutateCollection: ((CoreMode) -> Void)?
+    private let onClose: () -> Void
+
+    @State private var detail: Detail?
+    @State private var isLoading: Bool = true
+    @State private var error: ErrorDetail?
+    @State private var selectedRouteId: String = ""
+    @State private var selectedChunk: Int = 0
+    @State private var isInteracting: Bool = false
+    @State private var synopsisExpanded: Bool = false
+
+    public init(
+        card: MediaCard,
+        client: any CoreClientProtocol,
+        imageLoader: any CoverImageLoaderProtocol,
+        postureStore: DuoPostureStore,
+        modeInfos: [ModeInfo] = [],
+        oledBlack: Bool = false,
+        onPlay: @escaping (MediaCard, PlayRequest, Double?) -> Void,
+        onRead: @escaping (MediaCard, String) -> Void,
+        onSelectRelated: ((MediaCard) -> Void)? = nil,
+        onOpenLogin: ((CoreMode) -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
+        onToast: ((String) -> Void)? = nil,
+        onDidMutateCollection: ((CoreMode) -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.card = card
+        self.client = client
+        self.imageLoader = imageLoader
+        _postureStore = ObservedObject(wrappedValue: postureStore)
+        self.modeInfos = modeInfos
+        self.oledBlack = oledBlack
+        self.onPlay = onPlay
+        self.onRead = onRead
+        self.onSelectRelated = onSelectRelated
+        self.onOpenLogin = onOpenLogin
+        self.onOpenSettings = onOpenSettings
+        self.onToast = onToast
+        self.onDidMutateCollection = onDidMutateCollection
+        self.onClose = onClose
+    }
+
+    private var metrics: DuoLayoutMetrics {
+        postureStore.effectiveMetrics
+    }
+
+    private var displayCard: MediaCard {
+        detail?.card ?? card
+    }
+
+    private var accent: Color {
+        DuoTheme.accentColor(for: displayCard.source, modeInfos: modeInfos)
+    }
+
+    private var canvasBackground: Color {
+        DuoTheme.canvasBackground(oledBlack: oledBlack)
+    }
+
+    private var isBook: Bool {
+        displayCard.source.isReaderMode
+    }
+
+    private var isAudio: Bool {
+        displayCard.source.isAudioMode
+    }
+
+    private var activeRoute: Route? {
+        guard let detail else { return nil }
+        return detail.routes.first(where: { $0.id == selectedRouteId }) ?? detail.routes.first
+    }
+
+    private var episodes: [Episode] {
+        activeRoute?.episodes ?? []
+    }
+
+    private var isReservationOnly: Bool {
+        displayCard.isReservationOnly || card.isReservationOnly
+    }
+
+    private var showsTwoPanes: Bool {
+        DuoSplitGeometry.resolve(
+            metrics: metrics,
+            containerSize: metrics.containerSize,
+            splitRatio: 0.45
+        ).showsSecondary
+    }
+
+    private var resumeEpisode: Episode? {
+        guard let detail else { return nil }
+        return episodes.first(where: { $0.index == detail.resumeEpisodeIndex })
+    }
+
+    private var canResume: Bool {
+        guard let detail, resumeEpisode != nil else { return false }
+        if isBook {
+            return !detail.resumeRouteId.isEmpty || detail.resumeEpisodeIndex > 0
+        }
+        return detail.resumeEpisodeIndex > 0 || detail.resumePositionSec > 0
+    }
+
+    public var body: some View {
+        ZStack(alignment: .top) {
+            canvasBackground.ignoresSafeArea()
+
+            cinematicBackdrop
+
+            VStack(spacing: 0) {
+                topNavigationBar
+
+                if isLoading && detail == nil {
+                    loadingState
+                } else if let error, detail == nil {
+                    errorState(error)
+                } else if let detail {
+                    DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
+                        primaryDetailPane(detail: detail)
+                    } secondary: {
+                        secondaryDetailPane(detail: detail)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task(id: card.uniqueKey) {
+            await loadDetail(for: card)
+        }
+    }
+
+    // MARK: - Cinematic Top Backdrop & Gradient Scrim
+
+    private var cinematicBackdrop: some View {
+        GeometryReader { geo in
+            let backdropHeight = min(geo.size.height * 0.62, metrics.supportsSideBySide ? 380 : 310)
+            ZStack(alignment: .topTrailing) {
+                if !displayCard.cover.isEmpty {
+                    CoverAsyncImage(
+                        urlString: displayCard.cover,
+                        source: displayCard.source,
+                        loader: imageLoader,
+                        contentMode: .fill
+                    )
+                    .frame(
+                        width: metrics.supportsSideBySide ? geo.size.width * 0.64 : geo.size.width,
+                        height: backdropHeight
+                    )
+                    .clipped()
+                    .opacity(0.46)
+                }
+
+                LinearGradient(
+                    stops: [
+                        .init(color: canvasBackground, location: 0.0),
+                        .init(color: canvasBackground.opacity(metrics.supportsSideBySide ? 0.72 : 0.34), location: 0.46),
+                        .init(color: Color.clear, location: 1.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: backdropHeight)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: canvasBackground.opacity(0.24), location: 0.0),
+                        .init(color: canvasBackground.opacity(0.76), location: 0.68),
+                        .init(color: canvasBackground, location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: backdropHeight)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - Top Navigation Bar
+
+    private var topNavigationBar: some View {
+        HStack(spacing: 12) {
+            Button(action: onClose) {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                    Text("返回")
+                        .font(.subheadline.weight(.medium))
+                }
+                .foregroundStyle(DuoTheme.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(DuoTheme.surfaceElevated.opacity(0.86))
+                        .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                )
+            }
+            .buttonStyle(.plain)
+
+            Text(displayCard.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(DuoTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            DuoPostureBadge(postureStore: postureStore)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(canvasBackground.opacity(0.68))
+        .overlay(alignment: .bottom) {
+            Divider().overlay(DuoTheme.stroke)
+        }
+    }
+
+    // MARK: - Identity-Preserving Adaptive Detail Panes
+
+    private func primaryDetailPane(detail: Detail) -> some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: showsTwoPanes ? 18 : 20) {
+                posterHeader(detail: detail, compact: !metrics.supportsSideBySide)
+                actionButtons(detail: detail)
+                metadataDetailsSection(detail: detail)
+                if !showsTwoPanes {
+                    routesSection(detail: detail)
+                    episodesSection(detail: detail)
+                    relatedSection(detail: detail)
+                }
+            }
+            .padding(showsTwoPanes ? 18 : 16)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func secondaryDetailPane(detail: Detail) -> some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 20) {
+                routesSection(detail: detail)
+                episodesSection(detail: detail)
+                relatedSection(detail: detail)
+
+                let showsEpisodes = episodes.count > 1 || (isBook && !episodes.isEmpty)
+                if detail.routes.count <= 1 && !showsEpisodes && detail.related.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: ModeGroup.symbolName(for: displayCard.source))
+                            .font(.title)
+                            .foregroundStyle(DuoTheme.textTertiary)
+                        Text("单集内容，点击左侧主按钮即可开始\(isBook ? "阅读" : "播放")")
+                            .font(.subheadline)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                }
+            }
+            .padding(18)
+            .padding(.bottom, 28)
+        }
+        .background(DuoTheme.surface.opacity(0.42))
+    }
+
+    // MARK: - Poster Header & Metadata
+
+    private func posterHeader(detail: Detail, compact: Bool) -> some View {
+        let isPortraitCover = displayCard.aspect == "2:3" || displayCard.aspect == "3:4" || displayCard.aspect == "9:16" || displayCard.isVertical || isBook
+        let posterRatio: CGFloat = isPortraitCover ? (2.0 / 3.0) : (16.0 / 9.0)
+        let rootWidth = metrics.contentSize.width > 0 ? metrics.contentSize.width : metrics.containerSize.width
+        let estimatedPaneWidth = metrics.supportsSideBySide ? max(220, rootWidth * 0.45 - 36) : max(260, rootWidth - 32)
+        let stackLandscapeVertically = !isPortraitCover && estimatedPaneWidth < 370
+        let posterWidth: CGFloat = isPortraitCover
+            ? min(compact ? 112 : 124, max(88, estimatedPaneWidth * 0.30))
+            : min(compact ? 148 : 156, max(116, estimatedPaneWidth * 0.35))
+
+        let posterArtwork = Color.clear
+            .aspectRatio(posterRatio, contentMode: .fit)
+            .overlay {
+                CoverAsyncImage(
+                    urlString: displayCard.cover,
+                    source: displayCard.source,
+                    loader: imageLoader,
+                    contentMode: .fill
+                )
+            }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(DuoTheme.stroke, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+
+        let headerMeta = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(modeLabel(for: displayCard.source))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(DuoTheme.onAccentColor(for: displayCard.source))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(accent))
+
+                if isReservationOnly {
+                    Text("预约中")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.orange.opacity(0.9)))
+                } else if !displayCard.badge.isEmpty {
+                    Text(displayCard.badge)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(DuoTheme.surfaceElevated))
+                }
+            }
+
+            Text(displayCard.title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(DuoTheme.textPrimary)
+                .lineLimit(3)
+
+            let metaParts = buildMetaParts(detail: detail)
+            if !metaParts.isEmpty {
+                Text(metaParts.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textSecondary)
+                    .lineLimit(2)
+            }
+
+            if !displayCard.score.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "star.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(hex: "#FFC53D"))
+                    Text(displayCard.score)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(hex: "#FFC53D"))
+                }
+            }
+
+            if canResume, let ep = resumeEpisode {
+                let resumeLabel: String = {
+                    let epName = ep.title.isEmpty ? (isBook ? "第\(ep.index + 1)章" : "第\(ep.index + 1)集") : ep.title
+                    if isBook {
+                        return "上次读到 \(epName)"
+                    }
+                    let verb = isAudio ? "听到" : "看到"
+                    if detail.resumePositionSec > 0 {
+                        return "上次\(verb) \(epName) · \(DuoFormatters.duration(detail.resumePositionSec))"
+                    }
+                    return "上次\(verb) \(epName)"
+                }()
+                Text(resumeLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return Group {
+            if stackLandscapeVertically {
+                VStack(alignment: .leading, spacing: 12) {
+                    posterArtwork
+                        .frame(maxWidth: .infinity)
+                    headerMeta
+                }
+            } else {
+                HStack(alignment: .top, spacing: 14) {
+                    posterArtwork
+                        .frame(width: posterWidth)
+                    headerMeta
+                }
+            }
+        }
+    }
+
+    private func buildMetaParts(detail: Detail) -> [String] {
+        var parts: [String] = []
+        if !displayCard.author.isEmpty {
+            parts.append(displayCard.author)
+        }
+        if !detail.year.isEmpty {
+            parts.append(detail.year)
+        }
+        if !detail.area.isEmpty {
+            parts.append(detail.area)
+        }
+        if episodes.count > 1 {
+            parts.append(isBook ? "共 \(episodes.count) 章" : "共 \(episodes.count) 集")
+        }
+        return parts
+    }
+
+    // MARK: - Actions (Play / Resume / Collect / Follow)
+
+    private func actionButtons(detail: Detail) -> some View {
+        let primaryTitle: String = {
+            if isReservationOnly {
+                return "该剧尚未上线（预约中）"
+            }
+            if isBook && canResume, let ep = resumeEpisode {
+                let name = ep.title.isEmpty ? "第\(ep.index + 1)章" : ep.title
+                return "继续阅读 \(name)"
+            }
+            if isBook {
+                return "开始阅读"
+            }
+            if canResume, let ep = resumeEpisode {
+                let name = ep.title.isEmpty ? "第\(ep.index + 1)集" : ep.title
+                if detail.resumePositionSec > 0 {
+                    return "继续播放 \(name) \(DuoFormatters.duration(detail.resumePositionSec))"
+                }
+                return "继续播放 \(name)"
+            }
+            return "立即播放"
+        }()
+
+        let primarySymbol = isReservationOnly
+            ? "clock.badge.exclamationmark"
+            : (isBook ? "book.pages.fill" : "play.fill")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if isReservationOnly {
+                Button {
+                    onToast?("该剧尚未上线（预约中）")
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: primarySymbol)
+                        Text(primaryTitle)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(
+                    DuoPillButtonStyle(
+                        active: false,
+                        accent: .orange
+                    )
+                )
+                .disabled(true)
+                .opacity(0.65)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("该剧尚未上线（预约中），上线后即可播放")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.14))
+                )
+            } else {
+                Button {
+                    let targetIndex = resumeEpisode?.index ?? episodes.first?.index ?? 0
+                    launchEpisode(index: targetIndex, resume: canResume)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: primarySymbol)
+                        Text(primaryTitle)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(
+                    DuoSolidButtonStyle(
+                        accent: accent,
+                        onAccent: DuoTheme.onAccentColor(for: displayCard.source)
+                    )
+                )
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if canResume && !isReservationOnly {
+                        Button {
+                            launchEpisode(index: episodes.first?.index ?? 0, resume: false)
+                        } label: {
+                            Label(isBook ? "从第一章读" : "从头播放", systemImage: "gobackward")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                    }
+
+                    if detail.canCollect {
+                        let collectLabel: String = {
+                            if isBook { return detail.collected ? "已在书架" : "加入书架" }
+                            if isAudio { return detail.collected ? "已订阅" : "订阅" }
+                            return detail.collected ? "已收藏" : "收藏"
+                        }()
+                        Button {
+                            Task { await toggleInteraction(.collect) }
+                        } label: {
+                            Label(collectLabel, systemImage: detail.collected ? "star.fill" : "star")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: detail.collected, accent: accent))
+                        .disabled(isInteracting)
+                    }
+
+                    if detail.canFollow {
+                        let followLabel: String = {
+                            if displayCard.source == .live {
+                                return detail.followed ? "已关注" : "关注主播"
+                            }
+                            return detail.followed ? "已追剧" : "追剧"
+                        }()
+                        Button {
+                            Task { await toggleInteraction(.follow) }
+                        } label: {
+                            Label(followLabel, systemImage: detail.followed ? "heart.fill" : "heart")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: detail.followed, accent: accent))
+                        .disabled(isInteracting)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Synopsis, Tags & Actors
+
+    @ViewBuilder
+    private func metadataDetailsSection(detail: Detail) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !detail.tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(detail.tags, id: \.self) { tag in
+                            Text(tag)
+                                .font(.caption)
+                                .foregroundStyle(DuoTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(DuoTheme.surfaceElevated)
+                                        .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                                )
+                        }
+                    }
+                }
+            }
+
+            if !detail.actors.isEmpty {
+                let roleTitle = isAudio ? "主播" : "主演"
+                HStack(alignment: .top, spacing: 6) {
+                    Text("\(roleTitle)：")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textTertiary)
+                    Text(detail.actors.prefix(10).joined(separator: " / "))
+                        .font(.caption)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                        .lineLimit(2)
+                }
+            }
+
+            if !detail.description.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("简介")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+                    Text(detail.description)
+                        .font(.subheadline)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                        .lineSpacing(4)
+                        .lineLimit(synopsisExpanded ? nil : 4)
+                    if detail.description.count > 90 {
+                        Button(synopsisExpanded ? "收起简介" : "展开全部") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                synopsisExpanded.toggle()
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(accent)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(DuoTheme.surface.opacity(0.92))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
+                )
+            }
+        }
+    }
+
+    // MARK: - Routes & 30-Episode Chunk Grid
+
+    @ViewBuilder
+    private func routesSection(detail: Detail) -> some View {
+        if detail.routes.count > 1 {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(isAudio ? "选集区间" : "播放线路")
+                    .font(.headline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(detail.routes) { route in
+                            let selected = route.id == activeRoute?.id
+                            let title = "\(route.name.isEmpty ? route.id : route.name) (\(route.episodes.count))"
+                            Button(title) {
+                                selectedRouteId = route.id
+                                selectedChunk = 0
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: selected, accent: accent))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func episodesSection(detail: Detail) -> some View {
+        if episodes.count > 1 || (isBook && !episodes.isEmpty) {
+            let chunkCount = max(1, (episodes.count + Self.episodesPerChunk - 1) / Self.episodesPerChunk)
+            let safeChunk = min(selectedChunk, chunkCount - 1)
+            let startIdx = safeChunk * Self.episodesPerChunk
+            let endIdx = min(episodes.count, startIdx + Self.episodesPerChunk)
+            let slice = Array(episodes[startIdx..<endIdx])
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(isBook ? "章节目录 · 共 \(episodes.count) 章" : "选集 · 共 \(episodes.count) 集")
+                        .font(.headline)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                    Spacer()
+                }
+
+                if chunkCount > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(0..<chunkCount, id: \.self) { chunk in
+                                let from = chunk * Self.episodesPerChunk + 1
+                                let to = min(episodes.count, (chunk + 1) * Self.episodesPerChunk)
+                                Button("\(from)-\(to)") {
+                                    selectedChunk = chunk
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: chunk == safeChunk, accent: accent))
+                            }
+                        }
+                    }
+                }
+
+                let minCellWidth: CGFloat = isBook ? 148 : 94
+                let gridColumns = [GridItem(.adaptive(minimum: minCellWidth), spacing: 8)]
+                LazyVGrid(columns: gridColumns, spacing: 8) {
+                    ForEach(slice) { ep in
+                        let isResumeHere = canResume && ep.index == detail.resumeEpisodeIndex
+                        let label = ep.title.isEmpty ? (isBook ? "第\(ep.index + 1)章" : "第\(ep.index + 1)集") : ep.title
+                        Button {
+                            launchEpisode(index: ep.index, resume: isResumeHere)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isResumeHere {
+                                    Image(systemName: isBook ? "bookmark.fill" : "play.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(accent)
+                                }
+                                Text(label)
+                                    .font(.caption.weight(isResumeHere ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: isBook ? .leading : .center)
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: isResumeHere, accent: accent))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Related Shelf
+
+    @ViewBuilder
+    private func relatedSection(detail: Detail) -> some View {
+        if !detail.related.isEmpty {
+            let entries = stableCardEntries(detail.related)
+            VStack(alignment: .leading, spacing: 10) {
+                Text(displayCard.source == .hongguo ? "相关作品" : "相关推荐")
+                    .font(.headline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(entries) { entry in
+                            let relatedCard = entry.card
+                            let cardAspect = relatedCard.aspect == "16:9" ? "16:9" : "2:3"
+                            let width: CGFloat = cardAspect == "16:9" ? 196 : 122
+                            MediaCardTile(
+                                card: relatedCard,
+                                aspect: cardAspect,
+                                accent: DuoTheme.accentColor(for: relatedCard.source, modeInfos: modeInfos),
+                                imageLoader: imageLoader,
+                                fixedWidth: width
+                            ) {
+                                onSelectRelated?(relatedCard)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Loading & Error States
+
+    private var loadingState: some View {
+        VStack(spacing: 12) {
+            ProgressView().tint(accent)
+            Text("正在加载详情…")
+                .font(.subheadline)
+                .foregroundStyle(DuoTheme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func errorState(_ error: ErrorDetail) -> some View {
+        VStack {
+            DuoErrorBanner(
+                message: error.message,
+                action: error.action,
+                accent: accent,
+                onRetry: {
+                    Task { await loadDetail(for: card) }
+                },
+                onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
+                onOpenSettings: onOpenSettings
+            )
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Networking & Actions
+
+    private func loadDetail(for targetCard: MediaCard) async {
+        isLoading = true
+        error = nil
+        detail = nil
+        synopsisExpanded = false
+        selectedChunk = 0
+
+        do {
+            let fetched = try await client.detail(card: targetCard)
+            guard !Task.isCancelled else { return }
+            detail = fetched
+            if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
+                selectedRouteId = fetched.resumeRouteId
+            } else {
+                selectedRouteId = fetched.routes.first?.id ?? ""
+            }
+            if let route = fetched.routes.first(where: { $0.id == selectedRouteId }) ?? fetched.routes.first,
+               let resumePos = route.episodes.firstIndex(where: { $0.index == fetched.resumeEpisodeIndex }) {
+                selectedChunk = resumePos / Self.episodesPerChunk
+            } else {
+                selectedChunk = 0
+            }
+            isLoading = false
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = browseErrorDetail(from: error)
+            self.isLoading = false
+        }
+    }
+
+    private func launchEpisode(index: Int, resume: Bool) {
+        let targetCard = displayCard
+        if isReservationOnly {
+            onToast?("该剧尚未上线（预约中）")
+            return
+        }
+
+        let route = activeRoute
+        let episode = route?.episodes.first(where: { $0.index == index })
+
+        if targetCard.source.isReaderMode {
+            let itemId = resume ? "" : (episode?.id ?? "")
+            onRead(targetCard, itemId)
+            return
+        }
+
+        var mergedExtra = targetCard.extra
+        if let epExtra = episode?.extra {
+            for (k, v) in epExtra {
+                mergedExtra[k] = v
+            }
+        }
+        let request = PlayRequest(
+            source: targetCard.source,
+            id: targetCard.id,
+            routeId: route?.id ?? "",
+            episodeIndex: index,
+            episodeId: episode?.id ?? "",
+            extra: mergedExtra
+        )
+        let resumePositionSec = detail?.resumePositionSec ?? 0
+        let startAtSec: Double? = resume && resumePositionSec > 0
+            ? Double(resumePositionSec)
+            : (resume ? nil : 0)
+        onPlay(targetCard, request, startAtSec)
+    }
+
+    private func toggleInteraction(_ action: InteractAction) async {
+        guard let current = detail, !isInteracting else { return }
+        let targetCard = displayCard
+        let desiredOn: Bool = {
+            switch action {
+            case .collect: return !current.collected
+            case .follow: return !current.followed
+            default: return true
+            }
+        }()
+
+        isInteracting = true
+        defer { isInteracting = false }
+
+        do {
+            let result = try await client.interact(
+                InteractRequest(
+                    source: targetCard.source,
+                    id: targetCard.id,
+                    action: action,
+                    on: desiredOn,
+                    authorId: targetCard.authorId
+                )
+            )
+            var updated = current
+            updated.collected = result.collected
+            updated.followed = result.followed
+            detail = updated
+            if action == .collect || action == .follow {
+                onDidMutateCollection?(targetCard.source)
+            }
+
+            let message: String = {
+                switch action {
+                case .collect:
+                    if isBook { return result.collected ? "已加入书架" : "已移出书架" }
+                    if isAudio { return result.collected ? "已订阅" : "已取消订阅" }
+                    return result.collected ? "已收藏" : "已取消收藏"
+                case .follow:
+                    return result.followed ? "已关注" : "已取消关注"
+                default:
+                    return "操作成功"
+                }
+            }()
+            onToast?(message)
+        } catch {
+            onToast?(browseErrorDetail(from: error).message)
+        }
+    }
+
+    private func modeLabel(for mode: CoreMode) -> String {
+        modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
+    }
+}

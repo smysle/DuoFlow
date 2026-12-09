@@ -1,0 +1,1726 @@
+package core
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"douyin/internal/hub"
+	"douyin/internal/media"
+	"douyin/internal/plugin"
+)
+
+const (
+	pluginPageSize        = 24
+	pluginShortPageSize   = 12
+	pluginAISearchTimeout = 6 * time.Second
+)
+
+// PluginInfo summarizes an installed or built-in plugin on GET /api/v1/plugins.
+type PluginInfo struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Label        string   `json:"label"`
+	Version      string   `json:"version,omitempty"`
+	Group        string   `json:"group"`
+	AccentColor  string   `json:"accentColor"`
+	IsVertical   bool     `json:"isVertical,omitempty"`
+	Builtin      bool     `json:"builtin"`
+	Capabilities []string `json:"capabilities"`
+	IconURL      string   `json:"iconUrl,omitempty"`
+}
+
+func toPluginInfo(m plugin.Manifest) PluginInfo {
+	caps := slices.Clone(m.Capabilities)
+	if caps == nil {
+		caps = []string{}
+	}
+	iconURL := ""
+	if len(m.PNGBytes) > 0 || len(m.IconBytes) > 0 {
+		iconURL = "/api/v1/modes/" + m.ID + "/icon"
+	}
+	name := strings.TrimSpace(m.Name)
+	label := strings.TrimSpace(m.Label)
+	if name == "" {
+		name = label
+	}
+	if label == "" {
+		label = name
+	}
+	return PluginInfo{
+		ID:           m.ID,
+		Name:         name,
+		Label:        label,
+		Version:      m.Version,
+		Group:        m.EffectiveGroup(),
+		AccentColor:  m.EffectiveAccent(),
+		IsVertical:   m.IsVertical,
+		Builtin:      m.Builtin,
+		Capabilities: caps,
+		IconURL:      iconURL,
+	}
+}
+
+type pluginWorkBundle struct {
+	Detail   plugin.WorkDetail
+	Episodes []plugin.EpisodeItem
+}
+
+type pluginPlayMeta struct {
+	title        string
+	posterURL    string
+	contentKind  string
+	remarks      string
+	episodeID    string
+	episodeToken string
+	episodeNum   int
+	episodeTitle string
+	providerID   string
+}
+
+type pluginMode struct {
+	base
+	e    *env
+	reg  *plugin.Registry
+	mode Mode
+	inst plugin.Instance
+
+	bundles *adaptCache[pluginWorkBundle]
+	danmaku *adaptCache[[]plugin.DanmakuItem]
+
+	mu          sync.Mutex
+	activePlays map[string]pluginPlayMeta
+}
+
+func newPluginMode(e *env, reg *plugin.Registry, id string) (adapter, error) {
+	if reg == nil {
+		return nil, errors.New("plugin registry not initialized")
+	}
+	inst, err := reg.Open(id)
+	if err != nil {
+		return nil, err
+	}
+	return &pluginMode{
+		e:           e,
+		reg:         reg,
+		mode:        Mode(id),
+		inst:        inst,
+		bundles:     newAdaptCache[pluginWorkBundle](24),
+		danmaku:     newAdaptCache[[]plugin.DanmakuItem](8),
+		activePlays: map[string]pluginPlayMeta{},
+	}, nil
+}
+
+func (p *pluginMode) manifest() plugin.Manifest {
+	if p.reg != nil {
+		if m, ok := p.reg.Manifest(string(p.mode)); ok {
+			return m
+		}
+	}
+	return p.inst.Manifest()
+}
+
+func (p *pluginMode) hist() *plugin.HistoryStore {
+	return p.inst.History()
+}
+
+func (p *pluginMode) label() string {
+	m := p.manifest()
+	return adaptFirst(m.Label, m.Name, string(p.mode))
+}
+
+func (p *pluginMode) Info(ctx context.Context) ModeInfo {
+	m := p.manifest()
+	return ModeInfo{
+		Ready:      true,
+		SignedIn:   p.Auth(ctx).SignedIn,
+		NeedsLogin: false,
+		NeedsProxy: m.Network.ProxyPolicy == "proxy",
+	}
+}
+
+func (p *pluginMode) SetProxy(raw string) error {
+	proxyURL := strings.TrimSpace(raw)
+	m := p.manifest()
+	return p.inst.Reconfigure(plugin.RuntimeConfig{
+		BaseURL:    m.Network.BaseURL,
+		ProfileDir: p.e.profileDir,
+		ProxyURL:   proxyURL,
+		Direct:     strings.EqualFold(m.Network.ProxyPolicy, "direct") || (!strings.EqualFold(m.Network.ProxyPolicy, "system") && proxyURL == ""),
+	})
+}
+
+func (p *pluginMode) Trim() {
+	p.bundles.clear()
+	p.danmaku.clear()
+	p.mu.Lock()
+	clear(p.activePlays)
+	p.mu.Unlock()
+}
+
+func (p *pluginMode) Close() {
+	if h := p.hist(); h != nil {
+		_ = h.Flush()
+	}
+}
+
+func (p *pluginMode) channelSpecs(ctx context.Context) ([]plugin.ChannelSpec, error) {
+	specs, err := p.inst.Channels(ctx)
+	if err != nil && !errors.Is(err, plugin.ErrUnsupported) {
+		return nil, err
+	}
+	if len(specs) == 0 {
+		specs = p.manifest().Channels
+	}
+	return specs, nil
+}
+
+func (p *pluginMode) Channels(ctx context.Context) ([]ChannelTab, error) {
+	specs, err := p.channelSpecs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelTab, 0, len(specs))
+	for _, sp := range specs {
+		kind := strings.TrimSpace(sp.Kind)
+		if kind == "" {
+			kind = "grid"
+		} else if kind == "calendar" {
+			kind = "shelves"
+		}
+		out = append(out, ChannelTab{
+			ID:    sp.ID,
+			Title: adaptFirst(sp.Title, sp.ID),
+			Kind:  kind,
+		})
+	}
+	return out, nil
+}
+
+func (p *pluginMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	specs, err := p.channelSpecs(ctx)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	chID := strings.TrimSpace(q.Channel)
+	var chosen *plugin.ChannelSpec
+	if chID == "" {
+		if len(specs) > 0 {
+			chosen = &specs[0]
+		} else {
+			return p.homeFeed(ctx, q.Cursor)
+		}
+	} else {
+		for i := range specs {
+			if specs[i].ID == chID {
+				chosen = &specs[i]
+				break
+			}
+		}
+		if chosen == nil {
+			if len(specs) == 0 && chID == "home" {
+				return p.homeFeed(ctx, q.Cursor)
+			}
+			return FeedPage{}, errNotFound("未知频道：" + q.Channel)
+		}
+	}
+
+	switch {
+	case chosen.ID == "calendar" || chosen.Kind == "calendar":
+		return p.calendarFeed(ctx, q)
+	case chosen.Kind == "short_feed" || chosen.ID == "short":
+		return p.shortFeed(ctx, q)
+	case chosen.Kind == "shelves" || chosen.ID == "home":
+		return p.homeFeed(ctx, q.Cursor)
+	default:
+		return p.catalogFeed(ctx, *chosen, q)
+	}
+}
+
+func (p *pluginMode) homeFeed(ctx context.Context, cursor string) (FeedPage, error) {
+	hf, err := p.inst.HomeFeed(ctx, cursor)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	shelfAspect := Aspect2x3
+	if p.manifest().IsVertical {
+		shelfAspect = Aspect9x16
+	}
+	var out FeedPage
+	for _, sec := range hf.Sections {
+		if len(sec.Cards) == 0 {
+			continue
+		}
+		out.Shelves = append(out.Shelves, Shelf{
+			ID:     adaptFirst(sec.ID, sec.Title),
+			Title:  adaptFirst(sec.Title, sec.ID),
+			Aspect: shelfAspect,
+			Items:  p.catalogCards(sec.Cards),
+		})
+	}
+	if hf.HasMore && hf.NextCursor != "" {
+		out.NextCursor = hf.NextCursor
+		out.HasMore = true
+	}
+	return out, nil
+}
+
+func (p *pluginMode) shortFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	defaultSort := "latest"
+	if opts := p.manifest().ShortSortOptions; len(opts) > 0 && strings.TrimSpace(opts[0].Value) != "" {
+		defaultSort = strings.TrimSpace(opts[0].Value)
+	}
+	sortBy := adaptFirst(q.Filter.Get("sort"), defaultSort)
+	sf, err := p.inst.ShortDramaFeed(ctx, sortBy, q.Cursor, pluginShortPageSize)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	items := make([]MediaCard, 0, len(sf.Items))
+	for _, it := range sf.Items {
+		id := adaptFirst(it.Card.ID, it.Entry.Token)
+		if id == "" {
+			continue
+		}
+		rawCoverURL := adaptFirst(it.Card.PosterURL, it.Card.BackdropURL)
+		items = append(items, MediaCard{
+			Source:      p.mode,
+			ID:          id,
+			Title:       adaptFirst(it.Card.Title, it.Entry.DisplayName, id),
+			Subtitle:    adaptFirst(it.Card.Remarks, it.Entry.DisplayName, pluginCardMeta(it.Card)),
+			Author:      strings.Join(it.Card.Actors, " / "),
+			Cover:       p.e.ImageURL(p.mode, rawCoverURL),
+			CoverFormat: "auto",
+			Aspect:      Aspect9x16,
+			Badge:       adaptFirst(it.Card.Remarks, "短剧"),
+			Score:       it.Card.Score,
+			IsVertical:  true,
+			Extra: map[string]any{
+				"contentKind":  "short_drama",
+				"token":        it.Entry.Token,
+				"episodeId":    it.Entry.EpisodeID,
+				"episodeTitle": it.Entry.DisplayName,
+				"providerId":   it.Entry.ProviderID,
+				"title":        it.Card.Title,
+				"cover":        rawCoverURL,
+			},
+		})
+	}
+	out := FeedPage{Items: items}
+	if sf.HasMore && sf.NextCursor != "" {
+		out.NextCursor = sf.NextCursor
+		out.HasMore = true
+	}
+	return out, nil
+}
+
+func defaultPluginBrowseFilters() []FilterGroup {
+	return []FilterGroup{
+		{
+			Key:   "sort",
+			Label: "排序",
+			Options: []FilterOption{
+				{Value: "trending", Label: "近期热播"},
+				{Value: "heat_desc", Label: "最高热度"},
+				{Value: "updated_desc", Label: "最近更新"},
+				{Value: "year_desc", Label: "最新年份"},
+			},
+		},
+		{
+			Key:   "area",
+			Label: "地区",
+			Options: []FilterOption{
+				{Value: "", Label: "全部"},
+				{Value: "中国大陆", Label: "中国大陆"},
+				{Value: "中国香港", Label: "中国香港"},
+				{Value: "中国台湾", Label: "中国台湾"},
+				{Value: "美国", Label: "美国"},
+				{Value: "日本", Label: "日本"},
+				{Value: "韩国", Label: "韩国"},
+				{Value: "英国", Label: "英国"},
+			},
+		},
+		{
+			Key:   "year",
+			Label: "年份",
+			Options: []FilterOption{
+				{Value: "", Label: "全部"},
+				{Value: "2026", Label: "2026"},
+				{Value: "2025", Label: "2025"},
+				{Value: "2024", Label: "2024"},
+				{Value: "2023", Label: "2023"},
+				{Value: "2022", Label: "2022"},
+			},
+		},
+	}
+}
+
+func convertPluginFilters(in []plugin.FilterGroup) []FilterGroup {
+	out := make([]FilterGroup, 0, len(in))
+	for _, g := range in {
+		opts := make([]FilterOption, 0, len(g.Options))
+		for _, o := range g.Options {
+			opts = append(opts, FilterOption{Value: o.Value, Label: o.Label})
+		}
+		out = append(out, FilterGroup{Key: g.Key, Label: g.Label, Options: opts})
+	}
+	return out
+}
+
+func pluginFilterVal(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "全部" {
+		return ""
+	}
+	return v
+}
+
+func (p *pluginMode) catalogFiltersFor(spec plugin.ChannelSpec) []FilterGroup {
+	if len(spec.Filters) > 0 {
+		return convertPluginFilters(spec.Filters)
+	}
+	if m := p.manifest(); len(m.CatalogFilters) > 0 {
+		groups := convertPluginFilters(m.CatalogFilters)
+		if spec.ID != "" && spec.ID != "catalog" {
+			// When the channel tab itself selects a fixed content kind (such as
+			// "movie" or "series"), omit the redundant "kind" filter group.
+			filtered := make([]FilterGroup, 0, len(groups))
+			for _, g := range groups {
+				if g.Key == "kind" && slices.ContainsFunc(g.Options, func(o FilterOption) bool { return o.Value == spec.ID }) {
+					continue
+				}
+				filtered = append(filtered, g)
+			}
+			return filtered
+		}
+		return groups
+	}
+	return defaultPluginBrowseFilters()
+}
+
+func (p *pluginMode) catalogFeed(ctx context.Context, spec plugin.ChannelSpec, q FeedQuery) (FeedPage, error) {
+	page := max(1, adaptAtoi(q.Cursor))
+	var filterMap map[string]string
+	if len(q.Filter) > 0 {
+		filterMap = make(map[string]string, len(q.Filter))
+		for k := range q.Filter {
+			if v := pluginFilterVal(q.Filter.Get(k)); v != "" {
+				filterMap[k] = v
+			}
+		}
+	}
+	browseKind := spec.ID
+	if browseKind == "catalog" {
+		browseKind = pluginFilterVal(q.Filter.Get("kind"))
+	}
+	pg, err := p.inst.BrowseCatalog(ctx, plugin.BrowseQuery{
+		Kind:    browseKind,
+		Genre:   pluginFilterVal(q.Filter.Get("genre")),
+		Area:    pluginFilterVal(q.Filter.Get("area")),
+		Year:    pluginFilterVal(q.Filter.Get("year")),
+		Sort:    adaptFirst(q.Filter.Get("sort"), "trending"),
+		Page:    page,
+		Limit:   pluginPageSize,
+		Filters: filterMap,
+	})
+	if err != nil {
+		return FeedPage{}, err
+	}
+	out := FeedPage{
+		Filters: p.catalogFiltersFor(spec),
+		Items:   p.catalogCards(pg.Cards),
+	}
+	if pg.HasMore {
+		out.NextCursor = strconv.Itoa(page + 1)
+		out.HasMore = true
+	}
+	return out, nil
+}
+
+func (p *pluginMode) calendarFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	defaultKind := "all"
+	if ks := p.manifest().CalendarKinds; len(ks) > 0 && strings.TrimSpace(ks[0].Value) != "" {
+		defaultKind = strings.TrimSpace(ks[0].Value)
+	}
+	kind := adaptFirst(q.Filter.Get("kind"), defaultKind)
+	days, err := p.inst.WatchCalendar(ctx, kind)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	var out FeedPage
+	for _, day := range days {
+		if len(day.Cards) == 0 {
+			continue
+		}
+		out.Shelves = append(out.Shelves, Shelf{
+			ID:     adaptFirst(day.Day, day.Label),
+			Title:  adaptFirst(day.Label, day.Day),
+			Aspect: Aspect2x3,
+			Items:  p.catalogCards(day.Cards),
+		})
+	}
+	return out, nil
+}
+
+func (p *pluginMode) catalogCards(cs []plugin.CatalogCard) []MediaCard {
+	out := make([]MediaCard, 0, len(cs))
+	for _, c := range cs {
+		if c.ID != "" {
+			out = append(out, p.catalogCard(c))
+		}
+	}
+	return out
+}
+
+func pluginCardMeta(c plugin.CatalogCard) string {
+	var parts []string
+	if c.Year > 0 {
+		parts = append(parts, strconv.Itoa(c.Year))
+	}
+	if a := strings.TrimSpace(c.Area); a != "" {
+		parts = append(parts, a)
+	}
+	if len(c.Genres) > 0 {
+		parts = append(parts, strings.Join(c.Genres[:min(2, len(c.Genres))], "/"))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (p *pluginMode) catalogCard(c plugin.CatalogCard) MediaCard {
+	isVert := c.ContentKind == "short_drama" || p.manifest().IsVertical
+	aspect := Aspect2x3
+	if isVert {
+		aspect = Aspect9x16
+	}
+	author := strings.Join(c.Directors, " / ")
+	if author == "" && len(c.Actors) > 0 {
+		author = strings.Join(c.Actors[:min(3, len(c.Actors))], " / ")
+	}
+	rawCoverURL := adaptFirst(c.PosterURL, c.BackdropURL)
+	return MediaCard{
+		Source:      p.mode,
+		ID:          c.ID,
+		Title:       c.Title,
+		Subtitle:    adaptFirst(pluginCardMeta(c), c.Remarks),
+		Author:      author,
+		Cover:       p.e.ImageURL(p.mode, rawCoverURL),
+		CoverFormat: "auto",
+		Aspect:      aspect,
+		Badge:       c.Remarks,
+		Score:       c.Score,
+		IsVertical:  isVert,
+		Extra: map[string]any{
+			"contentKind": c.ContentKind,
+			"workId":      c.WorkID,
+		},
+	}
+}
+
+func encodePluginEpisodeID(token, epID string) string {
+	token = strings.TrimSpace(token)
+	epID = strings.TrimSpace(epID)
+	switch {
+	case token != "" && epID != "":
+		return token + "|" + epID
+	case token != "":
+		return token
+	case epID != "":
+		return "|" + epID
+	default:
+		return ""
+	}
+}
+
+func decodePluginEpisodeID(raw string) (token, epID string) {
+	s := strings.TrimSpace(raw)
+	if tok, eid, ok := strings.Cut(s, "|"); ok {
+		return strings.TrimSpace(tok), strings.TrimSpace(eid)
+	}
+	return s, ""
+}
+
+func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWorkBundle, error) {
+	variantID = strings.TrimSpace(variantID)
+	if variantID == "" {
+		return pluginWorkBundle{}, errBadRequest("缺少 id")
+	}
+	if cached, ok := p.bundles.get(variantID); ok {
+		return cached, nil
+	}
+	var (
+		wg     sync.WaitGroup
+		det    plugin.WorkDetail
+		eps    []plugin.EpisodeItem
+		detErr error
+		epsErr error
+	)
+	wg.Add(2)
+	go func() { defer wg.Done(); det, detErr = p.inst.Detail(ctx, variantID) }()
+	go func() { defer wg.Done(); eps, epsErr = p.inst.AllEpisodes(ctx, variantID) }()
+	wg.Wait()
+	if detErr != nil && epsErr != nil {
+		return pluginWorkBundle{}, detErr
+	}
+	if det.Card.ID == "" {
+		det.Card.ID = variantID
+	}
+	bundle := pluginWorkBundle{Detail: det, Episodes: eps}
+	if len(eps) > 0 {
+		p.bundles.put(variantID, bundle)
+	}
+	return bundle, nil
+}
+
+func pluginEpisodes(items []plugin.EpisodeItem) []Episode {
+	out := make([]Episode, 0, len(items))
+	for i, ep := range items {
+		title := strings.TrimSpace(ep.Title)
+		if title == "" {
+			title = fmt.Sprintf("第%d集", max(ep.Number, i+1))
+		}
+		out = append(out, Episode{
+			Index: i,
+			ID:    encodePluginEpisodeID(ep.Token, ep.ID),
+			Title: title,
+			Extra: map[string]any{
+				"token":     ep.Token,
+				"episodeId": ep.ID,
+			},
+		})
+	}
+	return out
+}
+
+func (p *pluginMode) routeSpecs() []plugin.RouteSpec {
+	if rs := p.manifest().Routes; len(rs) > 0 {
+		return rs
+	}
+	return []plugin.RouteSpec{{ID: "auto", Name: "智能优选", ProviderID: ""}}
+}
+
+func (p *pluginMode) buildRoutes(eps []Episode) []Route {
+	specs := p.routeSpecs()
+	routes := make([]Route, 0, len(specs))
+	for _, sp := range specs {
+		routes = append(routes, Route{
+			ID:       sp.ID,
+			Name:     adaptFirst(sp.Name, sp.ID),
+			Episodes: eps,
+		})
+	}
+	return routes
+}
+
+func (p *pluginMode) findRoute(routeID string) plugin.RouteSpec {
+	routeID = strings.TrimSpace(routeID)
+	specs := p.routeSpecs()
+	for _, sp := range specs {
+		if sp.ID == routeID {
+			return sp
+		}
+	}
+	return specs[0]
+}
+
+func (p *pluginMode) routeIDForProvider(providerID string) string {
+	providerID = strings.TrimSpace(providerID)
+	specs := p.routeSpecs()
+	if providerID == "" {
+		return specs[0].ID
+	}
+	for _, sp := range specs {
+		if sp.ProviderID != "" && sp.ProviderID == providerID {
+			return sp.ID
+		}
+	}
+	if strings.HasPrefix(providerID, "official-") || strings.HasPrefix(providerID, "byte") {
+		return specs[0].ID
+	}
+	for _, sp := range specs {
+		if sp.ID == "direct" {
+			return "direct"
+		}
+	}
+	return specs[0].ID
+}
+
+func (p *pluginMode) routeRefs(activeRouteID string) []RouteRef {
+	specs := p.routeSpecs()
+	out := make([]RouteRef, 0, len(specs))
+	for _, sp := range specs {
+		out = append(out, RouteRef{
+			ID:     sp.ID,
+			Name:   adaptFirst(sp.Name, sp.ID),
+			Active: sp.ID == activeRouteID,
+		})
+	}
+	return out
+}
+
+func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
+	bundle, err := p.loadBundle(ctx, q.ID)
+	if err != nil {
+		return Detail{}, err
+	}
+	det := bundle.Detail
+	eps := pluginEpisodes(bundle.Episodes)
+	card := p.catalogCard(det.Card)
+	totalEps := max(det.TotalEpisodeCount, det.CurrentEpisodeCount, len(eps))
+	card.TotalEpisodes = totalEps
+	if det.EpisodeProgressText != "" && card.Badge == "" {
+		card.Badge = det.EpisodeProgressText
+	}
+
+	tags := slices.Clone(det.Card.Genres)
+	if det.EpisodeProgressText != "" && !slices.Contains(tags, det.EpisodeProgressText) {
+		tags = append(tags, det.EpisodeProgressText)
+	}
+	year := ""
+	if det.Card.Year > 0 {
+		year = strconv.Itoa(det.Card.Year)
+	}
+
+	relAspect := Aspect2x3
+	if p.manifest().IsVertical {
+		relAspect = Aspect9x16
+	}
+	related := make([]MediaCard, 0, len(det.Variants))
+	for _, v := range det.Variants {
+		if v.ID == "" || v.ID == det.Card.ID {
+			continue
+		}
+		related = append(related, MediaCard{
+			Source:      p.mode,
+			ID:          v.ID,
+			Title:       adaptFirst(v.Title, det.Card.Title, v.ID),
+			Subtitle:    adaptFirst(v.Remarks, v.Season),
+			Cover:       p.e.ImageURL(p.mode, adaptFirst(det.Card.PosterURL, det.Card.BackdropURL)),
+			CoverFormat: "auto",
+			Aspect:      relAspect,
+			Badge:       adaptFirst(v.Season, "同系列"),
+			IsVertical:  p.manifest().IsVertical,
+			Extra:       map[string]any{},
+		})
+	}
+
+	resumeRoute := p.routeSpecs()[0].ID
+	resumeEpIdx := 0
+	resumePos := 0
+	if hStore := p.hist(); hStore != nil {
+		if h, ok := hStore.Get(det.Card.ID); ok {
+			resumePos = int(h.PositionSec)
+			resumeRoute = p.routeIDForProvider(h.ProviderID)
+			if i := slices.IndexFunc(bundle.Episodes, func(e plugin.EpisodeItem) bool {
+				return (h.EpisodeID != "" && e.ID == h.EpisodeID) || (h.EpisodeToken != "" && e.Token == h.EpisodeToken)
+			}); i >= 0 {
+				resumeEpIdx = i
+			} else if h.EpisodeNum > 0 && len(bundle.Episodes) > 0 {
+				resumeEpIdx = min(h.EpisodeNum-1, len(bundle.Episodes)-1)
+			}
+		}
+	}
+
+	return Detail{
+		Card:               card,
+		Description:        adaptFirst(det.Description, det.Card.Description),
+		Tags:               tags,
+		Year:               year,
+		Area:               det.Card.Area,
+		Actors:             det.Card.Actors,
+		Routes:             p.buildRoutes(eps),
+		ResumeRouteID:      resumeRoute,
+		ResumeEpisodeIndex: resumeEpIdx,
+		ResumePositionSec:  resumePos,
+		Related:            related,
+	}, nil
+}
+
+func pluginExtraString(extra map[string]any, key string) string {
+	if extra == nil {
+		return ""
+	}
+	v, ok := extra[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func pluginStreamType(urlKind, streamURL string) string {
+	if st := adaptStreamType(streamURL); st != "progressive" {
+		return st
+	}
+	switch strings.ToLower(strings.TrimSpace(urlKind)) {
+	case "m3u8", "hls":
+		return "hls"
+	case "dash", "mpd":
+		return "dash"
+	default:
+		return "progressive"
+	}
+}
+
+func pluginQualities(res plugin.ResolvedStream) []Quality {
+	seen := map[string]bool{}
+	var out []Quality
+	for _, l := range res.Lines {
+		id := strings.TrimSpace(l.ProviderID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, Quality{
+			ID:     id,
+			Label:  adaptFirst(l.Label, l.Quality, id),
+			Active: id == res.ProviderID,
+		})
+	}
+	if len(out) == 0 && res.ProviderID != "" {
+		out = append(out, Quality{
+			ID:     res.ProviderID,
+			Label:  adaptFirst(res.Label, res.ProviderID),
+			Active: true,
+		})
+	}
+	return out
+}
+
+func (p *pluginMode) danmakuEndpoint(variantID, realEpID string, epIdx int) string {
+	targetID := variantID
+	if realEpID != "" {
+		targetID = variantID + "|" + realEpID
+	}
+	return "/api/v1/danmaku?" + url.Values{
+		"source": {string(p.mode)},
+		"id":     {targetID},
+		"ep":     {strconv.Itoa(epIdx)},
+	}.Encode()
+}
+
+func (p *pluginMode) supportsDanmaku() bool {
+	m := p.manifest()
+	return len(m.Capabilities) == 0 || m.HasCapability(plugin.CapDanmaku)
+}
+
+func (p *pluginMode) resolveStream(ctx context.Context, token, preferredProvider string) (plugin.ResolvedStream, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return plugin.ResolvedStream{}, errBadRequest("缺少剧集播放凭证")
+	}
+	if preferredProvider == "direct" {
+		res, err := p.inst.ResolvePlayable(ctx, token, "direct")
+		if err == nil {
+			if isPluginDirectLine(res.ProviderID, res.Lines) && res.StreamURL != "" {
+				return res, nil
+			}
+			if dl, ok := pickPluginDirectLine(res.Lines); ok {
+				res.StreamURL = dl.URL
+				res.URLKind = adaptFirst(dl.URLKind, "m3u8")
+				res.ProviderID = dl.ProviderID
+				res.Label = dl.Label
+				return res, nil
+			}
+			if res.StreamURL != "" {
+				return res, nil
+			}
+		}
+		if epRes, eerr := p.inst.ResolveEpisode(ctx, token); eerr == nil {
+			if dl, ok := pickPluginDirectLine(epRes.Lines); ok {
+				return plugin.ResolvedStream{
+					StreamURL:        dl.URL,
+					URLKind:          adaptFirst(dl.URLKind, "m3u8"),
+					ProviderID:       dl.ProviderID,
+					Label:            dl.Label,
+					EpisodeID:        epRes.EpisodeID,
+					EpisodeToken:     adaptFirst(epRes.EpisodeToken, token),
+					DisplayName:      epRes.DisplayName,
+					NextEpisodeToken: epRes.NextEpisodeToken,
+					Lines:            epRes.Lines,
+				}, nil
+			}
+		}
+		if err != nil {
+			return plugin.ResolvedStream{}, err
+		}
+	}
+	res, err := p.inst.ResolvePlayable(ctx, token, preferredProvider)
+	if err != nil {
+		return plugin.ResolvedStream{}, err
+	}
+	if strings.TrimSpace(res.StreamURL) == "" {
+		return plugin.ResolvedStream{}, ErrUpstream(errors.New("未返回可播放的视频地址"))
+	}
+	return res, nil
+}
+
+func (p *pluginMode) resolveAndOpenStream(ctx context.Context, scope *PlayScope, token, preferredProvider string) (plugin.ResolvedStream, string, error) {
+	res, err := p.resolveStream(ctx, token, preferredProvider)
+	if err != nil {
+		return plugin.ResolvedStream{}, "", err
+	}
+	mc := p.inst.MediaClient()
+	streamURL, err := scope.Stream(ctx, res.StreamURL, media.StreamOptions{Headers: res.Headers, Client: mc}, true)
+	if err == nil || preferredProvider != "" || ctx.Err() != nil {
+		return res, streamURL, err
+	}
+
+	triedURL := strings.TrimSpace(res.StreamURL)
+	triedProvider := strings.TrimSpace(res.ProviderID)
+	triedLabel := strings.TrimSpace(res.Label)
+	attempts := 0
+	for _, ln := range res.Lines {
+		if ctx.Err() != nil || attempts >= 3 {
+			break
+		}
+		if triedProvider != "" && strings.EqualFold(strings.TrimSpace(ln.ProviderID), triedProvider) && ln.ResolveRequired {
+			if triedLabel == "" || strings.TrimSpace(ln.Label) == "" || strings.EqualFold(strings.TrimSpace(ln.Label), triedLabel) {
+				continue
+			}
+		}
+		cand := ln
+		if ln.ResolveRequired {
+			ticket := strings.TrimPrefix(strings.TrimSpace(ln.URL), "resolve://")
+			if ticket == "" {
+				continue
+			}
+			attempts++
+			resolved, rerr := p.inst.ResolveLine(ctx, ticket)
+			if rerr != nil || strings.TrimSpace(resolved.URL) == "" {
+				continue
+			}
+			if resolved.ProviderID == "" {
+				resolved.ProviderID = ln.ProviderID
+			}
+			if resolved.Label == "" {
+				resolved.Label = ln.Label
+			}
+			cand = resolved
+		} else {
+			if strings.TrimSpace(cand.URL) == "" || strings.TrimSpace(cand.URL) == triedURL {
+				continue
+			}
+			attempts++
+		}
+		su, serr := scope.Stream(ctx, cand.URL, media.StreamOptions{Headers: res.Headers, Client: mc}, true)
+		if serr == nil {
+			res.StreamURL = cand.URL
+			if cand.URLKind != "" {
+				res.URLKind = cand.URLKind
+			}
+			if cand.ProviderID != "" {
+				res.ProviderID = cand.ProviderID
+			}
+			if cand.Label != "" {
+				res.Label = cand.Label
+			}
+			return res, su, nil
+		}
+	}
+	return res, "", err
+}
+
+func isPluginDirectLine(providerID string, lines []plugin.LineOption) bool {
+	if providerID == "direct" {
+		return true
+	}
+	for _, l := range lines {
+		if l.ProviderID == providerID && !l.ResolveRequired && l.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func pickPluginDirectLine(lines []plugin.LineOption) (plugin.LineOption, bool) {
+	for _, l := range lines {
+		if !l.ResolveRequired && strings.TrimSpace(l.URL) != "" {
+			return l, true
+		}
+	}
+	return plugin.LineOption{}, false
+}
+
+func (p *pluginMode) rememberPlay(variantID string, meta pluginPlayMeta) {
+	if variantID == "" {
+		return
+	}
+	p.mu.Lock()
+	p.activePlays[variantID] = meta
+	p.mu.Unlock()
+}
+
+func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx int) int {
+	var bestSec int
+	var bestAt time.Time
+	wantNum := epIdx + 1
+
+	if hStore := p.hist(); hStore != nil {
+		if h, ok := hStore.Get(variantID); ok {
+			sameEp := (episodeID != "" && h.EpisodeID == episodeID) ||
+				(token != "" && h.EpisodeToken == token) ||
+				(h.EpisodeNum == wantNum)
+			unfinished := h.DurationSec <= 0 || h.PositionSec < h.DurationSec-5
+			if sameEp && unfinished && h.PositionSec > 0 {
+				bestSec = int(h.PositionSec)
+				bestAt = h.UpdatedAt
+			}
+		}
+	}
+	if p.e != nil && p.e.hub != nil {
+		if it, ok := p.e.hub.Get(hub.Source(p.mode), variantID); ok {
+			sameEp := it.Episode == 0 || it.Episode == wantNum
+			if sameEp && it.Unfinished() && (bestAt.IsZero() || it.WatchedAt.After(bestAt)) {
+				bestSec = int(it.Progress.Seconds())
+			}
+		}
+	}
+	return bestSec
+}
+
+func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
+	routeSpec := p.findRoute(req.RouteID)
+	preferredProvider := adaptFirst(strings.TrimSpace(req.Quality), routeSpec.ProviderID)
+
+	tokFromEp, epIDFromEp := decodePluginEpisodeID(req.EpisodeID)
+	tokFromExtra := pluginExtraString(req.Extra, "token")
+	epIDFromExtra := pluginExtraString(req.Extra, "episodeId")
+
+	if tokFromEp == "" && req.EpisodeIndex == 0 && tokFromExtra != "" {
+		if preferredProvider == "" {
+			preferredProvider = pluginExtraString(req.Extra, "providerId")
+		}
+		res, streamURL, err := p.resolveAndOpenStream(ctx, scope, tokFromExtra, preferredProvider)
+		if err != nil {
+			return PlaySession{}, err
+		}
+		variantID := adaptFirst(req.ID, tokFromExtra)
+		realEpID := adaptFirst(res.EpisodeID, epIDFromExtra)
+		title := adaptFirst(pluginExtraString(req.Extra, "title"), res.DisplayName, variantID)
+		epTitle := adaptFirst(res.DisplayName, pluginExtraString(req.Extra, "episodeTitle"), "第1集")
+		rawCoverURL := pluginExtraString(req.Extra, "cover")
+
+		p.rememberPlay(variantID, pluginPlayMeta{
+			title:        title,
+			posterURL:    rawCoverURL,
+			contentKind:  "short_drama",
+			episodeID:    realEpID,
+			episodeToken: tokFromExtra,
+			episodeNum:   1,
+			episodeTitle: epTitle,
+			providerID:   res.ProviderID,
+		})
+
+		sess := PlaySession{
+			ID:                variantID,
+			Title:             title,
+			Subtitle:          epTitle,
+			Cover:             p.e.ImageURL(p.mode, rawCoverURL),
+			IsVertical:        true,
+			AspectRatio:       9.0 / 16.0,
+			StreamURL:         streamURL,
+			StreamType:        pluginStreamType(res.URLKind, streamURL),
+			ResumePositionSec: p.resumePosition(variantID, realEpID, tokFromExtra, 0),
+			Qualities:         pluginQualities(res),
+			Routes:            p.routeRefs(routeSpec.ID),
+			Episodes:          []Episode{},
+		}
+		if realEpID != "" && p.supportsDanmaku() {
+			sess.Danmaku = DanmakuInfo{
+				Supported: true,
+				Mode:      "vod",
+				Endpoint:  p.danmakuEndpoint(variantID, realEpID, 0),
+			}
+		}
+		return sess, nil
+	}
+
+	variantID := strings.TrimSpace(req.ID)
+	if tokFromEp == "" && strings.Contains(variantID, "|") {
+		tokFromEp, epIDFromEp = decodePluginEpisodeID(variantID)
+	}
+
+	bundle, bundleErr := p.loadBundle(ctx, variantID)
+	if bundleErr != nil && tokFromEp == "" {
+		return PlaySession{}, bundleErr
+	}
+
+	var (
+		idx     = max(req.EpisodeIndex, 0)
+		token   = tokFromEp
+		epID    = epIDFromEp
+		epTitle string
+		eps     []Episode
+	)
+	if len(bundle.Episodes) > 0 {
+		eps = pluginEpisodes(bundle.Episodes)
+		if token != "" || epID != "" {
+			if i := slices.IndexFunc(bundle.Episodes, func(e plugin.EpisodeItem) bool {
+				return (token != "" && e.Token == token) || (epID != "" && e.ID == epID)
+			}); i >= 0 {
+				idx = i
+			}
+		}
+		idx = min(max(idx, 0), len(bundle.Episodes)-1)
+		chosen := bundle.Episodes[idx]
+		token = adaptFirst(token, chosen.Token)
+		epID = adaptFirst(epID, chosen.ID)
+		epTitle = eps[idx].Title
+	}
+	if token == "" {
+		return PlaySession{}, ErrUpstream(errors.New("未获取到剧集播放凭证"))
+	}
+
+	res, streamURL, err := p.resolveAndOpenStream(ctx, scope, token, preferredProvider)
+	if err != nil {
+		return PlaySession{}, err
+	}
+
+	card := bundle.Detail.Card
+	realEpID := adaptFirst(res.EpisodeID, epID)
+	title := adaptFirst(card.Title, res.DisplayName, variantID)
+	subtitle := adaptFirst(epTitle, res.DisplayName)
+	rawCoverURL := adaptFirst(card.PosterURL, card.BackdropURL)
+	isVert := card.ContentKind == "short_drama" || p.manifest().IsVertical
+	aspectRatio := 16.0 / 9.0
+	if isVert {
+		aspectRatio = 9.0 / 16.0
+	}
+	author := strings.Join(card.Directors, " / ")
+	if author == "" && len(card.Actors) > 0 {
+		author = strings.Join(card.Actors[:min(3, len(card.Actors))], " / ")
+	}
+
+	p.rememberPlay(variantID, pluginPlayMeta{
+		title:        title,
+		posterURL:    rawCoverURL,
+		contentKind:  card.ContentKind,
+		remarks:      card.Remarks,
+		episodeID:    realEpID,
+		episodeToken: token,
+		episodeNum:   idx + 1,
+		episodeTitle: subtitle,
+		providerID:   res.ProviderID,
+	})
+
+	sess := PlaySession{
+		ID:                  variantID,
+		Title:               title,
+		Subtitle:            subtitle,
+		Author:              author,
+		Cover:               p.e.ImageURL(p.mode, rawCoverURL),
+		IsVertical:          isVert,
+		AspectRatio:         aspectRatio,
+		StreamURL:           streamURL,
+		StreamType:          pluginStreamType(res.URLKind, streamURL),
+		ResumePositionSec:   p.resumePosition(variantID, realEpID, token, idx),
+		Qualities:           pluginQualities(res),
+		Routes:              p.routeRefs(routeSpec.ID),
+		Episodes:            eps,
+		CurrentEpisodeIndex: idx,
+	}
+	if realEpID != "" && p.supportsDanmaku() {
+		sess.Danmaku = DanmakuInfo{
+			Supported: true,
+			Mode:      "vod",
+			Endpoint:  p.danmakuEndpoint(variantID, realEpID, idx),
+		}
+	}
+	if idx+1 < len(eps) {
+		next := p.catalogCard(card)
+		next.Episode = idx + 2
+		next.Subtitle = eps[idx+1].Title
+		sess.NextCard = &next
+	}
+	return sess, nil
+}
+
+func (p *pluginMode) Danmaku(ctx context.Context, id string, ep, seg int) ([]DanmakuItem, error) {
+	if !p.supportsDanmaku() {
+		return []DanmakuItem{}, nil
+	}
+	if seg < 0 || seg > int((1<<63-1)/adaptDanmakuSeg)-1 {
+		return []DanmakuItem{}, nil
+	}
+	var realEpID string
+	if _, eid, ok := strings.Cut(strings.TrimSpace(id), "|"); ok && strings.TrimSpace(eid) != "" {
+		realEpID = strings.TrimSpace(eid)
+	} else if eid, ok := strings.CutPrefix(strings.TrimSpace(id), "ep:"); ok && strings.TrimSpace(eid) != "" {
+		realEpID = strings.TrimSpace(eid)
+	} else {
+		bundle, err := p.loadBundle(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ep < 0 || ep >= len(bundle.Episodes) {
+			return nil, errBadRequest("没有这一集")
+		}
+		realEpID = bundle.Episodes[ep].ID
+	}
+	if realEpID == "" {
+		return []DanmakuItem{}, nil
+	}
+	all, ok := p.danmaku.get(realEpID)
+	if !ok {
+		var err error
+		if all, err = p.inst.Danmaku(ctx, realEpID); err != nil {
+			if errors.Is(err, plugin.ErrUnsupported) {
+				return []DanmakuItem{}, nil
+			}
+			return nil, err
+		}
+		p.danmaku.put(realEpID, all)
+	}
+	fromSec := (time.Duration(seg) * adaptDanmakuSeg).Seconds()
+	toSec := (time.Duration(seg+1) * adaptDanmakuSeg).Seconds()
+	out := []DanmakuItem{}
+	for _, it := range all {
+		text := strings.TrimSpace(it.Text)
+		sec := it.TimeMs / 1000.0
+		if text == "" || sec < fromSec || sec >= toSec {
+			continue
+		}
+		mode := it.Mode
+		if mode != 4 && mode != 5 {
+			mode = 1
+		}
+		out = append(out, DanmakuItem{
+			TimeSec: sec,
+			Text:    text,
+			Color:   adaptColor(it.Color),
+			Mode:    mode,
+			Size:    25,
+		})
+	}
+	slices.SortStableFunc(out, func(a, b DanmakuItem) int {
+		switch {
+		case a.TimeSec < b.TimeSec:
+			return -1
+		case a.TimeSec > b.TimeSec:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out, nil
+}
+
+func (p *pluginMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return SearchSection{Items: []MediaCard{}}, nil
+	}
+	page := max(1, adaptAtoi(cursor))
+	pg, err := p.inst.BrowseCatalog(ctx, plugin.BrowseQuery{
+		Query: q,
+		Page:  page,
+		Limit: pluginPageSize,
+	})
+	cards := p.catalogCards(pg.Cards)
+	seen := make(map[string]bool, len(cards))
+	for _, c := range cards {
+		seen[c.ID] = true
+	}
+
+	if page == 1 && p.manifest().HasCapability(plugin.CapAISearch) && (len(cards) < 3 || utf8.RuneCountInString(q) >= 10) {
+		aiCtx, cancel := context.WithTimeout(ctx, pluginAISearchTimeout)
+		aiRes, aiErr := p.inst.AISearch(aiCtx, q, nil)
+		cancel()
+		if aiErr == nil {
+			snippet := pluginAnswerSnippet(aiRes.Answer, 48)
+			for _, ac := range aiRes.Cards {
+				if ac.ID == "" || seen[ac.ID] {
+					continue
+				}
+				seen[ac.ID] = true
+				mc := p.catalogCard(ac)
+				mc.Badge = "AI找片"
+				if snippet != "" {
+					if mc.Subtitle == "" {
+						mc.Subtitle = snippet
+					} else {
+						mc.Subtitle = mc.Subtitle + " · " + snippet
+					}
+				}
+				cards = append(cards, mc)
+			}
+		}
+	}
+
+	if err != nil && len(cards) == 0 {
+		return SearchSection{}, err
+	}
+	var nextCursor string
+	if pg.HasMore {
+		nextCursor = strconv.Itoa(page + 1)
+	}
+	return SearchSection{
+		Items:      adaptCards(cards),
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (p *pluginMode) aiSearch(ctx context.Context, prompt string) (string, []MediaCard, error) {
+	res, err := p.inst.AISearch(ctx, prompt, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	return res.Answer, adaptCards(p.catalogCards(res.Cards)), nil
+}
+
+func pluginAnswerSnippet(answer string, maxRunes int) string {
+	flat := strings.Join(strings.Fields(strings.TrimSpace(answer)), " ")
+	if flat == "" || maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(flat) <= maxRunes {
+		return flat
+	}
+	runes := []rune(flat)
+	return string(runes[:maxRunes]) + "…"
+}
+
+func (p *pluginMode) Suggest(ctx context.Context, q string) ([]string, error) {
+	items, err := p.inst.Suggest(ctx, strings.TrimSpace(q))
+	if err != nil {
+		if errors.Is(err, plugin.ErrUnsupported) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return pluginSuggestionLabels(items), nil
+}
+
+func (p *pluginMode) Hot(ctx context.Context) ([]string, error) {
+	items, err := p.inst.Suggest(ctx, "")
+	if err != nil {
+		if errors.Is(err, plugin.ErrUnsupported) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return pluginSuggestionLabels(items), nil
+}
+
+func pluginSuggestionLabels(items []plugin.Suggestion) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		label := strings.TrimSpace(it.Label)
+		if label != "" && !slices.Contains(out, label) {
+			out = append(out, label)
+		}
+	}
+	return out
+}
+
+func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
+	hStore := p.hist()
+	if hStore == nil {
+		return nil
+	}
+	variantID := adaptFirst(r.ID, r.Card.ID)
+	if variantID == "" || r.PositionSec < 0 {
+		return nil
+	}
+	epNum := max(r.EpisodeIndex+1, 1)
+
+	p.mu.Lock()
+	meta := p.activePlays[variantID]
+	p.mu.Unlock()
+
+	prev, _ := hStore.Get(variantID)
+	var epID, epToken, epTitle, providerID string
+	if meta.episodeNum == epNum {
+		epID = meta.episodeID
+		epToken = meta.episodeToken
+		epTitle = meta.episodeTitle
+		providerID = meta.providerID
+	}
+	if (epID == "" || epToken == "") && p.bundles != nil {
+		if b, ok := p.bundles.get(variantID); ok && r.EpisodeIndex >= 0 && r.EpisodeIndex < len(b.Episodes) {
+			ep := b.Episodes[r.EpisodeIndex]
+			epID = adaptFirst(epID, ep.ID)
+			epToken = adaptFirst(epToken, ep.Token)
+			epTitle = adaptFirst(epTitle, ep.Title)
+		}
+	}
+	if prev.EpisodeNum == epNum {
+		epID = adaptFirst(epID, prev.EpisodeID)
+		epToken = adaptFirst(epToken, prev.EpisodeToken)
+		epTitle = adaptFirst(epTitle, prev.EpisodeTitle)
+	}
+	providerID = adaptFirst(providerID, meta.providerID, prev.ProviderID)
+
+	hStore.Put(plugin.HistoryEntry{
+		VariantID:    variantID,
+		Title:        adaptFirst(r.Card.Title, meta.title, prev.Title, variantID),
+		PosterURL:    adaptFirst(rawCover(r.Card.Cover), meta.posterURL, prev.PosterURL),
+		ContentKind:  adaptFirst(meta.contentKind, prev.ContentKind),
+		Remarks:      adaptFirst(r.Card.Badge, meta.remarks, prev.Remarks),
+		EpisodeID:    epID,
+		EpisodeToken: epToken,
+		EpisodeNum:   epNum,
+		EpisodeTitle: epTitle,
+		ProviderID:   providerID,
+		PositionSec:  float64(r.PositionSec),
+		DurationSec:  float64(r.DurationSec),
+		UpdatedAt:    time.Now().UTC(),
+	})
+	return hStore.Flush()
+}
+
+func (p *pluginMode) Recent(context.Context) ([]hub.Item, error) {
+	hStore := p.hist()
+	if hStore == nil {
+		return nil, nil
+	}
+	entries := hStore.List()
+	out := make([]hub.Item, 0, len(entries))
+	for _, e := range entries {
+		if e.VariantID == "" {
+			continue
+		}
+		out = append(out, hub.Item{
+			Source:    hub.Source(p.mode),
+			ID:        e.VariantID,
+			Episode:   max(e.EpisodeNum, 1),
+			Title:     e.Title,
+			Cover:     e.PosterURL,
+			Duration:  time.Duration(e.DurationSec * float64(time.Second)),
+			Progress:  time.Duration(e.PositionSec * float64(time.Second)),
+			WatchedAt: e.UpdatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (p *pluginMode) Auth(ctx context.Context) AuthState {
+	actx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	st, err := p.inst.AuthStatus(actx)
+	signedIn := err == nil && st.SignedIn
+	account := ""
+	if signedIn {
+		account = adaptFirst(st.Nickname, st.UserID)
+	}
+	m := p.manifest()
+	canImport := len(m.Capabilities) == 0 || m.HasCapability(plugin.CapCookieAuth)
+	return AuthState{
+		SignedIn:  signedIn,
+		Account:   account,
+		CanQR:     false,
+		CanImport: canImport,
+	}
+}
+
+func (p *pluginMode) QRStart(context.Context) (QRStart, error) {
+	return QRStart{}, ErrUnsupported(p.label() + "不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+}
+
+func (p *pluginMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
+	if m := p.manifest(); len(m.Capabilities) > 0 && !m.HasCapability(plugin.CapCookieAuth) {
+		return AuthState{}, ErrUnsupported(p.label() + "不支持导入 Cookie 登录")
+	}
+	cookieStr, err := extractPluginCookie(raw)
+	if err != nil {
+		return AuthState{}, errBadRequest(err.Error())
+	}
+	if err := p.inst.ImportCookie(cookieStr); err != nil {
+		if errors.Is(err, plugin.ErrUnsupported) {
+			return AuthState{}, ErrUnsupported(p.label() + "不支持导入 Cookie 登录")
+		}
+		return AuthState{}, errBadRequest("导入" + p.label() + " Cookie 失败：" + err.Error())
+	}
+	p.Trim()
+	return p.Auth(ctx), nil
+}
+
+func extractPluginCookie(raw []byte) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", errors.New("缺少 Cookie 内容")
+	}
+	var asStr string
+	if json.Unmarshal([]byte(trimmed), &asStr) == nil {
+		trimmed = strings.TrimSpace(asStr)
+	}
+	type cookieKV struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []cookieKV
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return "", errors.New("Cookie JSON 数组格式无效")
+		}
+		var pairs []string
+		for _, c := range arr {
+			k, v := strings.TrimSpace(c.Name), strings.TrimSpace(c.Value)
+			if k != "" && v != "" {
+				pairs = append(pairs, k+"="+v)
+			}
+		}
+		if len(pairs) == 0 {
+			return "", errors.New("Cookie 数组里没有有效的键值")
+		}
+		return strings.Join(pairs, "; "), nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj struct {
+			Cookie  string     `json:"cookie"`
+			Cookies []cookieKV `json:"cookies"`
+		}
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			if c := strings.TrimSpace(obj.Cookie); c != "" {
+				return c, nil
+			}
+			if len(obj.Cookies) > 0 {
+				var pairs []string
+				for _, c := range obj.Cookies {
+					k, v := strings.TrimSpace(c.Name), strings.TrimSpace(c.Value)
+					if k != "" && v != "" {
+						pairs = append(pairs, k+"="+v)
+					}
+				}
+				if len(pairs) > 0 {
+					return strings.Join(pairs, "; "), nil
+				}
+			}
+		}
+		var flat map[string]string
+		if json.Unmarshal([]byte(trimmed), &flat) == nil && len(flat) > 0 {
+			var pairs []string
+			for k, v := range flat {
+				k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+				if k != "" && v != "" {
+					pairs = append(pairs, k+"="+v)
+				}
+			}
+			if len(pairs) > 0 {
+				return strings.Join(pairs, "; "), nil
+			}
+		}
+		return "", errors.New("Cookie JSON 对象里缺少 cookie 字段")
+	}
+	return trimmed, nil
+}
+
+func (p *pluginMode) Logout(ctx context.Context) error {
+	p.Trim()
+	return p.inst.Logout(ctx)
+}
+
+// modeIcon serves GET /api/v1/modes/{mode}/icon.
+func (c *Core) modeIcon(w http.ResponseWriter, r *http.Request) {
+	pm, ok := c.pluginManifest(Mode(strings.TrimSpace(r.PathValue("mode"))))
+	if !ok {
+		writeError(w, errNotFound("图标不存在"))
+		return
+	}
+	switch {
+	case len(pm.PNGBytes) > 0:
+		writeImage(w, "image/png", pm.PNGBytes)
+	case len(pm.IconBytes) > 0:
+		writeImage(w, "image/svg+xml", pm.IconBytes)
+	default:
+		writeError(w, errNotFound("图标不存在"))
+	}
+}
+
+// modeAISearch serves POST /api/v1/modes/{mode}/ai_search.
+func (c *Core) modeAISearch(r *http.Request) (any, error) {
+	m, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	pm, ok := a.(*pluginMode)
+	if !ok || !pm.manifest().HasCapability(plugin.CapAISearch) {
+		return nil, ErrUnsupported(c.modeMetaOf(m).Label + "不支持 AI 智能找片")
+	}
+	var body struct {
+		Prompt string `json:"prompt"`
+		Query  string `json:"query"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		return nil, err
+	}
+	prompt := adaptFirst(strings.TrimSpace(body.Prompt), strings.TrimSpace(body.Query))
+	if prompt == "" {
+		return nil, errBadRequest("缺少 prompt")
+	}
+	answer, items, err := pm.aiSearch(r.Context(), prompt)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"answer": answer, "items": items}, nil
+}
+
+// listPlugins serves GET /api/v1/plugins.
+func (c *Core) listPlugins(*http.Request) (any, error) {
+	c.syncPluginModes()
+	var list []PluginInfo
+	if c.plugins != nil {
+		for _, m := range c.plugins.Manifests() {
+			list = append(list, toPluginInfo(m))
+		}
+	}
+	if list == nil {
+		list = []PluginInfo{}
+	}
+	return map[string]any{"plugins": list}, nil
+}
+
+// installPlugin serves POST /api/v1/plugins.
+func (c *Core) installPlugin(r *http.Request) (any, error) {
+	if c.plugins == nil {
+		return nil, ErrUnsupported("插件注册表未启用")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	if err != nil {
+		return nil, errBadRequest("请求没有传完：" + err.Error())
+	}
+	bundle, err := decodePluginBundle(raw)
+	if err != nil {
+		return nil, errBadRequest(err.Error())
+	}
+	c.profileMu.Lock()
+	defer c.profileMu.Unlock()
+	m, err := c.plugins.Install(bundle)
+	if err != nil {
+		return nil, errBadRequest(err.Error())
+	}
+	c.syncPluginModes()
+	c.env.settings.updateAllModes(c.allModes())
+	return map[string]any{"ok": true, "plugin": toPluginInfo(m)}, nil
+}
+
+// removePlugin serves DELETE /api/v1/plugins/{id}.
+func (c *Core) removePlugin(r *http.Request) (any, error) {
+	if c.plugins == nil {
+		return nil, ErrUnsupported("插件注册表未启用")
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		return nil, errBadRequest("缺少插件 id")
+	}
+	c.profileMu.Lock()
+	defer c.profileMu.Unlock()
+	m, ok := c.plugins.Manifest(id)
+	if !ok {
+		return nil, errNotFound("未知插件：" + id)
+	}
+	if m.Builtin {
+		return nil, errBadRequest("内置插件不能卸载")
+	}
+	if l := c.lazyModeOf(Mode(id)); l != nil {
+		l.reset()
+	}
+	if err := c.plugins.Remove(id); err != nil {
+		return nil, errBadRequest(err.Error())
+	}
+	c.syncPluginModes()
+	c.env.settings.updateAllModes(c.allModes())
+	return map[string]bool{"ok": true}, nil
+}
+
+// verifyPlugin serves POST /api/v1/plugins/{id}/verify.
+func (c *Core) verifyPlugin(r *http.Request) (any, error) {
+	if c.plugins == nil {
+		return nil, ErrUnsupported("插件注册表未启用")
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		return nil, errBadRequest("缺少插件 id")
+	}
+	probeNetwork := r.URL.Query().Get("probeNetwork") == "true"
+	var body struct {
+		ProbeNetwork *bool `json:"probeNetwork"`
+	}
+	if raw, _ := io.ReadAll(io.LimitReader(r.Body, 4096)); len(bytesTrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return nil, errBadRequest("请求格式不对：" + err.Error())
+		}
+		if body.ProbeNetwork != nil {
+			probeNetwork = *body.ProbeNetwork
+		}
+	}
+	inst, err := c.plugins.Open(id)
+	if err != nil {
+		return nil, errNotFound("未知插件：" + id)
+	}
+	return plugin.Verify(r.Context(), inst, probeNetwork), nil
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func decodePluginBundle(raw []byte) (plugin.Bundle, error) {
+	var b plugin.Bundle
+	if err := json.Unmarshal(raw, &b); err == nil && len(bytesTrimSpace(b.ManifestJSON)) > 0 && json.Valid(b.ManifestJSON) {
+		return b, nil
+	}
+	var flex struct {
+		ID           string                     `json:"id"`
+		ManifestJSON json.RawMessage            `json:"manifestJson"`
+		Manifest     json.RawMessage            `json:"manifest"`
+		Files        map[string]json.RawMessage `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &flex); err != nil {
+		return plugin.Bundle{}, fmt.Errorf("插件包 JSON 格式无效：%w", err)
+	}
+	mraw := bytesTrimSpace(flex.ManifestJSON)
+	if len(mraw) == 0 {
+		mraw = bytesTrimSpace(flex.Manifest)
+	}
+	if len(mraw) == 0 {
+		return plugin.Bundle{}, errors.New("缺少 manifestJson")
+	}
+	var manifestBytes []byte
+	if mraw[0] == '{' {
+		manifestBytes = mraw
+	} else {
+		var s string
+		if err := json.Unmarshal(mraw, &s); err != nil {
+			return plugin.Bundle{}, errors.New("manifestJson 格式无效")
+		}
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "{") {
+			manifestBytes = []byte(trimmed)
+		} else if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil && json.Valid(dec) {
+			manifestBytes = dec
+		} else {
+			return plugin.Bundle{}, errors.New("manifestJson 不是合法的 JSON")
+		}
+	}
+	files := make(map[string][]byte, len(flex.Files))
+	for name, val := range flex.Files {
+		var b64 []byte
+		if json.Unmarshal(val, &b64) == nil {
+			files[name] = b64
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(val, &s); err != nil {
+			return plugin.Bundle{}, fmt.Errorf("文件 %q 内容格式无效", name)
+		}
+		files[name] = []byte(s)
+	}
+	return plugin.Bundle{
+		ID:           strings.TrimSpace(flex.ID),
+		ManifestJSON: manifestBytes,
+		Files:        files,
+	}, nil
+}

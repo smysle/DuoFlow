@@ -1,0 +1,2170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b0e14">
+<title>MyDouyin 客厅伴侣管理台</title>
+<style>
+:root {
+  --bg: #0b0e14;
+  --surface: #131823;
+  --surface-2: #192030;
+  --input-bg: #0d111a;
+  --line: #263147;
+  --line-soft: #1e2738;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --dim: #64748b;
+  --accent: #0ea5e9;
+  --accent-hi: #38bdf8;
+  --accent-bg: rgba(14, 165, 233, 0.14);
+  --ok: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --warn: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.15);
+  --err: #f43f5e;
+  --err-bg: rgba(244, 63, 94, 0.15);
+  --gold: #fbbf24;
+  --gold-bg: rgba(251, 191, 36, 0.16);
+  --radius: 14px;
+  --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+}
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  min-height: 100dvh;
+}
+body {
+  padding-bottom: calc(32px + env(safe-area-inset-bottom));
+}
+[hidden] {
+  display: none !important;
+}
+.shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 16px;
+}
+.topbar {
+  border-bottom: 1px solid var(--line-soft);
+  background: rgba(11, 14, 20, 0.92);
+  backdrop-filter: blur(10px);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.topbar-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #0ea5e9, #2563eb);
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 16px;
+  color: #fff;
+  flex: none;
+  box-shadow: 0 4px 14px rgba(14, 165, 233, 0.28);
+}
+.brand-text {
+  min-width: 0;
+}
+.brand-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.brand-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nav-wrap {
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg);
+}
+nav.tabs {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 10px 16px;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+nav.tabs::-webkit-scrollbar {
+  display: none;
+}
+nav.tabs button {
+  flex: none;
+  min-height: 42px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+nav.tabs button:hover {
+  color: var(--text);
+  border-color: #364563;
+}
+nav.tabs button.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+main {
+  padding-top: 18px;
+}
+.tab-panel {
+  display: none;
+}
+.tab-panel.on {
+  display: block;
+}
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+@media (min-width: 780px) {
+  .grid-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.account-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+@media (min-width: 640px) {
+  .account-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 980px) {
+  .account-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.grid-2 > .card, .account-grid > .card {
+  margin-bottom: 0;
+}
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+.card-desc {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pill.ok {
+  background: var(--ok-bg);
+  border-color: rgba(34, 197, 94, 0.36);
+  color: #4ade80;
+}
+.pill.warn {
+  background: var(--warn-bg);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fbbf24;
+}
+.pill.err {
+  background: var(--err-bg);
+  border-color: rgba(244, 63, 94, 0.38);
+  color: #fb7185;
+}
+.pill.accent {
+  background: var(--accent-bg);
+  border-color: rgba(14, 165, 233, 0.38);
+  color: var(--accent-hi);
+}
+.pill.vip {
+  background: var(--gold-bg);
+  border-color: rgba(251, 191, 36, 0.42);
+  color: var(--gold);
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+label {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  margin: 12px 0 6px;
+}
+label:first-child {
+  margin-top: 0;
+}
+input[type="text"],
+input[type="url"],
+input[type="password"],
+textarea,
+select {
+  width: 100%;
+  min-height: 42px;
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  padding: 9px 12px;
+  font: inherit;
+  font-size: 16px;
+  transition: border-color 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+textarea {
+  min-height: 104px;
+  resize: vertical;
+  line-height: 1.45;
+}
+textarea.mono, input.mono {
+  font-family: var(--mono);
+  font-size: 14px;
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  margin-top: 10px;
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.check-row input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 42px;
+  min-width: 42px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s, background 0.15s, border-color 0.15s;
+  text-decoration: none;
+}
+.btn:hover:not(:disabled) {
+  background: #0284c7;
+}
+.btn:active:not(:disabled) {
+  opacity: 0.82;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn.block {
+  display: flex;
+  width: 100%;
+}
+.btn.alt {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--text);
+}
+.btn.alt:hover:not(:disabled) {
+  border-color: #3b4a6b;
+  background: #20293d;
+}
+.btn.danger {
+  background: var(--err-bg);
+  border-color: rgba(244, 63, 94, 0.35);
+  color: #fda4af;
+}
+.btn.danger:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.25);
+}
+.btn.ok {
+  background: #16a34a;
+  color: #fff;
+}
+.btn.sm {
+  min-height: 40px;
+  padding: 7px 12px;
+  font-size: 13px;
+}
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.btn-row > .grow {
+  flex: 1 1 130px;
+}
+.auth-wrap {
+  max-width: 440px;
+  margin: 48px auto;
+  padding: 0 16px;
+}
+.auth-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 24px 20px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.38);
+}
+.auth-card h1 {
+  margin: 0 0 6px;
+  font-size: 20px;
+}
+.auth-card p {
+  margin: 0 0 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.alert {
+  padding: 11px 13px;
+  border-radius: 10px;
+  font-size: 13px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  word-break: break-word;
+}
+.alert.err {
+  background: var(--err-bg);
+  border-color: rgba(244, 63, 94, 0.4);
+  color: #fecdd3;
+}
+.alert.tip {
+  background: rgba(14, 165, 233, 0.09);
+  border-color: rgba(14, 165, 233, 0.28);
+  color: #bae6fd;
+}
+.addr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.addr-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+}
+.addr-code {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent-hi);
+  word-break: break-all;
+}
+.pair-box {
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 12px;
+  text-align: center;
+}
+.pair-digits {
+  font-family: var(--mono);
+  font-size: clamp(30px, 7vw, 42px);
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  padding-left: 0.18em;
+  color: #fff;
+  line-height: 1.2;
+}
+.pair-digits.dim {
+  color: var(--dim);
+}
+.pair-timer {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pair-timer.expired {
+  color: #fb7185;
+}
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.stat-tile {
+  background: var(--input-bg);
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  padding: 12px;
+}
+.stat-num {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text);
+}
+.stat-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.cap-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.list-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 11px;
+  background: var(--input-bg);
+  border: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+.list-main {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.list-title {
+  font-weight: 600;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.list-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 3px;
+  word-break: break-all;
+}
+.list-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  background: var(--input-bg);
+  border: 1px dashed var(--line);
+  border-radius: 11px;
+}
+.kv-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.kv-box {
+  background: var(--input-bg);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.kv-k {
+  font-size: 12px;
+  color: var(--muted);
+}
+.kv-v {
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 3px;
+  word-break: break-all;
+}
+.acct-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+}
+.acct-user {
+  font-size: 13px;
+  color: var(--text);
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.acct-meta {
+  font-size: 12px;
+  color: var(--dim);
+  margin-top: 4px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.chip-btn {
+  min-height: 40px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chip-btn:hover, .chip-btn.on {
+  border-color: var(--accent);
+  color: var(--accent-hi);
+  background: var(--accent-bg);
+}
+.sr-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+dialog {
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 0;
+  width: min(460px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.58);
+}
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(4, 7, 14, 0.78);
+  backdrop-filter: blur(4px);
+}
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.dlg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.dlg-head h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+.dlg-body {
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+}
+.qr-stage {
+  width: min(264px, 72vw);
+  aspect-ratio: 1;
+  margin: 8px auto 14px;
+  padding: 14px;
+  border-radius: 16px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.qr-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  image-rendering: pixelated;
+  display: block;
+}
+.qr-placeholder {
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+.qr-status-wrap {
+  text-align: center;
+}
+#toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(22px + env(safe-area-inset-bottom));
+  transform: translateX(-50%) translateY(18px);
+  opacity: 0;
+  background: #1e2638;
+  border: 1px solid #354566;
+  color: var(--text);
+  padding: 10px 16px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 500;
+  transition: opacity 0.18s, transform 0.18s;
+  max-width: min(440px, 90vw);
+  pointer-events: none;
+  z-index: 60;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+#toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+#toast.err {
+  border-color: var(--err);
+  background: #2b131c;
+  color: #fecdd3;
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">M</div>
+      <div class="brand-text">
+        <h1 class="brand-title">
+          <span id="hdrServerName">MyDouyin 客厅伴侣</span>
+          <span id="hdrVersion" class="pill accent" hidden></span>
+        </h1>
+        <p class="brand-sub">NAS / Linux 无头伴侣管理台 · 配置、订阅源、扫码登录与历史同步</p>
+      </div>
+    </div>
+    <div class="topbar-actions" id="hdrActions" hidden>
+      <button type="button" class="btn alt sm" id="btnRefreshTab">刷新</button>
+      <button type="button" class="btn danger sm" id="btnLogout">退出管理</button>
+    </div>
+  </div>
+</header>
+
+<section id="loginView" class="auth-wrap" hidden>
+  <div class="auth-card">
+    <h1>管理员验证</h1>
+    <p>请输入伴侣服务管理口令（环境变量 <code>MYDOUYIN_ADMIN_TOKEN</code> 或容器数据目录 <code>/data/admin-token</code>）。</p>
+    <form id="loginForm">
+      <label for="loginToken">管理口令 (Admin Token)</label>
+      <input id="loginToken" type="password" class="mono" autocomplete="current-password" placeholder="粘贴 32 位管理口令…" required>
+      <div id="loginError" class="alert err" hidden></div>
+      <div class="btn-row">
+        <button type="submit" class="btn block" id="btnLoginSubmit">进入管理台</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<div id="appView" hidden>
+  <div class="nav-wrap">
+    <nav class="tabs" id="mainTabs" aria-label="管理台导航">
+      <button type="button" data-tab="status" class="on">伴侣配对</button>
+      <button type="button" data-tab="tvbox">订阅源与引擎</button>
+      <button type="button" data-tab="accounts">平台账号</button>
+      <button type="button" data-tab="settings">网络与 TTS</button>
+    </nav>
+  </div>
+
+  <main class="shell">
+    <!-- Tab 1: 伴侣配对 -->
+    <section id="tab-status" class="tab-panel on">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">局域网伴侣地址</h2>
+              <p class="card-desc">伴侣同步加密端口：<strong id="stPort">--</strong></p>
+            </div>
+            <span class="pill ok"><i class="dot"></i>运行中</span>
+          </div>
+          <div id="stLanList" class="addr-list"></div>
+          <div class="alert tip">在 Android TV 端「设置 → 客厅伴侣 → 手动输入地址」填写上方 IP:端口 与 6 位配对码即可跨网段连接</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">6 位电视配对码</h2>
+              <p class="card-desc">一次性动态配对口令，配对成功后持久信任</p>
+            </div>
+            <button type="button" class="btn alt sm" id="btnCopyPairCode">复制配对码</button>
+          </div>
+          <div class="pair-box">
+            <div id="stPairCode" class="pair-digits dim">------</div>
+            <div id="stPairTimer" class="pair-timer">点击下方按钮生成新配对码</div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn block" id="btnNewPairCode">生成新配对码</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">同步概览与伴侣能力</h2>
+            <p class="card-desc">已配对的 Android TV 启动后会自动拉取配置、登录态并双向合并观看历史</p>
+          </div>
+        </div>
+        <div class="stats-row">
+          <div class="stat-tile">
+            <div class="stat-num" id="stOnlineCount">0</div>
+            <div class="stat-label">当前在线设备</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-num" id="stDeviceCount">0</div>
+            <div class="stat-label">已配对电视总数</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-num" id="stHistoryCount">0</div>
+            <div class="stat-label">同步观看历史条数</div>
+          </div>
+        </div>
+        <div id="stCaps" class="cap-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">已配对设备</h2>
+            <p class="card-desc">解除配对后，对应电视需重新输入 6 位配对码方可连接</p>
+          </div>
+        </div>
+        <div id="stDevices" class="list-rows"></div>
+      </div>
+    </section>
+
+    <!-- Tab 2: 订阅源与引擎 -->
+    <section id="tab-tvbox" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Android TVBox T3 源引擎 (JVM)</h2>
+              <p class="card-desc">在 NAS 端无头运行 Jar 爬虫源，供局域网 Android TV 直接调用</p>
+            </div>
+            <span id="engStatePill" class="pill">检测中</span>
+          </div>
+          <div class="kv-list">
+            <div class="kv-box">
+              <div class="kv-k">Java 运行环境</div>
+              <div class="kv-v" id="engJavaInfo">--</div>
+            </div>
+            <div class="kv-box">
+              <div class="kv-k">引擎组件状态</div>
+              <div class="kv-v" id="engInstallInfo">--</div>
+            </div>
+          </div>
+          <div id="engBaseUrlBox" class="alert" hidden></div>
+          <div id="engErrorBox" class="alert err" hidden></div>
+          <div class="btn-row">
+            <button type="button" class="btn alt grow" id="btnEngInstall">下载安装引擎</button>
+            <button type="button" class="btn grow" id="btnEngStart">启动引擎</button>
+            <button type="button" class="btn danger grow" id="btnEngStop">停止引擎</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">TMDB 影视海报密钥</h2>
+              <p class="card-desc">用于影视详情页高清海报、简介与演职员元数据匹配</p>
+            </div>
+            <span id="tmdbStatePill" class="pill">未配置</span>
+          </div>
+          <form id="tmdbForm">
+            <label for="tmdbInput">TMDB v3 API Key</label>
+            <input id="tmdbInput" type="password" class="mono" autocomplete="off" placeholder="输入新的 TMDB API Key…">
+            <div class="btn-row">
+              <button type="submit" class="btn grow" id="btnTmdbSave">保存 TMDB Key</button>
+              <button type="button" class="btn danger" id="btnTmdbClear" hidden>清空已存密钥</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">添加 TVBox 订阅源</h2>
+            <p class="card-desc">添加多仓或单仓 JSON 订阅地址，电视端同步后即可直接选片播放</p>
+          </div>
+        </div>
+        <form id="sourceForm">
+          <div class="grid-2">
+            <div>
+              <label for="srcName">备注名称（可选）</label>
+              <input id="srcName" type="text" placeholder="例如：家庭主力影视源">
+            </div>
+            <div>
+              <label for="srcUrl">订阅源 URL</label>
+              <input id="srcUrl" type="text" inputmode="url" autocapitalize="off" class="mono" placeholder="https://example.com/tvbox.json" required>
+            </div>
+          </div>
+          <label class="check-row" for="srcActivate">
+            <input id="srcActivate" type="checkbox" checked>
+            <span>添加后立即设为当前激活订阅源</span>
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="btn" id="btnAddSource">添加订阅源</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">已保存订阅源</h2>
+            <p class="card-desc" id="srcActiveDesc">管理并切换同步给电视端的当前订阅源</p>
+          </div>
+        </div>
+        <div id="sourceList" class="list-rows"></div>
+      </div>
+
+      <div class="card" id="livesCard" hidden>
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">订阅解析直播源</h2>
+            <p class="card-desc">当前订阅内附带的直播列表</p>
+          </div>
+          <span class="pill accent" id="livesCountPill">0</span>
+        </div>
+        <div id="livesList" class="list-rows"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 平台账号 -->
+    <section id="tab-accounts" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">全平台登录态管理</h2>
+            <p class="card-desc">支持电脑浏览器管理，或「手机 A 打开本页亮出二维码 → 手机 B 扫码确认」，登录态自动同步到所有已配对电视</p>
+          </div>
+        </div>
+        <div id="accountsGrid" class="account-grid"></div>
+      </div>
+    </section>
+
+    <!-- Tab 4: 网络与 TTS -->
+    <section id="tab-settings" class="tab-panel">
+      <form id="settingsForm">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">伴侣名称与网络代理</h2>
+                <p class="card-desc">代理与地区配置将同步至已配对的 Android TV 客户端</p>
+              </div>
+            </div>
+            <label for="setServerName">伴侣显示名称</label>
+            <input id="setServerName" type="text" placeholder="例如：NAS 客厅伴侣">
+
+            <label for="setProxyUrl">HTTP / SOCKS5 代理地址（用于 YouTube / TikTok 等）</label>
+            <input id="setProxyUrl" type="text" class="mono" placeholder="http://192.168.1.2:7890 或 socks5://192.168.1.2:1080">
+
+            <label for="setTiktokRegion">TikTok 内容地区代码</label>
+            <input id="setTiktokRegion" type="text" class="mono" maxlength="8" placeholder="如 US / JP / KR / TW">
+            <div class="chips" id="regionChips">
+              <button type="button" class="chip-btn" data-region="US">US 美国</button>
+              <button type="button" class="chip-btn" data-region="JP">JP 日本</button>
+              <button type="button" class="chip-btn" data-region="KR">KR 韩国</button>
+              <button type="button" class="chip-btn" data-region="TW">TW 台湾</button>
+              <button type="button" class="chip-btn" data-region="SG">SG 新加坡</button>
+            </div>
+
+            <label for="setDanmakuBlock">弹幕屏蔽词（每行一个，或用逗号分隔）</label>
+            <textarea id="setDanmakuBlock" placeholder="剧透&#10;打卡&#10;第一"></textarea>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">OpenAI 兼容语音合成 (TTS)</h2>
+                <p class="card-desc">用于番茄小说听书等云端自然语音朗读同步</p>
+              </div>
+              <span id="ttsKeyPill" class="pill">未设置密钥</span>
+            </div>
+
+            <label for="setTtsProvider">接口协议 (Provider)</label>
+            <select id="setTtsProvider">
+              <option value="openai">openai（OpenAI 兼容接口）</option>
+            </select>
+
+            <label for="setTtsApiUrl">API 基础地址 (apiUrl)</label>
+            <input id="setTtsApiUrl" type="text" class="mono" placeholder="https://api.openai.com/v1">
+
+            <label for="setTtsApiKey">API 密钥 (apiKey)</label>
+            <input id="setTtsApiKey" type="password" class="mono" autocomplete="new-password" placeholder="留空则保持现有密钥不变">
+            <div class="btn-row" id="ttsClearRow" hidden>
+              <button type="button" class="btn danger sm" id="btnClearTtsKey">清除已保存的 TTS 密钥</button>
+            </div>
+
+            <label for="setTtsModel">模型名称 (model)</label>
+            <input id="setTtsModel" type="text" class="mono" placeholder="tts-1 或 gpt-4o-mini-tts">
+
+            <label for="setTtsVoice">朗读音色 (voice)</label>
+            <input id="setTtsVoice" type="text" class="mono" placeholder="alloy / nova / shimmer">
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="btn-row" style="margin-top:0;justify-content:flex-end">
+            <button type="submit" class="btn" id="btnSaveSettings">保存网络与 TTS 设置</button>
+          </div>
+        </div>
+      </form>
+    </section>
+  </main>
+</div>
+
+<!-- QR Login Modal -->
+<dialog id="qrDialog" closedby="any" aria-labelledby="qrTitle">
+  <div class="dlg-head">
+    <h1 id="qrTitle">扫码登录</h1>
+    <form method="dialog"><button type="submit" class="btn alt sm">关闭</button></form>
+  </div>
+  <div class="dlg-body">
+    <div class="qr-stage">
+      <img id="qrImg" alt="平台登录二维码" hidden>
+      <div id="qrLoading" class="qr-placeholder">正在获取二维码…</div>
+    </div>
+    <div class="qr-status-wrap">
+      <span id="qrStatePill" class="pill accent">准备中</span>
+      <p id="qrMessage" class="card-desc" style="margin-top:8px">请使用对应平台手机 App 扫描上方二维码</p>
+    </div>
+    <div class="alert tip">双手机配合：若当前正在手机浏览器查看本页，可直接用另一台手机扫描屏幕，或截图后在对应 App 扫一扫中从相册识别。</div>
+    <div class="btn-row">
+      <button type="button" class="btn alt block" id="btnRefreshQr">刷新二维码</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Cookie Import Modal -->
+<dialog id="cookieDialog" closedby="any" aria-labelledby="cookieTitle">
+  <div class="dlg-head">
+    <h1 id="cookieTitle">导入 Cookie</h1>
+    <form method="dialog"><button type="submit" class="btn alt sm">取消</button></form>
+  </div>
+  <div class="dlg-body">
+    <form id="cookieForm">
+      <label for="cookieTextarea">粘贴登录凭证数据</label>
+      <textarea id="cookieTextarea" class="mono" style="min-height:170px" placeholder="支持以下任意格式：&#10;1. 请求头 Cookie 字符串（如 SESSDATA=xxx; bili_jct=yyy）&#10;2. Cookie-Editor 导出的 JSON 数组（[{&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;}]）&#10;3. Netscape cookies.txt 多行文本&#10;4. 平台导出的会话 JSON 对象" required></textarea>
+      <div class="btn-row">
+        <button type="submit" class="btn block" id="btnCookieSubmit">导入并保存</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
+<!-- Action Confirm Modal -->
+<dialog id="confirmDialog" closedby="any" aria-labelledby="confirmTitle">
+  <div class="dlg-head">
+    <h1 id="confirmTitle">确认操作</h1>
+    <form method="dialog"><button type="submit" class="btn alt sm" autofocus>取消</button></form>
+  </div>
+  <div class="dlg-body">
+    <p id="confirmMessage" style="margin:0 0 16px;color:var(--muted);font-size:14px"></p>
+    <div class="btn-row">
+      <button type="button" class="btn alt grow" id="btnConfirmCancel">取消</button>
+      <button type="button" class="btn danger grow" id="btnConfirmOk">确认执行</button>
+    </div>
+  </div>
+</dialog>
+
+<span id="copyLive" class="sr-status" role="status"></span>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function() {
+  'use strict';
+
+  var $ = function(id) { return document.getElementById(id); };
+
+  var CAP_LABELS = {
+    'export': '配置与登录同步',
+    'history': '观看历史同步',
+    'tvbox-engine': 'TVBox 源引擎'
+  };
+
+  var state = {
+    authenticated: false,
+    activeTab: 'status',
+    pairCode: '',
+    pairExpiresAtMs: 0,
+    countdownTimer: 0,
+    qrPlatform: '',
+    qrLabel: '',
+    qrId: '',
+    qrPollTimer: 0,
+    qrPollSeq: 0,
+    qrInFlight: false,
+    cookiePlatform: '',
+    ttsKeySet: false,
+    confirmAction: null
+  };
+
+  // Light-dismiss fallback for browsers without native HTMLDialogElement.prototype.closedBy (e.g. iOS Safari).
+  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+    var outsideDialog = function(e, dlg) {
+      var r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    Array.prototype.forEach.call(document.querySelectorAll('dialog[closedby="any"]'), function(dlg) {
+      var pressedOutside = false;
+      dlg.addEventListener('pointerdown', function(e) {
+        pressedOutside = (e.target === dlg) && outsideDialog(e, dlg);
+      });
+      dlg.addEventListener('pointerup', function(e) {
+        if (pressedOutside && e.target === dlg && outsideDialog(e, dlg)) {
+          dlg.close();
+        }
+        pressedOutside = false;
+      });
+    });
+  }
+
+  var toastTimer = 0;
+  function toast(msg, isErr) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.className = isErr ? 'show err' : 'show';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {
+      el.className = '';
+    }, 2600);
+  }
+
+  var lastAnnounced = '';
+  function legacyCopy(text) {
+    var prev = document.activeElement;
+    var field = document.createElement('textarea');
+    field.value = text;
+    field.setAttribute('readonly', '');
+    field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0;pointer-events:none';
+    document.body.appendChild(field);
+    field.select();
+    try {
+      return document.execCommand('copy');
+    } finally {
+      field.remove();
+      if (prev && typeof prev.focus === 'function') {
+        prev.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function copyText(text, label) {
+    if (!text) {
+      toast('暂无可复制内容', true);
+      return;
+    }
+    var finish = function(ok) {
+      var msg = ok ? ('已复制' + (label ? ' ' + label : '')) : '复制失败，请长按手动复制';
+      toast(msg, !ok);
+      var liveMsg = msg === lastAnnounced ? (msg + '\u00A0') : msg;
+      lastAnnounced = liveMsg;
+      $('copyLive').textContent = liveMsg;
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(function() {
+        finish(true);
+      }, function() {
+        finish(legacyCopy(text));
+      });
+    } else {
+      finish(legacyCopy(text));
+    }
+  }
+
+  function api(method, url, body, opts) {
+    var options = {
+      method: method,
+      credentials: 'same-origin',
+      headers: {}
+    };
+    if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body === undefined ? {} : body);
+    }
+    return fetch(url, options).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (res.status === 401 && !(opts && opts.allow401)) {
+          enterLoggedOut();
+          throw new Error((data && (data.error && data.error.message || data.error)) || '登录状态已失效，请重新验证管理口令');
+        }
+        if (!res.ok) {
+          var errMsg = (data && typeof data.error === 'string' && data.error) ||
+            (data && data.error && data.error.message) ||
+            (data && data.message) ||
+            ('请求失败 (' + res.status + ')');
+          var err = new Error(errMsg);
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function setHeaderMeta(serverName, version) {
+    if (serverName) {
+      $('hdrServerName').textContent = serverName;
+    }
+    if (version) {
+      var v = String(version);
+      $('hdrVersion').textContent = v.charAt(0) === 'v' ? v : ('v' + v);
+      $('hdrVersion').hidden = false;
+    }
+  }
+
+  function enterLoggedOut() {
+    state.authenticated = false;
+    stopCountdown();
+    stopQrPoll();
+    closeOpenDialogs();
+    $('appView').hidden = true;
+    $('hdrActions').hidden = true;
+    $('loginView').hidden = false;
+    $('loginError').hidden = true;
+  }
+
+  function enterLoggedIn() {
+    state.authenticated = true;
+    $('loginView').hidden = true;
+    $('loginError').hidden = true;
+    $('loginToken').value = '';
+    $('hdrActions').hidden = false;
+    $('appView').hidden = false;
+    loadActiveTab();
+  }
+
+  function closeOpenDialogs() {
+    Array.prototype.forEach.call(document.querySelectorAll('dialog[open]'), function(d) {
+      d.close();
+    });
+  }
+
+  function openConfirm(title, message, okLabel, onConfirm) {
+    $('confirmTitle').textContent = title;
+    $('confirmMessage').textContent = message;
+    $('btnConfirmOk').textContent = okLabel || '确认';
+    state.confirmAction = onConfirm;
+    $('confirmDialog').showModal();
+  }
+
+  $('btnConfirmCancel').addEventListener('click', function() {
+    $('confirmDialog').close();
+  });
+  $('confirmDialog').addEventListener('close', function() {
+    state.confirmAction = null;
+  });
+  $('btnConfirmOk').addEventListener('click', function() {
+    var fn = state.confirmAction;
+    state.confirmAction = null;
+    $('confirmDialog').close();
+    if (typeof fn === 'function') fn();
+  });
+
+  // Session & Auth
+  function checkSession() {
+    api('GET', '/admin/api/session', undefined, { allow401: true }).then(function(data) {
+      setHeaderMeta(data.serverName, data.version);
+      if (data.authenticated) {
+        enterLoggedIn();
+      } else {
+        enterLoggedOut();
+      }
+    }).catch(function(err) {
+      enterLoggedOut();
+      toast(err.message || '无法连接伴侣管理服务', true);
+    });
+  }
+
+  $('loginForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var token = $('loginToken').value.trim();
+    if (!token) return;
+    var btn = $('btnLoginSubmit');
+    btn.disabled = true;
+    $('loginError').hidden = true;
+    api('POST', '/admin/api/login', { token: token }, { allow401: true }).then(function() {
+      toast('欢迎进入伴侣管理台');
+      return api('GET', '/admin/api/session', undefined, { allow401: true });
+    }).then(function(sess) {
+      if (sess) setHeaderMeta(sess.serverName, sess.version);
+      enterLoggedIn();
+    }).catch(function(err) {
+      $('loginError').textContent = err.message || '管理口令错误';
+      $('loginError').hidden = false;
+      $('loginToken').focus();
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnLogout').addEventListener('click', function() {
+    api('POST', '/admin/api/logout', {}).catch(function() {}).finally(function() {
+      enterLoggedOut();
+      toast('已退出管理会话');
+    });
+  });
+
+  $('btnRefreshTab').addEventListener('click', function() {
+    loadActiveTab(true);
+  });
+
+  // Tabs
+  $('mainTabs').addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-tab]');
+    if (!btn) return;
+    var tab = btn.getAttribute('data-tab');
+    state.activeTab = tab;
+    Array.prototype.forEach.call($('mainTabs').querySelectorAll('button[data-tab]'), function(b) {
+      b.classList.toggle('on', b === btn);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.tab-panel'), function(sec) {
+      sec.classList.toggle('on', sec.id === 'tab-' + tab);
+    });
+    loadActiveTab();
+  });
+
+  function loadActiveTab(manual) {
+    if (!state.authenticated) return;
+    var p;
+    if (state.activeTab === 'status') p = loadStatus();
+    else if (state.activeTab === 'tvbox') p = loadTvbox();
+    else if (state.activeTab === 'accounts') p = loadAccounts();
+    else if (state.activeTab === 'settings') p = loadSettings();
+    if (manual && p) {
+      p.then(function() { toast('已刷新最新状态'); }).catch(function() {});
+    }
+  }
+
+  function formatTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var pad = function(n) { return n < 10 ? '0' + n : String(n); };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  // Tab 1: Status & Pairing
+  function stopCountdown() {
+    if (state.countdownTimer) {
+      clearInterval(state.countdownTimer);
+      state.countdownTimer = 0;
+    }
+  }
+
+  function updatePairCountdown() {
+    var codeEl = $('stPairCode');
+    var timerEl = $('stPairTimer');
+    if (!state.pairCode) {
+      codeEl.textContent = '------';
+      codeEl.className = 'pair-digits dim';
+      timerEl.textContent = '点击下方「生成新配对码」获取 6 位配对口令';
+      timerEl.className = 'pair-timer';
+      return;
+    }
+    if (!state.pairExpiresAtMs) {
+      codeEl.textContent = state.pairCode;
+      codeEl.className = 'pair-digits';
+      timerEl.textContent = '配对码有效';
+      timerEl.className = 'pair-timer';
+      return;
+    }
+    var remainSec = Math.floor((state.pairExpiresAtMs - Date.now()) / 1000);
+    if (remainSec <= 0) {
+      codeEl.textContent = state.pairCode;
+      codeEl.className = 'pair-digits dim';
+      timerEl.textContent = '配对码已过期，请重新生成';
+      timerEl.className = 'pair-timer expired';
+      stopCountdown();
+      return;
+    }
+    codeEl.textContent = state.pairCode;
+    codeEl.className = 'pair-digits';
+    var mins = Math.floor(remainSec / 60);
+    var secs = remainSec % 60;
+    timerEl.textContent = '有效期剩余 ' + (mins < 10 ? '0' + mins : mins) + ':' + (secs < 10 ? '0' + secs : secs);
+    timerEl.className = 'pair-timer';
+  }
+
+  function setPairState(code, expiresAt) {
+    state.pairCode = code ? String(code).trim() : '';
+    var parsed = expiresAt ? Date.parse(expiresAt) : 0;
+    state.pairExpiresAtMs = isNaN(parsed) ? 0 : parsed;
+    stopCountdown();
+    updatePairCountdown();
+    if (state.pairCode && state.pairExpiresAtMs > Date.now()) {
+      state.countdownTimer = setInterval(updatePairCountdown, 1000);
+    }
+  }
+
+  function renderStatus(data) {
+    setHeaderMeta(data.serverName, data.version);
+    var port = data.companionPort || 43220;
+    $('stPort').textContent = String(port);
+
+    var addrs = Array.isArray(data.lanAddrs) && data.lanAddrs.length > 0
+      ? data.lanAddrs
+      : [(location.hostname || '127.0.0.1') + ':' + port];
+    var lanBox = $('stLanList');
+    lanBox.textContent = '';
+    addrs.forEach(function(addr) {
+      var row = document.createElement('div');
+      row.className = 'addr-item';
+      var code = document.createElement('span');
+      code.className = 'addr-code';
+      code.textContent = addr;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn alt sm';
+      btn.textContent = '复制地址';
+      btn.addEventListener('click', function() {
+        copyText(addr, addr);
+      });
+      row.appendChild(code);
+      row.appendChild(btn);
+      lanBox.appendChild(row);
+    });
+
+    setPairState(data.pairCode, data.pairExpiresAt);
+
+    var devices = Array.isArray(data.devices) ? data.devices : [];
+    $('stOnlineCount').textContent = String(data.onlineCount || 0);
+    $('stDeviceCount').textContent = String(devices.length);
+    $('stHistoryCount').textContent = String(data.historyCount || 0);
+
+    var capsBox = $('stCaps');
+    capsBox.textContent = '';
+    var caps = Array.isArray(data.capabilities) ? data.capabilities : [];
+    ['export', 'history', 'tvbox-engine'].forEach(function(cap) {
+      var enabled = caps.indexOf(cap) !== -1;
+      var badge = document.createElement('span');
+      badge.className = enabled ? 'pill ok' : 'pill';
+      var dot = document.createElement('i');
+      dot.className = 'dot';
+      badge.appendChild(dot);
+      badge.appendChild(document.createTextNode(CAP_LABELS[cap] + (enabled ? '' : '（未启用）')));
+      capsBox.appendChild(badge);
+    });
+    caps.forEach(function(cap) {
+      if (CAP_LABELS[cap]) return;
+      var badge = document.createElement('span');
+      badge.className = 'pill ok';
+      badge.textContent = cap;
+      capsBox.appendChild(badge);
+    });
+
+    var devBox = $('stDevices');
+    devBox.textContent = '';
+    if (devices.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无已配对的电视设备。在 Android TV 端输入上方局域网地址与 6 位配对码即可完成连接。';
+      devBox.appendChild(empty);
+    } else {
+      devices.forEach(function(dev) {
+        var row = document.createElement('div');
+        row.className = 'list-item';
+        var main = document.createElement('div');
+        main.className = 'list-main';
+        var title = document.createElement('div');
+        title.className = 'list-title';
+        title.textContent = dev.name || 'Android TV 设备';
+        var sub = document.createElement('div');
+        sub.className = 'list-sub';
+        sub.textContent = 'ID: ' + dev.id + (dev.pairedAt ? ' · 配对于 ' + formatTime(dev.pairedAt) : '');
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        var actions = document.createElement('div');
+        actions.className = 'list-actions';
+        var unpairBtn = document.createElement('button');
+        unpairBtn.type = 'button';
+        unpairBtn.className = 'btn danger sm';
+        unpairBtn.textContent = '解除配对';
+        unpairBtn.addEventListener('click', function() {
+          openConfirm(
+            '解除设备配对',
+            '确定要解除「' + (dev.name || dev.id) + '」的配对关系吗？解除后该电视需要重新输入配对码连接。',
+            '解除配对',
+            function() {
+              unpairBtn.disabled = true;
+              api('DELETE', '/admin/api/devices/' + encodeURIComponent(dev.id), {}).then(function() {
+                toast('已解除设备配对');
+                loadStatus();
+              }).catch(function(err) {
+                toast(err.message || '解除配对失败', true);
+                unpairBtn.disabled = false;
+              });
+            }
+          );
+        });
+        actions.appendChild(unpairBtn);
+        row.appendChild(main);
+        row.appendChild(actions);
+        devBox.appendChild(row);
+      });
+    }
+  }
+
+  function loadStatus() {
+    return api('GET', '/admin/api/status').then(renderStatus).catch(function(err) {
+      toast(err.message || '读取伴侣状态失败', true);
+    });
+  }
+
+  $('btnCopyPairCode').addEventListener('click', function() {
+    copyText(state.pairCode, '配对码');
+  });
+
+  $('btnNewPairCode').addEventListener('click', function() {
+    var btn = $('btnNewPairCode');
+    btn.disabled = true;
+    api('POST', '/admin/api/pair/code', {}).then(function(res) {
+      setPairState(res.code || res.pairCode, res.expiresAt || res.pairExpiresAt);
+      toast('已生成新配对码：' + (res.code || res.pairCode || ''));
+    }).catch(function(err) {
+      toast(err.message || '生成配对码失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  // Tab 2: TVBox Subscriptions & JVM Engine
+  function renderEngine(eng) {
+    eng = eng || {};
+    var pill = $('engStatePill');
+    if (eng.running) {
+      pill.className = 'pill ok';
+      pill.textContent = '运行中';
+    } else if (eng.installed) {
+      pill.className = 'pill warn';
+      pill.textContent = '已停止';
+    } else {
+      pill.className = 'pill';
+      pill.textContent = '未安装';
+    }
+    $('engJavaInfo').textContent = eng.javaFound
+      ? ('已就绪' + (eng.javaVersion ? ' (' + eng.javaVersion + ')' : ''))
+      : '未检测到 Java (需 JRE 21+)';
+    $('engInstallInfo').textContent = eng.installed
+      ? (eng.running ? '组件已安装并运行' : '组件已安装（未启动）')
+      : '尚未下载引擎 Jar';
+
+    if (eng.baseUrl) {
+      $('engBaseUrlBox').textContent = '引擎内部监听地址：' + eng.baseUrl;
+      $('engBaseUrlBox').hidden = false;
+    } else {
+      $('engBaseUrlBox').hidden = true;
+    }
+
+    if (eng.error) {
+      $('engErrorBox').textContent = eng.error;
+      $('engErrorBox').hidden = false;
+    } else {
+      $('engErrorBox').hidden = true;
+    }
+
+    $('btnEngInstall').disabled = Boolean(eng.running);
+    $('btnEngStart').disabled = !eng.javaFound || Boolean(eng.running);
+    $('btnEngStop').disabled = !eng.running;
+  }
+
+  function renderTvbox(data) {
+    data = data || {};
+    renderEngine(data.engine);
+
+    var tmdbSet = Boolean(data.tmdbApiKeySet);
+    $('tmdbStatePill').className = tmdbSet ? 'pill ok' : 'pill';
+    $('tmdbStatePill').textContent = tmdbSet ? '已配置' : '未配置';
+    $('btnTmdbClear').hidden = !tmdbSet;
+
+    var activeUrl = data.activeSourceUrl || '';
+    $('srcActiveDesc').textContent = activeUrl
+      ? ('当前激活源：' + activeUrl)
+      : '尚未激活任何 TVBox 订阅源';
+
+    var listBox = $('sourceList');
+    listBox.textContent = '';
+    var sources = Array.isArray(data.sources) ? data.sources : [];
+    if (sources.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无已保存的 TVBox 订阅源，请在上方表单添加订阅 URL。';
+      listBox.appendChild(empty);
+    } else {
+      sources.forEach(function(src) {
+        var isActive = Boolean(src.active) || (activeUrl && src.url === activeUrl);
+        var row = document.createElement('div');
+        row.className = 'list-item';
+
+        var main = document.createElement('div');
+        main.className = 'list-main';
+        var title = document.createElement('div');
+        title.className = 'list-title';
+        title.appendChild(document.createTextNode(src.name || 'TVBox 订阅源'));
+
+        if (isActive) {
+          var actBadge = document.createElement('span');
+          actBadge.className = 'pill ok';
+          actBadge.textContent = '当前使用';
+          title.appendChild(actBadge);
+        }
+        var countBadge = document.createElement('span');
+        countBadge.className = 'pill accent';
+        countBadge.textContent = (src.siteCount || 0) + ' 个站点';
+        title.appendChild(countBadge);
+
+        var sub = document.createElement('div');
+        sub.className = 'list-sub';
+        sub.textContent = src.url;
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        var actions = document.createElement('div');
+        actions.className = 'list-actions';
+        if (!isActive) {
+          var actBtn = document.createElement('button');
+          actBtn.type = 'button';
+          actBtn.className = 'btn alt sm';
+          actBtn.textContent = '设为当前';
+          actBtn.addEventListener('click', function() {
+            actBtn.disabled = true;
+            api('POST', '/admin/api/tvbox/sources/activate', { url: src.url }).then(function(res) {
+              toast('已切换当前订阅源');
+              if (res && Array.isArray(res.sources)) renderTvbox(res);
+              else loadTvbox();
+            }).catch(function(err) {
+              toast(err.message || '切换订阅源失败', true);
+              actBtn.disabled = false;
+            });
+          });
+          actions.appendChild(actBtn);
+        }
+
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn danger sm';
+        delBtn.textContent = '删除';
+        delBtn.addEventListener('click', function() {
+          openConfirm(
+            '删除订阅源',
+            '确定要删除订阅源「' + (src.name || src.url) + '」吗？',
+            '删除',
+            function() {
+              delBtn.disabled = true;
+              api('DELETE', '/admin/api/tvbox/sources', { url: src.url }).then(function(res) {
+                toast('已删除订阅源');
+                if (res && Array.isArray(res.sources)) renderTvbox(res);
+                else loadTvbox();
+              }).catch(function(err) {
+                toast(err.message || '删除订阅源失败', true);
+                delBtn.disabled = false;
+              });
+            }
+          );
+        });
+        actions.appendChild(delBtn);
+
+        row.appendChild(main);
+        row.appendChild(actions);
+        listBox.appendChild(row);
+      });
+    }
+
+    var lives = Array.isArray(data.lives) ? data.lives : [];
+    if (lives.length > 0) {
+      $('livesCard').hidden = false;
+      $('livesCountPill').textContent = lives.length + ' 项';
+      var livesBox = $('livesList');
+      livesBox.textContent = '';
+      lives.forEach(function(lv) {
+        var row = document.createElement('div');
+        row.className = 'list-item';
+        var main = document.createElement('div');
+        main.className = 'list-main';
+        var t = document.createElement('div');
+        t.className = 'list-title';
+        t.textContent = lv.name || '直播源';
+        var s = document.createElement('div');
+        s.className = 'list-sub';
+        s.textContent = lv.url || '';
+        main.appendChild(t);
+        main.appendChild(s);
+        row.appendChild(main);
+        livesBox.appendChild(row);
+      });
+    } else {
+      $('livesCard').hidden = true;
+    }
+  }
+
+  function loadTvbox() {
+    return api('GET', '/admin/api/tvbox').then(renderTvbox).catch(function(err) {
+      toast(err.message || '读取订阅源状态失败', true);
+    });
+  }
+
+  $('sourceForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var name = $('srcName').value.trim();
+    var url = $('srcUrl').value.trim();
+    var activate = $('srcActivate').checked;
+    if (!url) {
+      toast('请填写订阅源 URL', true);
+      return;
+    }
+    var btn = $('btnAddSource');
+    btn.disabled = true;
+    api('POST', '/admin/api/tvbox/sources', {
+      name: name,
+      url: url,
+      activate: activate
+    }).then(function(res) {
+      $('srcName').value = '';
+      $('srcUrl').value = '';
+      toast('订阅源已添加');
+      if (res && Array.isArray(res.sources)) renderTvbox(res);
+      else loadTvbox();
+    }).catch(function(err) {
+      toast(err.message || '添加订阅源失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('tmdbForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var key = $('tmdbInput').value.trim();
+    if (!key) {
+      toast('请输入要保存的 TMDB API Key', true);
+      return;
+    }
+    var btn = $('btnTmdbSave');
+    btn.disabled = true;
+    api('PUT', '/admin/api/tvbox/tmdb', { apiKey: key }).then(function() {
+      $('tmdbInput').value = '';
+      toast('TMDB API Key 已保存');
+      loadTvbox();
+    }).catch(function(err) {
+      toast(err.message || '保存 TMDB Key 失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnTmdbClear').addEventListener('click', function() {
+    var btn = $('btnTmdbClear');
+    btn.disabled = true;
+    api('PUT', '/admin/api/tvbox/tmdb', { apiKey: '' }).then(function() {
+      $('tmdbInput').value = '';
+      toast('已清空 TMDB API Key');
+      loadTvbox();
+    }).catch(function(err) {
+      toast(err.message || '清空失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  function runEngineAction(action, okMsg) {
+    var btns = [$('btnEngInstall'), $('btnEngStart'), $('btnEngStop')];
+    btns.forEach(function(b) { b.disabled = true; });
+    api('POST', '/admin/api/tvbox/engine', { action: action }).then(function(res) {
+      toast(okMsg);
+      if (res && res.engine) renderEngine(res.engine);
+      else loadTvbox();
+    }).catch(function(err) {
+      toast(err.message || '引擎操作失败', true);
+      loadTvbox();
+    });
+  }
+
+  $('btnEngInstall').addEventListener('click', function() { runEngineAction('install', 'TVBox 引擎安装完成'); });
+  $('btnEngStart').addEventListener('click', function() { runEngineAction('start', 'TVBox 引擎已启动'); });
+  $('btnEngStop').addEventListener('click', function() { runEngineAction('stop', 'TVBox 引擎已停止'); });
+
+  // Tab 3: Platform Accounts, QR Modal & Cookie Modal
+  function renderAccounts(data) {
+    var accounts = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+    var grid = $('accountsGrid');
+    grid.textContent = '';
+    if (accounts.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂未读取到平台列表';
+      grid.appendChild(empty);
+      return;
+    }
+
+    accounts.forEach(function(acct) {
+      var card = document.createElement('div');
+      card.className = 'card acct-card';
+
+      var top = document.createElement('div');
+      var head = document.createElement('div');
+      head.className = 'card-head';
+      head.style.marginBottom = '6px';
+
+      var title = document.createElement('h3');
+      title.className = 'card-title';
+      title.textContent = acct.label || acct.platform;
+
+      var pill = document.createElement('span');
+      pill.className = acct.loggedIn ? 'pill ok' : 'pill';
+      pill.textContent = acct.loggedIn ? '已登录' : '未登录';
+
+      head.appendChild(title);
+      head.appendChild(pill);
+      top.appendChild(head);
+
+      var userRow = document.createElement('div');
+      userRow.className = 'acct-user';
+      if (acct.loggedIn) {
+        userRow.appendChild(document.createTextNode(acct.username ? ('账号：' + acct.username) : '已保存有效登录凭证'));
+        if (acct.vip) {
+          var vip = document.createElement('span');
+          vip.className = 'pill vip';
+          vip.textContent = 'VIP';
+          userRow.appendChild(vip);
+        }
+      } else {
+        userRow.style.color = 'var(--muted)';
+        userRow.textContent = '未配置登录态';
+      }
+      top.appendChild(userRow);
+
+      if (acct.updatedAt) {
+        var meta = document.createElement('div');
+        meta.className = 'acct-meta';
+        meta.textContent = '更新于 ' + formatTime(acct.updatedAt);
+        top.appendChild(meta);
+      }
+
+      var actions = document.createElement('div');
+      actions.className = 'btn-row';
+      if (acct.supportsQr) {
+        var qrBtn = document.createElement('button');
+        qrBtn.type = 'button';
+        qrBtn.className = 'btn sm grow';
+        qrBtn.textContent = '扫码登录';
+        qrBtn.addEventListener('click', function() {
+          openQrModal(acct.platform, acct.label || acct.platform);
+        });
+        actions.appendChild(qrBtn);
+      }
+      if (acct.supportsCookie) {
+        var ckBtn = document.createElement('button');
+        ckBtn.type = 'button';
+        ckBtn.className = acct.supportsQr ? 'btn alt sm grow' : 'btn sm grow';
+        ckBtn.textContent = '导入 Cookie';
+        ckBtn.addEventListener('click', function() {
+          openCookieModal(acct.platform, acct.label || acct.platform);
+        });
+        actions.appendChild(ckBtn);
+      }
+      if (acct.loggedIn) {
+        var outBtn = document.createElement('button');
+        outBtn.type = 'button';
+        outBtn.className = 'btn danger sm';
+        outBtn.textContent = '退出账号';
+        outBtn.addEventListener('click', function() {
+          openConfirm(
+            '退出平台账号',
+            '确定要清除「' + (acct.label || acct.platform) + '」在伴侣服务上的登录态吗？',
+            '退出账号',
+            function() {
+              outBtn.disabled = true;
+              api('DELETE', '/admin/api/accounts/' + encodeURIComponent(acct.platform), {}).then(function() {
+                toast('已退出 ' + (acct.label || acct.platform));
+                loadAccounts();
+              }).catch(function(err) {
+                toast(err.message || '退出账号失败', true);
+                outBtn.disabled = false;
+              });
+            }
+          );
+        });
+        actions.appendChild(outBtn);
+      }
+
+      card.appendChild(top);
+      card.appendChild(actions);
+      grid.appendChild(card);
+    });
+  }
+
+  function loadAccounts() {
+    return api('GET', '/admin/api/accounts').then(renderAccounts).catch(function(err) {
+      toast(err.message || '读取平台账号失败', true);
+    });
+  }
+
+  function stopQrPoll() {
+    state.qrPollSeq += 1;
+    state.qrInFlight = false;
+    if (state.qrPollTimer) {
+      clearInterval(state.qrPollTimer);
+      state.qrPollTimer = 0;
+    }
+  }
+
+  function setQrUiState(kind, pillText, msgText) {
+    var pill = $('qrStatePill');
+    pill.className = 'pill ' + kind;
+    pill.textContent = pillText;
+    $('qrMessage').textContent = msgText;
+  }
+
+  function startQrSession() {
+    if (!state.qrPlatform) return;
+    stopQrPoll();
+    var seq = state.qrPollSeq;
+    $('qrImg').hidden = true;
+    $('qrImg').removeAttribute('src');
+    $('qrLoading').textContent = '正在获取二维码…';
+    $('qrLoading').hidden = false;
+    $('btnRefreshQr').disabled = true;
+    setQrUiState('accent', '加载中', '正在向平台请求登录二维码…');
+
+    api('POST', '/admin/api/accounts/' + encodeURIComponent(state.qrPlatform) + '/qr/start', {}).then(function(res) {
+      if (seq !== state.qrPollSeq || !$('qrDialog').open) return;
+      state.qrId = res.qrId || '';
+      if (res.qrImageDataUrl) {
+        $('qrImg').src = res.qrImageDataUrl;
+        $('qrImg').hidden = false;
+        $('qrLoading').hidden = true;
+      } else {
+        $('qrLoading').textContent = '未返回二维码图像';
+      }
+      var waitHint = '请打开「' + state.qrLabel + '」手机 App 扫码登录';
+      if (res.expiresIn) {
+        waitHint += '（有效期约 ' + res.expiresIn + ' 秒）';
+      }
+      setQrUiState('accent', '等待扫码', waitHint);
+      state.qrPollTimer = setInterval(function() {
+        pollQrOnce(seq);
+      }, 2000);
+    }).catch(function(err) {
+      if (seq !== state.qrPollSeq) return;
+      $('qrLoading').textContent = '获取失败';
+      setQrUiState('err', '获取失败', err.message || '无法创建二维码会话');
+    }).finally(function() {
+      $('btnRefreshQr').disabled = false;
+    });
+  }
+
+  function pollQrOnce(seq) {
+    if (seq !== state.qrPollSeq || !$('qrDialog').open || !state.qrPlatform || !state.qrId || state.qrInFlight) {
+      return;
+    }
+    state.qrInFlight = true;
+    var url = '/admin/api/accounts/' + encodeURIComponent(state.qrPlatform) + '/qr/poll?qrId=' + encodeURIComponent(state.qrId);
+    api('GET', url).then(function(res) {
+      if (seq !== state.qrPollSeq || !$('qrDialog').open) return;
+      var st = res.state || 'waiting';
+      if (st === 'waiting') {
+        setQrUiState('accent', '等待扫码', res.message || ('请打开「' + state.qrLabel + '」手机 App 扫描二维码'));
+      } else if (st === 'scanned') {
+        setQrUiState('warn', '已扫码', res.message || '请在手机 App 上点击确认登录…');
+      } else if (st === 'confirmed') {
+        stopQrPoll();
+        setQrUiState('ok', '登录成功', res.message || '登录凭证已保存并准备同步至电视');
+        toast(state.qrLabel + ' 扫码登录成功');
+        loadAccounts();
+        setTimeout(function() {
+          if ($('qrDialog').open) $('qrDialog').close();
+        }, 550);
+      } else if (st === 'expired') {
+        stopQrPoll();
+        setQrUiState('err', '二维码已过期', res.message || '二维码已超时失效，请点击下方按钮刷新');
+      }
+    }).catch(function(err) {
+      if (seq !== state.qrPollSeq) return;
+      stopQrPoll();
+      setQrUiState('err', '轮询中断', err.message || '二维码状态查询失败，请刷新重试');
+    }).finally(function() {
+      state.qrInFlight = false;
+    });
+  }
+
+  function openQrModal(platform, label) {
+    state.qrPlatform = platform;
+    state.qrLabel = label;
+    state.qrId = '';
+    $('qrTitle').textContent = label + ' · 扫码登录';
+    if (!$('qrDialog').open) {
+      $('qrDialog').showModal();
+    }
+    startQrSession();
+  }
+
+  $('btnRefreshQr').addEventListener('click', function() {
+    startQrSession();
+  });
+  $('qrDialog').addEventListener('close', function() {
+    stopQrPoll();
+  });
+
+  function openCookieModal(platform, label) {
+    state.cookiePlatform = platform;
+    $('cookieTitle').textContent = label + ' · 导入 Cookie';
+    $('cookieTextarea').value = '';
+    if (!$('cookieDialog').open) {
+      $('cookieDialog').showModal();
+    }
+    $('cookieTextarea').focus();
+  }
+
+  $('cookieForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var raw = $('cookieTextarea').value.trim();
+    if (!raw || !state.cookiePlatform) {
+      toast('请先粘贴 Cookie 内容', true);
+      return;
+    }
+    var btn = $('btnCookieSubmit');
+    btn.disabled = true;
+    api('POST', '/admin/api/accounts/' + encodeURIComponent(state.cookiePlatform) + '/cookie', {
+      cookie: raw
+    }).then(function() {
+      $('cookieTextarea').value = '';
+      $('cookieDialog').close();
+      toast('Cookie 导入成功');
+      loadAccounts();
+    }).catch(function(err) {
+      toast(err.message || 'Cookie 导入失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  // Tab 4: Network & TTS Settings
+  function syncRegionChips(region) {
+    var upper = (region || '').trim().toUpperCase();
+    Array.prototype.forEach.call($('regionChips').querySelectorAll('button[data-region]'), function(b) {
+      b.classList.toggle('on', b.getAttribute('data-region') === upper);
+    });
+  }
+
+  $('regionChips').addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-region]');
+    if (!btn) return;
+    var r = btn.getAttribute('data-region');
+    $('setTiktokRegion').value = r;
+    syncRegionChips(r);
+  });
+  $('setTiktokRegion').addEventListener('input', function() {
+    syncRegionChips($('setTiktokRegion').value);
+  });
+
+  function parseDanmakuBlock(text) {
+    if (!text) return [];
+    var seen = Object.create(null);
+    var out = [];
+    text.split(/[\r\n,，]+/).forEach(function(item) {
+      var s = item.trim();
+      if (s && !seen[s]) {
+        seen[s] = true;
+        out.push(s);
+      }
+    });
+    return out;
+  }
+
+  function renderSettings(data) {
+    data = data || {};
+    $('setServerName').value = data.serverName || '';
+    $('setProxyUrl').value = data.proxyUrl || '';
+    $('setTiktokRegion').value = data.tiktokRegion || '';
+    syncRegionChips(data.tiktokRegion || '');
+
+    var block = Array.isArray(data.danmakuBlock) ? data.danmakuBlock : [];
+    $('setDanmakuBlock').value = block.join('\n');
+
+    var tts = data.tts || {};
+    $('setTtsProvider').value = tts.provider || 'openai';
+    $('setTtsApiUrl').value = tts.apiUrl || '';
+    $('setTtsApiKey').value = '';
+    $('setTtsModel').value = tts.model || '';
+    $('setTtsVoice').value = tts.voice || '';
+
+    state.ttsKeySet = Boolean(tts.apiKeySet);
+    $('ttsKeyPill').className = state.ttsKeySet ? 'pill ok' : 'pill';
+    $('ttsKeyPill').textContent = state.ttsKeySet ? '已保存密钥' : '未设置密钥';
+    $('setTtsApiKey').placeholder = state.ttsKeySet ? '已保存密钥（留空保持不变，输入新值则覆盖）' : '输入 OpenAI 兼容 API Key（可选）';
+    $('ttsClearRow').hidden = !state.ttsKeySet;
+  }
+
+  function loadSettings() {
+    return api('GET', '/admin/api/settings').then(renderSettings).catch(function(err) {
+      toast(err.message || '读取设置失败', true);
+    });
+  }
+
+  function buildSettingsPayload(apiKeyOverride) {
+    var tts = {
+      provider: $('setTtsProvider').value || 'openai',
+      apiUrl: $('setTtsApiUrl').value.trim(),
+      model: $('setTtsModel').value.trim(),
+      voice: $('setTtsVoice').value.trim()
+    };
+    var keyVal = apiKeyOverride !== undefined ? apiKeyOverride : $('setTtsApiKey').value.trim();
+    if (keyVal !== '') {
+      tts.apiKey = keyVal;
+    }
+    return {
+      serverName: $('setServerName').value.trim(),
+      proxyUrl: $('setProxyUrl').value.trim(),
+      tiktokRegion: $('setTiktokRegion').value.trim().toUpperCase(),
+      danmakuBlock: parseDanmakuBlock($('setDanmakuBlock').value),
+      tts: tts
+    };
+  }
+
+  $('settingsForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var btn = $('btnSaveSettings');
+    btn.disabled = true;
+    var payload = buildSettingsPayload();
+    api('PUT', '/admin/api/settings', payload).then(function(res) {
+      toast('网络与 TTS 设置已保存');
+      if (payload.serverName) setHeaderMeta(payload.serverName);
+      if (res && (res.tts || res.serverName !== undefined)) renderSettings(res);
+      else loadSettings();
+    }).catch(function(err) {
+      toast(err.message || '保存设置失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnClearTtsKey').addEventListener('click', function() {
+    var btn = $('btnClearTtsKey');
+    btn.disabled = true;
+    var payload = buildSettingsPayload('__clear__');
+    api('PUT', '/admin/api/settings', payload).then(function(res) {
+      $('setTtsApiKey').value = '';
+      toast('已清除保存的 TTS API 密钥');
+      if (res && (res.tts || res.serverName !== undefined)) renderSettings(res);
+      else loadSettings();
+    }).catch(function(err) {
+      toast(err.message || '清除密钥失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden && state.authenticated && state.activeTab === 'status') {
+      loadStatus();
+    }
+  });
+
+  checkSession();
+})();
+</script>
+</body>
+</html>

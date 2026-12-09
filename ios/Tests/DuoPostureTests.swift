@@ -1,0 +1,352 @@
+import SwiftUI
+import XCTest
+@testable import DuoFlow
+
+final class DuoPostureTests: XCTestCase {
+    func testIPhoneDuoCoverDisplayResolvesFolded() {
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .closed,
+            hingeAngleRadians: 0,
+            containerSize: CGSize(width: 466, height: 678),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(m.posture, .folded)
+        XCTAssertFalse(m.supportsSideBySide)
+        XCTAssertFalse(m.supportsBookSpread)
+        XCTAssertFalse(m.isUnfoldedPortrait)
+        XCTAssertFalse(m.isTabletop)
+        XCTAssertEqual(m.gridColumns(forAspect: "2:3"), 2)
+    }
+
+    func testIPhoneDuoUnfoldedLandscapeResolvesSideBySideAndBookSpread() throws {
+        let crease = DuoCreaseRegion(frame: CGRect(x: 470, y: 0, width: 11, height: 669), isHorizontal: false, isActive: true)
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: crease
+        )
+        XCTAssertEqual(m.posture, .unfolded)
+        XCTAssertFalse(m.isUnfoldedPortrait)
+        XCTAssertFalse(m.hasHorizontalCrease)
+        XCTAssertTrue(m.supportsSideBySide)
+        XCTAssertTrue(m.supportsBookSpread)
+        XCTAssertGreaterThanOrEqual(m.gridColumns(forAspect: "2:3"), 4)
+
+        let split = DuoSplitGeometry.resolve(
+            metrics: m,
+            containerSize: CGSize(width: 951, height: 669),
+            originInRoot: .zero,
+            splitRatio: 0.52
+        )
+        XCTAssertEqual(split.mode, .sideBySide)
+        XCTAssertTrue(split.usesPhysicalCrease)
+        XCTAssertLessThanOrEqual(split.primaryFrame.maxX, crease.frame.minX + 1)
+        let secondaryFrame = try XCTUnwrap(split.secondaryFrame)
+        XCTAssertGreaterThanOrEqual(secondaryFrame.minX, crease.frame.maxX - 1)
+    }
+
+    func testIPhoneDuoLandscapePartiallyOpenWithoutDivisionResolvesUnfoldedNotTabletop() {
+        // On iPhone Duo, 951×669 landscape has a vertical hinge (book posture), NOT a horizontal tabletop hinge.
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: .pi / 2,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(m.posture, .unfolded)
+        XCTAssertFalse(m.isTabletop)
+        XCTAssertFalse(m.hasHorizontalCrease)
+        XCTAssertFalse(m.isUnfoldedPortrait)
+        XCTAssertTrue(m.supportsSideBySide)
+        XCTAssertTrue(m.supportsBookSpread)
+    }
+
+    func testIPhoneDuoPortraitPartiallyOpenWithoutDivisionResolvesTabletop() {
+        // On iPhone Duo, 669×951 portrait has a horizontal hinge, so partiallyOpen activates tabletop mode.
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: .pi / 2,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(m.posture, .tabletop)
+        XCTAssertTrue(m.isTabletop)
+        XCTAssertTrue(m.hasHorizontalCrease)
+        XCTAssertFalse(m.supportsSideBySide)
+        XCTAssertFalse(m.supportsBookSpread)
+    }
+
+    func testIPhoneDuoUnfoldedPortraitDisablesSideBySideAndBookSpread() {
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(m.posture, .unfolded)
+        XCTAssertTrue(m.isUnfoldedPortrait)
+        XCTAssertTrue(m.hasHorizontalCrease)
+        XCTAssertFalse(m.supportsSideBySide)
+        XCTAssertFalse(m.supportsBookSpread)
+    }
+
+    func testStandardIPhoneLandscapeUnknownHingeResolvesFolded() {
+        // iPhone 15/16 Pro landscape (852×393, compact width) -> folded.
+        let compactPhone = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 852, height: 393),
+            isRegularWidth: false,
+            isRegularHeight: false,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(compactPhone.posture, .folded)
+        XCTAssertFalse(compactPhone.supportsSideBySide)
+        XCTAssertFalse(compactPhone.supportsBookSpread)
+
+        // iPhone Pro Max landscape (932×430, regular width size class) -> STILL folded because short edge < 550 pt.
+        let maxPhone = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 932, height: 430),
+            isRegularWidth: true,
+            isRegularHeight: false,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(maxPhone.posture, .folded)
+        XCTAssertFalse(maxPhone.supportsSideBySide)
+        XCTAssertFalse(maxPhone.supportsBookSpread)
+    }
+
+    func testIPhoneDuoHalfFoldedHorizontalCreaseResolvesTabletop() {
+        let crease = DuoCreaseRegion(frame: CGRect(x: 0, y: 330, width: 951, height: 10), isHorizontal: true, isActive: true)
+        let m = DuoLayoutMetrics.resolve(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: .pi / 2,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: false,
+            verticalBarEdge: .unspecified,
+            divisionRegion: crease
+        )
+        XCTAssertEqual(m.posture, .tabletop)
+        XCTAssertTrue(m.isTabletop)
+    }
+
+    func testSplitGeometryHonorsAsymmetricSidebarRatiosAndNeverCrushesSecondaryPane() throws {
+        let crease = DuoCreaseRegion(frame: CGRect(x: 475, y: 0, width: 10, height: 669), isHorizontal: false, isActive: true)
+        let metrics = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: crease
+        )
+        let contentSize = CGSize(width: 862, height: 669)
+
+        // Settings sidebar ratio (0.34) — both direct and rail-offset root origin, even with respectsCrease: true.
+        for origin in [CGPoint.zero, CGPoint(x: 89, y: 0)] {
+            let settingsSplit = DuoSplitGeometry.resolve(
+                metrics: metrics,
+                containerSize: contentSize,
+                originInRoot: origin,
+                splitRatio: 0.34,
+                respectsCrease: true
+            )
+            XCTAssertEqual(settingsSplit.mode, .sideBySide)
+            XCTAssertFalse(settingsSplit.usesPhysicalCrease)
+            let secondary = try XCTUnwrap(settingsSplit.secondaryFrame)
+            XCTAssertGreaterThanOrEqual(secondary.width, 320)
+            XCTAssertEqual(settingsSplit.primaryFrame.width / (contentSize.width - 1), 0.34, accuracy: 0.02)
+            XCTAssertEqual(
+                settingsSplit.primaryFrame.width + (settingsSplit.dividerFrame?.width ?? 0) + secondary.width,
+                contentSize.width,
+                accuracy: 0.5
+            )
+        }
+
+        // Live groups sidebar ratio (0.28) — honors narrower sidebar and leaves generous secondary pane.
+        for origin in [CGPoint.zero, CGPoint(x: 89, y: 0)] {
+            let liveSplit = DuoSplitGeometry.resolve(
+                metrics: metrics,
+                containerSize: contentSize,
+                originInRoot: origin,
+                splitRatio: 0.28,
+                respectsCrease: true
+            )
+            XCTAssertEqual(liveSplit.mode, .sideBySide)
+            XCTAssertFalse(liveSplit.usesPhysicalCrease)
+            let secondary = try XCTUnwrap(liveSplit.secondaryFrame)
+            XCTAssertGreaterThanOrEqual(secondary.width, 320)
+            XCTAssertEqual(liveSplit.primaryFrame.width / (contentSize.width - 1), 0.28, accuracy: 0.02)
+            XCTAssertEqual(
+                liveSplit.primaryFrame.width + (liveSplit.dividerFrame?.width ?? 0) + secondary.width,
+                contentSize.width,
+                accuracy: 0.5
+            )
+        }
+    }
+
+    func testSplitGeometryUnfoldedPortraitWithHorizontalCreaseStacksVertically() throws {
+        let horizontalCrease = DuoCreaseRegion(frame: CGRect(x: 0, y: 470, width: 669, height: 11), isHorizontal: true, isActive: true)
+        let metrics = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: horizontalCrease
+        )
+        XCTAssertTrue(metrics.isUnfoldedPortrait)
+        XCTAssertFalse(metrics.supportsSideBySide)
+
+        let split = DuoSplitGeometry.resolve(
+            metrics: metrics,
+            containerSize: CGSize(width: 669, height: 951),
+            originInRoot: .zero,
+            splitRatio: 0.52,
+            respectsCrease: true
+        )
+        XCTAssertEqual(split.mode, .stackedVertical)
+        XCTAssertTrue(split.isHorizontalDivider)
+        XCTAssertTrue(split.usesPhysicalCrease)
+        XCTAssertEqual(split.primaryFrame.width, 669, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(split.primaryFrame.maxY, horizontalCrease.frame.minY + 1)
+
+        let divider = try XCTUnwrap(split.dividerFrame)
+        let secondary = try XCTUnwrap(split.secondaryFrame)
+        XCTAssertEqual(secondary.width, 669, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(secondary.minY, horizontalCrease.frame.maxY - 1)
+        XCTAssertEqual(
+            split.primaryFrame.height + divider.height + secondary.height,
+            951,
+            accuracy: 0.5
+        )
+    }
+
+    func testReaderSpreadGeometryZeroOverflowForNarrowAndSeamlessCreases() {
+        let containerSize = CGSize(width: 951, height: 669)
+        let prefs = ReaderPreferences()
+
+        // Narrow 8pt physical crease -> padded cleanly to spine minimum with exact width conservation.
+        let narrowCrease = DuoCreaseRegion(frame: CGRect(x: 471, y: 0, width: 8, height: 669), isHorizontal: false, isActive: true)
+        let narrowSpread = ReaderSpreadGeometry.resolve(
+            containerSize: containerSize,
+            originInRoot: .zero,
+            divisionRegion: narrowCrease,
+            preferences: prefs
+        )
+        XCTAssertEqual(
+            narrowSpread.leftPaneWidth + narrowSpread.creaseWidth + narrowSpread.rightPaneWidth,
+            containerSize.width,
+            accuracy: 0.001
+        )
+        XCTAssertGreaterThanOrEqual(narrowSpread.creaseWidth, 16)
+        XCTAssertGreaterThan(narrowSpread.columnTextWidth, 100)
+
+        // Seamless 0pt crease -> still sums exactly to containerSize.width with zero overflow.
+        let seamlessCrease = DuoCreaseRegion(frame: CGRect(x: 475, y: 0, width: 0, height: 669), isHorizontal: false, isActive: true)
+        let seamlessSpread = ReaderSpreadGeometry.resolve(
+            containerSize: containerSize,
+            originInRoot: .zero,
+            divisionRegion: seamlessCrease,
+            preferences: prefs
+        )
+        XCTAssertEqual(
+            seamlessSpread.leftPaneWidth + seamlessSpread.creaseWidth + seamlessSpread.rightPaneWidth,
+            containerSize.width,
+            accuracy: 0.001
+        )
+        XCTAssertGreaterThanOrEqual(seamlessSpread.creaseWidth, 16)
+        XCTAssertGreaterThan(seamlessSpread.columnTextWidth, 100)
+
+        // Nil crease fallback also conserves width exactly.
+        let fallbackSpread = ReaderSpreadGeometry.resolve(
+            containerSize: containerSize,
+            originInRoot: .zero,
+            divisionRegion: nil,
+            preferences: prefs
+        )
+        XCTAssertEqual(
+            fallbackSpread.leftPaneWidth + fallbackSpread.creaseWidth + fallbackSpread.rightPaneWidth,
+            containerSize.width,
+            accuracy: 0.001
+        )
+    }
+
+    func testGridColumnsRespectsSafeAreaInsetsViaContentSize() {
+        let fullWidth = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets()
+        )
+        let insetWidth = DuoLayoutMetrics.resolve(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 0, leading: 100, bottom: 0, trailing: 100)
+        )
+
+        XCTAssertEqual(fullWidth.contentSize.width, 951, accuracy: 0.5)
+        XCTAssertEqual(insetWidth.contentSize.width, 751, accuracy: 0.5)
+        XCTAssertEqual(fullWidth.gridColumns(forAspect: "2:3"), 5)
+        XCTAssertEqual(insetWidth.gridColumns(forAspect: "2:3"), 4)
+        XCTAssertLessThan(insetWidth.gridColumns(forAspect: "2:3"), fullWidth.gridColumns(forAspect: "2:3"))
+        XCTAssertLessThan(insetWidth.gridColumns(forAspect: "16:9"), fullWidth.gridColumns(forAspect: "16:9"))
+    }
+
+    @MainActor
+    func testSimulatedUnfoldedOnCompactWidthEnablesSideBySideAndSpread() {
+        let store = DuoPostureStore(
+            initial: DuoLayoutMetrics(
+                posture: .folded,
+                containerSize: CGSize(width: 390, height: 844),
+                isRegularWidth: false,
+                isRegularHeight: true
+            )
+        )
+        XCTAssertFalse(store.effectiveMetrics.supportsSideBySide)
+        store.simulatedPostureOverride = .unfolded
+        XCTAssertTrue(store.effectiveMetrics.supportsSideBySide)
+        XCTAssertTrue(store.effectiveMetrics.supportsBookSpread)
+    }
+
+    func testModeGroupMemoryRoundTrip() {
+        var mem = ModeGroupMemory()
+        mem = mem.remembering(.tiktok)
+        mem = mem.remembering(.youtube)
+        let decoded = ModeGroupMemory.decode(mem.encode())
+        XCTAssertEqual(decoded.primaryMode(for: .shortVideo, currentMode: .bili), .tiktok)
+        XCTAssertEqual(decoded.primaryMode(for: .videoCommunity, currentMode: .douyin), .youtube)
+    }
+}

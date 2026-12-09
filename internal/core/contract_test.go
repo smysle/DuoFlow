@@ -1,0 +1,683 @@
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+var updateContract = flag.Bool("update-contract", false, "rewrite testdata/contract_fixtures.json from Go wire types")
+
+func contractFixtures() map[string]any {
+	watchedAt := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+	card := MediaCard{
+		Source:        ModeBili,
+		ID:            "BV1xx411c7mD",
+		Title:         "标题",
+		Subtitle:      "副标题或更新时间",
+		Author:        "UP主/导演",
+		AuthorID:      "12345",
+		Cover:         "https://example.com/cover.jpg",
+		CoverFormat:   "auto",
+		Aspect:        Aspect16x9,
+		Badge:         "4K · 12集全",
+		Score:         "9.2",
+		DurationSec:   620,
+		ProgressSec:   145,
+		Episode:       2,
+		TotalEpisodes: 12,
+		Ref:           0,
+		IsLive:        false,
+		IsVertical:    false,
+		WatchedAt:     &watchedAt,
+		Extra:         map[string]any{},
+	}
+	settings := defaultSettings
+	settings.DanmakuBlock = []string{"剧透"}
+	settings.PreferredQuality = "1080P"
+	settings.HiddenModes = []Mode{ModeTikTok}
+	settings.NewModesDisabled = true
+	settings.KnownModes = append([]Mode(nil), AllModes...)
+	return map[string]any{
+		"startCoreConfig": Config{
+			DeviceID:        "android-tv-uuid",
+			DeviceName:      "客厅电视",
+			AppVersion:      "0.2.87-tv",
+			SystemProxy:     "",
+			EnableRemoteWeb: true,
+			APIPort:         0,
+			RemotePort:      0,
+		},
+		"startCoreResult": Info{
+			APIBaseURL:   "http://127.0.0.1:43210",
+			MediaBaseURL: "http://127.0.0.1:43211",
+			RemoteWebURL: "http://192.168.1.100:43212/remote",
+			Token:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Error:        "",
+		},
+		"resumeCoreResult": Info{
+			APIBaseURL:          "http://127.0.0.1:43210",
+			MediaBaseURL:        "http://127.0.0.1:43211",
+			RemoteWebURL:        "http://192.168.1.100:43212/remote",
+			Token:               "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Error:               "",
+			PortsChanged:        true,
+			SessionsInvalidated: true,
+		},
+		"errorBody": map[string]any{
+			"error": Error{
+				Code:    "need_login",
+				Message: "需要登录哔哩哔哩后查看动态",
+				Action:  ActionLogin,
+			},
+		},
+		"modeInfo": ModeInfo{
+			ID:          ModeTVBox,
+			Name:        "MyTV",
+			Label:       "影视",
+			AccentColor: "#0EA5E9",
+			IsVertical:  false,
+			Ready:       true,
+			SignedIn:    false,
+			NeedsLogin:  false,
+			NeedsProxy:  false,
+		},
+		"modesResponse": map[string]any{
+			"modes": []ModeInfo{
+				{
+					ID:          ModeTVBox,
+					Name:        "MyTV",
+					Label:       "影视",
+					AccentColor: "#0EA5E9",
+					Ready:       true,
+				},
+				{
+					ID:          ModeLive,
+					Name:        "MyLive",
+					Label:       "聚合直播",
+					AccentColor: "#10B981",
+					Ready:       true,
+				},
+			},
+		},
+		"mediaCard": card,
+		"channelsResponse": map[string]any{
+			"channels": []ChannelTab{
+				{ID: "discover", Title: "发现", Kind: "shelves"},
+				{ID: "live", Title: "直播", Kind: "live"},
+			},
+		},
+		"feedPage": FeedPage{
+			Hero: nil,
+			Shelves: []Shelf{
+				{
+					ID:      "hot",
+					Title:   "热门精选",
+					Aspect:  Aspect2x3,
+					Items:   []MediaCard{},
+					HasMore: false,
+					Cursor:  "",
+				},
+			},
+			Items: []MediaCard{},
+			Filters: []FilterGroup{
+				{
+					Key:     "type",
+					Label:   "分类",
+					Options: []FilterOption{{Value: "", Label: "全部"}},
+				},
+			},
+			NextCursor: "",
+			HasMore:    false,
+		},
+		"detail": Detail{
+			Card:        card,
+			Description: "剧情简介",
+			Tags:        []string{"剧情", "科幻"},
+			Year:        "2026",
+			Area:        "中国大陆",
+			Actors:      []string{"演员A"},
+			Routes: []Route{
+				{
+					ID:   "route-0",
+					Name: "主线路",
+					Episodes: []Episode{
+						{Index: 0, ID: "ep1", Title: "第1集", Ref: 1001, DurationSec: 2700, URL: "", Extra: map[string]any{}},
+					},
+				},
+			},
+			ResumeRouteID:      "route-0",
+			ResumeEpisodeIndex: 0,
+			ResumePositionSec:  0,
+			Related:            []MediaCard{},
+			CanCollect:         true,
+			Collected:          false,
+			CanFollow:          false,
+			Followed:           false,
+		},
+		"playRequest": PlayRequest{
+			Source:       ModeBili,
+			ID:           "BV1xx411c7mD",
+			RouteID:      "",
+			EpisodeIndex: 0,
+			EpisodeID:    "",
+			Quality:      "",
+			Extra:        map[string]any{},
+		},
+		"playSession": PlaySession{
+			SessionID:         "sess-1",
+			Source:            ModeBili,
+			ID:                "BV1xx411c7mD",
+			Title:             "标题",
+			Subtitle:          "第1集",
+			Author:            "UP主",
+			Cover:             "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fc.jpg&source=bili",
+			IsLive:            false,
+			IsVertical:        false,
+			AspectRatio:       1.7777,
+			StreamURL:         "http://127.0.0.1:43211/s/xxxx/stream.m3u8",
+			StreamType:        "hls",
+			Headers:           map[string]string{},
+			AudioURL:          "",
+			DurationSec:       620,
+			ResumePositionSec: 145,
+			SkipIntroSec:      0,
+			SkipOutroSec:      0,
+			Qualities:         []Quality{{ID: "80", Label: "1080P 高清", Active: true}},
+			Routes:            []RouteRef{{ID: "route-0", Name: "主线路", Active: true}},
+			Episodes:          []Episode{},
+			Subtitles: []Subtitle{
+				{ID: "zh-en", Label: "中英双语", Lang: "zh-Hans", URL: "http://127.0.0.1:43210/api/v1/subtitle?id=1", Format: "vtt", Bilingual: true},
+			},
+			Danmaku: DanmakuInfo{
+				Supported:  true,
+				Mode:       "vod",
+				Endpoint:   "/api/v1/danmaku?source=bili&id=BV1xx411c7mD&ep=0",
+				WSEndpoint: "",
+			},
+			Actions: PlayActions{
+				CanLike:      true,
+				Liked:        false,
+				CanCollect:   true,
+				Collected:    false,
+				CanFollow:    true,
+				Followed:     false,
+				LikeCount:    1234,
+				CommentCount: 56,
+			},
+			NextCard: nil,
+		},
+		"progressReport": ProgressReport{
+			SessionID:    "sess-1",
+			Source:       ModeBili,
+			ID:           "BV1xx411c7mD",
+			EpisodeIndex: 0,
+			Ref:          1001,
+			PositionSec:  145,
+			DurationSec:  620,
+			Finished:     false,
+			Card:         card,
+		},
+		"interaction": Interaction{
+			Source:   ModeBili,
+			ID:       "BV1xx411c7mD",
+			AuthorID: "12345",
+			Action:   "like",
+			On:       true,
+		},
+		"commentPage": CommentPage{
+			Items: []Comment{
+				{ID: "c1", Author: "观众", Avatar: "", Text: "不错", TimeText: "刚刚", LikeCount: 3, ReplyCount: 1},
+			},
+			NextCursor: "p2",
+			HasMore:    true,
+		},
+		"searchResponse": map[string]any{
+			"sections": []SearchSection{
+				{Source: ModeBili, Label: "B站", Items: []MediaCard{card}, Error: "", NextCursor: "2"},
+			},
+		},
+		"danmakuPage": map[string]any{
+			"items": []DanmakuItem{
+				{TimeSec: 1.5, Text: "前方高能", Color: "#ff0000", Mode: 5, Size: 25},
+			},
+		},
+		"qrStart": QRStart{
+			SessionID:       "qr-1",
+			QRURL:           "https://example.com/qr",
+			UserCode:        "ABCD-1234",
+			VerificationURL: "https://example.com/device",
+			ExpiresInSec:    180,
+			PollIntervalSec: 5,
+			Hint:            "请扫码登录",
+		},
+		"qrPoll": QRPoll{
+			QRURL:    "https://example.com/qr-refreshed",
+			SlowDown: true,
+			Status:   QRWaiting,
+			Account:  "",
+			Message:  "等待扫码",
+		},
+		"settings": settings,
+		"eventRemoteSearch": Event{
+			Type:    EvRemoteSearch,
+			Payload: map[string]any{"query": "三体", "mode": "all"},
+		},
+		"bridgeRequest": bridgeRequest{
+			ID:     "req-1",
+			Method: "webview.eval",
+			Params: map[string]any{
+				"url":       "https://www.youtube.com/robots.txt",
+				"js":        "1+1",
+				"timeoutMs": 15000,
+				"blank":     true,
+			},
+		},
+		"bridgeReply": bridgeReply{
+			ID:     "req-1",
+			Result: json.RawMessage(`{"value":"2","cookies":[]}`),
+			Error:  "",
+		},
+		"health": map[string]any{
+			"ok":              true,
+			"version":         version,
+			"remoteWebUrl":    "http://192.168.1.100:43212/remote",
+			"companionOnline": false,
+		},
+		"tvUpdate": TVUpdate{
+			Current: "0.2.90",
+			Latest:  "0.2.91",
+			Newer:   true,
+			Notes:   "- 修复九宫格输入",
+			Asset:   "mydouyin-tv-0.2.91-arm64-v8a.apk",
+		},
+		"tvDownload": TVDownload{
+			State: "ready",
+			Asset: "mydouyin-tv-0.2.91-arm64-v8a.apk",
+			Done:  18145861,
+			Total: 18145861,
+			Path:  "/data/user/0/dev.margbug.mydouyin.tv/cache/core/update/1/mydouyin-tv-0.2.91-arm64-v8a.apk",
+			Error: "",
+		},
+		"suggestResponse": map[string]any{
+			"suggestions": []string{"三体"},
+			"hot":         []string{"热门"},
+			"recent":      []string{"三体"},
+		},
+		"historyResponse": map[string]any{
+			"items": []MediaCard{card},
+		},
+		"tvboxSources": map[string]any{
+			"subscriptions": []tvboxSubView{{ID: "sub-1", Name: "主源", URL: "https://example.com/sub.json", Active: true}},
+			"disks":         []tvboxDiskView{{ID: "disk-1", Name: "NAS", Kind: "webdav", URL: "https://nas.example.com/dav", Username: "admin", RootPath: "/"}},
+			"lives":         []tvboxLiveView{{ID: "live-1", Name: "央视", URL: "https://example.com/live.m3u", FromSub: true}},
+			"activeSubId":   "sub-1",
+			"tmdbKey":       "",
+			"sites":         []tvboxSiteView{{Key: "site-1", Name: "主片库", Type: "CMS", Searchable: true, Active: true}},
+			"skippedType3":  []string{"爬虫站"},
+			"engineUrl":     "http://192.168.1.10:43220/engine",
+			"filterAds":     true,
+		},
+		"diskListing": map[string]any{
+			"entries": []map[string]any{
+				{"id": "remote:d1:/a.mp4", "cover": "", "name": "a.mp4", "path": "/a.mp4", "isDir": false, "size": 1024, "isVideo": true, "url": ""},
+			},
+		},
+		"liveGroups": map[string]any{
+			"groups": []map[string]any{
+				{"name": "央视", "channels": []map[string]any{{"id": "c1", "name": "CCTV1", "logo": "", "urls": []string{"http://example.com/1.m3u8"}, "group": "央视"}}},
+			},
+		},
+		"authStatus": map[string]any{
+			"modes": map[Mode]AuthState{
+				ModeBili: {SignedIn: true, Account: "user1", CanQR: true, CanImport: false},
+				ModeLive: {SignedIn: false, Account: "", CanQR: false, CanImport: true},
+			},
+		},
+		"proxyUpdate": map[string]any{
+			"proxyUrl": "http://127.0.0.1:7890",
+		},
+		"readChapter": ReadChapter{
+			BookID: "7200000000000000001", BookTitle: "四季", ItemID: "7200000000000000102", Title: "第二章 落雪",
+			Index: 1, Total: 3, PrevID: "7200000000000000101", NextID: "7200000000000000103",
+			Paragraphs: []string{"落雪了。", "天黑了。"}, Paragraph: 1, Notice: "这一章用了番茄的加密字体，有些字显示不出来",
+		},
+		"readProgress": ReadProgress{BookID: "7200000000000000001", ItemID: "7200000000000000102", Paragraph: 1},
+		"companionPeers": map[string]any{
+			"peers": []map[string]any{
+				{"id": "peer-1", "name": "书房电脑", "host": "192.168.1.10", "port": 43220, "ver": "1"},
+			},
+		},
+		"pairRequest": map[string]any{
+			"host": "192.168.1.10",
+			"port": 43220,
+			"code": "123456",
+		},
+		"pairResult": map[string]any{
+			"paired":   true,
+			"peerId":   "peer-1",
+			"peerName": "书房电脑",
+		},
+		"companionStatus": map[string]any{
+			"paired":       true,
+			"online":       true,
+			"peerId":       "peer-1",
+			"peerName":     "书房电脑",
+			"host":         "192.168.1.10",
+			"port":         43220,
+			"capabilities": []string{"handoff", "history"},
+			"lastSyncAt":   "2026-12-03T18:00:00Z",
+		},
+	}
+}
+
+// TestContractFixturesInSync guarantees internal/core/testdata/contract_fixtures.json
+// matches the real Go structs marshaled over /api/v1/* (decoded by Android's ContractJsonTest).
+func TestContractFixturesInSync(t *testing.T) {
+	got, err := json.MarshalIndent(contractFixtures(), "", "  ")
+	if err != nil {
+		t.Fatalf("marshal contract fixtures: %v", err)
+	}
+	got = append(got, '\n')
+	path := filepath.Join("testdata", "contract_fixtures.json")
+	if *updateContract {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s (run `go test ./internal/core -run TestContractFixturesInSync -update-contract`): %v", path, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s is out of sync with Go wire structs; update Kotlin Models.kt/ContractJsonTest.kt and run `go test ./internal/core -run TestContractFixturesInSync -update-contract`", path)
+	}
+}
+
+// TestCoreBridgeJNIExportsMatchKotlinAndBuildScript verifies JNI symbol parity
+// across cmd/tvcore/main.go, Kotlin CoreBridge.kt, and scripts/build-android-tv-core.sh.
+func TestCoreBridgeJNIExportsMatchKotlinAndBuildScript(t *testing.T) {
+	goSrc, err := os.ReadFile(filepath.Join("..", "..", "cmd", "tvcore", "main.go"))
+	if err != nil {
+		t.Fatalf("read cmd/tvcore/main.go: %v", err)
+	}
+	ktSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "main", "java", "dev", "margbug", "mydouyin", "tv", "core", "CoreBridge.kt"))
+	if err != nil {
+		t.Fatalf("read CoreBridge.kt: %v", err)
+	}
+	shSrc, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-android-tv-core.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/build-android-tv-core.sh: %v", err)
+	}
+
+	prefix := "Java_dev_margbug_mydouyin_tv_core_CoreBridge_"
+	goSyms := extractMatches(string(goSrc), `//export\s+`+prefix+`(\w+)`)
+	ktSyms := extractMatches(string(ktSrc), `external\s+fun\s+(\w+)\s*\(`)
+	shSyms := extractMatches(string(shSrc), prefix+`(\w+)`)
+
+	if len(goSyms) == 0 {
+		t.Fatal("no JNI exports found in cmd/tvcore/main.go")
+	}
+	if !reflect.DeepEqual(goSyms, ktSyms) {
+		t.Errorf("JNI export mismatch: cmd/tvcore=%v vs CoreBridge.kt=%v", goSyms, ktSyms)
+	}
+	if !reflect.DeepEqual(goSyms, shSyms) {
+		t.Errorf("JNI export mismatch: cmd/tvcore=%v vs build-android-tv-core.sh=%v", goSyms, shSyms)
+	}
+}
+
+// TestCoreRoutesCoverKotlinClientPaths verifies every HTTP method + /api/v1/* path
+// called by Kotlin CoreClient.kt is registered in internal/core/server.go.
+func TestCoreRoutesCoverKotlinClientPaths(t *testing.T) {
+	srvSrc, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatalf("read server.go: %v", err)
+	}
+	ktSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "main", "java", "dev", "margbug", "mydouyin", "tv", "core", "CoreClient.kt"))
+	if err != nil {
+		t.Fatalf("read CoreClient.kt: %v", err)
+	}
+
+	routeRe := regexp.MustCompile(`"(GET|POST|PUT|DELETE)\s+(/api/v1/[^"]+)"`)
+	paramRe := regexp.MustCompile(`\{[^}]+\}`)
+	routes := map[string]bool{}
+	for _, m := range routeRe.FindAllStringSubmatch(string(srvSrc), -1) {
+		routes[m[1]+" "+paramRe.ReplaceAllString(m[2], "{*}")] = true
+	}
+	if len(routes) == 0 {
+		t.Fatal("no /api/v1 routes parsed from server.go")
+	}
+
+	kt := string(ktSrc)
+	v1CallRe := regexp.MustCompile(`v1\(([^)]+)\)`)
+	locs := v1CallRe.FindAllStringSubmatchIndex(kt, -1)
+	if len(locs) == 0 {
+		t.Fatal("no v1(...) calls parsed from CoreClient.kt")
+	}
+	checked := 0
+	for _, loc := range locs {
+		argsStr := kt[loc[2]:loc[3]]
+		if strings.Contains(argsStr, "vararg ") {
+			continue // helper declaration `private fun v1(vararg segments: String)`
+		}
+		rawArgs := strings.Split(argsStr, ",")
+		var segs []string
+		for _, a := range rawArgs {
+			a = strings.TrimSpace(a)
+			if strings.HasPrefix(a, `"`) && strings.HasSuffix(a, `"`) {
+				segs = append(segs, strings.Trim(a, `"`))
+			} else if a != "" {
+				segs = append(segs, "{*}")
+			}
+		}
+		if len(segs) == 0 {
+			continue
+		}
+		// Infer HTTP method from the immediately preceding expression in CoreClient.kt.
+		prefixStart := max(0, loc[0]-64)
+		prefix := kt[prefixStart:loc[0]]
+		method := "GET"
+		switch {
+		case strings.Contains(prefix, `"DELETE"`):
+			method = "DELETE"
+		case strings.Contains(prefix, `"PUT"`):
+			method = "PUT"
+		case strings.Contains(prefix, `"POST"`), regexp.MustCompile(`\bpost\s*(<.*>)?\s*\(\s*$`).MatchString(prefix):
+			method = "POST"
+		case strings.Contains(prefix, "importAuth"):
+			method = "POST"
+		}
+		// Handle `val url = v1("auth", mode.id, "import").build()` followed by `execute("POST", url, ...)`
+		suffixEnd := min(len(kt), loc[1]+120)
+		suffix := kt[loc[1]:suffixEnd]
+		if m := regexp.MustCompile(`execute\(\s*"(GET|POST|PUT|DELETE)"`).FindStringSubmatch(suffix); len(m) == 2 {
+			method = m[1]
+		}
+		checked++
+		key := method + " /api/v1/" + strings.Join(segs, "/")
+		if !routes[key] {
+			t.Errorf("CoreClient.kt calls %q (from v1(%s)) which is not registered in internal/core/server.go", key, argsStr)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no v1(...) client calls verified")
+	}
+}
+
+// TestContractFixturesCoverCoreClientModels ensures any new @Serializable wire
+// model introduced in Models.kt and referenced by CoreClient.kt is also covered
+// by ContractJsonTest.kt (preventing silent Go/Kotlin contract drift).
+func TestContractFixturesCoverCoreClientModels(t *testing.T) {
+	modelsSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "main", "java", "dev", "margbug", "mydouyin", "tv", "core", "Models.kt"))
+	if err != nil {
+		t.Fatalf("read Models.kt: %v", err)
+	}
+	clientSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "main", "java", "dev", "margbug", "mydouyin", "tv", "core", "CoreClient.kt"))
+	if err != nil {
+		t.Fatalf("read CoreClient.kt: %v", err)
+	}
+	testSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "test", "java", "dev", "margbug", "mydouyin", "tv", "core", "ContractJsonTest.kt"))
+	if err != nil {
+		t.Fatalf("read ContractJsonTest.kt: %v", err)
+	}
+
+	modelRe := regexp.MustCompile(`@Serializable\s+data\s+class\s+(\w+)`)
+	models := modelRe.FindAllStringSubmatch(string(modelsSrc), -1)
+	if len(models) == 0 {
+		t.Fatal("no @Serializable data classes found in Models.kt")
+	}
+	clientText := string(clientSrc)
+	testText := string(testSrc)
+	for _, m := range models {
+		name := m[1]
+		wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+		if !wordRe.MatchString(clientText) {
+			continue
+		}
+		if !wordRe.MatchString(testText) {
+			t.Errorf("CoreClient.kt uses @Serializable model %q, but ContractJsonTest.kt does not test it (keep Go contract_fixtures.json and ContractJsonTest.kt in sync)", name)
+		}
+	}
+}
+
+// TestCoreEventsMatchKotlinParser ensures every WS /api/v1/events type emitted
+// by Go internal/core/events.go is handled by Kotlin Events.kt and vice versa.
+func TestCoreEventsMatchKotlinParser(t *testing.T) {
+	goSrc, err := os.ReadFile("events.go")
+	if err != nil {
+		t.Fatalf("read events.go: %v", err)
+	}
+	ktSrc, err := os.ReadFile(filepath.Join("..", "..", "tv", "android", "app", "src", "main", "java", "dev", "margbug", "mydouyin", "tv", "core", "Events.kt"))
+	if err != nil {
+		t.Fatalf("read Events.kt: %v", err)
+	}
+
+	goEvs := extractMatches(string(goSrc), `Ev\w+\s*=\s*"([^"]+)"`)
+	ktEvs := extractMatches(string(ktSrc), `"([^"]+)"\s*->\s*CoreJson\.decodeFromJsonElement`)
+
+	if len(goEvs) == 0 {
+		t.Fatal("no Ev* constants found in events.go")
+	}
+	if !reflect.DeepEqual(goEvs, ktEvs) {
+		t.Errorf("WS event type mismatch: Go events.go=%v vs Kotlin Events.kt=%v", goEvs, ktEvs)
+	}
+}
+
+// TestSwiftContractSync verifies every HTTP method + /api/v1/* path called by
+// iOS CoreClient.swift is registered in internal/core/server.go, and every WS
+// event constant in internal/core/events.go is handled by iOS Models.swift.
+func TestSwiftContractSync(t *testing.T) {
+	srvSrc, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatalf("read server.go: %v", err)
+	}
+	swiftClientSrc, err := os.ReadFile(filepath.Join("..", "..", "ios", "Sources", "Core", "CoreClient.swift"))
+	if err != nil {
+		t.Fatalf("read CoreClient.swift: %v", err)
+	}
+	goEvSrc, err := os.ReadFile("events.go")
+	if err != nil {
+		t.Fatalf("read events.go: %v", err)
+	}
+	swiftModelsSrc, err := os.ReadFile(filepath.Join("..", "..", "ios", "Sources", "Shared", "Models.swift"))
+	if err != nil {
+		t.Fatalf("read Models.swift: %v", err)
+	}
+
+	routeRe := regexp.MustCompile(`"(GET|POST|PUT|DELETE)\s+(/api/v1/[^"]+)"`)
+	paramRe := regexp.MustCompile(`\{[^}]+\}`)
+	routes := map[string]bool{}
+	for _, m := range routeRe.FindAllStringSubmatch(string(srvSrc), -1) {
+		routes[m[1]+" "+paramRe.ReplaceAllString(m[2], "{*}")] = true
+	}
+	if len(routes) == 0 {
+		t.Fatal("no /api/v1 routes parsed from server.go")
+	}
+
+	parseSegments := func(raw string) []string {
+		var segs []string
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if strings.HasPrefix(part, `"`) && strings.HasSuffix(part, `"`) {
+				segs = append(segs, strings.Trim(part, `"`))
+			} else {
+				segs = append(segs, "{*}")
+			}
+		}
+		return segs
+	}
+
+	clientText := string(swiftClientSrc)
+	checked := 0
+	reqRe := regexp.MustCompile(`(?:requestJSON|requestVoid)\(\s*method:\s*"(GET|POST|PUT|DELETE)"\s*,\s*segments:\s*\[([^\]]+)\]`)
+	for _, m := range reqRe.FindAllStringSubmatch(clientText, -1) {
+		segs := parseSegments(m[2])
+		if len(segs) == 0 {
+			continue
+		}
+		checked++
+		key := m[1] + " /api/v1/" + strings.Join(segs, "/")
+		if !routes[key] {
+			t.Errorf("CoreClient.swift calls %q (segments=[%s]) which is not registered in internal/core/server.go", key, m[2])
+		}
+	}
+	urlRe := regexp.MustCompile(`makeV1URL\(\s*segments:\s*\[([^\]]+)\]`)
+	for _, m := range urlRe.FindAllStringSubmatch(clientText, -1) {
+		if strings.TrimSpace(m[1]) == "String" {
+			continue // helper declaration `private func makeV1URL(segments: [String], ...)`
+		}
+		segs := parseSegments(m[1])
+		if len(segs) == 0 {
+			continue
+		}
+		checked++
+		key := "GET /api/v1/" + strings.Join(segs, "/")
+		if !routes[key] {
+			t.Errorf("CoreClient.swift builds %q (segments=[%s]) which is not registered in internal/core/server.go", key, m[1])
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no /api/v1 routes parsed from CoreClient.swift")
+	}
+
+	goEvs := extractMatches(string(goEvSrc), `Ev\w+\s*=\s*"([^"]+)"`)
+	// Extract event type cases from CoreEvent.parse switch in Models.swift.
+	modelsText := string(swiftModelsSrc)
+	parseIdx := strings.Index(modelsText, "public static func parse(")
+	if parseIdx < 0 {
+		t.Fatal("CoreEvent.parse not found in Models.swift")
+	}
+	swiftEvs := extractMatches(modelsText[parseIdx:], `case\s+"([^"]+)":`)
+	if !reflect.DeepEqual(goEvs, swiftEvs) {
+		t.Errorf("WS event type mismatch: Go events.go=%v vs Swift Models.swift=%v", goEvs, swiftEvs)
+	}
+}
+
+func extractMatches(src, pattern string) []string {
+	re := regexp.MustCompile(pattern)
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(src, -1) {
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, m[1])
+		}
+	}
+	slices.Sort(out)
+	return out
+}

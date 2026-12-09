@@ -1,0 +1,880 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+public enum AppBootState: Equatable {
+    case booting
+    case ready
+    case crashed(CoreCrashReport)
+    case failed(String)
+}
+
+public enum LoginSheetRequest: Identifiable, Equatable {
+    case web(WebLoginSite)
+    case qr(mode: CoreMode, label: String)
+    case cookie(mode: CoreMode, label: String)
+
+    public var id: String {
+        switch self {
+        case .web(let site): return "web-\(site.mode.id)"
+        case .qr(let mode, _): return "qr-\(mode.id)"
+        case .cookie(let mode, _): return "cookie-\(mode.id)"
+        }
+    }
+}
+
+@MainActor
+public final class AppStore: ObservableObject {
+    @Published public private(set) var bootState: AppBootState = .booting
+    @Published public private(set) var modeInfos: [ModeInfo] = []
+    @Published public var settings: CoreSettings = CoreSettings()
+    @Published public private(set) var authStatus: AuthStatus = AuthStatus()
+    @Published public private(set) var companionStatus: CompanionStatus = CompanionStatus()
+    @Published public private(set) var coreVersion: String = ""
+    @Published public var currentMode: CoreMode = .tvbox
+    @Published public private(set) var groupMemory: ModeGroupMemory = ModeGroupMemory()
+    @Published public var activeTab: ShellTab = .discover
+    @Published public var requestedChannelKind: String?
+    @Published public var historyRefreshToken: Int = 0
+    @Published public var destination: AppDestination = .browse
+    /// Monotonically incremented whenever `destination` is pushed, replaced, or handed off
+    /// so SwiftUI player/detail/reader stages never reuse stale `@State` across transitions.
+    @Published public private(set) var destinationTransitionID: Int = 0
+    @Published public var loginSheet: LoginSheetRequest?
+    @Published public var toastMessage: String?
+    @Published public var pendingCrashReport: CoreCrashReport?
+
+    public let postureStore = DuoPostureStore()
+    public let feedCache = FeedCacheStore()
+    public let runtime = CoreRuntime()
+    public private(set) var client: CoreClient?
+    public private(set) var imageLoader: CoverImageLoader?
+    public private(set) var playbackController: PlaybackController?
+    private var reverseBridge: NativeReverseBridge?
+    private let proxyMonitor = SystemProxyMonitor()
+
+    private var destinationStack: [AppDestination] = []
+    private static let maxNavigationStackDepth = 8
+
+    private var eventsTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var lifecycleTask: Task<Void, Never>?
+    private var deferredSuspendTask: Task<Void, Never>?
+    private var deferredSuspendBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var inlineSettingsTask: Task<Void, Never>?
+    private var delayedHistoryRefreshTask: Task<Void, Never>?
+    private var isCoreSuspended = false
+    private var isInBackground = false
+    private var hasBootstrapped = false
+    private var userSelectedModeSinceLaunch = false
+
+    private static let lastModeKey = "duoflow.ios.lastMode"
+    private static let groupMemoryKey = "duoflow.ios.groupMemory"
+
+    public init() {
+        let defaults = UserDefaults.standard
+        if let saved = defaults.string(forKey: Self.lastModeKey), !saved.isEmpty {
+            currentMode = CoreMode(saved)
+        }
+        groupMemory = ModeGroupMemory.decode(defaults.string(forKey: Self.groupMemoryKey))
+    }
+
+    public var effectiveWebViewProxy: String {
+        let trimmed = settings.proxyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? proxyMonitor.currentProxyURL() : trimmed
+    }
+
+    /// Returns the WebView proxy URL only for overseas platforms (`tiktok`, `youtube`, or `modeInfo.needsProxy == true`).
+    /// Domestic platforms (`douyin`, `fanqie`, `bili`, `ximalaya`, etc.) always use direct connection so overseas proxies never cause geo-blocks.
+    public func webLoginProxy(for mode: CoreMode) -> String {
+        let needsOverseasProxy = mode == .tiktok
+            || mode == .youtube
+            || (modeInfos.first(where: { $0.id == mode })?.needsProxy == true)
+        return needsOverseasProxy ? effectiveWebViewProxy : ""
+    }
+
+    public func bootstrapIfNeeded() {
+        guard !hasBootstrapped else { return }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return
+        }
+        hasBootstrapped = true
+        if let crash = runtime.pendingCrashReport() {
+            pendingCrashReport = crash
+            bootState = .crashed(crash)
+            return
+        }
+        startCoreNow()
+    }
+
+    public func ignoreCrashAndStart() {
+        runtime.clearCrashMarker()
+        startCoreNow()
+    }
+
+    public func dismissCrashReport() {
+        pendingCrashReport = nil
+        runtime.clearCrashMarker()
+    }
+
+    public func retryStart() {
+        startCoreNow()
+    }
+
+    private func startCoreNow() {
+        bootState = .booting
+        let sysProxy = proxyMonitor.currentProxyURL()
+        let av1 = CoreRuntime.detectAV1HardwareSupport()
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let runtime = self.runtime
+                let endpoint = try await Task.detached(priority: .userInitiated) {
+                    try runtime.start(systemProxy: sysProxy, supportsAV1: av1)
+                }.value
+
+                let coreClient = CoreClient(endpoint: endpoint)
+                let loader = CoverImageLoader(client: coreClient)
+                let controller = PlaybackController(client: coreClient, imageLoader: loader)
+                let bridge = NativeReverseBridge(client: coreClient)
+
+                controller.onToast = { [weak self] msg in
+                    self?.showToast(msg)
+                }
+                controller.onPiPStateEndedOrFailedInBackground = { [weak self] in
+                    self?.suspendIfStillBackgrounded()
+                }
+
+                self.client = coreClient
+                self.imageLoader = loader
+                self.playbackController = controller
+                self.reverseBridge = bridge
+                self.feedCache.attachClient(coreClient)
+                self.isCoreSuspended = false
+
+                bridge.start()
+                self.startProxyMonitoring(initialProxy: sysProxy)
+                self.startEventLoop()
+                await self.loadInitialMetadata()
+                self.bootState = .ready
+            } catch {
+                self.bootState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func startProxyMonitoring(initialProxy: String) {
+        proxyMonitor.start(initialProxy: initialProxy) { [weak self] proxyURL in
+            guard let self else { return false }
+            return await self.deliverProxyToCore(proxyURL)
+        }
+    }
+
+    private func deliverProxyToCore(_ proxyURL: String) async -> Bool {
+        guard let client, !isCoreSuspended else { return false }
+        do {
+            try await client.reportProxy(proxyURL)
+            if settings.proxyUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reverseBridge?.updateProxy(proxyURL)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func startEventLoop() {
+        eventsTask?.cancel()
+        guard let client else { return }
+        eventsTask = Task { [weak self] in
+            let stream = client.eventStream { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.refreshCompanionAndAuth()
+                }
+            }
+            for await event in stream {
+                if Task.isCancelled { break }
+                await self?.handleCoreEvent(event)
+            }
+        }
+    }
+
+    private func loadInitialMetadata() async {
+        guard let client else { return }
+        async let healthTask = client.health()
+        async let modesTask = client.modes()
+        async let settingsTask = client.settings()
+        async let authTask = client.authStatus()
+        async let compTask = client.companionStatus()
+
+        if let health = try? await healthTask {
+            coreVersion = health.version
+        }
+
+        var failedCritical = false
+        do {
+            modeInfos = try await modesTask
+        } catch {
+            failedCritical = true
+            // One immediate retry before proceeding.
+            if let retried = try? await client.modes() {
+                modeInfos = retried
+                failedCritical = false
+            }
+        }
+
+        do {
+            let loadedSettings = try await settingsTask
+            settings = loadedSettings
+            playbackController?.applySettings(loadedSettings, autoSelectSubtitleIfNeeded: false)
+            applyEffectiveWebViewProxy()
+            reconcileCurrentMode(applyDefaultOnBoot: !userSelectedModeSinceLaunch)
+        } catch {
+            failedCritical = true
+            if let retried = try? await client.settings() {
+                settings = retried
+                playbackController?.applySettings(retried, autoSelectSubtitleIfNeeded: false)
+                applyEffectiveWebViewProxy()
+                reconcileCurrentMode(applyDefaultOnBoot: !userSelectedModeSinceLaunch)
+                failedCritical = false
+            }
+        }
+
+        if let auth = try? await authTask {
+            authStatus = auth
+        }
+        if let comp = try? await compTask {
+            companionStatus = comp
+        }
+        if failedCritical {
+            showToast("部分初始化配置加载失败，已使用默认配置")
+        }
+    }
+
+    private func reconcileCurrentMode(applyDefaultOnBoot: Bool = false) {
+        let hidden = Set(settings.hiddenModes)
+        let visible = ModeGroup.allModes(modeInfos: modeInfos).filter { !hidden.contains($0) }
+        if applyDefaultOnBoot && !hidden.contains(settings.defaultMode) && visible.contains(settings.defaultMode) {
+            applyModeSelection(settings.defaultMode, userInitiated: false)
+            return
+        }
+        if !visible.contains(currentMode) {
+            let fallback = !hidden.contains(settings.defaultMode) ? settings.defaultMode : (visible.first ?? .tvbox)
+            applyModeSelection(fallback, userInitiated: false)
+        }
+    }
+
+    public func selectMode(_ mode: CoreMode) {
+        applyModeSelection(mode, userInitiated: true)
+    }
+
+    private func applyModeSelection(_ mode: CoreMode, userInitiated: Bool) {
+        if userInitiated {
+            userSelectedModeSinceLaunch = true
+        }
+        currentMode = mode
+        groupMemory = groupMemory.remembering(mode, modeInfos: modeInfos)
+        let defaults = UserDefaults.standard
+        defaults.set(mode.id, forKey: Self.lastModeKey)
+        defaults.set(groupMemory.encode(), forKey: Self.groupMemoryKey)
+    }
+
+    public func applySavedSettings(_ newSettings: CoreSettings) {
+        let previous = settings
+        settings = newSettings
+        playbackController?.applySettings(newSettings)
+        applyEffectiveWebViewProxy()
+        reconcileCurrentMode()
+        if previous.proxyUrl != newSettings.proxyUrl
+            || previous.tiktokRegion != newSettings.tiktokRegion
+            || previous.skipLive != newSettings.skipLive {
+            feedCache.invalidateAll()
+        }
+        showToast("设置已保存")
+    }
+
+    public func saveInlineSettings(_ updated: CoreSettings) {
+        let previous = settings
+        settings = updated
+        playbackController?.applySettings(updated)
+        inlineSettingsTask?.cancel()
+        guard let client else { return }
+        inlineSettingsTask = Task { [weak self] in
+            do {
+                let saved = try await client.saveSettings(updated)
+                guard !Task.isCancelled, let self else { return }
+                self.settings = saved
+                self.playbackController?.applySettings(saved)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.settings = previous
+                self.playbackController?.applySettings(previous)
+                self.showToast("保存设置失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyEffectiveWebViewProxy() {
+        reverseBridge?.updateProxy(effectiveWebViewProxy)
+    }
+
+    public func syncCookiesToBridge(_ cookies: [WebAuthCookie], for mode: CoreMode) async {
+        await reverseBridge?.syncCookies(cookies, for: mode)
+    }
+
+    public func clearCookiesFromBridge(for mode: CoreMode) async {
+        await reverseBridge?.clearCookies(for: mode)
+    }
+
+    public func refreshCompanionAndAuth(invalidateMode: CoreMode? = nil, invalidateAllFeeds: Bool = false) async {
+        guard let client else { return }
+        async let modesTask = client.modes()
+        async let authTask = client.authStatus()
+        async let compTask = client.companionStatus()
+        async let settingsTask = client.settings()
+
+        if let modes = try? await modesTask {
+            modeInfos = modes
+        }
+        if let auth = try? await authTask {
+            authStatus = auth
+        }
+        if let comp = try? await compTask {
+            companionStatus = comp
+        }
+        if let loadedSettings = try? await settingsTask {
+            let proxyChanged = loadedSettings.proxyUrl != settings.proxyUrl
+            settings = loadedSettings
+            playbackController?.applySettings(loadedSettings)
+            if proxyChanged {
+                applyEffectiveWebViewProxy()
+            }
+            reconcileCurrentMode()
+        }
+        if invalidateAllFeeds {
+            feedCache.invalidateAll()
+        } else if let mode = invalidateMode {
+            feedCache.invalidate(mode: mode)
+        }
+    }
+
+    // MARK: - Navigation Stack & Playback Routing
+
+    private func isPlayerDestination(_ dest: AppDestination) -> Bool {
+        switch dest {
+        case .shortFeed, .longPlayer, .audioPlayer:
+            return true
+        case .browse, .detail, .reader:
+            return false
+        }
+    }
+
+    public func pushDestination(_ next: AppDestination, replaceStack: Bool = false) {
+        if replaceStack {
+            destinationStack.removeAll()
+        } else if destination != .browse {
+            // Replace player-to-player directly so Back returns cleanly to Detail or Browse.
+            if !(isPlayerDestination(destination) && isPlayerDestination(next)) {
+                destinationStack.append(destination)
+                if destinationStack.count > Self.maxNavigationStackDepth {
+                    destinationStack.removeFirst(destinationStack.count - Self.maxNavigationStackDepth)
+                }
+            }
+        }
+        destinationTransitionID &+= 1
+        destination = next
+    }
+
+    public func popDestination() {
+        destinationTransitionID &+= 1
+        if let previous = destinationStack.popLast() {
+            destination = previous
+        } else {
+            destination = .browse
+        }
+    }
+
+    public func openSettingsTab() {
+        if isPlayerDestination(destination),
+           let playbackController,
+           !playbackController.isAudioBackgroundActive,
+           !playbackController.isPiPActive
+        {
+            playbackController.stop()
+        }
+        destinationStack.removeAll()
+        destinationTransitionID &+= 1
+        destination = .browse
+        activeTab = .settings
+        Task { await refreshCompanionAndAuth() }
+    }
+
+    public func requestTVBoxChannel(_ kind: String) {
+        selectMode(.tvbox)
+        activeTab = .discover
+        requestedChannelKind = kind
+    }
+
+    public func consumeRequestedChannelKind() {
+        requestedChannelKind = nil
+    }
+
+    /// Computes the routing target for tapping a card from Feed, Search, History, Detail related, or Disk.
+    public static func resolveCardDestination(
+        _ card: MediaCard,
+        queue: [MediaCard],
+        modeInfos: [ModeInfo]
+    ) -> AppDestination? {
+        if card.isReservationOnly {
+            return nil
+        }
+
+        let startSec: Double? = card.progressSec > 0 ? Double(card.progressSec) : nil
+        let modeInfo = modeInfos.first(where: { $0.id == card.source })
+
+        // Reader (Fanqie novels): always open Detail unless jumping directly to chapter.
+        if card.source.isReaderMode {
+            return .detail(card)
+        }
+
+        // Disk audio files play in AudioPlayerStage with background audio support.
+        if card.id.hasPrefix("remote:") && card.isAudioFile {
+            let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+            return .audioPlayer(card: card, initialRequest: req, startAtSec: startSec)
+        }
+
+        // Live rooms (ModeLive / Douyin Live / Bili Live / YouTube Live / IPTV):
+        if card.isLive || card.source == .live {
+            let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+            let liveQueue = queue.filter { $0.source == card.source && ($0.isLive || $0.source == .live) && !$0.isFolder }
+            return .longPlayer(card: card, initialRequest: req, queue: liveQueue, startAtSec: nil)
+        }
+
+        // Douyin & TikTok non-live videos (including landscape Douyin clips): stay in ShortFeedStage.
+        if card.source == .douyin || card.source == .tiktok {
+            let filtered = queue.filter {
+                $0.source == card.source && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
+            }
+            let list = filtered.isEmpty ? [card] : filtered
+            let idx = list.firstIndex(where: { $0.id == card.id && $0.source == card.source }) ?? 0
+            let req: PlayRequest? = startSec != nil
+                ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+                : nil
+            return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+        }
+
+        // Hongguo dramas:
+        // - History resume items (`progressSec > 0 || episodeIndex > 0`): single-drama stage so swipe steps episodes,
+        //   respecting landscape (`!isVertical`) vs vertical (`isVertical`).
+        // - Feed / Search items: always open Detail (Hongguo items are multi-episode dramas).
+        if card.source == .hongguo {
+            if card.progressSec > 0 || card.episodeIndex > 0 {
+                let req = PlayRequest(source: .hongguo, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+                if card.isVertical {
+                    return .shortFeed(cards: [card], startIndex: 0, initialRequest: req, startAtSec: startSec)
+                }
+                return .longPlayer(card: card, initialRequest: req, queue: [], startAtSec: startSec)
+            }
+            return .detail(card)
+        }
+
+        // YouTube: Shorts (`isVertical`) -> ShortFeedStage; regular videos -> LongPlayerStage WITH queue & resume!
+        if card.source == .youtube {
+            let req = PlayRequest(source: .youtube, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+            if card.isVertical {
+                let shortsQueue = queue.filter { $0.source == .youtube && $0.isVertical && !$0.isLive }
+                let list = shortsQueue.isEmpty ? [card] : shortsQueue
+                let idx = list.firstIndex(where: { $0.id == card.id }) ?? 0
+                return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+            }
+            let videoQueue = queue.filter { $0.source == .youtube && !$0.isFolder && !$0.isVertical }
+            return .longPlayer(card: card, initialRequest: req, queue: videoQueue, startAtSec: startSec)
+        }
+
+        // Disk video files (`remote:`): preserve sibling playable queue & resume!
+        if card.id.hasPrefix("remote:") {
+            let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+            let diskQueue = queue.filter { $0.id.hasPrefix("remote:") && !$0.isFolder && !$0.isAudioFile }
+            return .longPlayer(card: card, initialRequest: req, queue: diskQueue, startAtSec: startSec)
+        }
+
+        // Vertical plugin short dramas (e.g. `dongpian`): single-ep goes straight to ShortFeedStage; multi-ep goes to Detail.
+        if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo) && card.totalEpisodes <= 1 {
+            let filtered = queue.filter {
+                $0.source == card.source && $0.isVertical && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
+            }
+            let list = filtered.isEmpty ? [card] : filtered
+            let idx = list.firstIndex(where: { $0.id == card.id && $0.source == card.source }) ?? 0
+            let req: PlayRequest? = startSec != nil
+                ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+                : nil
+            return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+        }
+
+        return .detail(card)
+    }
+
+    public func openCard(_ card: MediaCard, queue: [MediaCard] = []) {
+        if card.isReservationOnly {
+            showToast("该剧尚未上线（预约中）")
+            return
+        }
+        guard let target = Self.resolveCardDestination(card, queue: queue, modeInfos: modeInfos) else {
+            return
+        }
+        pushDestination(target)
+    }
+
+    public func launchShortFeed(cards: [MediaCard], startIndex: Int) {
+        let targetCard = (startIndex >= 0 && startIndex < cards.count) ? cards[startIndex] : nil
+        let filtered = FeedCacheStore.filterShortFeedCards(cards)
+        guard !filtered.isEmpty else {
+            showToast("当前列表暂无可连续刷播的视频")
+            return
+        }
+        let resolvedIdx: Int
+        if let targetCard, let found = filtered.firstIndex(where: { $0.id == targetCard.id && $0.source == targetCard.source }) {
+            resolvedIdx = found
+        } else {
+            resolvedIdx = min(max(0, startIndex), filtered.count - 1)
+        }
+        pushDestination(.shortFeed(cards: filtered, startIndex: resolvedIdx, initialRequest: nil, startAtSec: nil))
+    }
+
+    public func playFromDetail(card: MediaCard, request: PlayRequest, startAtSec: Double? = nil) {
+        if card.isReservationOnly {
+            showToast("该剧尚未上线（预约中）")
+            return
+        }
+        let modeInfo = modeInfos.first(where: { $0.id == card.source })
+        if card.source.isReaderMode {
+            pushDestination(.reader(book: card, initialItemId: ""))
+        } else if card.source.isAudioMode || (card.id.hasPrefix("remote:") && card.isAudioFile) {
+            pushDestination(.audioPlayer(card: card, initialRequest: request, startAtSec: startAtSec))
+        } else if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo) && !card.isLive {
+            pushDestination(.shortFeed(cards: [card], startIndex: 0, initialRequest: request, startAtSec: startAtSec))
+        } else {
+            pushDestination(.longPlayer(card: card, initialRequest: request, queue: [], startAtSec: startAtSec))
+        }
+    }
+
+    public func openReader(book: MediaCard, itemId: String) {
+        pushDestination(.reader(book: book, initialItemId: itemId))
+    }
+
+    public func openDetailFromShortFeed(_ card: MediaCard) {
+        if let playbackController, !playbackController.isAudioBackgroundActive, !playbackController.isPiPActive {
+            playbackController.stop()
+        }
+        pushDestination(.detail(card))
+    }
+
+    public func openTOCFromReader(book: MediaCard) {
+        // If Detail for the same book is right beneath Reader on the stack, pop back to it; otherwise push Detail.
+        if case .detail(let stackedCard) = destinationStack.last,
+           stackedCard.id == book.id && stackedCard.source == book.source
+        {
+            scheduleHistoryRefresh()
+            popDestination()
+        } else {
+            scheduleHistoryRefresh()
+            pushDestination(.detail(book))
+        }
+    }
+
+    public func playLiveChannel(_ channel: LiveChannel, allChannels: [LiveChannel]) {
+        let card = channel.asMediaCard
+        let queue = allChannels.map(\.asMediaCard)
+        let req = PlayRequest(source: .tvbox, id: channel.id)
+        pushDestination(.longPlayer(card: card, initialRequest: req, queue: queue, startAtSec: nil))
+    }
+
+    public func reopenMiniAudioPlayer() {
+        guard let controller = playbackController,
+              let card = controller.miniPlayerCard,
+              let req = controller.miniPlayerRequest
+        else { return }
+        pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
+    }
+
+    public func dismissMiniAudioPlayer() {
+        playbackController?.stop()
+        scheduleHistoryRefresh()
+    }
+
+    public func closeStage() {
+        if isPlayerDestination(destination), let playbackController {
+            let keepAlive = playbackController.isAudioBackgroundActive || playbackController.isPiPActive
+            if !keepAlive {
+                playbackController.stop()
+            }
+        }
+        scheduleHistoryRefresh()
+        popDestination()
+    }
+
+    private func scheduleHistoryRefresh() {
+        historyRefreshToken &+= 1
+        delayedHistoryRefreshTask?.cancel()
+        // Follow-up tick after background POST /progress completes so History/Detail always see persisted position.
+        delayedHistoryRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self?.historyRefreshToken &+= 1
+        }
+    }
+
+    // MARK: - Login Sheets
+
+    public func openPreferredLogin(for mode: CoreMode) {
+        let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
+        let status = authStatus.modes[mode.id]
+
+        // Match Android: prefer native QR / device code for Bilibili, Ximalaya, YouTube, Hongguo, Renren;
+        // prefer WebView login for Douyin, TikTok, Fanqie.
+        let prefersQR = mode == .bili || mode == .ximalaya || mode == .youtube || mode == .hongguo || mode == .renren
+        if prefersQR && (status?.canQr == true || mode == .bili || mode == .youtube || mode == .hongguo || mode == .renren) {
+            loginSheet = .qr(mode: mode, label: label)
+            return
+        }
+        if let webSite = WebLoginSite.site(for: mode) {
+            loginSheet = .web(webSite)
+            return
+        }
+        if status?.canQr == true {
+            loginSheet = .qr(mode: mode, label: label)
+        } else {
+            loginSheet = .cookie(mode: mode, label: label)
+        }
+    }
+
+    public func openWebLogin(for mode: CoreMode) {
+        if let webSite = WebLoginSite.site(for: mode) {
+            loginSheet = .web(webSite)
+        } else {
+            openPreferredLogin(for: mode)
+        }
+    }
+
+    public func openQRLogin(for mode: CoreMode) {
+        let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
+        loginSheet = .qr(mode: mode, label: label)
+    }
+
+    // MARK: - Scene Lifecycle & Memory Pressure
+
+    private func endDeferredSuspendBgTask() {
+        if deferredSuspendBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(deferredSuspendBgTask)
+            deferredSuspendBgTask = .invalid
+        }
+    }
+
+    private func performBackgroundSuspend(finishBgTaskAfterSuspend: Bool = true) {
+        guard bootState == .ready, !isCoreSuspended else {
+            endDeferredSuspendBgTask()
+            return
+        }
+        deferredSuspendTask?.cancel()
+        deferredSuspendTask = nil
+
+        let ownedBgTask: UIBackgroundTaskIdentifier
+        if finishBgTaskAfterSuspend {
+            ownedBgTask = deferredSuspendBgTask
+            deferredSuspendBgTask = .invalid
+        } else {
+            endDeferredSuspendBgTask()
+            ownedBgTask = .invalid
+        }
+
+        // Pause AVPlayer cleanly before closing loopback listeners so it doesn't hit ECONNREFUSED.
+        playbackController?.pauseForBackgroundSuspend()
+
+        isCoreSuspended = true
+        eventsTask?.cancel()
+        eventsTask = nil
+        reverseBridge?.stop()
+
+        let previous = lifecycleTask
+        let runtime = self.runtime
+        lifecycleTask = Task {
+            await previous?.value
+            await Task.detached(priority: .utility) {
+                runtime.suspend()
+            }.value
+            if ownedBgTask != .invalid {
+                await MainActor.run {
+                    UIApplication.shared.endBackgroundTask(ownedBgTask)
+                }
+            }
+        }
+    }
+
+    private func suspendIfStillBackgrounded(fromExpirationHandler: Bool = false) {
+        guard isInBackground, bootState == .ready, !isCoreSuspended else {
+            endDeferredSuspendBgTask()
+            return
+        }
+        if playbackController?.hasActiveBackgroundKeepAlive == true {
+            endDeferredSuspendBgTask()
+            return
+        }
+        performBackgroundSuspend(finishBgTaskAfterSuspend: !fromExpirationHandler)
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            isInBackground = true
+            guard bootState == .ready, !isCoreSuspended else { return }
+            if playbackController?.hasActiveBackgroundKeepAlive == true {
+                return
+            }
+            if playbackController?.isAutoPiPEligible == true {
+                // Give iOS Auto-PiP a brief 1.8s grace window to invoke `willStartPictureInPicture`.
+                // If screen lock / disabled Auto-PiP prevented PiP from starting, suspend Go core cleanly before iOS reclaims sockets.
+                deferredSuspendTask?.cancel()
+                endDeferredSuspendBgTask()
+                deferredSuspendBgTask = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowAutoPiPGrace") { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.suspendIfStillBackgrounded(fromExpirationHandler: true)
+                    }
+                }
+                deferredSuspendTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.suspendIfStillBackgrounded(fromExpirationHandler: false)
+                }
+                return
+            }
+            performBackgroundSuspend()
+
+        case .active:
+            isInBackground = false
+            deferredSuspendTask?.cancel()
+            deferredSuspendTask = nil
+            endDeferredSuspendBgTask()
+            guard bootState == .ready else { return }
+            playbackController?.clearExternalPlayerHandoff()
+
+            if !isCoreSuspended {
+                Task { [weak self] in
+                    _ = await self?.proxyMonitor.reportCurrentProxy()
+                }
+                return
+            }
+
+            isCoreSuspended = false
+            let previous = lifecycleTask
+            lifecycleTask = Task { [weak self] in
+                await previous?.value
+                guard let self, !self.isCoreSuspended else { return }
+                let runtime = self.runtime
+                do {
+                    let resumed = try await Task.detached(priority: .userInitiated) {
+                        try runtime.resume()
+                    }.value
+                    guard !self.isCoreSuspended else { return }
+                    self.client?.updateEndpoint(resumed)
+                    self.reverseBridge?.start()
+                    self.startEventLoop()
+                    // Report system proxy AFTER Go core listener is back up.
+                    _ = await self.proxyMonitor.reportCurrentProxy(force: true)
+                    await self.playbackController?.handleCoreResumed(
+                        portsChanged: resumed.portsChanged,
+                        sessionsInvalidated: resumed.sessionsInvalidated,
+                        settings: self.settings
+                    )
+                } catch {
+                    if !self.isCoreSuspended {
+                        self.showToast("恢复内核失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    public func handleMemoryWarning() {
+        imageLoader?.trimMemory()
+        reverseBridge?.trimMemory()
+        feedCache.trimMemory()
+        Task.detached(priority: .utility) { [runtime] in
+            runtime.trimMemory(level: 1)
+        }
+    }
+
+    // MARK: - Core Events & Toast
+
+    private func handleCoreEvent(_ event: CoreEvent) async {
+        switch event {
+        case .authUpdated(let mode, _, _):
+            await refreshCompanionAndAuth(invalidateMode: mode)
+        case .companionStatus(_, _, _):
+            await refreshCompanionAndAuth(invalidateAllFeeds: true)
+            historyRefreshToken &+= 1
+        case .companionHandoff(let handoff):
+            if handoff.card.source.isReaderMode {
+                var targetItemId = ""
+                if handoff.episode > 0, let client {
+                    if let detail = try? await client.detail(card: handoff.card),
+                       let episodes = detail.routes.first?.episodes,
+                       handoff.episode < episodes.count
+                    {
+                        targetItemId = episodes[handoff.episode].id
+                    }
+                }
+                openReader(book: handoff.card, itemId: targetItemId)
+            } else {
+                // Go core emits 0-based episode index in `companion.handoff`.
+                let req = PlayRequest(
+                    source: handoff.card.source,
+                    id: handoff.card.id,
+                    episodeIndex: max(0, handoff.episode),
+                    extra: handoff.card.extra
+                )
+                let startSec: Double? = handoff.positionSec > 0 ? Double(handoff.positionSec) : nil
+                playFromDetail(card: handoff.card, request: req, startAtSec: startSec)
+            }
+            showToast("已接力播放：\(handoff.card.title)")
+        case .remoteProxyUpdated:
+            if let s = try? await client?.settings() {
+                settings = s
+                playbackController?.applySettings(s)
+                applyEffectiveWebViewProxy()
+                feedCache.invalidateAll()
+            }
+        case .remoteSourceAdded(_, let name):
+            feedCache.invalidate(mode: .tvbox)
+            showToast("已添加源：\(name)")
+        case .remoteOpen(let source, let id, let url):
+            let resolvedId = !id.isEmpty ? id : url
+            if let source, !resolvedId.isEmpty {
+                let card = MediaCard(source: source, id: resolvedId, title: resolvedId)
+                openCard(card)
+            }
+        case .toast(let message, _):
+            if !message.isEmpty { showToast(message) }
+        case .remoteSearch, .remoteKey, .unknown:
+            break
+        }
+    }
+
+    public func showToast(_ text: String) {
+        toastTask?.cancel()
+        toastMessage = text
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if !Task.isCancelled {
+                self?.toastMessage = nil
+            }
+        }
+    }
+}
