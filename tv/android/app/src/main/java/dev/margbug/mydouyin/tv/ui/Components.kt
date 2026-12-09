@@ -128,7 +128,7 @@ fun TvSurface(
     val focus = remember { FocusRequester() }
     val focusObserver = if (onFocus != null) Modifier.onFocusChanged { onFocus(it.isFocused) } else Modifier
     fun activate(action: () -> Unit) {
-        focus.requestFocus()
+        runCatching { focus.requestFocus() }
         action()
     }
     Surface(

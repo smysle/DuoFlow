@@ -255,10 +255,12 @@ func (r *Registry) Reload() error {
 	}
 
 	uninstalled := readUninstalledBuiltins(r.opts.PluginsDir)
+	builtinVersions := make(map[string]string, len(builtins))
 	for _, b := range builtins {
 		if uninstalled[b.manifest.ID] {
 			continue
 		}
+		builtinVersions[b.manifest.ID] = strings.TrimSpace(b.manifest.Version)
 		cp := b.compiled
 		add(b.manifest, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
 			return newScriptInstance(m, cfg, h, cp)
@@ -275,6 +277,9 @@ func (r *Registry) Reload() error {
 				dirFS := os.DirFS(pdir)
 				m, err := readManifestFromFS(dirFS, false, pdir)
 				if err != nil {
+					continue
+				}
+				if bVer, isBuiltin := builtinVersions[m.ID]; isBuiltin && bVer != "" && strings.TrimSpace(m.Version) != "" && CompareVersions(bVer, m.Version) > 0 {
 					continue
 				}
 				srcDir := pdir

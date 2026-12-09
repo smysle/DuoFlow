@@ -825,7 +825,10 @@ public struct SearchView: View {
                     return
                 }
 
-                if let nextSection = response.sections.first(where: { $0.source == sourceMode }) ?? response.sections.first {
+                if let nextSection = response.sections.first(where: { $0.id == sectionId })
+                    ?? response.sections.first(where: { $0.source == sourceMode })
+                    ?? response.sections.first
+                {
                     let existingKeys = Set(currentSections[idx].items.map(\.uniqueKey))
                     let freshItems = nextSection.items.filter { !existingKeys.contains($0.uniqueKey) }
                     currentSections[idx].items.append(contentsOf: freshItems)

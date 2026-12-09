@@ -84,6 +84,12 @@ func (a *app) view(c *ui.Context) {
 	if m := a.collectFolders; m != nil && (a.mode != modeDouyin || !p.plays() || a.clear || p.idx >= len(p.list) || p.list[p.idx] != m.slot) {
 		a.collectFolders = nil
 	}
+	if s := a.shownVideo(); s == nil || s.v.Live != nil || s.v.IsAlbum() || len(s.v.Chapters) == 0 {
+		a.chaptersOpen = false
+	}
+	if s := a.shownVideo(); s == nil || s.v.IsAlbum() {
+		a.scaleOpen = false
+	}
 	a.tickPictureTap(c)
 	if a.spaceTap.held && !c.KeyDown(ui.KeySpace) {
 		a.spaceTap.held = false
@@ -192,6 +198,13 @@ func (a *app) view(c *ui.Context) {
 	if a.isShortVideo() && !modalOpen && !textFocused {
 		onArrow(c, ui.KeyDown, true, func() { a.step(1) })
 		onArrow(c, ui.KeyUp, true, func() { a.step(-1) })
+		if s := a.shownVideo(); s != nil && s.v.Live == nil && !s.v.IsAlbum() && len(s.v.Chapters) > 0 {
+			c.OnShortcut(0, ui.KeyO, func() {
+				if !c.ShortcutRepeated() {
+					a.toggleChaptersMenu()
+				}
+			})
+		}
 	}
 	if a.hgPlaying() && !modalOpen && !textFocused {
 		onArrow(c, ui.KeyDown, true, func() { a.hgSwipe(1) })
@@ -1742,7 +1755,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 		overBar := over && bounds.H > 0 && (py >= bounds.H-68 || a.overVideoRotation(px, py, bounds, onOff(s.v.Live != nil, rotationLiveBottom, rotationVODBottom)))
 		overOverlay := over && !a.clear && a.stageHUD.overlayHovered
 		pinned := (!a.clear && (a.keepOverlay || s.descOpen)) || a.paused || a.dragging || a.listen || a.pipOn ||
-			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.subtitleOpen || a.moreOpen || a.shareOpen ||
+			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.subtitleOpen || a.chaptersOpen || a.scaleOpen || a.moreOpen || a.shareOpen ||
 			a.collectFolders != nil && a.collectFolders.open || a.lv.catOpen ||
 			c.Focused(a.dmBox) || overBar || overOverlay
 		wantControls, hideIn := a.stageHUD.want(s, now, px, py, over, pinned, a.clear)
@@ -1779,10 +1792,10 @@ func (a *app) stage(c *ui.Context, p *page) {
 				a.albumPicture(c, s, &a.mainVideo, radius)
 			} else {
 				if s.vp != nil {
-					a.mainVideo.video(c, s.vp, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
+					a.renderStageVideo(c, s.vp, box, radius)
 				}
 				if !videoPictureReady(s.vp) {
-					a.playbackCover(c, a.img.get(s.v.Poster), ui.Contain)
+					a.playbackCover(c, a.img.get(s.v.Poster), a.dyScale.fit())
 				}
 			}
 			a.slideIn(c, s, s.v.Poster, a.img, bounds.H)
@@ -2204,8 +2217,13 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 	canSkipLive := live && len(a.pages) > 0 && !a.cur().isLiveOnly()
 	fit := a.fitFor(c, s.vp, w, barBase(live), a.commentsPanel(c))
 	ordered := len(a.pages) > 0 && a.cur().ordered()
-	show := barFit(w-fit.width(), live, canSkipLive, ordered)
+	hasChapters := !live && !s.v.IsAlbum() && len(s.v.Chapters) > 0
+	show := barFit(w-fit.width(), live, canSkipLive, ordered, hasChapters, !a.dyScale.isDefault())
 	of := slotDuration(s)
+	shown := at
+	if !live && a.dragging {
+		shown = time.Duration(float64(of) * float64(a.dragAt))
+	}
 	col := ui.Column(c.Key("controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
 		Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.5), 180)
@@ -2234,7 +2252,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 					if show[barDanmakuSet] {
 						a.danmakuSettingsButton(c, "live-dm-set", &a.dmSettingsOpen, func() {
-							a.qualityOpen, a.speedOpen, a.volumeOpen = false, false, false
+							a.qualityOpen, a.speedOpen, a.volumeOpen, a.chaptersOpen, a.scaleOpen = false, false, false, false, false
 						})
 					}
 					if !a.theater && chip(c.Key("live-chat"), "互动", !chat.hidden && !a.clear).Clicked() {
@@ -2246,10 +2264,6 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 				}
 			} else {
-				shown := at
-				if a.dragging {
-					shown = time.Duration(float64(of) * float64(a.dragAt))
-				}
 				ui.Text(c, tl(clock(shown)+" / "+clock(of))).FontSize(12).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 2).SingleLine()
 				if !a.isTikTok() && !local {
 					if show[barDanmaku] && chip(c.Key("danmaku"), "弹幕", !a.dmOff).Clicked() {
@@ -2257,7 +2271,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 					if show[barDanmakuSet] {
 						a.danmakuSettingsButton(c, "dm-set", &a.dmSettingsOpen, func() {
-							a.qualityOpen, a.speedOpen, a.volumeOpen = false, false, false
+							a.qualityOpen, a.speedOpen, a.volumeOpen, a.chaptersOpen, a.scaleOpen = false, false, false, false, false
 						})
 					}
 					if show[barInput] {
@@ -2284,7 +2298,21 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 			if show[barQuality] && !local && (!live || len(s.v.Qualities) > 0) {
 				a.qualityMenu(c, s)
 			}
+			if show[barScale] {
+				a.scaleMenu(c, w-fit.width(), live)
+			}
+			subWas := a.subtitleOpen
 			a.subtitleMenu(c, s)
+			if !subWas && a.subtitleOpen {
+				a.scaleOpen = false
+			}
+			if hasChapters && show[barChapters] {
+				chWas := a.chaptersOpen
+				a.chaptersMenu(c, s, shown, w)
+				if !chWas && a.chaptersOpen {
+					a.scaleOpen = false
+				}
+			}
 			if !live && show[barSpeed] {
 				a.speedMenu(c)
 			}
@@ -2324,46 +2352,61 @@ type barItem int
 
 const (
 	barSkipLive barItem = iota
+	barChapters
 	barSpeed
 	barQuality
+	barScale // 画面比例/铺满/缩放 (#455)
 	barDanmaku
 	barClear
 	barNext
 	barReverse // 倒序连播, in an ordered page alone (#229)
 	barPip
 	barLater
-	barStealth // 隐身模式 (#370)
-	barDanmakuSet
 	barInput
+	barDanmakuSet
+	barStealth // 隐身模式 (#370)
 	barItems
 )
 
 // barWidth is how much of the bar each takes with the gap before it, as laid
 // out (measured 2026-11-24, the definition's widest, 1080P).
-var barWidth = [barItems]float32{76, 51, 72, 51, 75, 75, 75, 39, 39, 39, 36, 270}
+var barWidth = [barItems]float32{76, 156, 51, 72, 104, 51, 75, 75, 75, 39, 39, 270, 36, 39}
 
 // barFit is which items a bar w wide shows: as many as fit, in barItem's
 // order, so that a narrower video, as with the comments open beside it,
 // drops the least needed first rather than pushing 全屏 out of sight. A
 // live stream's bar has its own few, and none of the rest; before the bar
 // is laid out (w 0) all show. 倒序 shows in an ordered page alone.
-func barFit(w float32, live, canSkipLive, ordered bool) (show [barItems]bool) {
+func barFit(w float32, live, canSkipLive, ordered, hasChapters, scaleExpanded bool) (show [barItems]bool) {
 	room := w - barBase(live)
 	for it := range barItems {
 		if it == barReverse && (live || !ordered) {
 			continue
 		}
+		if it == barChapters && (live || !hasChapters) {
+			continue
+		}
 		if live {
-			if it != barQuality && it != barClear && it != barPip && it != barStealth && it != barDanmakuSet && !(canSkipLive && it == barSkipLive) {
+			if it != barQuality && it != barScale && it != barClear && it != barPip && it != barStealth && it != barDanmakuSet && !(canSkipLive && it == barSkipLive) {
 				continue
 			}
 		} else if it == barSkipLive {
 			continue
 		}
-		if w > 0 && room < barWidth[it] {
+		need := barWidth[it]
+		if it == barChapters && w > 0 && w < 700 {
+			need = 56
+		}
+		if it == barScale && (!scaleExpanded || dyScaleCompact(w, live)) {
+			need = 51
+		}
+		if w > 0 && room < need {
+			if it == barInput {
+				continue
+			}
 			break
 		}
-		room -= barWidth[it]
+		room -= need
 		show[it] = true
 	}
 	return show
@@ -3482,6 +3525,9 @@ func (a *app) qualityMenu(c *ui.Context, s *slot) {
 	b.Label(tl("清晰度：" + shown))
 	if b.Clicked() {
 		a.qualityOpen = !a.qualityOpen
+		if a.qualityOpen {
+			a.chaptersOpen, a.scaleOpen = false, false
+		}
 	}
 	barMenu(c, "quality-menu", b, &a.qualityOpen, 96, func() {
 		names := []string{"智能"}
@@ -3514,6 +3560,9 @@ func (a *app) speedMenu(c *ui.Context) {
 	b.Label(tl("倍速：" + label))
 	if b.Clicked() {
 		a.speedOpen = !a.speedOpen
+		if a.speedOpen {
+			a.chaptersOpen, a.scaleOpen = false, false
+		}
 	}
 	barMenu(c, "speed-menu", b, &a.speedOpen, 84, func() {
 		for _, sp := range speeds {

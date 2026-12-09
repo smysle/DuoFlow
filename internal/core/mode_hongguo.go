@@ -61,6 +61,7 @@ type hongguoMode struct {
 
 	series   *adaptCache[hg.Series]
 	episodes *adaptCache[[]hg.Episode]
+	seasons  *adaptCache[[]hg.Season]
 
 	mu         sync.Mutex
 	lastUpload map[string]time.Time
@@ -83,6 +84,7 @@ func newHongguoMode(e *env) (adapter, error) {
 		e: e, svc: svc, hist: hist, acct: newHGAccount(svc, e.profileDir),
 		series:     newAdaptCache[hg.Series](64),
 		episodes:   newAdaptCache[[]hg.Episode](16),
+		seasons:    newAdaptCache[[]hg.Season](32),
 		lastUpload: map[string]time.Time{},
 	}, nil
 }
@@ -453,9 +455,14 @@ func (h *hongguoMode) Detail(ctx context.Context, q DetailQuery) (Detail, error)
 }
 
 func (h *hongguoMode) relatedWorks(ctx context.Context, s hg.Series) []MediaCard {
+	preloaded, _ := h.seasons.get(s.ID)
 	rel := hg.ResolveRelated(ctx, h.svc, s, hg.RelatedOptions{
-		Timeout: hg.DefaultRelatedTimeout,
+		PreloadedSeasons: preloaded,
+		Timeout:          hg.DefaultRelatedTimeout,
 	})
+	if len(rel.Seasons) > 0 {
+		h.seasons.put(s.ID, rel.Seasons)
+	}
 	var out []MediaCard
 	for _, ad := range rel.OtherAdaptations() {
 		if ad.Kind == hg.AdaptationSeason {
@@ -628,8 +635,118 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		next := h.card(s)
 		next.Episode, next.Subtitle = idx+2, out.Episodes[idx+1].Title
 		out.NextCard = &next
+	} else if next, ok := h.nextSeasonCard(ctx, s.ID); ok {
+		out.NextCard = &next
 	}
 	return out, nil
+}
+
+// hgNextSeasonTimeout bounds the best-effort season lookup on a season's final episode.
+const hgNextSeasonTimeout = 3 * time.Second
+
+func (h *hongguoMode) listSeasons(ctx context.Context, id string) ([]hg.Season, bool) {
+	if id == "" {
+		return nil, false
+	}
+	if seasons, ok := h.seasons.get(id); ok {
+		return seasons, true
+	}
+	sctx, cancel := context.WithTimeout(ctx, hgNextSeasonTimeout)
+	defer cancel()
+	seasons, err := safeHGSeasons(sctx, h.svc, id)
+	if err != nil {
+		return nil, false
+	}
+	h.seasons.put(id, seasons)
+	return seasons, true
+}
+
+func safeHGSeasons(ctx context.Context, svc hg.Service, id string) (seasons []hg.Season, err error) {
+	if svc == nil || id == "" {
+		return nil, nil
+	}
+	defer func() {
+		if recover() != nil {
+			seasons, err = nil, nil
+		}
+	}()
+	return svc.Seasons(ctx, id)
+}
+
+func hgSeasonPlayable(sn hg.Season) bool {
+	id := strings.TrimSpace(sn.SeriesID)
+	if id == "" || strings.HasPrefix(id, "reservation:") {
+		return false
+	}
+	if sn.IsUpcoming() {
+		return false
+	}
+	if sn.EpisodeCount <= 0 && !sn.ReleaseStatus.IsReleased() {
+		return false
+	}
+	status := strings.TrimSpace(sn.StatusText)
+	for _, marker := range []string{"预约", "待上线", "暂未上线", "未上线"} {
+		if strings.Contains(status, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+// hgNextPlayableSeason returns the immediate next playable season after currentID
+// in season order, refusing upcoming/reservation entries and cyclic back-references.
+func hgNextPlayableSeason(seasons []hg.Season, currentID string) (hg.Season, bool) {
+	if currentID == "" || len(seasons) < 2 {
+		return hg.Season{}, false
+	}
+	cur := slices.IndexFunc(seasons, func(sn hg.Season) bool { return strings.TrimSpace(sn.SeriesID) == currentID })
+	if cur < 0 {
+		return hg.Season{}, false
+	}
+	seen := make(map[string]bool, cur+1)
+	for _, sn := range seasons[:cur+1] {
+		if id := strings.TrimSpace(sn.SeriesID); id != "" {
+			seen[id] = true
+		}
+	}
+	for _, cand := range seasons[cur+1:] {
+		id := strings.TrimSpace(cand.SeriesID)
+		if id == "" || id == currentID {
+			continue
+		}
+		if seen[id] {
+			return hg.Season{}, false
+		}
+		if !hgSeasonPlayable(cand) {
+			return hg.Season{}, false
+		}
+		return cand, true
+	}
+	return hg.Season{}, false
+}
+
+func (h *hongguoMode) nextSeasonCard(ctx context.Context, seriesID string) (MediaCard, bool) {
+	seasons, ok := h.listSeasons(ctx, seriesID)
+	if !ok {
+		return MediaCard{}, false
+	}
+	next, ok := hgNextPlayableSeason(seasons, seriesID)
+	if !ok {
+		return MediaCard{}, false
+	}
+	series := hg.Series{
+		ID:            strings.TrimSpace(next.SeriesID),
+		Title:         adaptFirst(next.Title, next.Label),
+		CoverURL:      next.CoverURL,
+		EpisodeCount:  next.EpisodeCount,
+		ReleaseStatus: next.ReleaseStatus,
+		StatusText:    next.StatusText,
+	}
+	c := h.card(series)
+	c.Episode = 1
+	c.Badge = adaptFirst(next.Label, "下一季")
+	c.Subtitle = "第1集"
+	return c, true
 }
 
 func adaptFirstDur(ds ...time.Duration) time.Duration {
@@ -933,6 +1050,7 @@ func (h *hongguoMode) Recent(context.Context) ([]hub.Item, error) {
 func (h *hongguoMode) Trim() {
 	h.series.clear()
 	h.episodes.clear()
+	h.seasons.clear()
 }
 
 func (h *hongguoMode) Close() { _ = h.hist.Flush() }

@@ -21,6 +21,47 @@ func (c *Client) requireLogin() error {
 	return nil
 }
 
+func (c *Client) requireCSRF() error {
+	if err := c.requireLogin(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.csrfToken()) == "" {
+		return errors.New("bili: missing csrf token")
+	}
+	return nil
+}
+
+func (c *Client) signedInMID(ctx context.Context) (int64, error) {
+	mid := c.CurrentAccount().MID
+	if mid > 0 {
+		return mid, nil
+	}
+	acc, ok, err := c.NavAccount(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || acc.MID <= 0 {
+		return 0, errNotLoggedIn
+	}
+	return acc.MID, nil
+}
+
+func formatFavResources(aids []int64) string {
+	if len(aids) == 0 {
+		return ""
+	}
+	seen := make(map[int64]bool, len(aids))
+	parts := make([]string, 0, len(aids))
+	for _, aid := range aids {
+		if aid <= 0 || seen[aid] {
+			continue
+		}
+		seen[aid] = true
+		parts = append(parts, strconv.FormatInt(aid, 10)+":2")
+	}
+	return strings.Join(parts, ",")
+}
+
 // VideoRelation queries the signed-in user's like, coin, and favorite status
 // for bvid concurrently.
 func (c *Client) VideoRelation(ctx context.Context, bvid string) (VideoRelation, error) {
@@ -176,16 +217,9 @@ func (c *Client) FavFolders(ctx context.Context, aid int64) ([]FavFolder, error)
 	if err := c.requireLogin(); err != nil {
 		return nil, err
 	}
-	mid := c.CurrentAccount().MID
-	if mid <= 0 {
-		acc, ok, err := c.NavAccount(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if !ok || acc.MID <= 0 {
-			return nil, errNotLoggedIn
-		}
-		mid = acc.MID
+	mid, err := c.signedInMID(ctx)
+	if err != nil {
+		return nil, err
 	}
 	params := map[string]string{
 		"up_mid": strconv.FormatInt(mid, 10),
@@ -245,6 +279,73 @@ func (c *Client) FavoriteVideo(ctx context.Context, aid int64, addIDs, delIDs []
 		"del_media_ids": {joinIDs(delIDs)},
 	}
 	_, _, err := c.postAPI(ctx, "/x/v3/fav/resource/deal", form, defaultReferer)
+	return err
+}
+
+// BatchDeleteFavResources removes the given video AIDs from favorite folder folderID.
+func (c *Client) BatchDeleteFavResources(ctx context.Context, folderID int64, aids []int64) error {
+	if err := c.requireCSRF(); err != nil {
+		return err
+	}
+	if folderID <= 0 {
+		return errors.New("bili: missing folder id")
+	}
+	resources := formatFavResources(aids)
+	if resources == "" {
+		return errors.New("bili: missing video aid")
+	}
+	form := url.Values{
+		"media_id":  {strconv.FormatInt(folderID, 10)},
+		"resources": {resources},
+		"platform":  {"web"},
+	}
+	_, _, err := c.postAPI(ctx, "/x/v3/fav/resource/batch-del", form, defaultReferer)
+	return err
+}
+
+// MoveFavResources moves the given video AIDs from srcFolderID to dstFolderID.
+func (c *Client) MoveFavResources(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error {
+	if err := c.requireCSRF(); err != nil {
+		return err
+	}
+	if srcFolderID <= 0 || dstFolderID <= 0 {
+		return errors.New("bili: missing folder id")
+	}
+	if srcFolderID == dstFolderID {
+		return errors.New("bili: source and target folders must differ")
+	}
+	resources := formatFavResources(aids)
+	if resources == "" {
+		return errors.New("bili: missing video aid")
+	}
+	mid, err := c.signedInMID(ctx)
+	if err != nil {
+		return err
+	}
+	form := url.Values{
+		"src_media_id": {strconv.FormatInt(srcFolderID, 10)},
+		"tar_media_id": {strconv.FormatInt(dstFolderID, 10)},
+		"mid":          {strconv.FormatInt(mid, 10)},
+		"resources":    {resources},
+		"platform":     {"web"},
+	}
+	_, _, err = c.postAPI(ctx, "/x/v3/fav/resource/move", form, defaultReferer)
+	return err
+}
+
+// CleanInvalidFavResources removes all expired/invalid videos from favorite folder folderID.
+func (c *Client) CleanInvalidFavResources(ctx context.Context, folderID int64) error {
+	if err := c.requireCSRF(); err != nil {
+		return err
+	}
+	if folderID <= 0 {
+		return errors.New("bili: missing folder id")
+	}
+	form := url.Values{
+		"media_id": {strconv.FormatInt(folderID, 10)},
+		"platform": {"web"},
+	}
+	_, _, err := c.postAPI(ctx, "/x/v3/fav/resource/clean", form, defaultReferer)
 	return err
 }
 

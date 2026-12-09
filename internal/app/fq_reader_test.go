@@ -996,3 +996,122 @@ func TestFQSourceBadge(t *testing.T) {
 		}
 	}
 }
+
+func TestFQReaderRecoversFromStaleShelfItemIDAndFormatsDelistedBook(t *testing.T) {
+	const bookID = "7200000000000000888"
+	const staleItemID = "7200000000000088899"
+	const ch1ID = "7200000000000088801"
+	const ch2ID = "7200000000000088802"
+	const delistedBookID = "7200000000000000999"
+	const delistedItemID = "7200000000000099901"
+
+	var staleReqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reading/reader/full/v":
+			item := r.URL.Query().Get("item_id")
+			if item == staleItemID || item == delistedItemID {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"code":101004,"message":"该书不存在或已停止合作，请去书城阅读新书"}`)
+				return
+			}
+			http.NotFound(w, r)
+		case "/api/reader/directory/detail":
+			if r.URL.Query().Get("bookId") == bookID {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":{"chapterListWithVolume":[[{"itemId":%q,"title":"第一章 新起点","needPay":0,"realChapterOrder":1},{"itemId":%q,"title":"第二章 修订版","needPay":0,"realChapterOrder":2}]]}}`, ch1ID, ch2ID)
+				return
+			}
+			http.NotFound(w, r)
+		case "/reader/" + staleItemID, "/reader/" + delistedItemID:
+			staleReqCount.Add(1)
+			http.NotFound(w, r)
+		case "/reader/" + ch2ID:
+			fmt.Fprint(w, fqReaderHTMLChapter(bookID, ch2ID, "连载测试书", "测试作者", "第二章 修订版", ch1ID, "",
+				[]string{"这是修订后的第二章正文内容。"}, nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a, tt := newFQTestApp(t, srv)
+	a.switchMode(modeFanqie)
+
+	// 1. Resuming a shelf item with a stale/deleted LastItemID recovers via fresh
+	// Directory matching LastOrder and updates shelf progress.
+	if _, err := a.fq.svc.AddToShelf(fq.ShelfItem{
+		BookID:     bookID,
+		SourceID:   fq.BuiltinSourceID,
+		Title:      "连载测试书",
+		LastItemID: staleItemID,
+		LastOrder:  2,
+		InShelf:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.fq.reloadLocal()
+
+	a.fqResumeShelfItem(fq.ShelfItem{
+		BookID:     bookID,
+		SourceID:   fq.BuiltinSourceID,
+		Title:      "连载测试书",
+		LastItemID: staleItemID,
+		LastOrder:  2,
+		InShelf:    true,
+	})
+	waitFQ(t, a, tt, func() bool {
+		return !a.fq.reader.loading && a.fq.reader.chapter != nil
+	}, "stale chapter recovery")
+
+	if a.fq.reader.err != "" {
+		t.Fatalf("unexpected reader error after recovery: %q", a.fq.reader.err)
+	}
+	if a.fq.reader.itemID != ch2ID || a.fq.reader.order != 2 {
+		t.Fatalf("recovered reader = (%s, %d), want (%s, 2)", a.fq.reader.itemID, a.fq.reader.order, ch2ID)
+	}
+	if a.toast != "原章节已更新，已定位至对应章节" && !tt.HasText("原章节已更新，已定位至对应章节") {
+		t.Fatalf("missing recovery toast, a.toast=%q texts=%q", a.toast, tt.Texts())
+	}
+	saved, ok := a.fq.svc.GetShelfItem(fq.BuiltinSourceID, bookID)
+	if !ok || saved.LastItemID != ch2ID || saved.LastOrder != 2 {
+		t.Fatalf("shelf progress not updated after recovery: ok=%v %+v", ok, saved)
+	}
+
+	// 2. When Book Detail already has chapters loaded, fqStartOrResume skips a
+	// stale LastItemID not present in d.chapters without hitting the dead ID.
+	if _, err := a.fq.svc.SetProgress(fq.ShelfItem{
+		BookID:     bookID,
+		SourceID:   fq.BuiltinSourceID,
+		LastItemID: staleItemID,
+		LastOrder:  2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.fq.reloadLocal()
+	prevStaleReqs := staleReqCount.Load()
+	d := newFQDetailState(fq.BookSummary{SourceID: fq.BuiltinSourceID, BookID: bookID, Title: "连载测试书"})
+	d.chapters = []fq.ChapterMeta{
+		{ItemID: ch1ID, BookID: bookID, Title: "第一章 新起点", Order: 1, RealOrder: 1},
+		{ItemID: ch2ID, BookID: bookID, Title: "第二章 修订版", Order: 2, RealOrder: 2},
+	}
+	a.fqStartOrResume(d)
+	waitFQ(t, a, tt, func() bool {
+		return !a.fq.reader.loading && a.fq.reader.chapter != nil
+	}, "detail start/resume skips stale id")
+	if staleReqCount.Load() != prevStaleReqs {
+		t.Fatalf("fqStartOrResume should not request stale itemID when directory is loaded (reqs=%d->%d)", prevStaleReqs, staleReqCount.Load())
+	}
+	if a.fq.reader.itemID != ch2ID {
+		t.Fatalf("fqStartOrResume opened %q, want %q", a.fq.reader.itemID, ch2ID)
+	}
+
+	// 3. Truly delisted book shows clean localized error instead of raw app+web error.
+	a.fqOpenChapter(fq.BuiltinSourceID, delistedBookID, delistedItemID, 1)
+	waitFQ(t, a, tt, func() bool {
+		return !a.fq.reader.loading && a.fq.reader.err != ""
+	}, "delisted book error")
+	if a.fq.reader.err != "该书在当前渠道已下架或停止合作" {
+		t.Fatalf("delisted reader err = %q, want clean localized message", a.fq.reader.err)
+	}
+}

@@ -135,7 +135,11 @@ func (a *app) ytQueueDownload(o *ytDownloadOptions) {
 		return
 	}
 	h := o.heights[i]
-	v, audio := yt.PickFormats(ws.Formats, h, h <= 1080, true)
+	wantAudio := ""
+	if yp != nil {
+		wantAudio = yp.wantAudioTrackID
+	}
+	v, audio := yt.PickFormatsWithAudio(ws.Formats, h, wantAudio, h <= 1080, true)
 	if v == nil || v.Res() != h {
 		a.toast = "这个视频没有可下载的画质"
 		return

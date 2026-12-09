@@ -67,7 +67,7 @@ import dev.margbug.mydouyin.tv.ui.theme.TvDims
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
 
 @Composable
-fun AppRoot(vm: AppViewModel) {
+fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
     val isTv = LocalIsTv.current
     MyDouyinTvTheme(accentOf(vm.mode, vm.modeInfo())) {
         CompositionLocalProvider(LocalImageLoader provides vm.imageLoader, LocalCoverUrl provides vm::coverUrl) {
@@ -81,7 +81,7 @@ fun AppRoot(vm: AppViewModel) {
                     )
                     is CoreUi.Failed -> CoreProblem("内核启动失败", core.message, vm::startCore)
                     is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
-                    CoreUi.Ready -> ReadyRoot(vm)
+                    CoreUi.Ready -> ReadyRoot(vm, onExit)
                 }
                 ToastHost(vm.toast, Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()))
             }
@@ -121,10 +121,11 @@ private fun CoreProblem(title: String, detail: String, retry: () -> Unit, log: B
 private fun baseOf(state: RemoteState): RemoteState = if (state is RemoteState.Modal) baseOf(state.returnTo) else state
 
 @Composable
-private fun ReadyRoot(vm: AppViewModel) {
+private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
     val isTv = LocalIsTv.current
     val remote = vm.remote
     val base = baseOf(remote)
+    val sleepExpired = vm.sleepTimer.state.isExpired
     val holder = rememberSaveableStateHolder()
     val railFocus = remember { FocusRequester() }
     val contentFocus = remember { FocusRequester() }
@@ -150,11 +151,12 @@ private fun ReadyRoot(vm: AppViewModel) {
     val browseVisible = base is RemoteState.Browse || base is RemoteState.ModePicker
     if (browseVisible) {
         holder.SaveableStateProvider("browse") {
-            BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse)
+            BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired)
         }
     }
     if (remote is RemoteState.ModePicker) ModePickerOverlay(vm)
-    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal) }
+    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired) }
+    if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") { CreatorScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired) }
     if (base is RemoteState.LongPlayer) LongPlayerScreen(vm, base)
     if (base is RemoteState.ShortFeed) ShortFeedScreen(vm, base)
     if (base is RemoteState.Reader) ReaderScreen(vm, base)
@@ -163,9 +165,16 @@ private fun ReadyRoot(vm: AppViewModel) {
             ModalKind.PHONE_REMOTE -> PhoneRemoteModal(vm)
             ModalKind.LOGIN -> LoginModal(vm)
             ModalKind.LOGOUT -> AccountModal(vm)
+            ModalKind.SLEEP_TIMER -> SleepTimerModal(vm)
         }
     }
     WebLoginDialog(vm)
+    if (sleepExpired) {
+        SleepExpiredOverlay(
+            onContinue = vm::dismissSleepExpired,
+            onExit = onExit,
+        )
+    }
 }
 
 @Composable

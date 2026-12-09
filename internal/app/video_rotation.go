@@ -97,10 +97,10 @@ func rotatedVideoSize[T int | float32](w, h T, turns int) (T, T) {
 
 func rotatedVideo(c *ui.Context, player videoPlayer, turns int, fit ui.Fit) ui.Element {
 	if turns == 0 {
-		return video(c, player)
+		return video(c, player).Fit(fit)
 	}
 	if turns == 2 {
-		return video(c, player).Rotate(180)
+		return video(c, player).Fit(fit).Rotate(180)
 	}
 	stage := ui.Box(c.Key("rotated-video")).Clip()
 	last := stage.LayoutBounds()

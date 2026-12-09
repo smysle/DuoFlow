@@ -176,10 +176,20 @@ func (c *appClient) deviceQueryPairs(p *appProfile) [][2]string {
 }
 
 func (c *appClient) guestCookie(p *appProfile) string {
-	return "store-region=" + p.StoreRegion +
-		"; store-region-src=" + p.StoreRegionSrc +
-		"; install_id=" + p.InstallID +
-		"; ttreq=" + p.TTReq
+	var parts []string
+	if p.StoreRegion != "" {
+		parts = append(parts, "store-region="+p.StoreRegion)
+	}
+	if p.StoreRegionSrc != "" {
+		parts = append(parts, "store-region-src="+p.StoreRegionSrc)
+	}
+	if p.InstallID != "" {
+		parts = append(parts, "install_id="+p.InstallID)
+	}
+	if p.TTReq != "" {
+		parts = append(parts, "ttreq="+p.TTReq)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // --- HTTP plumbing ---
@@ -233,6 +243,25 @@ func (e *appAPIError) Error() string {
 
 // errEmptyResponse marks the server's empty-body throttle response.
 var errEmptyResponse = errors.New("fq: app api returned empty response")
+
+func isAppDeviceRejected(err error) bool {
+	var apiErr *appAPIError
+	return errors.As(err, &apiErr) && apiErr.Code == 110
+}
+
+// IsBookUnavailable reports whether err indicates the requested book or chapter
+// does not exist or has been removed on the target channel (e.g. app code
+// 101004 or web/source ErrNotFound).
+func IsBookUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	var apiErr *appAPIError
+	return errors.As(err, &apiErr) && apiErr.Code == 101004
+}
 
 func (c *appClient) parseResponse(path string, resp *http.Response, body []byte) (json.RawMessage, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

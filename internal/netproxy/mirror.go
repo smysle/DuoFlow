@@ -1,19 +1,26 @@
 package netproxy
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // releaseHost and releasePath are where MyDouyin publishes its signed
-// release files (Cloudflare R2). Some mainland networks reset connections to
-// it (#87), so a failed GET of a known file is tried again on GitHub, where
-// every release is published too. Signatures and SHA-256 sums are checked by
-// the callers, so the file's origin does not matter.
+// release files (Cloudflare R2). Some mainland networks reset or blackhole
+// connections to it (#87, #446), so a GET of a known file that stalls, fails,
+// or returns an HTTP 4xx/5xx status is tried again on GitHub, where every
+// release is published too. Signatures and SHA-256 sums are checked by the
+// callers, so the file's origin does not matter.
 const (
-	releaseHost = "dl.imclawd.tech"
-	releasePath = "/mydouyin/"
+	releaseHost          = "dl.imclawd.tech"
+	releasePath          = "/mydouyin/"
+	primaryHeaderTimeout = 5 * time.Second
+	primaryCooldown      = time.Minute
 )
 
 // releaseMirrors maps a file name prefix to the GitHub repository whose
@@ -28,23 +35,67 @@ var releaseMirrors = []struct{ prefix, repo string }{
 // WithReleaseMirror wraps rt so a GET of a release file that fails to
 // connect is fetched from the GitHub release instead.
 func WithReleaseMirror(rt http.RoundTripper) http.RoundTripper {
-	return releaseMirror{rt}
+	return &releaseMirror{rt: rt}
 }
 
-type releaseMirror struct{ rt http.RoundTripper }
+type releaseMirror struct {
+	rt               http.RoundTripper
+	skipPrimaryUntil atomic.Int64
+}
 
-func (m releaseMirror) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := m.rt.RoundTrip(req)
-	if err == nil || req.Method != http.MethodGet || req.Context().Err() != nil {
-		return resp, err
+func (m *releaseMirror) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.Context().Err() != nil {
+		return m.rt.RoundTrip(req)
 	}
 	alt := githubMirror(req.URL)
 	if alt == nil {
+		return m.rt.RoundTrip(req)
+	}
+	if time.Now().UnixNano() < m.skipPrimaryUntil.Load() {
+		return m.roundTripMirror(req, alt)
+	}
+	timeout := primaryHeaderTimeout
+	if deadline, ok := req.Context().Deadline(); ok {
+		if half := time.Until(deadline) / 2; half > 0 && half < timeout {
+			timeout = half
+		}
+	}
+	primaryCtx, cancelPrimary := context.WithCancel(req.Context())
+	timer := time.AfterFunc(timeout, cancelPrimary)
+	resp, err := m.rt.RoundTrip(req.Clone(primaryCtx))
+	timer.Stop()
+	if err == nil && primaryCtx.Err() == nil && resp.StatusCode < http.StatusBadRequest {
+		resp.Body = cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelPrimary}
+		return resp, nil
+	}
+	cancelPrimary()
+	if req.Context().Err() != nil {
 		return resp, err
 	}
+	if err != nil || resp.StatusCode >= http.StatusInternalServerError {
+		m.skipPrimaryUntil.Store(time.Now().Add(primaryCooldown).UnixNano())
+	}
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	return m.roundTripMirror(req, alt)
+}
+
+func (m *releaseMirror) roundTripMirror(req *http.Request, alt *url.URL) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.URL, r.Host = alt, ""
 	return m.rt.RoundTrip(r)
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 func githubMirror(u *url.URL) *url.URL {

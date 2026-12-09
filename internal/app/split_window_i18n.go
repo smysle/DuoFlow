@@ -15,8 +15,6 @@ var splitWindowEnText = map[string]string{
 	"聚焦副屏窗口":      "Focus Secondary Window",
 	"发送到副屏窗口":     "Send to Secondary Window",
 	"关闭副窗":        "Close Secondary Window",
-	"在副屏窗口打开":     "Open in Secondary Window",
-	"在副屏窗口打开 %s":  "Open %s in Secondary Window",
 	"放到副屏窗口 · %s": "Send to Secondary Window · %s",
 
 	"弹出到独立窗口（可拖到副屏全屏观看）":                 "Pop out to an independent window (drag to Monitor 2 for fullscreen)",

@@ -158,6 +158,10 @@ internal fun readableByOthers(cacheDir: File, apk: File) {
 object ApkInstall {
     private const val TAG = "ApkInstall"
     internal const val ACTION_INSTALL_RESULT = "dev.margbug.mydouyin.tv.action.INSTALL_RESULT"
+    internal const val EXTRA_APK_PATH = "apk_path"
+
+    @Volatile
+    private var confirmedSessionId: Int = -1
 
     private val _events = MutableSharedFlow<ApkInstallEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<ApkInstallEvent> = _events
@@ -166,9 +170,17 @@ object ApkInstall {
         _events.tryEmit(event)
     }
 
+    internal fun markSessionConfirmed(sessionId: Int) {
+        if (sessionId >= 0) confirmedSessionId = sessionId
+    }
+
+    internal fun wasSessionConfirmed(sessionId: Int): Boolean =
+        sessionId >= 0 && confirmedSessionId == sessionId
+
     /** Android 8 asks the user to let each app install packages. */
     fun allowed(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(true)
 
     fun start(context: Context, apk: File): ApkInstallResult {
         val archiveErr = validateApkArchive(
@@ -189,7 +201,7 @@ object ApkInstall {
         }
     }
 
-    private fun parseArchivePackageName(context: Context, apk: File): String? {
+    private fun parseArchivePackageName(context: Context, apk: File): String? = runCatching {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.PackageInfoFlags.of(0))
@@ -197,8 +209,8 @@ object ApkInstall {
             @Suppress("DEPRECATION")
             pm.getPackageArchiveInfo(apk.absolutePath, 0)
         }
-        return info?.packageName
-    }
+        info?.packageName
+    }.getOrNull()
 
     private fun installViaSession(context: Context, apk: File) {
         val installer = context.packageManager.packageInstaller
@@ -216,7 +228,9 @@ object ApkInstall {
                     }
                     session.fsync(out)
                 }
-                val callback = Intent(context, ApkInstallReceiver::class.java).setAction(ACTION_INSTALL_RESULT)
+                val callback = Intent(context, ApkInstallReceiver::class.java)
+                    .setAction(ACTION_INSTALL_RESULT)
+                    .putExtra(EXTRA_APK_PATH, apk.absolutePath)
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
                 val pi = PendingIntent.getBroadcast(context, sessionId, callback, flags)
@@ -228,40 +242,41 @@ object ApkInstall {
         }
     }
 
-    private fun startViaActionView(context: Context, apk: File): ApkInstallResult {
-        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            FileProvider.getUriForFile(context, "${context.packageName}.update", apk)
-        } else {
-            // Before Android 7 the installer reads file:// URIs directly as another UID.
-            readableByOthers(context.cacheDir, apk)
-            Uri.fromFile(apk)
-        }
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    internal fun startViaActionView(context: Context, apk: File): ApkInstallResult {
         return try {
+            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                FileProvider.getUriForFile(context, "${context.packageName}.update", apk)
+            } else {
+                // Before Android 7 the installer reads file:// URIs directly as another UID.
+                readableByOthers(context.cacheDir, apk)
+                Uri.fromFile(apk)
+            }
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             context.startActivity(intent)
             ApkInstallResult.StartedFallback
         } catch (_: ActivityNotFoundException) {
             ApkInstallResult.Failed("这台设备没有系统安装器，打不开安装包")
         } catch (_: SecurityException) {
             ApkInstallResult.Failed("系统拒绝打开安装包")
+        } catch (t: Throwable) {
+            ApkInstallResult.Failed(withDetail("无法打开系统安装器", t.message))
         }
     }
 
     /** The system page that lets this app install packages; false when the box has none. */
     fun openPermissionSettings(context: Context): Boolean {
+        val pkgUri = Uri.parse("package:${context.packageName}")
         val intents = listOf(
-            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri),
+            // Android 8 Leanback TvSettings often omits <data android:scheme="package"/> on its filter.
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
             Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
         )
         return intents.any { intent ->
-            try {
-                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true
-            } catch (_: ActivityNotFoundException) {
-                false
-            }
+            runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
         }
     }
 }
@@ -270,28 +285,47 @@ object ApkInstall {
 class ApkInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+        val apk = intent.getStringExtra(ApkInstall.EXTRA_APK_PATH)?.let(::File)?.takeIf { it.isFile }
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            val confirm: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+            val confirm: Intent? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+            }.getOrNull()
+            if (confirm != null) {
+                val launched = runCatching { context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+                if (launched) {
+                    ApkInstall.markSessionConfirmed(sessionId)
+                    ApkInstall.emitEvent(ApkInstallEvent.PendingUserAction)
+                    return
+                }
             }
-            if (confirm == null) {
-                ApkInstall.emitEvent(ApkInstallEvent.Failed("系统未返回安装确认页面"))
-                return
-            }
-            try {
-                context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                ApkInstall.emitEvent(ApkInstallEvent.PendingUserAction)
-            } catch (_: ActivityNotFoundException) {
-                ApkInstall.emitEvent(ApkInstallEvent.Failed("这台设备没有系统安装确认页面"))
-            } catch (_: SecurityException) {
-                ApkInstall.emitEvent(ApkInstallEvent.Failed("系统拒绝打开安装确认页面"))
-            }
+            if (apk != null && fallbackToActionView(context, apk)) return
+            val err = if (confirm == null) "系统未返回安装确认页面" else "无法打开系统安装确认页面"
+            ApkInstall.emitEvent(ApkInstallEvent.Failed(err))
             return
         }
+        val unpromptedSessionRejected = !ApkInstall.wasSessionConfirmed(sessionId) &&
+            (status == PackageInstaller.STATUS_FAILURE_BLOCKED || status == PackageInstaller.STATUS_FAILURE)
+        if (unpromptedSessionRejected && apk != null && fallbackToActionView(context, apk)) return
         ApkInstall.emitEvent(installEventFromStatus(status, message))
     }
+
+    private fun fallbackToActionView(context: Context, apk: File): Boolean =
+        when (val fb = ApkInstall.startViaActionView(context, apk)) {
+            ApkInstallResult.StartedFallback -> {
+                ApkInstall.emitEvent(ApkInstallEvent.PendingUserAction)
+                true
+            }
+            is ApkInstallResult.Failed -> {
+                ApkInstall.emitEvent(ApkInstallEvent.Failed(fb.message))
+                true
+            }
+            ApkInstallResult.SessionCommitted -> false
+        }
 }

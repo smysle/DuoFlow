@@ -136,10 +136,11 @@ func (c *appClient) fetchChapterRaw(ctx context.Context, bookID, itemID string) 
 }
 
 // Chapter reads one chapter through the anonymous app channel, retrying once
-// with a fresh device when the server throttles into empty responses.
+// with a fresh device when the server throttles into empty responses or rejects
+// a stale device/install registration.
 func (c *appClient) Chapter(ctx context.Context, bookID, itemID string) (*ChapterContent, error) {
 	raw, markup, err := c.fetchChapterRaw(ctx, bookID, itemID)
-	if errors.Is(err, errEmptyResponse) {
+	if errors.Is(err, errEmptyResponse) || isAppDeviceRejected(err) {
 		c.resetDevice()
 		raw, markup, err = c.fetchChapterRaw(ctx, bookID, itemID)
 	}

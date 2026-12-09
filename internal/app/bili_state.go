@@ -80,6 +80,7 @@ type biliVideoList struct {
 	allowDislike bool                        // show ⋯ dislike / block menu on cards (首页 / 热门)
 	side         float32                     // the width a panel beside the grid takes from it
 	onOpen       func(idx int, v bili.Video) // optional custom card opener (e.g. fav folder playlist)
+	isSelected   func(v bili.Video) bool     // non-nil when batch selection mode is active
 }
 
 func newBiliVideoList() *biliVideoList {
@@ -104,16 +105,41 @@ func (l *biliVideoList) appendUnique(items []bili.Video) int {
 	}
 	added := 0
 	for _, v := range items {
-		if v.BVID != "" {
-			if l.seen[v.BVID] {
+		key := v.BVID
+		if key == "" && v.AID > 0 {
+			key = fmt.Sprintf("aid:%d", v.AID)
+		}
+		if key != "" {
+			if l.seen[key] {
 				continue
 			}
-			l.seen[v.BVID] = true
+			l.seen[key] = true
 		}
 		l.items = append(l.items, v)
 		added++
 	}
 	return added
+}
+
+func (l *biliVideoList) removeByAIDs(aids map[int64]bool) int {
+	if l == nil || len(aids) == 0 {
+		return 0
+	}
+	kept := l.items[:0]
+	removed := 0
+	for _, v := range l.items {
+		if v.AID > 0 && aids[v.AID] {
+			if v.BVID != "" {
+				delete(l.seen, v.BVID)
+			}
+			delete(l.seen, fmt.Sprintf("aid:%d", v.AID))
+			removed++
+			continue
+		}
+		kept = append(kept, v)
+	}
+	l.items = kept
+	return removed
 }
 
 type biliUserList struct {
@@ -402,6 +428,9 @@ func (a *app) biliSelectRoot(root biliRootKind) {
 		a.biliRefreshRoot(b) // re-clicking the active root fetches a fresh batch
 		return
 	}
+	if b.root == biliRootMine && b.mine != nil {
+		b.mine.resetFavBatch()
+	}
 	b.root = root
 	a.biliEnsureActiveLoaded()
 }
@@ -467,6 +496,9 @@ func (a *app) biliOpenMineTab(tab int) {
 		b.stack = nil
 	}
 	b.root = biliRootMine
+	if b.mine.tab != tab {
+		b.mine.resetFavBatch()
+	}
 	b.mine.tab = tab
 	if sameTab {
 		switch tab {

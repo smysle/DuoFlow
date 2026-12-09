@@ -931,13 +931,6 @@ func (l *Live) Close() error {
 
 // --- Windows Media Foundation IMFSourceReader for media.Open(path) ---
 
-type mfGUID struct {
-	Data1 uint32
-	Data2 uint16
-	Data3 uint16
-	Data4 [8]byte
-}
-
 // PROPVARIANT for VT_I8 (signed 64-bit integer) / VT_UI8 (unsigned 64-bit).
 type propVariant struct {
 	vt  uint16

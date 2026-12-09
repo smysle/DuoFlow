@@ -27,15 +27,27 @@ var (
 	dyLiveHeaders  = map[string]string{"Referer": "https://live.douyin.com/", "User-Agent": "Mozilla/5.0"}
 )
 
+// dyAPI is the subset of *dy.Client used by search, creator feeds, and follow writes.
+type dyAPI interface {
+	SearchGeneralElseVideos(keyword string) dy.Pager[dy.Video]
+	SearchLive(keyword string) dy.Pager[dy.Video]
+	SearchUsers(keyword string) ([]dy.User, error)
+	Profile(secUID string) (dy.User, error)
+	Posts(secUID string) dy.Pager[dy.Video]
+	SetFollowed(uid, secUID string, on bool) (int, error)
+}
+
 // dyMode is MyDouyin: dy's client, its writes through the broker's page
 // (companion, else the TV's WebView, else ErrNeedCompanion).
 type dyMode struct {
 	base
-	e      *env
-	c      *dy.Client
-	pages  *cursorPages[dy.Video]
-	notes  *cursorPages[dy.Comment]
-	videos *videoCache
+	e       *env
+	c       *dy.Client
+	testAPI dyAPI
+	pages   *cursorPages[dy.Video]
+	notes   *cursorPages[dy.Comment]
+	videos  *videoCache
+	users   *userCache
 
 	mu             sync.Mutex
 	account        string
@@ -51,7 +63,14 @@ func newDYMode(e *env) (adapter, error) {
 		return nil, ErrUpstream(fmt.Errorf("抖音初始化失败：%w", err))
 	}
 	c.SetWeb(e.Web("douyin"))
-	return &dyMode{e: e, c: c, pages: newCursorPages[dy.Video](), notes: newCursorPages[dy.Comment](), videos: newVideoCache()}, nil
+	return &dyMode{e: e, c: c, pages: newCursorPages[dy.Video](), notes: newCursorPages[dy.Comment](), videos: newVideoCache(), users: newUserCache()}, nil
+}
+
+func (m *dyMode) api() dyAPI {
+	if m.testAPI != nil {
+		return m.testAPI
+	}
+	return m.c
 }
 
 // signedIn reuses the parsed login state while the cookie file is unchanged.
@@ -113,6 +132,9 @@ var dyChannels = []ChannelTab{
 func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) { return dyChannels, nil }
 
 func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	if secUID, ok := strings.CutPrefix(q.Channel, "author:"); ok {
+		return m.authorFeed(ctx, strings.TrimSpace(secUID), q.Cursor)
+	}
 	var start func() dy.Pager[dy.Video]
 	switch q.Channel {
 	case "", "recommend":
@@ -145,12 +167,229 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	return FeedPage{Items: shortCards(m.e, ModeDouyin, m.videos, vs, skipLive), NextCursor: next, HasMore: next != ""}, nil
 }
 
+const (
+	dySearchInitialMinVideos = 12
+	dySearchAuxTimeout       = 6 * time.Second
+)
+
 func (m *dyMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
-	vs, next, err := m.pages.page(ctx, "search:"+q, cursor, func() dy.Pager[dy.Video] { return m.c.SearchGeneralElseVideos(q) })
+	cards, next, err := m.searchVideos(ctx, q, cursor, 1, 2)
 	if err != nil {
 		return SearchSection{}, dyErr(err)
 	}
-	return SearchSection{Items: shortCards(m.e, ModeDouyin, m.videos, vs, false), NextCursor: next}, nil
+	return SearchSection{Kind: "video", Items: cards, NextCursor: next}, nil
+}
+
+func (m *dyMode) SearchMulti(ctx context.Context, q, cursor string) ([]SearchSection, error) {
+	if cursor != "" {
+		if strings.HasPrefix(cursor, "search-live:") {
+			vs, next, err := m.pages.page(ctx, "search-live:"+q, cursor, nil)
+			if err != nil {
+				return nil, dyErr(err)
+			}
+			return []SearchSection{{
+				Source: ModeDouyin, Kind: "live", Label: "直播",
+				Items: shortCards(m.e, ModeDouyin, m.videos, vs, false), NextCursor: next,
+			}}, nil
+		}
+		cards, next, err := m.searchVideos(ctx, q, cursor, 1, 2)
+		if err != nil {
+			return nil, dyErr(err)
+		}
+		return []SearchSection{{
+			Source: ModeDouyin, Kind: "video", Label: "视频",
+			Items: cards, NextCursor: next,
+		}}, nil
+	}
+
+	auxCtx, auxCancel := context.WithTimeout(ctx, dySearchAuxTimeout)
+	defer auxCancel()
+
+	var (
+		videoCards []MediaCard
+		videoNext  string
+		videoErr   error
+		liveCards  []MediaCard
+		liveNext   string
+		liveErr    error
+		userCards  []MediaCard
+		usersErr   error
+		wg         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		videoCards, videoNext, videoErr = m.searchVideos(ctx, q, "", dySearchInitialMinVideos, 2)
+	}()
+	go func() {
+		defer wg.Done()
+		vs, next, err := m.pages.page(auxCtx, "search-live:"+q, "", func() dy.Pager[dy.Video] { return m.api().SearchLive(q) })
+		if err != nil {
+			liveErr = err
+			return
+		}
+		liveCards, liveNext = shortCards(m.e, ModeDouyin, m.videos, vs, false), next
+	}()
+	go func() {
+		defer wg.Done()
+		us, err := m.fetchUsers(auxCtx, q)
+		if err != nil {
+			usersErr = err
+			return
+		}
+		userCards = dyUserCards(m.e, m.videos, m.users, us, m.signedIn())
+	}()
+	wg.Wait()
+
+	var sections []SearchSection
+	if len(userCards) > 0 {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "user", Label: "用户", Items: userCards})
+	}
+	if len(liveCards) > 0 {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "live", Label: "直播", Items: liveCards, NextCursor: liveNext})
+	}
+	if videoErr == nil && (len(videoCards) > 0 || len(sections) == 0) {
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "video", Label: "视频", Items: videoCards, NextCursor: videoNext})
+	}
+	if len(sections) == 0 {
+		for _, err := range []error{videoErr, liveErr, usersErr} {
+			if err != nil {
+				return nil, dyErr(err)
+			}
+		}
+		sections = append(sections, SearchSection{Source: ModeDouyin, Kind: "video", Label: "视频", Items: []MediaCard{}})
+	}
+	return sections, nil
+}
+
+func (m *dyMode) fetchUsers(ctx context.Context, q string) ([]dy.User, error) {
+	type answer struct {
+		users []dy.User
+		err   error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		us, err := m.api().SearchUsers(q)
+		got <- answer{us, err}
+	})
+	select {
+	case a := <-got:
+		return a.users, a.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (m *dyMode) fetchProfile(ctx context.Context, secUID string) (dy.User, error) {
+	type answer struct {
+		user dy.User
+		err  error
+	}
+	got := make(chan answer, 1)
+	m.pages.pending.Go(func() {
+		u, err := m.api().Profile(secUID)
+		got <- answer{u, err}
+	})
+	select {
+	case a := <-got:
+		return a.user, a.err
+	case <-ctx.Done():
+		return dy.User{}, ctx.Err()
+	}
+}
+
+func (m *dyMode) searchVideos(ctx context.Context, q, cursor string, minItems, maxFetches int) ([]MediaCard, string, error) {
+	return m.collectVideoPages(ctx, "search:"+q, cursor, func() dy.Pager[dy.Video] { return m.api().SearchGeneralElseVideos(q) }, minItems, maxFetches)
+}
+
+func (m *dyMode) collectVideoPages(ctx context.Context, key, cursor string, start func() dy.Pager[dy.Video], minItems, maxFetches int) ([]MediaCard, string, error) {
+	var out []MediaCard
+	seen := map[string]bool{}
+	cur := cursor
+	for range max(maxFetches, 1) {
+		vs, next, err := m.pages.page(ctx, key, cur, start)
+		if err != nil {
+			if len(out) > 0 {
+				return out, cur, nil
+			}
+			return nil, "", err
+		}
+		for _, c := range shortCards(m.e, ModeDouyin, m.videos, vs, false) {
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				out = append(out, c)
+			}
+		}
+		cur = next
+		if cur == "" || len(out) >= minItems {
+			break
+		}
+	}
+	return out, cur, nil
+}
+
+func (m *dyMode) authorFeed(ctx context.Context, secUID, cursor string) (FeedPage, error) {
+	if secUID == "" {
+		return FeedPage{}, errBadRequest("缺少作者 ID")
+	}
+	key := "author:" + secUID
+	start := func() dy.Pager[dy.Video] { return m.api().Posts(secUID) }
+	if cursor != "" {
+		cards, next, err := m.collectVideoPages(ctx, key, cursor, start, 1, 2)
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		return FeedPage{Items: cards, NextCursor: next, HasMore: next != ""}, nil
+	}
+
+	var (
+		prof    dy.User
+		profErr error
+		cards   []MediaCard
+		next    string
+		postErr error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		prof, profErr = m.fetchProfile(ctx, secUID)
+	}()
+	go func() {
+		defer wg.Done()
+		cards, next, postErr = m.collectVideoPages(ctx, key, "", start, 1, 2)
+	}()
+	wg.Wait()
+
+	var hero *MediaCard
+	var shelves []Shelf
+	if profErr == nil && prof.ID != "" {
+		h := dyUserCard(m.e, m.videos, m.users, prof, m.signedIn())
+		hero = &h
+		if prof.Live != nil && cardID(*prof.Live) != "" && cardID(*prof.Live) != "live:" {
+			shelves = append(shelves, Shelf{
+				ID:     "live",
+				Title:  "正在直播",
+				Aspect: Aspect9x16,
+				Items:  []MediaCard{shortCard(m.e, ModeDouyin, *prof.Live)},
+			})
+		}
+	} else if cached, ok := m.users.get(secUID); ok {
+		h := dyUserCard(m.e, m.videos, m.users, cached, m.signedIn())
+		hero = &h
+	} else if len(cards) > 0 {
+		v, _ := m.videos.get(cards[0].ID)
+		u := dy.User{ID: secUID, Name: firstNonEmptyString(v.Author, cards[0].Author), UID: v.AuthorUID, Avatar: v.Avatar, FollowStatus: v.AuthorFollow}
+		h := dyUserCard(m.e, m.videos, m.users, u, m.signedIn())
+		hero = &h
+	}
+	if postErr != nil && hero == nil {
+		return FeedPage{}, dyErr(postErr)
+	}
+	if cards == nil {
+		cards = []MediaCard{}
+	}
+	return FeedPage{Hero: hero, Shelves: shelves, Items: cards, NextCursor: next, HasMore: next != ""}, nil
 }
 
 func (m *dyMode) Suggest(_ context.Context, q string) ([]string, error) { return m.c.Suggest(q) }
@@ -321,13 +560,26 @@ func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error
 			v.Saved = in.On
 		}
 	case "follow":
-		sec := in.AuthorID
-		if sec == "" {
-			sec = v.AuthorID
+		userIDFromCard, _ := strings.CutPrefix(in.ID, "user:")
+		sec := firstNonEmptyString(in.AuthorID, v.AuthorID, userIDFromCard)
+		uid := v.AuthorUID
+		if uid == "" && sec != "" {
+			if u, ok := m.users.get(sec); ok {
+				uid = u.UID
+			}
+		}
+		if uid == "" && sec != "" {
+			if u, perr := m.api().Profile(sec); perr == nil && u.UID != "" {
+				m.users.put(u)
+				uid = u.UID
+			}
 		}
 		var st int
-		if st, err = m.c.SetFollowed(v.AuthorUID, sec, in.On); err == nil {
-			v.AuthorFollow = st
+		if st, err = m.api().SetFollowed(uid, sec, in.On); err == nil {
+			v.AuthorID, v.AuthorUID, v.AuthorFollow = sec, uid, st
+			if sec != "" {
+				m.users.setFollow(sec, st)
+			}
 		}
 	default:
 		return PlayActions{}, ErrUnsupported("抖音没有这个操作：" + in.Action)
@@ -483,6 +735,7 @@ func (m *dyMode) Trim() {
 	m.pages.clear()
 	m.notes.clear()
 	m.videos.clear()
+	m.users.clear()
 }
 
 func (m *dyMode) Close() {
@@ -612,6 +865,139 @@ func (c *videoCache) clear() {
 	c.mu.Unlock()
 }
 
+type userCache struct {
+	mu sync.Mutex
+	m  map[string]dy.User
+}
+
+const keepUsers = 200
+
+func newUserCache() *userCache { return &userCache{m: map[string]dy.User{}} }
+
+func (c *userCache) get(secUID string) (dy.User, bool) {
+	if c == nil || secUID == "" {
+		return dy.User{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	u, ok := c.m[secUID]
+	return u, ok
+}
+
+func (c *userCache) put(u dy.User) {
+	if c == nil || u.ID == "" {
+		return
+	}
+	c.mu.Lock()
+	if len(c.m) >= keepUsers {
+		clear(c.m)
+	}
+	c.m[u.ID] = u
+	c.mu.Unlock()
+}
+
+func (c *userCache) setFollow(secUID string, status int) {
+	if c == nil || secUID == "" {
+		return
+	}
+	c.mu.Lock()
+	if u, ok := c.m[secUID]; ok {
+		u.FollowStatus = status
+		c.m[secUID] = u
+	}
+	c.mu.Unlock()
+}
+
+func (c *userCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.m)
+	c.mu.Unlock()
+}
+
+func dyUserCards(e *env, videos *videoCache, users *userCache, us []dy.User, signedIn bool) []MediaCard {
+	out := make([]MediaCard, 0, len(us))
+	seen := map[string]bool{}
+	for _, u := range us {
+		if u.ID == "" || seen[u.ID] {
+			continue
+		}
+		seen[u.ID] = true
+		out = append(out, dyUserCard(e, videos, users, u, signedIn))
+	}
+	return out
+}
+
+func dyUserCard(e *env, videos *videoCache, users *userCache, u dy.User, signedIn bool) MediaCard {
+	users.put(u)
+	extra := map[string]any{
+		"kind":      "user",
+		"uid":       u.UID,
+		"handle":    u.Handle,
+		"place":     u.Place,
+		"signature": u.Signature,
+		"followers": u.Followers,
+		"following": u.Following,
+		"liked":     u.Liked,
+		"works":     u.Works,
+		"followed":  u.FollowStatus > 0,
+		"canFollow": signedIn && (u.UID != "" || u.ID != ""),
+	}
+	badge := ""
+	if u.Live != nil {
+		if rid := cardID(*u.Live); rid != "" && rid != "live:" {
+			if videos != nil {
+				videos.put(rid, *u.Live)
+			}
+			badge = "直播中"
+			extra["liveId"] = rid
+		}
+	}
+	return MediaCard{
+		Source:      ModeDouyin,
+		ID:          "user:" + u.ID,
+		Title:       u.Name,
+		Subtitle:    dyUserSummary(u),
+		Author:      u.Name,
+		AuthorID:    u.ID,
+		Cover:       e.ImageURL(ModeDouyin, u.Avatar),
+		CoverFormat: "auto",
+		Aspect:      Aspect3x4,
+		Badge:       badge,
+		Extra:       extra,
+	}
+}
+
+func dyUserSummary(u dy.User) string {
+	var parts []string
+	if u.Followers > 0 {
+		parts = append(parts, formatCNCount(u.Followers)+"粉丝")
+	}
+	if u.Works > 0 {
+		parts = append(parts, fmt.Sprintf("%d作品", u.Works))
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " · ")
+	}
+	if u.Handle != "" {
+		return "抖音号 " + u.Handle
+	}
+	return strings.TrimSpace(u.Signature)
+}
+
+func formatCNCount(n int) string {
+	switch {
+	case n >= 100_000_000:
+		return fmt.Sprintf("%.1f亿", float64(n)/100_000_000)
+	case n >= 10_000:
+		return fmt.Sprintf("%.1f万", float64(n)/10_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
 // cardID is v's id on the TV: a live room's by the address it reopens at
 // (Douyin's web_rid, TikTok's room id), so the hub's history can replay it.
 func cardID(v dy.Video) string {
@@ -645,11 +1031,15 @@ func shortCards(e *env, mode Mode, cache *videoCache, vs []dy.Video, skipLive bo
 }
 
 func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
+	extra := map[string]any{"likes": v.Likes, "comments": v.Comments}
+	if v.Avatar != "" {
+		extra["authorAvatar"] = e.ImageURL(mode, v.Avatar)
+	}
 	c := MediaCard{
 		Source: mode, ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID,
 		Cover: e.ImageURL(mode, firstNonEmptyString(v.Cover, v.Poster)), CoverFormat: "auto",
 		Aspect: Aspect9x16, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
-		Extra: map[string]any{"likes": v.Likes, "comments": v.Comments},
+		Extra: extra,
 	}
 	if !c.IsVertical {
 		c.Aspect = Aspect16x9
@@ -702,7 +1092,8 @@ func shortComments(e *env, mode Mode, cs []dy.Comment, next string) CommentPage 
 
 func shortSession(e *env, mode Mode, v dy.Video, signed bool) PlaySession {
 	s := PlaySession{
-		ID: cardID(v), Title: v.Desc, Author: v.Author, Cover: e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
+		ID: cardID(v), Title: v.Desc, Author: v.Author, AuthorID: v.AuthorID, AuthorAvatar: e.ImageURL(mode, v.Avatar),
+		Cover: e.ImageURL(mode, firstNonEmptyString(v.Poster, v.Cover)),
 		IsLive: v.Live != nil, IsVertical: v.W == 0 || v.H >= v.W, DurationSec: int(v.Duration.Seconds()),
 		Actions: shortActions(v, signed), Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{},
 		Subtitles: []Subtitle{},

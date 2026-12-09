@@ -273,6 +273,9 @@ type Video struct {
 	// bilibili.com labels it: "充电专属" (UP 主充电), "付费" (UGC 付费) or
 	// "付费合集"; "" for a free video or a list that does not say.
 	PayBadge string
+	// Invalid marks an expired or deleted video (e.g. a favorite folder entry
+	// whose attr != 0 or title is "已失效视频").
+	Invalid bool
 }
 
 // Page is one part (分P) of a multi-part Bilibili video.
@@ -754,6 +757,9 @@ type Service interface {
 	TripleVideo(ctx context.Context, bvid string) (VideoRelation, error)
 	FavFolders(ctx context.Context, aid int64) ([]FavFolder, error)
 	FavoriteVideo(ctx context.Context, aid int64, addIDs, delIDs []int64) error
+	BatchDeleteFavResources(ctx context.Context, folderID int64, aids []int64) error
+	MoveFavResources(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error
+	CleanInvalidFavResources(ctx context.Context, folderID int64) error
 	FollowAuthor(ctx context.Context, mid int64, follow bool) error
 	SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error
 	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (Comment, error)

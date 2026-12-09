@@ -412,8 +412,14 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 	}
 	out := make([]Video, 0, len(payload.Medias))
 	for _, m := range payload.Medias {
-		if m.BVID == "" || m.Title == "已失效视频" {
+		bvid := strings.TrimSpace(m.BVID)
+		if m.ID <= 0 && bvid == "" {
 			continue
+		}
+		title := cleanHTMLText(m.Title)
+		invalid := int64(m.Attr) != 0 || title == "已失效视频" || bvid == ""
+		if title == "" && invalid {
+			title = "已失效视频"
 		}
 		var pub time.Time
 		if m.PubTime > 0 {
@@ -421,12 +427,13 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 		}
 		out = append(out, Video{
 			AID:      int64(m.ID),
-			BVID:     strings.TrimSpace(m.BVID),
-			Title:    cleanHTMLText(m.Title),
+			BVID:     bvid,
+			Title:    title,
 			Cover:    NormalizeImageURL(m.Cover),
 			Desc:     strings.TrimSpace(m.Intro),
 			Duration: time.Duration(int64(m.Duration)) * time.Second,
 			PubDate:  pub,
+			Invalid:  invalid,
 			Owner: Author{
 				MID:    int64(m.Upper.MID),
 				Name:   strings.TrimSpace(m.Upper.Name),
@@ -439,7 +446,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 			},
 		})
 	}
-	return out, payload.HasMore && len(out) > 0, nil
+	return out, payload.HasMore && len(payload.Medias) > 0, nil
 }
 
 // WatchLater fetches the signed-in user's "稍后再看" queue (/x/v2/history/toview).

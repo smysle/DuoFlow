@@ -241,8 +241,10 @@ class RemoteMachineTest {
 
     @Test
     fun okOnACardPicksTheRightLayer() {
-        fun card(source: Mode, live: Boolean = false, vertical: Boolean = false, episodes: Int = 0) =
-            MediaCard(source = source, id = "x", isLive = live, isVertical = vertical, totalEpisodes = episodes)
+        fun card(source: Mode, live: Boolean = false, vertical: Boolean = false, episodes: Int = 0, id: String = "x") =
+            MediaCard(source = source, id = id, isLive = live, isVertical = vertical, totalEpisodes = episodes)
+        assertEquals(OpenAction.CREATOR, openActionFor(card(Mode.DOUYIN, id = "user:sec-1")))
+        assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.DOUYIN, live = true)))
         assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.BILI, live = true)))
         assertEquals(OpenAction.LIVE_PLAYER, openActionFor(card(Mode.LIVE)))
         assertEquals(OpenAction.SHORT_FEED, openActionFor(card(Mode.HONGGUO)))
@@ -254,6 +256,24 @@ class RemoteMachineTest {
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.FANQIE)))
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.XIMALAYA)))
         assertEquals(OpenAction.DETAIL, openActionFor(card(Mode.XIMALAYA, episodes = 240)))
+    }
+
+    @Test
+    fun creatorSheetRoundTripsWithShortFeedAndClosesPlayerWhenOpenedFromPlayback() {
+        val fromBrowse = Driver(RemoteState.BrowseContent)
+            .intent(UiIntent.OpenCreator)
+            .intent(UiIntent.PlayShort)
+        assertEquals(RemoteState.ShortFeed(RemoteState.CreatorSheet), fromBrowse.state)
+        fromBrowse.down(BACK)
+        assertEquals(RemoteState.CreatorSheet, fromBrowse.state)
+        fromBrowse.down(BACK)
+        assertEquals(RemoteState.BrowseContent, fromBrowse.state)
+        assertEquals(listOf(Effect.ClosePlayer, Effect.FocusContent), fromBrowse.effects)
+
+        val fromPlayer = Driver(RemoteState.ShortFeed(RemoteState.BrowseContent))
+            .intent(UiIntent.OpenCreator)
+        assertEquals(RemoteState.CreatorSheet, fromPlayer.state)
+        assertEquals(listOf(Effect.ClosePlayer), fromPlayer.effects)
     }
 
     @Test

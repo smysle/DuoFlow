@@ -61,6 +61,9 @@ type stubBiliService struct {
 	tripleVideoFn   func(ctx context.Context, bvid string) (bili.VideoRelation, error)
 	favFoldersFn    func(ctx context.Context, aid int64) ([]bili.FavFolder, error)
 	favoriteVideoFn func(ctx context.Context, aid int64, addIDs, delIDs []int64) error
+	batchDelFavFn   func(ctx context.Context, folderID int64, aids []int64) error
+	moveFavFn       func(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error
+	cleanInvalidFn  func(ctx context.Context, folderID int64) error
 	followAuthorFn  func(ctx context.Context, mid int64, follow bool) error
 	blockAuthorFn   func(ctx context.Context, mid int64, blocked bool) error
 	postCommentFn   func(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error)
@@ -430,6 +433,36 @@ func (s *stubBiliService) FavoriteVideo(ctx context.Context, aid int64, addIDs, 
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, aid, addIDs, delIDs)
+	}
+	return nil
+}
+
+func (s *stubBiliService) BatchDeleteFavResources(ctx context.Context, folderID int64, aids []int64) error {
+	s.mu.Lock()
+	fn := s.batchDelFavFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, folderID, aids)
+	}
+	return nil
+}
+
+func (s *stubBiliService) MoveFavResources(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error {
+	s.mu.Lock()
+	fn := s.moveFavFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, srcFolderID, dstFolderID, aids)
+	}
+	return nil
+}
+
+func (s *stubBiliService) CleanInvalidFavResources(ctx context.Context, folderID int64) error {
+	s.mu.Lock()
+	fn := s.cleanInvalidFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, folderID)
 	}
 	return nil
 }

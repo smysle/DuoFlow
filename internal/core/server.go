@@ -283,23 +283,31 @@ func (c *Core) search(r *http.Request) (any, error) {
 	}
 	mode := q.Get("mode")
 	targets := c.allModes()
+	singleMode := false
 	if mode != "" && mode != "all" {
 		m, ok := c.parseMode(mode)
 		if !ok {
 			return nil, errNotFound("未知模式：" + mode)
 		}
 		targets = []Mode{m}
+		singleMode = true
 	}
-	c.env.hub.RecordSearch(text, c.searchSource(mode))
+	cursor := q.Get("cursor")
+	if cursor == "" {
+		c.env.hub.RecordSearch(text, c.searchSource(mode))
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
 	defer cancel()
+	if singleMode {
+		return map[string]any{"sections": c.searchModeMulti(ctx, targets[0], text, cursor)}, nil
+	}
 	out := make([]SearchSection, len(targets))
 	var wg sync.WaitGroup
 	for i, m := range targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i] = c.searchMode(ctx, m, text, q.Get("cursor"))
+			out[i] = c.searchMode(ctx, m, text, cursor)
 		}()
 	}
 	wg.Wait()
@@ -313,6 +321,52 @@ func (c *Core) searchSource(mode string) hub.Source {
 		return hubSource(m)
 	}
 	return ""
+}
+
+func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []SearchSection {
+	label := c.modeMetaOf(m).Label
+	c.profileMu.RLock()
+	a, err := c.modeLocked(m)
+	if err != nil {
+		c.profileMu.RUnlock()
+		return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: err.Error()}}
+	}
+	ms, ok := a.(multiSearcher)
+	if !ok {
+		c.profileMu.RUnlock()
+		return []SearchSection{c.searchMode(ctx, m, q, cursor)}
+	}
+	type answer struct {
+		sections []SearchSection
+		err      error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		defer c.profileMu.RUnlock() // Search can outlive the request timeout.
+		secs, err := ms.SearchMulti(ctx, q, cursor)
+		got <- answer{secs, err}
+	}()
+	select {
+	case ans := <-got:
+		if ans.err != nil {
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error()}}
+		}
+		if len(ans.sections) == 0 {
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}}}
+		}
+		for i := range ans.sections {
+			ans.sections[i].Source = m
+			if ans.sections[i].Label == "" {
+				ans.sections[i].Label = label
+			}
+			if ans.sections[i].Items == nil {
+				ans.sections[i].Items = []MediaCard{}
+			}
+		}
+		return ans.sections
+	case <-ctx.Done(): // Douyin's searches take no context
+		return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: hub.ErrTimeout}}
+	}
 }
 
 func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchSection {

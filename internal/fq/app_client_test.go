@@ -659,3 +659,69 @@ func TestAppClientSearchAndServiceFallbackOffline(t *testing.T) {
 		t.Fatalf("expected web Search preferred: res=%+v err=%v", res, err)
 	}
 }
+
+func TestAppGuestCookieOmitsEmptyFieldsAndRecoversRejectedDevice(t *testing.T) {
+	c := newAppClient(appClientOptions{})
+	got := c.guestCookie(&appProfile{InstallID: "87654321"})
+	if got != "install_id=87654321" {
+		t.Fatalf("guestCookie with empty region/ttreq = %q, want %q", got, "install_id=87654321")
+	}
+	gotFull := c.guestCookie(&appProfile{
+		StoreRegion:    "cn-bj",
+		StoreRegionSrc: "did",
+		InstallID:      "87654321",
+		TTReq:          "tok",
+	})
+	if gotFull != "store-region=cn-bj; store-region-src=did; install_id=87654321; ttreq=tok" {
+		t.Fatalf("guestCookie full = %q", gotFull)
+	}
+
+	if !IsBookUnavailable(errors.Join(&appAPIError{Path: "/reading/reader/full/v", Code: 101004, Message: "该书不存在或已停止合作"}, ErrNotFound)) {
+		t.Fatal("IsBookUnavailable should match code 101004 joined with ErrNotFound")
+	}
+	if IsBookUnavailable(&appAPIError{Path: "/reading/reader/full/v", Code: 110, Message: "ERROR"}) {
+		t.Fatal("IsBookUnavailable must not match code 110")
+	}
+
+	// Simulate a cached profile whose install_id gets rejected with code=110 on first call,
+	// forcing one device re-registration and retry.
+	f, srv := newFakeAppServer(t)
+	var regCalls, readerCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/service/2/device_register/", func(w http.ResponseWriter, r *http.Request) {
+		regCalls++
+		f.register(w, r)
+	})
+	mux.HandleFunc("/reading/crypt/registerkey", f.registerKey)
+	mux.HandleFunc("/reading/reader/full/v", func(w http.ResponseWriter, r *http.Request) {
+		readerCalls++
+		if r.URL.Query().Get("iid") == "12345" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":110,"message":"ERROR"}`)
+			return
+		}
+		f.readerFull(w, r)
+	})
+	srv2 := httptest.NewServer(mux)
+	defer srv2.Close()
+	_ = srv
+
+	profilePath := filepath.Join(t.TempDir(), "fanqie-app-device.json")
+	stale := `{"cdid":"11111111-1111-4111-8111-111111111111","openudid":"0123456789abcdef","clientudid":"22222222-2222-4222-8222-222222222222","oaid":"33333333-3333-4333-8333-333333333333","req_id":"44444444-4444-4444-8444-444444444444","device_id":"987654321012345678","install_id":"12345","created_at":"2026-12-01T00:00:00Z"}`
+	if err := os.WriteFile(profilePath, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := newAppClient(appClientOptions{
+		APIOrigin:      srv2.URL,
+		RegisterOrigin: srv2.URL,
+		ProfilePath:    profilePath,
+		HTTPClient:     srv2.Client(),
+	})
+	ch, err := client.Chapter(context.Background(), "999", "101")
+	if err != nil {
+		t.Fatalf("Chapter after code 110 recovery: %v", err)
+	}
+	if regCalls != 1 || readerCalls < 2 || len(ch.Paragraphs) == 0 {
+		t.Fatalf("unexpected recovery calls reg=%d reader=%d paras=%d", regCalls, readerCalls, len(ch.Paragraphs))
+	}
+}

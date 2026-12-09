@@ -987,6 +987,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
     public var title: String
     public var subtitle: String
     public var author: String
+    public var authorId: String
+    public var authorAvatar: String
     public var cover: String
     public var isLive: Bool
     public var isVertical: Bool
@@ -1015,6 +1017,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
         title: String = "",
         subtitle: String = "",
         author: String = "",
+        authorId: String = "",
+        authorAvatar: String = "",
         cover: String = "",
         isLive: Bool = false,
         isVertical: Bool = false,
@@ -1037,7 +1041,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
         nextCard: MediaCard? = nil
     ) {
         self.sessionId = sessionId; self.source = source; self.id = id
-        self.title = title; self.subtitle = subtitle; self.author = author; self.cover = cover
+        self.title = title; self.subtitle = subtitle; self.author = author
+        self.authorId = authorId; self.authorAvatar = authorAvatar; self.cover = cover
         self.isLive = isLive; self.isVertical = isVertical; self.aspectRatio = aspectRatio
         self.streamUrl = streamUrl; self.streamType = streamType; self.headers = headers
         self.audioUrl = audioUrl; self.durationSec = durationSec
@@ -1048,7 +1053,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case sessionId, source, id, title, subtitle, author, cover, isLive, isVertical, aspectRatio
+        case sessionId, source, id, title, subtitle, author, authorId, authorAvatar, cover, isLive, isVertical, aspectRatio
         case streamUrl, streamType, headers, audioUrl, durationSec, resumePositionSec
         case skipIntroSec, skipOutroSec, qualities, routes, episodes, currentEpisodeIndex
         case subtitles, danmaku, actions, nextCard
@@ -1062,6 +1067,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
         author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        authorId = try c.decodeIfPresent(String.self, forKey: .authorId) ?? ""
+        authorAvatar = try c.decodeIfPresent(String.self, forKey: .authorAvatar) ?? ""
         cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
         isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
         isVertical = try c.decodeIfPresent(Bool.self, forKey: .isVertical) ?? false
@@ -1176,17 +1183,19 @@ public struct DanmakuPage: Codable, Sendable {
 // MARK: - Search, History, TVBox, Fanqie, Auth, Settings, Companion
 
 public struct SearchSection: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { source.id }
+    public var id: String { kind.isEmpty ? source.id : "\(source.id):\(kind)" }
     public var source: CoreMode
+    public var kind: String
     public var label: String
     public var items: [MediaCard]
     public var error: String
     public var nextCursor: String
 
-    enum CodingKeys: String, CodingKey { case source, label, items, error, nextCursor }
+    enum CodingKeys: String, CodingKey { case source, kind, label, items, error, nextCursor }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         source = try c.decode(CoreMode.self, forKey: .source)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? source.fallbackLabel
         items = try c.decodeIfPresent([MediaCard].self, forKey: .items) ?? []
         error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""

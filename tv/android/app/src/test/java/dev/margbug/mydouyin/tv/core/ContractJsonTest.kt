@@ -87,6 +87,8 @@ class ContractJsonTest {
         val req = fixture("playRequest", PlayRequest.serializer())
         assertEquals(Mode.BILI, req.source)
         val session = fixture("playSession", PlaySession.serializer())
+        assertEquals("12345", session.authorId)
+        assertTrue(session.authorAvatar.contains("source=bili"))
         assertEquals(StreamType.HLS, session.streamKind)
         assertEquals(DanmakuMode.VOD, session.danmaku.mode)
         assertTrue(session.subtitles.single().bilingual)
@@ -110,6 +112,8 @@ class ContractJsonTest {
 
         val search = fixture("searchResponse", SearchResponse.serializer())
         assertEquals(Mode.BILI, search.sections.single().source)
+        assertEquals("video", search.sections.single().kind)
+        assertEquals("2", search.sections.single().nextCursor)
 
         val danmaku: DanmakuItem = fixture("danmakuPage", DanmakuPage.serializer()).items.single()
         assertEquals("前方高能", danmaku.text)

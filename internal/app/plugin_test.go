@@ -1701,3 +1701,497 @@ func TestPluginNativeHLSDurationProgressBarSeekAndHistory(t *testing.T) {
 		t.Fatalf("checkpoint saved = (%+v, %v), want DurationSec>=19 PositionSec>=8", saved, ok)
 	}
 }
+
+type gatedFastPlayPlugin struct {
+	plugin.BaseInstance
+	detailGate      chan struct{}
+	fullEpGate      chan struct{}
+	resolveGate     chan struct{}
+	mu              sync.Mutex
+	resolvePlayable int
+	resolveLine     int
+}
+
+func (g *gatedFastPlayPlugin) Detail(_ context.Context, variantID string) (plugin.WorkDetail, error) {
+	<-g.detailGate
+	return plugin.WorkDetail{
+		Card:                plugin.CatalogCard{ID: variantID, Title: "凡人修仙传", ContentKind: "anime"},
+		CurrentEpisodeCount: 120,
+		TotalEpisodeCount:   120,
+	}, nil
+}
+
+func (g *gatedFastPlayPlugin) Episodes(_ context.Context, variantID string, offset, limit int) (plugin.EpisodePage, error) {
+	if offset > 0 {
+		<-g.fullEpGate
+	}
+	const total = 120
+	end := min(total, offset+max(1, limit))
+	var eps []plugin.EpisodeItem
+	for i := offset; i < end; i++ {
+		no := i + 1
+		eps = append(eps, plugin.EpisodeItem{
+			ID:     fmt.Sprintf("%s_ep_%d", variantID, no),
+			Number: no,
+			Title:  fmt.Sprintf("第%d集", no),
+			Token:  fmt.Sprintf("tok_%d", no),
+		})
+	}
+	return plugin.EpisodePage{
+		Episodes:   eps,
+		Offset:     offset,
+		Limit:      limit,
+		TotalCount: total,
+		HasMore:    end < total,
+	}, nil
+}
+
+func (g *gatedFastPlayPlugin) AllEpisodes(ctx context.Context, variantID string) ([]plugin.EpisodeItem, error) {
+	<-g.fullEpGate
+	pg, err := g.Episodes(ctx, variantID, 0, 120)
+	return pg.Episodes, err
+}
+
+func (g *gatedFastPlayPlugin) ResolvePlayable(_ context.Context, tok, _ string) (plugin.ResolvedStream, error) {
+	g.mu.Lock()
+	g.resolvePlayable++
+	g.mu.Unlock()
+	var lines []plugin.LineOption
+	lines = append(lines,
+		plugin.LineOption{ID: "l_s", ProviderID: "bytevod-lv3", Label: "1080P-官方S", URL: "resolve://tk_s", URLKind: "resolve_ticket", ResolveRequired: true},
+		plugin.LineOption{ID: "l_4k", ProviderID: "bytevod-lv5", Label: "专享4K-Y", URL: "resolve://tk_4k", URLKind: "resolve_ticket", ResolveRequired: true},
+		plugin.LineOption{ID: "l_dead", ProviderID: "official-r", Label: "1080P-官方R", URL: "resolve://tk_dead", URLKind: "resolve_ticket", ResolveRequired: true},
+	)
+	for i := 4; i <= 15; i++ {
+		lines = append(lines, plugin.LineOption{
+			ID:              fmt.Sprintf("l_ext_%d", i),
+			ProviderID:      fmt.Sprintf("prov_%d", i),
+			Label:           fmt.Sprintf("备用源%d", i),
+			URL:             fmt.Sprintf("https://cdn.example.com/ext_%d.m3u8", i),
+			URLKind:         "m3u8",
+			ResolveRequired: false,
+		})
+	}
+	return plugin.ResolvedStream{
+		StreamURL:    "https://cdn.example.com/s/" + tok + ".mp4",
+		URLKind:      "mp4",
+		ProviderID:   "bytevod-lv3",
+		Label:        "1080P-官方S",
+		EpisodeID:    "ep_1",
+		EpisodeToken: tok,
+		Lines:        lines,
+	}, nil
+}
+
+func (g *gatedFastPlayPlugin) ResolveLine(_ context.Context, ticket string) (plugin.LineOption, error) {
+	if g.resolveGate != nil {
+		<-g.resolveGate
+	}
+	g.mu.Lock()
+	g.resolveLine++
+	g.mu.Unlock()
+	if ticket == "tk_dead" {
+		return plugin.LineOption{}, errors.New("dongpian: HTTP 404: 播放资源暂时不可用")
+	}
+	return plugin.LineOption{
+		ID:         "l_4k",
+		ProviderID: "bytevod-lv5",
+		Label:      "专享4K-Y",
+		URL:        "https://cdn.example.com/4k/" + ticket + ".mp4",
+		URLKind:    "mp4",
+	}, nil
+}
+
+func TestPluginFastFirstPageStartupSeamlessLineSwitchAndInlineLineExpand(t *testing.T) {
+	t.Parallel()
+	env := newPluginTestEnv(t)
+	gated := &gatedFastPlayPlugin{
+		detailGate:  make(chan struct{}),
+		fullEpGate:  make(chan struct{}),
+		resolveGate: make(chan struct{}),
+	}
+	reg := env.a.ensurePluginRegistry()
+	dm, _ := reg.Manifest("dongpian")
+	reg.RegisterCustom(dm, func(m plugin.Manifest, _ plugin.RuntimeConfig, hist *plugin.HistoryStore) (plugin.Instance, error) {
+		gated.BaseInstance = plugin.BaseInstance{M: m, Hist: hist}
+		return gated, nil
+	})
+	internPluginManifest(dm)
+
+	env.a.switchMode(pluginMode("dongpian"))
+	p := env.a.ensurePlugin("dongpian")
+	env.a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "av_fanren", Title: "凡人修仙传"})
+
+	env.wait(t, "Ep 1 playing while Detail and AllEpisodes still in-flight", func() bool {
+		return p.player != nil && p.player.pl.vp != nil && !p.player.loading
+	})
+	pl := p.player
+	if len(pl.episodes) != pluginPlayerFirstEpisodeBatch {
+		t.Fatalf("initial episodes = %d, want fast first page %d", len(pl.episodes), pluginPlayerFirstEpisodeBatch)
+	}
+	close(gated.detailGate)
+	close(gated.fullEpGate)
+	env.wait(t, "full 120 episodes hydrated in background", func() bool {
+		return len(pl.episodes) == 120 && pl.detailLoaded
+	})
+
+	firstVP := pl.pl.vp
+	env.lastVideo().setPos(30 * time.Second)
+	if err := env.tt.Click("专享4K-Y"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if pl.pl.vp != firstVP {
+		t.Fatal("expected current video player to stay alive during in-flight line resolution (no black flash)")
+	}
+	if !pluginIsLineSelected(pl, pl.lines[1]) {
+		t.Fatal("expected clicked line pill 专享4K-Y to highlight immediately while switching")
+	}
+	env.lastVideo().setPos(33 * time.Second)
+	close(gated.resolveGate)
+	gated.resolveGate = nil
+	env.wait(t, "switched seamlessly to 专享4K-Y", func() bool {
+		return !pl.loading && pl.stream.ProviderID == "bytevod-lv5"
+	})
+	gated.mu.Lock()
+	rpCalls, rlCalls := gated.resolvePlayable, gated.resolveLine
+	gated.mu.Unlock()
+	if rpCalls != 1 || rlCalls != 1 {
+		t.Fatalf("expected direct ResolveLine (1) without extra ResolvePlayable (1): got rp=%d rl=%d", rpCalls, rlCalls)
+	}
+	if got := env.lastVideo().Position(); got != 33*time.Second {
+		t.Fatalf("seamless switch position = %v, want live position 33s", got)
+	}
+
+	activeVP := pl.pl.vp
+	if err := env.tt.Click("1080P-官方R"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "failed line handled gracefully", func() bool {
+		return !pl.loading
+	})
+	if pl.pl.vp != activeVP || pl.errMsg != "" || pl.stream.ProviderID != "bytevod-lv5" {
+		t.Fatalf("broken manual line interrupted active playback: vpSame=%v errMsg=%q prov=%q", pl.pl.vp == activeVP, pl.errMsg, pl.stream.ProviderID)
+	}
+
+	gated.mu.Lock()
+	rlBefore := gated.resolveLine
+	gated.mu.Unlock()
+	if err := env.tt.Click("1080P-官方S"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "cached switch back to 1080P-官方S", func() bool {
+		return !pl.loading && pl.stream.ProviderID == "bytevod-lv3"
+	})
+	gated.mu.Lock()
+	rlAfter := gated.resolveLine
+	gated.mu.Unlock()
+	if rlAfter != rlBefore {
+		t.Fatalf("expected cached official line switch to do 0 ResolveLine calls, got %d -> %d", rlBefore, rlAfter)
+	}
+
+	env.tt.Advance(5 * time.Second)
+	env.tt.Frame()
+	if env.tt.HasText("备用源15") {
+		t.Fatal("expected line #15 hidden before expanding")
+	}
+	if err := env.tt.Click("全部 15 条线路"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if !env.tt.HasText("备用源15") || !env.tt.HasText("收起线路") {
+		t.Fatalf("inline line expansion missing 备用源15 or 收起线路: %q", env.tt.Texts())
+	}
+	if err := env.tt.Click("收起线路"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if env.tt.HasText("备用源15") {
+		t.Fatal("expected line #15 collapsed after clicking 收起线路")
+	}
+}
+
+func buildTestDongpianMDP(t *testing.T, ver string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	put := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("dongpian/manifest.json", fmt.Sprintf(`{"id":"dongpian","version":%q,"name":"MyDongpian","label":"懂片帝","group":"vod_drama","accentColor":"#6366F1","entry":"plugin.ts","capabilities":["home","catalog","detail","search"],"channels":[{"id":"home","title":"推荐","kind":"shelves"}]}`, ver))
+	put("dongpian/plugin.ts", `export async function homeFeed(_c: string) {
+  return { sections: [{ id: "s1", title: "热播", cards: [{ id: "dp_1", title: "凡人修仙传", playable: true }] }], has_more: false };
+}
+export async function browseCatalog(_q: { query?: string }) {
+  return { cards: [{ id: "dp_1", title: "凡人修仙传", playable: true }], page: 1, has_more: false };
+}
+export async function detail(id: string) {
+  return { card: { id, title: "凡人修仙传", playable: true }, current_episode_count: 1, total_episode_count: 1 };
+}
+export async function episodes(id: string, _o: number, _l: number) {
+  return { episodes: [{ id: id + "_ep1", number: 1, title: "第1集", token: "tok_1" }], offset: 0, limit: 30, total_count: 1, has_more: false };
+}
+export async function resolvePlayable(tok: string, _p: string) {
+  return { stream_url: "http://127.0.0.1/stream/" + tok + ".mp4", url_kind: "mp4", provider_id: "direct", label: "直连", episode_id: "dp_1_ep1", episode_token: tok };
+}`)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestPluginBackgroundUpdateNotificationDotUpdateAllAndSilentHotUpdate(t *testing.T) {
+	mdpV2 := buildTestDongpianMDP(t, "2.0.0")
+	mdpV9 := buildTestDongpianMDP(t, "9.9.9")
+	mdpV10 := buildTestDongpianMDP(t, "10.0.0")
+
+	var (
+		srvMu     sync.Mutex
+		servedVer = "2.0.0"
+		servedMDP = mdpV2
+		srvURL    string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvMu.Lock()
+		ver, pkg := servedVer, servedMDP
+		srvMu.Unlock()
+		switch r.URL.Path {
+		case "/market.json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"plugins":[{"id":"dongpian","name":"MyDongpian","label":"懂片帝","labelEn":"Dongpian","version":%q,"description":"聚合影视与短剧","descriptionEn":"Movies and short dramas","group":"vod_drama","accentColor":"#6366F1","official":true,"downloadUrl":%q}]}`, ver, srvURL+"/dongpian.mdp")
+		case "/dongpian.mdp":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(pkg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "Douyin", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var openedVideos []*fakePluginClockVideo
+	a := withRoots(&app{
+		pages:  []*page{stub("推荐", 1)},
+		posted: make(chan func(), 128),
+		openPluginStream: func(_ context.Context, _ string, _ media.StreamOptions, _ bool) (players, error) {
+			vp := newFakePluginClockVideo(20 * time.Minute)
+			vp.Play()
+			openedVideos = append(openedVideos, vp)
+			return players{vp: vp}, nil
+		},
+	})
+	a.loadSettings(settingsPath)
+	t.Cleanup(func() {
+		a.pluginsClose()
+		if a.pluginReg != nil {
+			_ = a.pluginReg.Close()
+		}
+		if defaultPluginReg != nil {
+			if dm, ok := defaultPluginReg.Manifest("dongpian"); ok {
+				internPluginManifest(dm)
+			}
+		}
+	})
+
+	const winW, winH = 1080, 760
+	tt := newTester(a)
+	tt.SetSize(winW, winH)
+	a.pluginMarketURLs = []string{srv.URL + "/market.json"}
+	tt.Frame()
+
+	hasAccentInRect := func(r ui.Rect, rightHalfOnly bool) bool {
+		img := tt.Image()
+		scale := float32(img.Rect.Dx()) / float32(winW)
+		want := pal.accent
+		x0 := int(r.X * scale)
+		if rightHalfOnly {
+			x0 = int((r.X + r.W*0.5) * scale)
+		}
+		x1 := int((r.X + r.W) * scale)
+		y0 := int(r.Y * scale)
+		y1 := int((r.Y + r.H) * scale)
+		absDiff := func(u, v uint8) int {
+			if u > v {
+				return int(u - v)
+			}
+			return int(v - u)
+		}
+		matches := 0
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				px := img.RGBAAt(x, y)
+				if px.A > 200 && absDiff(px.R, want.R) <= 16 && absDiff(px.G, want.G) <= 16 && absDiff(px.B, want.B) <= 16 {
+					matches++
+				}
+			}
+		}
+		return matches >= 6
+	}
+
+	if a.pluginAutoUpdate {
+		t.Fatal("expected pluginAutoUpdate to default to false")
+	}
+	if a.pluginUpdateCount() != 0 {
+		t.Fatalf("initial pluginUpdateCount = %d, want 0", a.pluginUpdateCount())
+	}
+	settingsBtnRect, ok := tt.Find("设置")
+	if !ok {
+		t.Fatal("missing main window 设置 button")
+	}
+	if hasAccentInRect(settingsBtnRect, false) {
+		t.Fatal("unexpected accent dot on main window 设置 button before update check")
+	}
+
+	a.refreshPluginMarket(false)
+	waitPluginCond(t, a, tt, "silent market check finds dongpian 2.0.0", func() bool {
+		return !a.pluginMarketLoading && a.pluginUpdateCount() == 1
+	})
+	if a.toast != "" {
+		t.Fatalf("silent background market check unexpectedly set toast %q", a.toast)
+	}
+	settingsBtnRect, _ = tt.Find("设置")
+	if !hasAccentInRect(settingsBtnRect, false) {
+		t.Fatal("expected 7x7 accent notification dot on main window 设置 button when pluginUpdateCount == 1")
+	}
+
+	a.openSettings(settingsModes)
+	tt.Frame()
+	plgTabRect, ok := tt.Find("插件市场")
+	if !ok {
+		t.Fatal("missing Settings sidebar 插件市场 tab")
+	}
+	if !hasAccentInRect(plgTabRect, true) {
+		t.Fatal("expected 6x6 accent notification dot on Settings sidebar 插件市场 tab when pluginUpdateCount == 1")
+	}
+
+	if err := tt.Click("插件市场"); err != nil {
+		t.Fatalf("click 插件市场 tab: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("有 1 款可更新") || !tt.HasText("全部更新") {
+		t.Fatalf("expected 有 1 款可更新 and 全部更新 in 插件市场, got texts=%q", tt.Texts())
+	}
+
+	if err := tt.Click("全部更新"); err != nil {
+		t.Fatalf("click 全部更新: %v", err)
+	}
+	waitPluginCond(t, a, tt, "one-click 全部更新 installs dongpian 2.0.0", func() bool {
+		m, ok := a.ensurePluginRegistry().Manifest("dongpian")
+		return ok && m.Version == "2.0.0" && !a.pluginInstalling["dongpian"]
+	})
+	if a.pluginUpdateCount() != 0 || tt.HasText("有 1 款可更新") || tt.HasText("全部更新") {
+		t.Fatalf("update badge/button did not clear after 全部更新: count=%d texts=%q", a.pluginUpdateCount(), tt.Texts())
+	}
+
+	a.settingsPage = settingsModes
+	tt.Frame()
+	plgTabRect, _ = tt.Find("插件市场")
+	if hasAccentInRect(plgTabRect, true) {
+		t.Fatal("expected accent dot on Settings sidebar 插件市场 tab to disappear after update")
+	}
+	a.settingsOpen = false
+	tt.Frame()
+	settingsBtnRect, _ = tt.Find("设置")
+	if hasAccentInRect(settingsBtnRect, false) {
+		t.Fatal("expected accent dot on main window 设置 button to disappear after update")
+	}
+
+	a.switchMode(pluginMode("dongpian"))
+	p := a.ensurePlugin("dongpian")
+	a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "dp_1", Title: "凡人修仙传", Playable: true})
+	waitPluginCond(t, a, tt, "dongpian active video playback started", func() bool {
+		return p.player != nil && p.player.pl.vp != nil && !p.player.loading
+	})
+	if len(openedVideos) != 1 {
+		t.Fatalf("openedVideos = %d, want 1", len(openedVideos))
+	}
+	activeVP := openedVideos[0]
+	activeVP.setPos(42 * time.Second)
+
+	srvMu.Lock()
+	servedVer = "9.9.9"
+	servedMDP = mdpV9
+	srvMu.Unlock()
+
+	a.refreshPluginMarket(false)
+	waitPluginCond(t, a, tt, "dongpian 9.9.9 detected while video playing", func() bool {
+		return !a.pluginMarketLoading && a.pluginUpdateCount() == 1
+	})
+
+	a.toast = ""
+	a.openSettings(settingsPlugins)
+	tt.Frame()
+	if err := tt.Click("自动静默更新开关"); err != nil {
+		t.Fatalf("click 自动静默更新开关: %v; texts=%q", err, tt.Texts())
+	}
+	if !a.pluginAutoUpdate {
+		t.Fatal("expected pluginAutoUpdate == true after toggling 自动静默更新开关")
+	}
+	waitPluginCond(t, a, tt, "silent auto-update hot-swaps dongpian to 9.9.9 without interrupting playback", func() bool {
+		m, ok := a.ensurePluginRegistry().Manifest("dongpian")
+		return ok && m.Version == "9.9.9" && !a.pluginInstalling["dongpian"]
+	})
+
+	if a.toast != "" {
+		t.Fatalf("silent auto-update unexpectedly overwrote toast: %q", a.toast)
+	}
+	if a.pluginUpdateCount() != 0 {
+		t.Fatalf("pluginUpdateCount after silent hot-update = %d, want 0", a.pluginUpdateCount())
+	}
+	if p.manifest.Version != "9.9.9" || p.inst == nil || p.inst.Manifest().Version != "9.9.9" {
+		t.Fatalf("active pluginApp did not hot-swap manifest/inst in place: manifest=%q inst=%v", p.manifest.Version, p.inst)
+	}
+	if p.player == nil || p.player.pl.vp != activeVP || !activeVP.Playing() || activeVP.Position() != 42*time.Second || len(openedVideos) != 1 {
+		t.Fatalf("active video playback was interrupted during silent hot-update: player=%v sameVP=%v playing=%v pos=%v opened=%d",
+			p.player != nil, p.player != nil && p.player.pl.vp == activeVP, activeVP.Playing(), activeVP.Position(), len(openedVideos))
+	}
+
+	a.settingsOpen = false
+	tt.Frame()
+	settingsBtnRect, _ = tt.Find("设置")
+	if hasAccentInRect(settingsBtnRect, false) {
+		t.Fatal("expected main window notification dot to be removed after silent auto-update")
+	}
+
+	srvMu.Lock()
+	servedVer = "10.0.0"
+	servedMDP = mdpV10
+	srvMu.Unlock()
+	a.checkPluginUpdates()
+	waitPluginCond(t, a, tt, "background checkPluginUpdates silently hot-updates dongpian to 10.0.0", func() bool {
+		m, ok := a.ensurePluginRegistry().Manifest("dongpian")
+		return ok && m.Version == "10.0.0" && !a.pluginInstalling["dongpian"]
+	})
+	if a.toast != "" || a.pluginUpdateCount() != 0 || p.manifest.Version != "10.0.0" || p.player == nil || p.player.pl.vp != activeVP || !activeVP.Playing() {
+		t.Fatalf("periodic background hot-update broke playback or left stale state: toast=%q count=%d ver=%q sameVP=%v playing=%v",
+			a.toast, a.pluginUpdateCount(), p.manifest.Version, p.player != nil && p.player.pl.vp == activeVP, activeVP.Playing())
+	}
+
+	flushTestSettings(t, a)
+	rawSettings, err := os.ReadFile(settingsPath)
+	if err != nil || !strings.Contains(string(rawSettings), `"pluginAutoUpdate": true`) {
+		t.Fatalf("expected settings.json to persist pluginAutoUpdate: true, got (%s, %v)", string(rawSettings), err)
+	}
+	reloaded := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	reloaded.loadSettings(settingsPath)
+	t.Cleanup(func() {
+		if reloaded.pluginReg != nil {
+			_ = reloaded.pluginReg.Close()
+		}
+	})
+	if !reloaded.pluginAutoUpdate {
+		t.Fatal("reloaded app did not restore pluginAutoUpdate == true from settings.json")
+	}
+}

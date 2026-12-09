@@ -16,6 +16,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
@@ -27,6 +28,7 @@ import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
+import dev.margbug.mydouyin.tv.ui.shouldKeepScreenOn
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -51,6 +53,14 @@ class MainActivity : ComponentActivity() {
             configureTouchEdgeToEdge()
         }
         setContent {
+            val keepScreenOn = shouldKeepScreenOn(vm.sleepTimer.state)
+            LaunchedEffect(keepScreenOn) {
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
             CompositionLocalProvider(LocalIsTv provides isTv) {
                 if (!isTv) BackHandler {
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN))

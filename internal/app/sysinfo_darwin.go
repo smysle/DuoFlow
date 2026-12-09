@@ -21,3 +21,5 @@ func gpuNames() []string {
 }
 
 func processResources() string { return goAndPlayerResources() }
+
+func displayDiagnostics() []string { return nil }

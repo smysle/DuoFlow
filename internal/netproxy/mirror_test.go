@@ -1,11 +1,13 @@
 package netproxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRT struct{ got []string }
@@ -17,6 +19,10 @@ func (f *fakeRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
 }
+
+type funcRT func(*http.Request) (*http.Response, error)
+
+func (f funcRT) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestReleaseMirrorRetriesOnGitHub(t *testing.T) {
 	for _, tc := range []struct{ url, want string }{
@@ -40,4 +46,100 @@ func TestReleaseMirrorRetriesOnGitHub(t *testing.T) {
 			t.Errorf("%s: err=%v requests=%v, want retry on %s", tc.url, err, f.got, tc.want)
 		}
 	}
+}
+
+func TestReleaseMirrorFallsBackWhenPrimaryStallsOrReturnsHTTPError(t *testing.T) {
+	const target = "https://dl.imclawd.tech/mydouyin/SHA256SUMS"
+	const mirror = "https://github.com/margbug01/MyDouyin/releases/latest/download/SHA256SUMS"
+
+	t.Run("blackholed primary does not starve GitHub mirror under caller deadline", func(t *testing.T) {
+		var got []string
+		rt := WithReleaseMirror(funcRT(func(req *http.Request) (*http.Response, error) {
+			got = append(got, req.URL.String())
+			if req.URL.Host == releaseHost {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("sums")), Request: req}, nil
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil || resp.StatusCode != 200 || len(got) != 2 || got[1] != mirror {
+			t.Fatalf("stalled primary: resp=%v err=%v requests=%v, want 200 via %s", resp, err, got, mirror)
+		}
+		resp.Body.Close()
+	})
+
+	t.Run("HTTP 522 from primary falls back to GitHub mirror", func(t *testing.T) {
+		var got []string
+		rt := WithReleaseMirror(funcRT(func(req *http.Request) (*http.Response, error) {
+			got = append(got, req.URL.String())
+			if req.URL.Host == releaseHost {
+				return &http.Response{StatusCode: 522, Body: io.NopCloser(strings.NewReader("edge timeout")), Request: req}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("sums")), Request: req}, nil
+		}))
+		req, _ := http.NewRequest(http.MethodGet, target, nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil || resp.StatusCode != 200 || len(got) != 2 || got[1] != mirror {
+			t.Fatalf("HTTP 522 primary: resp=%v err=%v requests=%v, want 200 via %s", resp, err, got, mirror)
+		}
+		resp.Body.Close()
+	})
+
+	t.Run("primary header timeout does not cancel streaming response body after 200 OK", func(t *testing.T) {
+		const apk = "https://dl.imclawd.tech/mydouyin/mydouyin-tv-0.3.1-armeabi-v7a.apk"
+		rt := WithReleaseMirror(funcRT(func(req *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				if err := req.Context().Err(); err != nil {
+					_ = pw.CloseWithError(err)
+					return
+				}
+				_, _ = pw.Write([]byte("apk-bytes"))
+				_ = pw.Close()
+			}()
+			return &http.Response{StatusCode: 200, Body: pr, Request: req}, nil
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, apk, nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip error: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || string(body) != "apk-bytes" {
+			t.Fatalf("body read after header timeout: body=%q err=%v, want %q", body, err, "apk-bytes")
+		}
+	})
+
+	t.Run("subsequent release fetches skip dead primary during cooldown", func(t *testing.T) {
+		var got []string
+		rt := WithReleaseMirror(funcRT(func(req *http.Request) (*http.Response, error) {
+			got = append(got, req.URL.String())
+			if req.URL.Host == releaseHost {
+				return nil, errors.New("connection timed out")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
+		}))
+		for _, u := range []string{
+			"https://dl.imclawd.tech/mydouyin/SHA256SUMS",
+			"https://dl.imclawd.tech/mydouyin/update-linux-amd64.json",
+		} {
+			req, _ := http.NewRequest(http.MethodGet, u, nil)
+			resp, err := rt.RoundTrip(req)
+			if err != nil || resp.StatusCode != 200 {
+				t.Fatalf("%s: resp=%v err=%v", u, resp, err)
+			}
+			resp.Body.Close()
+		}
+		if len(got) != 3 {
+			t.Fatalf("expected cooldown to skip dead primary on follow-up fetch, got %d requests: %v", len(got), got)
+		}
+	})
 }

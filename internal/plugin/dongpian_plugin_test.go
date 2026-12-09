@@ -871,8 +871,12 @@ func TestDongpianGatewayRetryLineDisambiguationAndProgressiveDanmaku(t *testing.
 	if len(items) != numWindows*2 {
 		t.Fatalf("DanmakuStream items = %d, want %d", len(items), numWindows*2)
 	}
-	if len(batches) != 2 || batches[0] != 2 || batches[1] != (numWindows-1)*2 {
-		t.Fatalf("DanmakuStream batches = %v, want [2 %d]", batches, (numWindows-1)*2)
+	var streamedTotal int
+	for _, n := range batches {
+		streamedTotal += n
+	}
+	if len(batches) < 2 || streamedTotal != numWindows*2 {
+		t.Fatalf("DanmakuStream batches = %v (sum=%d), want >=2 progressive batches summing to %d", batches, streamedTotal, numWindows*2)
 	}
 	if firstBatchAt >= elapsed {
 		t.Fatalf("first batch arrived at %v, want strictly before full completion %v", firstBatchAt, elapsed)
@@ -887,5 +891,184 @@ func TestDongpianGatewayRetryLineDisambiguationAndProgressiveDanmaku(t *testing.
 		if items[i].TimeMs < items[i-1].TimeMs {
 			t.Fatalf("items not sorted at %d: %v < %v", i, items[i].TimeMs, items[i-1].TimeMs)
 		}
+	}
+}
+
+func TestDongpianGuestBootstrapFastQuotaFallbackMillisecondDanmakuAndStaleDiskUpgrade(t *testing.T) {
+	t.Parallel()
+	var (
+		anonCalls        atomic.Int32
+		resolveLineCalls atomic.Int32
+		quotaExhausted   atomic.Bool
+		srvURL           string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			if err := verifyDongpianHMAC(r, testDongpianDefaultHMACSecret); err != nil {
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/users/anonymous":
+			anonCalls.Add(1)
+			http.SetCookie(w, &http.Cookie{
+				Name:  "ai_movie_session",
+				Value: "guest_auto_tok",
+				Path:  "/",
+			})
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"object":"user.session","user":{"id":"u_guest","display_name":"开心观众"}}`)
+		case r.URL.Path == "/v1/playback/resolve/tok_guyu_21":
+			var lines []map[string]any
+			for i := range 8 {
+				lines = append(lines, map[string]any{
+					"id":                fmt.Sprintf("l_off_%d", i),
+					"provider_id":       fmt.Sprintf("bytevod-%d", i),
+					"label":             fmt.Sprintf("1080P-官方%d", i),
+					"url":               fmt.Sprintf("resolve://tk_off_%d", i),
+					"url_kind":          "resolve_ticket",
+					"resolve_required":  true,
+					"preference_weight": 1000 - i,
+				})
+			}
+			lines = append(lines, map[string]any{
+				"id":                "l_hn",
+				"provider_id":       "hongniu",
+				"label":             "红牛资源",
+				"url":               srvURL + "/cdn/hn.m3u8",
+				"url_kind":          "m3u8",
+				"resolve_required":  false,
+				"preference_weight": 800,
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"current_episode": map[string]any{"id": "ep_guyu_21", "token": "tok_guyu_21", "display_name": "第21集"},
+				"line_options":    lines,
+			})
+		case r.URL.Path == "/v1/playback/resolve-line":
+			resolveLineCalls.Add(1)
+			if quotaExhausted.Load() {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":"token_quota_exceeded","message":"今日可用额度已用完"}}`)
+				return
+			}
+			ck, err := r.Cookie("ai_movie_session")
+			if err != nil || ck.Value == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"statusCode":401,"code":"playback_user_session_required","state":"login_required","message":"该内容需要登录后播放"}`)
+				return
+			}
+			var req struct {
+				Ticket string `json:"ticket"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"line": map[string]any{
+					"id":               "l_off_0",
+					"provider_id":      "bytevod-0",
+					"label":            "1080P-官方0",
+					"url":              srvURL + "/cdn/" + req.Ticket + ".mp4",
+					"url_kind":         "mp4",
+					"resolve_required": false,
+				},
+			})
+		case r.URL.Path == "/v1/danmuku/episodes/ep_millis_big/source":
+			fmt.Fprintf(w, `{"protocol":"aimovie.danmu-source.v1","episodeId":"ep_millis_big","status":"ready","manifestUrl":%q}`, srvURL+"/cdn/dm/manifest.json")
+		case r.URL.Path == "/cdn/dm/manifest.json":
+			var segs []map[string]any
+			for i := range 9 {
+				segs = append(segs, map[string]any{
+					"from_ms": i * 300000,
+					"to_ms":   (i + 1) * 300000,
+					"count":   5200,
+					"url":     fmt.Sprintf("%s/cdn/dm/seg_%d.json", srvURL, i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schema_version":      "danmuku.manifest.v1",
+				"timebase":            "milliseconds",
+				"duration_ms":         2700000,
+				"comment_count":       46800,
+				"segment_duration_ms": 300000,
+				"segments":            segs,
+			})
+		case strings.HasPrefix(r.URL.Path, "/cdn/dm/seg_"):
+			idxStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/cdn/dm/seg_"), ".json")
+			idx, _ := strconv.Atoi(idxStr)
+			fromMs := idx * 300000
+			items := make([][]any, 5200)
+			for j := range items {
+				tMs := fromMs + j*50 + 39
+				items[j] = []any{tMs, 1, 16777215, 25, "修仙弹幕", fmt.Sprintf("dmc_%d_%d", idx, j)}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schema_version": "danmuku.segment.v1",
+				"timebase":       "milliseconds",
+				"from_ms":        fromMs,
+				"to_ms":          fromMs + 300000,
+				"items":          items,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	ctx := context.Background()
+	profileDir := t.TempDir()
+	inst := newTestDongpianInstance(t, srv.URL, profileDir)
+
+	res, err := inst.ResolvePlayable(ctx, "tok_guyu_21", "")
+	if err != nil {
+		t.Fatalf("ResolvePlayable with auto guest session: %v", err)
+	}
+	if res.ProviderID != "bytevod-0" || res.Label != "1080P-官方0" || anonCalls.Load() != 1 || resolveLineCalls.Load() != 2 {
+		t.Fatalf("unexpected guest-bootstrapped stream: res=%+v anon=%d resolveLine=%d", res, anonCalls.Load(), resolveLineCalls.Load())
+	}
+
+	resolveLineCalls.Store(0)
+	quotaExhausted.Store(true)
+	fb, err := inst.ResolvePlayable(ctx, "tok_guyu_21", "")
+	if err != nil {
+		t.Fatalf("ResolvePlayable quota short-circuit fallback: %v", err)
+	}
+	if fb.ProviderID != "hongniu" || resolveLineCalls.Load() != 1 {
+		t.Fatalf("expected instant direct fallback after 1 quota 429 (not 8 serial retries): fb=%+v resolveLineCalls=%d", fb, resolveLineCalls.Load())
+	}
+
+	dm, err := inst.Danmaku(ctx, "ep_millis_big")
+	if err != nil {
+		t.Fatalf("46,800-item millisecond Danmaku failed: %v", err)
+	}
+	if len(dm) != 46800 {
+		t.Fatalf("Danmaku count = %d, want 46800", len(dm))
+	}
+	if dm[0].TimeMs != 39 || dm[len(dm)-1].TimeMs >= 2700000 {
+		t.Fatalf("millisecond timebase scaled wrongly: first=%.0f last=%.0f", dm[0].TimeMs, dm[len(dm)-1].TimeMs)
+	}
+
+	pluginsDir := filepath.Join(t.TempDir(), "plugins")
+	staleDir := filepath.Join(pluginsDir, "dongpian")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "manifest.json"), []byte(`{"id":"dongpian","version":"0.1.0","name":"MyDongpian","label":"旧版懂片帝","entry":"plugin.ts"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "plugin.ts"), []byte(`export async function homeFeed() { return { sections: [] }; }`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regUpgrade, err := NewRegistry(RegistryOptions{PluginsDir: pluginsDir})
+	if err != nil {
+		t.Fatalf("NewRegistry with stale disk copy: %v", err)
+	}
+	defer regUpgrade.Close()
+	mUp, ok := regUpgrade.Manifest("dongpian")
+	if !ok || !mUp.Builtin || CompareVersions(mUp.Version, "0.1.2") < 0 {
+		t.Fatalf("stale disk plugin overshadowed newer builtin: %+v", mUp)
 	}
 }

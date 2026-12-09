@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -23,6 +25,57 @@ var pluginMarketFilterOpts = []struct {
 	{plugin.GroupVODDrama, "影视剧集"},
 	{plugin.GroupShortVideo, "短视频"},
 	{"other", "其他"},
+}
+
+func (a *app) updatablePluginItems() []plugin.MarketItem {
+	if a == nil || len(a.pluginMarketItems) == 0 {
+		return nil
+	}
+	reg := a.ensurePluginRegistry()
+	if reg == nil {
+		return nil
+	}
+	var out []plugin.MarketItem
+	for _, it := range a.pluginMarketItems {
+		id := strings.TrimSpace(it.ID)
+		if id == "" || strings.TrimSpace(it.Version) == "" {
+			continue
+		}
+		inst, ok := reg.Manifest(id)
+		if !ok || strings.TrimSpace(inst.Version) == "" {
+			continue
+		}
+		if plugin.CompareVersions(it.Version, inst.Version) > 0 {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (a *app) pluginUpdateCount() int {
+	return len(a.updatablePluginItems())
+}
+
+func (a *app) watchPluginUpdates() {
+	if a == nil || testing.Testing() {
+		return
+	}
+	go func() {
+		for {
+			a.post(func() {
+				a.checkPluginUpdates()
+			})
+			time.Sleep(updateEvery)
+		}
+	}()
+}
+
+func (a *app) checkPluginUpdates() {
+	if a == nil {
+		return
+	}
+	a.ensurePluginRegistry()
+	a.refreshPluginMarket(false)
 }
 
 func (a *app) ensurePluginMarketLoaded() {
@@ -52,6 +105,10 @@ func (a *app) refreshPluginMarket(showToast bool) {
 			a.pluginMarketLoading = false
 			if len(items) > 0 {
 				a.pluginMarketItems = items
+				a.pluginMarketSeeded = true
+			}
+			if a.pluginAutoUpdate {
+				a.autoInstallUpdatablePlugins()
 			}
 			if showToast {
 				if err != nil {
@@ -154,6 +211,11 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 
 	if s.searching() {
 		s.group("插件市场", func() {
+			s.row("自动静默更新", "后台检测到新版插件时自动下载并热更新，不打断正在播放的视频", func() {
+				if ui.Switch(c.Key("plg-auto-upd-srch"), &a.pluginAutoUpdate).Label(tl("自动静默更新开关")).Changed() && a.pluginAutoUpdate {
+					a.autoInstallUpdatablePlugins()
+				}
+			})
 			for _, it := range a.mergedMarketItems(installedMap) {
 				it := it
 				inst, isInstalled := installedMap[it.ID]
@@ -163,11 +225,39 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 		return
 	}
 
+	updatable := a.updatablePluginItems()
+	updCount := len(updatable)
+	updatingAny := false
+	for _, it := range updatable {
+		if a.pluginInstalling != nil && a.pluginInstalling[strings.TrimSpace(it.ID)] {
+			updatingAny = true
+			break
+		}
+	}
+
 	// 1. Direct URL / GitHub / Market index pull bar
 	ui.Column(c.Key("plg-mkt-pull-card")).Padding(14, 16, 14, 16).Gap(10).Radius(12).
 		Background(pal.hover).Border(1, pal.hairline).Children(func() {
 		ui.Row(c.Key("plg-mkt-title-row")).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, tl("直链拉取与市场源")).FontSize(13).FontWeight(600).TextColor(pal.strong).Grow(1).SingleLine()
+			if updCount > 0 {
+				marketPill(c, fmt.Sprintf("有 %d 款可更新", updCount), pal.accent.Alpha(0.18), pal.accent)
+				updAllKey := onOff(updatingAny, "更新中…", "全部更新")
+				updAllBtn := ui.ButtonBase(c.Key("plg-mkt-upd-all")).Height(24).PaddingX(10).Radius(6).Center().
+					FocusRing(false).Disabled(updatingAny).Label(tl(updAllKey))
+				if !updatingAny {
+					updAllBtn.Background(onOff(updAllBtn.Hovered() || updAllBtn.FocusVisible(), pal.accent.Alpha(0.88), pal.accent))
+				} else {
+					updAllBtn.Background(pal.press).Border(1, pal.hairline)
+				}
+				updAllBtn.Children(func() {
+					ui.Text(c, tl(updAllKey)).FontSize(11.5).FontWeight(600).
+						TextColor(onOff(updatingAny, pal.muted, ui.Hex("#ffffff"))).SingleLine()
+				})
+				if updAllBtn.Clicked() && !updatingAny {
+					a.updateAllPlugins(false)
+				}
+			}
 			ui.Text(c, tl(fmt.Sprintf("已安装 %d 款", len(installedMap)))).FontSize(11.5).TextColor(pal.muted).SingleLine()
 		})
 
@@ -232,6 +322,17 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 					}
 				}
 			})
+		})
+
+		ui.Box(c).Height(1).Background(pal.hairline)
+		ui.Row(c.Key("plg-mkt-auto-upd-row")).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+				ui.Text(c, tl("自动静默更新")).FontSize(12.5).FontWeight(500).TextColor(pal.text).SingleLine()
+				ui.Text(c, tl("后台检测到新版插件时自动下载并热更新，不打断正在播放的视频")).FontSize(11.5).TextColor(pal.muted)
+			})
+			if ui.Switch(c.Key("plg-auto-upd"), &a.pluginAutoUpdate).Label(tl("自动静默更新开关")).Changed() && a.pluginAutoUpdate {
+				a.autoInstallUpdatablePlugins()
+			}
 		})
 	})
 
@@ -317,6 +418,7 @@ func (a *app) renderMarketSearchRow(s *settingsUI, it plugin.MarketItem, inst pl
 	label := marketItemLabel(it)
 	desc := marketItemDesc(it)
 	pulling := a.pluginInstalling != nil && a.pluginInstalling[it.ID]
+	hasUpdate := isInstalled && it.Version != "" && inst.Version != "" && plugin.CompareVersions(it.Version, inst.Version) > 0
 	s.row(label, desc, func() {
 		ui.Row(c.Key("plg-srch-act-" + it.ID)).Gap(8).AlignItems(ui.Center).Children(func() {
 			if !isInstalled {
@@ -325,17 +427,22 @@ func (a *app) renderMarketSearchRow(s *settingsUI, it plugin.MarketItem, inst pl
 					a.pullAndInstallMarketItem(it)
 				}
 			} else {
+				if hasUpdate {
+					updLbl := onOff(pulling, "安装中…", "更新")
+					if ui.Button(c.Key("plg-srch-upd-"+it.ID), tl(updLbl)).Disabled(pulling).Clicked() {
+						a.pullAndInstallMarketItem(it)
+					}
+				}
 				if ui.Button(c.Key("plg-srch-open-"+it.ID), tl("打开")).Clicked() {
 					a.settingsOpen = false
 					a.switchMode(pluginMode(it.ID))
 				}
-				if ui.Button(c.Key("plg-srch-rm-"+it.ID), tl("卸载")).Clicked() {
+				if ui.Button(c.Key("plg-srch-rm-"+it.ID), tl("卸载")).Disabled(pulling).Clicked() {
 					a.uninstallPlugin(it.ID)
 				}
 			}
 		})
 	})
-	_ = inst
 }
 
 func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.Manifest, isInstalled bool) {
@@ -565,10 +672,73 @@ func (a *app) pullFromURLInput(rawInput string) {
 	}()
 }
 
+func (a *app) autoInstallUpdatablePlugins() {
+	a.updateAllPlugins(true)
+}
+
+func (a *app) updateAllPlugins(silent bool) {
+	items := a.updatablePluginItems()
+	if len(items) == 0 {
+		return
+	}
+	if a.pluginInstalling == nil {
+		a.pluginInstalling = map[string]bool{}
+	}
+	proxyURL := strings.TrimSpace(a.proxyURL)
+	for _, it := range items {
+		it := it
+		id := strings.TrimSpace(it.ID)
+		if id == "" || a.pluginInstalling[id] {
+			continue
+		}
+		a.pluginInstalling[id] = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			hc := plugin.NewMarketHTTPClient(proxyURL)
+			bundle, err := plugin.PullMarketItem(ctx, hc, it)
+			a.post(func() {
+				if a.pluginInstalling != nil {
+					delete(a.pluginInstalling, id)
+				}
+				if err != nil {
+					if !silent {
+						a.toast = "拉取插件失败：" + err.Error()
+					}
+					return
+				}
+				if reg := a.ensurePluginRegistry(); reg != nil {
+					if cur, ok := reg.Manifest(id); ok && cur.Version != "" {
+						if it.Version != "" && plugin.CompareVersions(it.Version, cur.Version) <= 0 {
+							return
+						}
+						var bm plugin.Manifest
+						if json.Unmarshal(bundle.ManifestJSON, &bm) == nil && bm.Version != "" && plugin.CompareVersions(bm.Version, cur.Version) <= 0 {
+							return
+						}
+					}
+				}
+				if _, ierr := a.applyInstalledBundleOpts(bundle, silent); ierr != nil && !silent {
+					a.toast = "安装插件失败：" + ierr.Error()
+				}
+			})
+		}()
+	}
+}
+
 func (a *app) applyInstalledBundle(bundle plugin.Bundle) (plugin.Manifest, error) {
+	return a.applyInstalledBundleOpts(bundle, false)
+}
+
+func (a *app) applyInstalledBundleOpts(bundle plugin.Bundle, silent bool) (plugin.Manifest, error) {
 	reg := a.ensurePluginRegistry()
 	if reg == nil {
 		return plugin.Manifest{}, fmt.Errorf("插件注册表未就绪")
+	}
+	if silent && a.plugins != nil {
+		if prev := a.plugins[strings.TrimSpace(bundle.ID)]; prev != nil && prev.hist != nil {
+			_ = prev.hist.Flush()
+		}
 	}
 	m, err := reg.Install(bundle)
 	if err != nil {
@@ -578,18 +748,27 @@ func (a *app) applyInstalledBundle(bundle plugin.Bundle) (plugin.Manifest, error
 	hub.RegisterSource(hub.Source(m.ID), pluginDisplayLabel(m))
 	if a.plugins != nil {
 		if prev := a.plugins[m.ID]; prev != nil {
-			a.pluginSuspend(m.ID)
-			if prev.hist != nil {
-				_ = prev.hist.Flush()
+			if silent && prev.player != nil {
+				if prev.hist != nil {
+					_ = prev.hist.Flush()
+				}
+				a.ensurePlugin(m.ID)
+			} else {
+				a.pluginSuspend(m.ID)
+				if prev.hist != nil {
+					_ = prev.hist.Flush()
+				}
+				delete(a.plugins, m.ID)
 			}
-			delete(a.plugins, m.ID)
 		}
 	}
 	if a.pluginLogos != nil {
 		delete(a.pluginLogos, m.ID)
 	}
 	a.modes.reg = reg
-	a.toast = fmt.Sprintf("已安装插件：%s", pluginDisplayLabel(m))
+	if !silent {
+		a.toast = fmt.Sprintf("已安装插件：%s", pluginDisplayLabel(m))
+	}
 	return m, nil
 }
 

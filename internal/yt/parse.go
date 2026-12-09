@@ -661,24 +661,40 @@ func parseFormats(streamingData map[string]any) []Format {
 			isHDR := strings.Contains(tc, "SMPTEST2084") || strings.Contains(tc, "ARIB_STD_B67")
 			xtags := asString(m["xtags"])
 			isDRC := m["isDrc"] == true || strings.Contains(xtags, "drc")
+			audioTrackID := asString(getPath(m, "audioTrack", "id"))
+			audioTrackName := asString(getPath(m, "audioTrack", "displayName"))
+			audioIsDefault := getPath(m, "audioTrack", "audioIsDefault") == true
+			trackType := strings.ToUpper(strings.TrimSpace(asString(m["audioTrackType"])))
+			if trackType == "" {
+				trackType = strings.ToUpper(strings.TrimSpace(asString(getPath(m, "audioTrack", "audioTrackType"))))
+			}
+			audioIsAutoDubbed := m["isAutoDubbed"] == true ||
+				getPath(m, "audioTrack", "isAutoDubbed") == true ||
+				trackType == "AUDIO_TRACK_TYPE_DUBBED_AUTO"
+			audioIsOriginal := !audioIsAutoDubbed && (trackType == "AUDIO_TRACK_TYPE_ORIGINAL" ||
+				(trackType != "AUDIO_TRACK_TYPE_DUBBED" && hasOriginalAudioLabel(audioTrackName)))
 			f := Format{
-				Itag:          asInt(m["itag"]),
-				LastModified:  asUint64(m["lastModified"]),
-				Xtags:         xtags,
-				MimeType:      mime,
-				Codecs:        codecs,
-				Width:         asInt(m["width"]),
-				Height:        asInt(m["height"]),
-				FPS:           asInt(m["fps"]),
-				Bitrate:       asInt(m["bitrate"]),
-				QualityLabel:  asString(m["qualityLabel"]),
-				AudioChannels: asInt(m["audioChannels"]),
-				AudioTrackID:  asString(getPath(m, "audioTrack", "id")),
-				IsHDR:         isHDR,
-				IsDRC:         isDRC,
-				IsVideo:       isVideo,
-				IsAudio:       isAudio,
-				URL:           asString(m["url"]),
+				Itag:              asInt(m["itag"]),
+				LastModified:      asUint64(m["lastModified"]),
+				Xtags:             xtags,
+				MimeType:          mime,
+				Codecs:            codecs,
+				Width:             asInt(m["width"]),
+				Height:            asInt(m["height"]),
+				FPS:               asInt(m["fps"]),
+				Bitrate:           asInt(m["bitrate"]),
+				QualityLabel:      asString(m["qualityLabel"]),
+				AudioChannels:     asInt(m["audioChannels"]),
+				AudioTrackID:      audioTrackID,
+				AudioTrackName:    audioTrackName,
+				AudioIsDefault:    audioIsDefault,
+				AudioIsOriginal:   audioIsOriginal,
+				AudioIsAutoDubbed: audioIsAutoDubbed,
+				IsHDR:             isHDR,
+				IsDRC:             isDRC,
+				IsVideo:           isVideo,
+				IsAudio:           isAudio,
+				URL:               asString(m["url"]),
 			}
 			if f.Itag > 0 {
 				out = append(out, f)
@@ -687,6 +703,13 @@ func parseFormats(streamingData map[string]any) []Format {
 	}
 	addList(asSlice(streamingData["adaptiveFormats"]))
 	return out
+}
+
+func hasOriginalAudioLabel(name string) bool {
+	low := strings.ToLower(name)
+	return strings.Contains(low, "original") ||
+		strings.Contains(name, "原声") ||
+		strings.Contains(name, "原始")
 }
 
 func parseCaptions(playerResp map[string]any) []SubtitleTrack {

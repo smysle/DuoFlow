@@ -72,12 +72,20 @@ func videoPictureReady(p videoPlayer) bool {
 	return p != nil
 }
 
+type nativeFitLayer interface {
+	PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, radius float32, turns int) error
+}
+
 func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport ui.Element, radius float32) ui.Element {
+	return s.videoFit(c, p, onOff(cover, ui.Cover, ui.Contain), viewport, radius)
+}
+
+func (s *nativeSurface) videoFit(c *ui.Context, p videoPlayer, fit ui.Fit, viewport ui.Element, radius float32) ui.Element {
 	turns := 0
 	if s.rotation != nil {
 		turns = s.rotation.angle(p)
 	}
-	fit := onOff(cover, ui.Cover, ui.Contain)
+	cover := fit == ui.Cover
 	stream, ok := p.(*streamPlayer)
 	if !ok || !stream.native || s.window == nil {
 		return rotatedVideo(c, p, onOff(s.unrotatedCapture, 0, turns), fit)
@@ -101,6 +109,11 @@ func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport
 			return
 		}
 		clip := videoIntersection(r, painter.Visible())
+		if viewport.Valid() {
+			if vb := viewport.Bounds(); vb.W > 0 && vb.H > 0 {
+				clip = videoIntersection(clip, vb)
+			}
+		}
 		if clip.W <= 0 || clip.H <= 0 {
 			return
 		}
@@ -108,7 +121,13 @@ func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport
 		toWindow := func(rect ui.Rect) ui.Rect {
 			return ui.Rect{X: rect.X * zoom, Y: rect.Y * zoom, W: rect.W * zoom, H: rect.H * zoom}
 		}
-		if err := layer.PlaceIn(window.NativeHandle(), toWindow(r), toWindow(clip), cover, radius*zoom, turns); err != nil {
+		var err error
+		if fl, ok := any(layer).(nativeFitLayer); ok {
+			err = fl.PlaceInFit(window.NativeHandle(), toWindow(r), toWindow(clip), fit, radius*zoom, turns)
+		} else {
+			err = layer.PlaceIn(window.NativeHandle(), toWindow(r), toWindow(clip), cover, radius*zoom, turns)
+		}
+		if err != nil {
 			stream.fallback(err)
 			s.player = nil
 			window.Invalidate()
@@ -165,12 +184,16 @@ func (s *nativeSurface) background(c *ui.Context, color ui.Color) {
 		p.Fill(ui.Rect{X: r.X, Y: clip.Y + clip.H, W: r.W, H: r.Y + r.H - clip.Y - clip.H}, color, 0)
 		p.Fill(ui.Rect{X: r.X, Y: clip.Y, W: clip.X - r.X, H: clip.H}, color, 0)
 		p.Fill(ui.Rect{X: clip.X + clip.W, Y: clip.Y, W: r.X + r.W - clip.X - clip.W, H: clip.H}, color, 0)
-		radius := min(s.radius, frame.W/2, frame.H/2)
+		cornerBox := frame
+		if s.viewport.Valid() && frame.X < clip.X && frame.Y < clip.Y && frame.X+frame.W > clip.X+clip.W && frame.Y+frame.H > clip.Y+clip.H {
+			cornerBox = clip
+		}
+		radius := min(s.radius, cornerBox.W/2, cornerBox.H/2)
 		if radius <= 0 {
 			return
 		}
 		p.Clip(clip, 0, func() {
-			for _, corner := range [][4]float32{{frame.X, frame.Y, 1, 1}, {frame.X + frame.W, frame.Y, -1, 1}, {frame.X, frame.Y + frame.H, 1, -1}, {frame.X + frame.W, frame.Y + frame.H, -1, -1}} {
+			for _, corner := range [][4]float32{{cornerBox.X, cornerBox.Y, 1, 1}, {cornerBox.X + cornerBox.W, cornerBox.Y, -1, 1}, {cornerBox.X, cornerBox.Y + cornerBox.H, 1, -1}, {cornerBox.X + cornerBox.W, cornerBox.Y + cornerBox.H, -1, -1}} {
 				x, y, sx, sy := corner[0], corner[1], corner[2], corner[3]
 				var path ui.Path
 				path.MoveTo(x, y).LineTo(x+sx*radius, y).CubeTo(x+sx*radius*0.447715, y, x, y+sy*radius*0.447715, x, y+sy*radius).Close()

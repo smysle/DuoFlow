@@ -910,7 +910,7 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 		if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 			a.settingsOpen = true
 		}
-		if a.upd.found != nil && (a.upd.dismissed || compact) && !a.upd.busy {
+		if (a.upd.found != nil && (a.upd.dismissed || compact) && !a.upd.busy) || a.pluginUpdateCount() > 0 {
 			ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
 				HitTest(func(float32, float32, ui.Rect) bool { return false })
 		}
@@ -1111,7 +1111,7 @@ func (a *app) topRight(c *ui.Context) {
 				if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 					a.settingsOpen = true
 				}
-				if a.upd.found != nil && a.upd.dismissed && !a.upd.busy {
+				if (a.upd.found != nil && a.upd.dismissed && !a.upd.busy) || a.pluginUpdateCount() > 0 {
 					ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
 						HitTest(func(float32, float32, ui.Rect) bool { return false })
 				}
@@ -1128,12 +1128,33 @@ type dockLook struct {
 	labelAlpha float32
 }
 
+const (
+	dockMinTop      = float32(topBarHeight + 10)
+	dockBottomClear = float32(16)
+)
+
 // dockFrame starts a mode's left dock of rows entries and divs dividers,
 // centred down a window winH high, and tells its entries how to look.
+// When the dock is taller than the safe vertical band in shorter windows,
+// its height is capped and its container becomes vertically scrollable.
 func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int) (ui.Element, dockLook) {
 	look := dockLook{stacked: a.dockLabels}
-	estH := 16 + float32(rows)*(onOff(look.stacked, dockStackedH, dockRowH)+5) + float32(divs)*9
-	dock := ui.Column(c.Key(key)).Absolute().Left(dockLeft).Top(max(66, (winH-estH)/2)).
+	rowH := onOff(look.stacked, dockStackedH, dockRowH)
+	estH := float32(16) + float32(rows)*rowH + float32(divs)*5
+	if children := rows + divs; children > 1 {
+		estH += float32(children-1) * 5
+	}
+	maxH := max(rowH+16, winH-dockMinTop-dockBottomClear)
+	overflow := estH > maxH
+	dockH := min(estH, maxH)
+	top := max(dockMinTop, min((winH-dockH)/2, winH-dockBottomClear-dockH))
+	var dock ui.Element
+	if overflow {
+		dock = ui.Scroll(c.Key(key)).Height(dockH).ScrollbarInsets(14, 2, 14, 0)
+	} else {
+		dock = ui.Column(c.Key(key))
+	}
+	dock.Absolute().Left(dockLeft).Top(top).
 		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch).
 		Background(pal.dockTint).Border(1, pal.dockBorder).
 		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
@@ -1209,63 +1230,28 @@ func dockRow(c *ui.Context, key string, icon *ui.SVG, label string, on bool, act
 // shown is marked; pressed again it is refreshed, 引力场 bringing the next
 // ring of covers.
 func (a *app) dock(c *ui.Context, h float32) {
+	if !a.isTikTok() {
+		a.renderDouyinDock(c, h)
+		return
+	}
 	type dockItem struct {
 		key   string
 		icon  *ui.SVG
 		label string
 		page  *page
-		div   bool
 	}
 	var items []dockItem
-	if a.isTikTok() {
-		if a.ttFeed != nil {
-			items = append(items, dockItem{key: "tt-feed", icon: iconSpark, label: "For You", page: a.ttFeed})
-		}
-		if a.ttFollow != nil {
-			items = append(items, dockItem{key: "tt-follow", icon: iconFollow, label: "关注", page: a.ttFollow})
-		}
-		if a.ttLive != nil {
-			items = append(items, dockItem{key: "tt-live", icon: iconLive, label: "直播", page: a.ttLive})
-		}
-	} else {
-		items = []dockItem{{key: "home", icon: iconOrbit, label: "引力场", page: a.home}}
-		if a.picks != nil {
-			items = append(items, dockItem{key: "picks", icon: iconCompass, label: "精选", page: a.picks})
-		}
-		if a.feed != nil {
-			items = append(items, dockItem{key: "feed", icon: iconSpark, label: "推荐", page: a.feed})
-		}
-		if a.follow != nil || a.friends != nil {
-			items = append(items, dockItem{key: "div0", div: true})
-		}
-		if a.follow != nil {
-			items = append(items, dockItem{key: "follow", icon: iconFollow, label: "关注", page: a.follow})
-		}
-		if a.friends != nil {
-			items = append(items, dockItem{key: "friends", icon: iconFriends, label: "朋友", page: a.friends})
-		}
-		if a.live != nil || a.drama != nil {
-			items = append(items, dockItem{key: "div1", div: true})
-		}
-		if a.live != nil {
-			items = append(items, dockItem{key: "live", icon: iconLive, label: "直播", page: a.live})
-		}
-		if a.drama != nil {
-			items = append(items, dockItem{key: "drama", icon: iconDrama, label: "短剧", page: a.drama})
-		}
-		if a.lv.page != nil { // the videos of folders here (#273)
-			items = append(items, dockItem{key: "div2", div: true}, dockItem{key: "local", icon: iconFolder, label: "本地", page: a.lv.page})
-		}
+	if a.ttFeed != nil {
+		items = append(items, dockItem{key: "tt-feed", icon: iconSpark, label: "For You", page: a.ttFeed})
+	}
+	if a.ttFollow != nil {
+		items = append(items, dockItem{key: "tt-follow", icon: iconFollow, label: "关注", page: a.ttFollow})
+	}
+	if a.ttLive != nil {
+		items = append(items, dockItem{key: "tt-live", icon: iconLive, label: "直播", page: a.ttLive})
 	}
 
-	rows, divs := 2, 1 // 历史, 下载列表 and their divider
-	for _, it := range items {
-		if it.div {
-			divs++
-		} else {
-			rows++
-		}
-	}
+	rows, divs := 2+len(items), 1 // 历史, 下载列表 and their divider
 	root := a.pages[0]
 	dock, look := a.dockFrame(c, "dock", h, rows, divs)
 	dock.Children(func() {
@@ -1277,16 +1263,8 @@ func (a *app) dock(c *ui.Context, h float32) {
 		}
 		ui.Box(c.Key("div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
-			if it.div {
-				ui.Box(c.Key(it.key)).Height(1).Margin(2, 10).Background(pal.hairline)
-				continue
-			}
 			if dockRow(c, "dock:"+it.key, it.icon, it.label, it.page == root, pal.strong, look, "") && it.page != nil {
-				if it.page == a.home && a.isHome(a.cur()) {
-					a.cycleOrbit()
-				} else {
-					a.root(it.page)
-				}
+				a.root(it.page)
 			}
 		}
 	})

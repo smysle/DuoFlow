@@ -28,3 +28,5 @@ func osVersion() string {
 func gpuNames() []string { return nil }
 
 func processResources() string { return goAndPlayerResources() }
+
+func displayDiagnostics() []string { return nil }

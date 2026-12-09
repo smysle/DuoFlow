@@ -1830,28 +1830,6 @@ func (a *app) brandMenu(c *ui.Context, x float32) {
 	})
 }
 
-func (a *app) brandMenuPopoutButton(c *ui.Context, m appMode, size float32) {
-	if !sideable(m) {
-		return
-	}
-	inSplitWin := a.split.on && a.split.detached && a.split.side == m
-	label := "在副屏窗口打开 " + a.modeTitle(m)
-	b := ui.ButtonBase(c.Key("mode-popout:"+m.String())).Size(size, size).Radius(6).Center().Shrink(0).FocusRing(false).
-		Label(tl(label)).Tooltip(tl("在副屏窗口打开"))
-	switch {
-	case inSplitWin:
-		b.Background(pal.accent.Alpha(onOff(b.Hovered(), float32(0.24), 0.14))).Border(1, pal.accent.Alpha(0.5))
-	case b.Hovered() || b.FocusVisible():
-		b.Background(pal.press).Border(1, pal.hairline)
-	}
-	b.Children(func() {
-		ui.Icon(c, iconExternalWindow).Size(12.5, 12.5).TextColor(onOff(inSplitWin || b.Hovered(), pal.accent, pal.muted))
-	})
-	if b.Clicked() {
-		a.openSplitWindow(m)
-	}
-}
-
 func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 	keyText := modeGroupKeyName(groupIdx)
 	if len(g.modes) == 1 {
@@ -1887,7 +1865,6 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 				a.brandMenuOpen = false
 			}
 			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-				a.brandMenuPopoutButton(c, m, 24)
 				if keyText != "" {
 					ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
 				}
@@ -2008,15 +1985,11 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 					if tb.Dragging() {
 						a.brandMenuOpen = false
 					}
-					a.brandMenuPopoutButton(c, m, 20)
 				}
 			})
 		}
 
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			if !hovered {
-				a.brandMenuPopoutButton(c, primary, 24)
-			}
 			if keyText != "" {
 				ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
 			}

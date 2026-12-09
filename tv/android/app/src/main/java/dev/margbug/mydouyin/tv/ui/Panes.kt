@@ -26,6 +26,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -45,8 +48,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -63,16 +68,21 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Aspect
+import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.SearchResponse
+import dev.margbug.mydouyin.tv.core.SearchSection
 import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.TvUpdate
 import dev.margbug.mydouyin.tv.core.WebLoginSite
+import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
@@ -138,9 +148,12 @@ fun SearchPane(vm: AppViewModel) {
             } else when (val r = submission.load) {
                 Load.Loading -> StatusMessage("正在搜索「${submission.query}」…")
                 is Load.Failed -> ErrorPane(vm, r.error, retry = vm::retrySearch)
-                is Load.Ready -> CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
-                    LazyColumn(Modifier.fillMaxSize().focusRestorer(), verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 120.dp)) {
-                        searchResultItems(vm, submission, r.value)
+                is Load.Ready -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val listWidth = maxWidth
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
+                        LazyColumn(Modifier.fillMaxSize().focusRestorer(), verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 120.dp)) {
+                            searchResultItems(vm, submission, r.value, listWidth, isTv = true)
+                        }
                     }
                 }
             }
@@ -155,20 +168,209 @@ private fun SearchScopeButton(query: String, submission: SearchSubmission?, subm
     PillButton(if (all) "仅搜索当前模式" else "在所有来源中搜索", { submit(query, !all) })
 }
 
-private fun LazyListScope.searchResultItems(vm: AppViewModel, submission: SearchSubmission, result: SearchResponse) {
+internal fun searchGridColumns(availableWidth: Dp, isTv: Boolean, aspect: Aspect): Int {
+    val spacing = 12.dp
+    val targetWidth = if (isTv) {
+        if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp
+    } else {
+        cardWidth(aspect)
+    }
+    val cols = tabletColumns((availableWidth - 12.dp).coerceAtLeast(targetWidth), targetWidth, spacing)
+    return if (isTv) {
+        cols.coerceIn(2, if (aspect == Aspect.LANDSCAPE) 4 else 5)
+    } else {
+        cols.coerceAtLeast(if (aspect == Aspect.LANDSCAPE) 2 else 3)
+    }
+}
+
+internal fun nearRowEnd(lastVisible: Int?, total: Int): Boolean =
+    lastVisible != null && total > 0 && lastVisible >= total - 3
+
+private fun SearchSection.renderAsGrid(singleMode: Boolean): Boolean =
+    singleMode && kind != "user" && kind != "live"
+
+private fun LazyListScope.searchResultItems(
+    vm: AppViewModel,
+    submission: SearchSubmission,
+    result: SearchResponse,
+    availableWidth: Dp,
+    isTv: Boolean,
+) {
     val scope = submission.mode?.let { vm.modeInfo(it).label } ?: "所有来源"
-    item { Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge, color = TvColors.text) }
-    items(result.sections, key = { it.source.id }) { section ->
-        Column {
-            SectionTitle("${section.label} · ${section.items.size}")
-            if (section.error.isNotEmpty()) {
+    val singleMode = submission.mode != null
+    item(key = "search-header") {
+        Text("「${submission.query}」的结果 · $scope", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+    }
+    result.sections.forEach { section ->
+        val secKey = section.sectionKey
+        val loadingMore = secKey in submission.loadingMoreKeys
+        val countSuffix = if (section.nextCursor.isNotEmpty()) "+" else ""
+        item(key = "sec-title:$secKey") {
+            SectionTitle("${section.label} · ${section.items.size}$countSuffix", Modifier.padding(top = 4.dp, bottom = 2.dp))
+        }
+        if (section.error.isNotEmpty()) {
+            item(key = "sec-err:$secKey") {
                 Text(section.error, style = MaterialTheme.typography.bodySmall, color = TvColors.textFaint)
-            } else {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(vertical = 8.dp, horizontal = 6.dp), modifier = Modifier.focusRestorer()) {
+            }
+        } else if (section.items.isEmpty()) {
+            if (singleMode) {
+                item(key = "sec-empty:$secKey") {
+                    Text("没有找到相关结果", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                }
+            }
+        } else if (section.kind == "user") {
+            item(key = "sec-users:$secKey") {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp),
+                    modifier = Modifier.focusRestorer(),
+                ) {
                     items(section.items, key = { "${it.source.id}:${it.id}" }) { card ->
-                        val aspect = if (card.source.vertical || card.isVertical) Aspect.VERTICAL else card.aspect
-                        MediaCardView(card, aspect, onClick = { vm.openCard(card, section.items) }, width = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp)
+                        UserCardView(card, onClick = { vm.openCard(card, section.items) })
                     }
+                }
+            }
+        } else if (section.renderAsGrid(singleMode)) {
+            val first = section.items.first()
+            val aspect = if (first.source.vertical || first.isVertical) Aspect.VERTICAL else first.aspect
+            val columns = searchGridColumns(availableWidth, isTv, aspect)
+            val rows = section.items.chunked(columns)
+            val qKey = searchQueueFeedKey(submission.query, secKey)
+            itemsIndexed(rows, key = { rowIndex, row -> "sec-grid:$secKey:$rowIndex:${row.first().id}" }) { rowIndex, row ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    row.forEachIndexed { colIndex, card ->
+                        val cardAspect = if (card.source.vertical || card.isVertical) Aspect.VERTICAL else card.aspect
+                        val flatIndex = rowIndex * columns + colIndex
+                        MediaCardView(
+                            card = card,
+                            aspect = cardAspect,
+                            width = null,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.openCard(card, section.items, qKey) },
+                            onFocused = {
+                                if (isTv && section.nextCursor.isNotEmpty() && nearGridEnd(flatIndex, section.items.size, columns)) {
+                                    vm.loadMoreSearch(section)
+                                }
+                            },
+                        )
+                    }
+                    repeat(columns - row.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            if (section.nextCursor.isNotEmpty() || loadingMore) {
+                item(key = "sec-more:$secKey") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                        if (loadingMore) {
+                            Text("正在加载更多…", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                        } else {
+                            PillButton("加载更多", { vm.loadMoreSearch(section) })
+                        }
+                    }
+                }
+            }
+        } else {
+            item(key = "sec-row:$secKey") {
+                SearchHorizontalRow(vm, submission.query, section, loadingMore, isTv)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchHorizontalRow(
+    vm: AppViewModel,
+    query: String,
+    section: SearchSection,
+    loadingMore: Boolean,
+    isTv: Boolean,
+) {
+    val rowState = rememberLazyListState()
+    val qKey = searchQueueFeedKey(query, section.sectionKey)
+    if (!isTv && section.nextCursor.isNotEmpty()) {
+        LaunchedEffect(rowState, section.sectionKey, section.nextCursor, section.items.size) {
+            snapshotFlow {
+                nearRowEnd(rowState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, section.items.size)
+            }.collect { nearEnd ->
+                if (nearEnd) vm.loadMoreSearch(section)
+            }
+        }
+    }
+    LazyRow(
+        state = rowState,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(vertical = 8.dp, horizontal = 6.dp),
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier.focusRestorer(),
+    ) {
+        itemsIndexed(section.items, key = { _, c -> "${c.source.id}:${c.id}" }) { index, card ->
+            if (card.isUserCard) {
+                UserCardView(card, onClick = { vm.openCard(card, section.items) })
+            } else {
+                val aspect = if (card.source.vertical || card.isVertical) Aspect.VERTICAL else card.aspect
+                MediaCardView(
+                    card = card,
+                    aspect = aspect,
+                    onClick = { vm.openCard(card, section.items, qKey) },
+                    width = if (aspect == Aspect.LANDSCAPE) 160.dp else 104.dp,
+                    onFocused = {
+                        if (isTv && section.nextCursor.isNotEmpty() && nearRowEnd(index, section.items.size)) {
+                            vm.loadMoreSearch(section)
+                        }
+                    },
+                )
+            }
+        }
+        if (section.nextCursor.isNotEmpty() || loadingMore) {
+            item(key = "row-more:${section.sectionKey}") {
+                Box(Modifier.padding(top = 48.dp, end = 8.dp), contentAlignment = Alignment.Center) {
+                    if (loadingMore) {
+                        Text("加载中…", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+                    } else {
+                        PillButton("更多", { vm.loadMoreSearch(section) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserCardView(card: MediaCard, onClick: () -> Unit) {
+    val coverUrl = LocalCoverUrl.current(card)
+    TvSurface(
+        onClick = onClick,
+        modifier = Modifier.width(176.dp),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(48.dp)) {
+                Cover(coverUrl, Modifier.fillMaxSize().clip(CircleShape))
+                if (card.badge.isNotEmpty()) {
+                    Text(
+                        card.badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .background(TvColors.danger, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(card.title, style = MaterialTheme.typography.titleSmall, color = TvColors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (card.subtitle.isNotEmpty()) {
+                    Text(card.subtitle, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -298,23 +500,49 @@ private fun TouchSearchPane(vm: AppViewModel) {
             if (state.text.isNotEmpty()) PillButton("清空", vm::clearInput)
             PillButton("搜索", { submit(state.text) }, selected = true)
         }
-        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
-            if (state.text.isBlank()) {
-                if (state.suggest.recent.isNotEmpty()) item {
-                    SearchWords("最近搜索", state.suggest.recent, ::submit)
-                    PillButton("清空最近搜索", { vm.deleteRecent("") })
-                }
-                if (state.suggest.hot.isNotEmpty()) item { SearchWords("热搜", state.suggest.hot, ::submit) }
-            } else if (state.suggest.suggestions.isNotEmpty()) {
-                item { SearchWords("猜你想搜", state.suggest.suggestions, ::submit) }
-            }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val listWidth = maxWidth
+            val listState = rememberLazyListState()
             val submission = state.submission
-            val query = state.text.trim().ifEmpty { submission?.query.orEmpty() }
-            if (query.isNotEmpty()) item { SearchScopeButton(query, submission, ::submit) }
-            if (submission != null) when (val result = submission.load) {
-                Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
-                is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
-                is Load.Ready -> searchResultItems(vm, submission, result.value)
+            val ready = submission?.load?.valueOrNull
+            val primaryGridSection = remember(submission?.mode, ready) {
+                if (submission?.mode == null) null
+                else ready?.sections?.lastOrNull { it.renderAsGrid(singleMode = true) && it.nextCursor.isNotEmpty() }
+            }
+            if (primaryGridSection != null) {
+                LaunchedEffect(listState, primaryGridSection.sectionKey, primaryGridSection.nextCursor, primaryGridSection.items.size) {
+                    snapshotFlow {
+                        val layout = listState.layoutInfo
+                        val total = layout.totalItemsCount
+                        val last = layout.visibleItemsInfo.lastOrNull()?.index
+                        last != null && total > 0 && last >= total - 3
+                    }.collect { nearEnd ->
+                        if (nearEnd) vm.loadMoreSearch(primaryGridSection)
+                    }
+                }
+            }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                if (state.text.isBlank()) {
+                    if (state.suggest.recent.isNotEmpty()) item {
+                        SearchWords("最近搜索", state.suggest.recent, ::submit)
+                        PillButton("清空最近搜索", { vm.deleteRecent("") })
+                    }
+                    if (state.suggest.hot.isNotEmpty()) item { SearchWords("热搜", state.suggest.hot, ::submit) }
+                } else if (state.suggest.suggestions.isNotEmpty()) {
+                    item { SearchWords("猜你想搜", state.suggest.suggestions, ::submit) }
+                }
+                val query = state.text.trim().ifEmpty { submission?.query.orEmpty() }
+                if (query.isNotEmpty()) item { SearchScopeButton(query, submission, ::submit) }
+                if (submission != null) when (val result = submission.load) {
+                    Load.Loading -> item { StatusMessage("正在搜索「${submission.query}」…") }
+                    is Load.Failed -> item { ErrorPane(vm, result.error, retry = vm::retrySearch) }
+                    is Load.Ready -> searchResultItems(vm, submission, result.value, listWidth, isTv = false)
+                }
             }
         }
     }
@@ -493,6 +721,15 @@ private fun LazyListScope.generalSettingsItems(
     }
     item { SettingRow("自动连播下一集", onOff(s.autoplayNext)) { set { it.copy(autoplayNext = !it.autoplayNext) } } }
     item { SettingRow("跳过片头片尾", onOff(s.skipIntroOutro)) { set { it.copy(skipIntroOutro = !it.skipIntroOutro) } } }
+    item {
+        SettingRow(
+            label = "定时关闭",
+            value = sleepTimerSettingsSummary(vm.sleepTimer.state),
+            valueColor = if (vm.sleepTimer.state.isActive) LocalAccent.current else TvColors.textDim,
+        ) {
+            vm.openSleepTimerModal()
+        }
+    }
     item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
     item { SettingsHeader("版本与更新") }
     item { SettingRow("当前版本", appVersionLine()) { vm.checkUpdate() } }

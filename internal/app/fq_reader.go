@@ -487,7 +487,29 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), fqRequestTimeout)
 		defer cancel()
-		ch, err := svc.Chapter(ctx, srcID, bookID, itemID, refresh)
+		activeItemID := itemID
+		activeOrder := order
+		ch, err := svc.Chapter(ctx, srcID, bookID, activeItemID, refresh)
+		var recoveredDir *fq.Directory
+		recoveredFromStale := false
+		bookStillExists := false
+		if err != nil && fq.IsBookUnavailable(err) && bookID != "" {
+			if fallback, fallbackOrd, dir, ok := fqResolveFallbackChapter(ctx, svc, srcID, bookID, activeItemID, activeOrder); ok {
+				if rch, rerr := svc.Chapter(ctx, srcID, bookID, fallback.ItemID, refresh); rerr == nil {
+					ch = rch
+					err = nil
+					recoveredDir = dir
+					recoveredFromStale = true
+					activeItemID = fallback.ItemID
+					activeOrder = fallbackOrd
+				} else {
+					err = rerr
+					bookStillExists = dir != nil && len(dir.Chapters) > 0
+				}
+			} else if dir != nil && len(dir.Chapters) > 0 {
+				bookStillExists = true
+			}
+		}
 		a.post(func() {
 			if a.fq != f || f.reader.gen != gen {
 				return
@@ -495,9 +517,40 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 			rd := &f.reader
 			rd.loading = false
 			if err != nil {
-				rd.err = err.Error()
+				rd.err = fqFormatChapterError(err, bookStillExists)
 				a.fqTTSOnChapterLoadError()
 				return
+			}
+			if recoveredFromStale {
+				rd.itemID = activeItemID
+				rd.order = activeOrder
+				if targetPara < 0 {
+					rd.pendingPara = -1
+					rd.pendingRestoreRatio = -1
+				}
+				if f.fqTTSArmedFor(srcID, rd.bookID, itemID) {
+					f.tts.autoStartItem = activeItemID
+				}
+				if recoveredDir != nil {
+					if rd.toc != nil {
+						rd.toc.dir = recoveredDir
+						rd.toc.applyVolumes(recoveredDir.Volumes, recoveredDir.Chapters)
+					}
+					if d := f.detailFor(srcID, rd.bookID); d != nil {
+						d.dir = recoveredDir
+						d.applyVolumes(recoveredDir.Volumes, recoveredDir.Chapters)
+					}
+				}
+				if saved, ok := f.shelfLookup(srcID, rd.bookID); ok && saved.CloudProgress != nil && saved.CloudProgress.ItemID == itemID {
+					if f.progressSync.dismissed == nil {
+						f.progressSync.dismissed = make(map[string]string)
+					}
+					f.progressSync.dismissed[rd.bookID] = fqCloudProgressSignature(*saved.CloudProgress)
+				}
+				if f.progressSync.banner.visible && f.progressSync.banner.bookID == rd.bookID && f.progressSync.banner.cloud.ItemID == itemID {
+					f.progressSync.banner = fqCloudProgressBanner{}
+				}
+				a.toast = "原章节已更新，已定位至对应章节"
 			}
 			rd.chapter = ch
 			rd.scroll = ui.ScrollState{}
@@ -511,12 +564,12 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 				rd.reloadBookmarks(svc)
 			}
 			rd.prepareChapter(ch)
-			effOrder := order
+			effOrder := activeOrder
 			if effOrder <= 0 {
 				effOrder = fqChapterOrder(ch.Order, ch.RealOrder, 0)
 			}
 			if effOrder <= 0 {
-				effOrder = fqLookupChapterOrder(f, rd, itemID)
+				effOrder = fqLookupChapterOrder(f, rd, activeItemID)
 			}
 			rd.order = effOrder
 			if effOrder > rd.maxReadOrder {
@@ -533,7 +586,10 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 			}
 			if a.fqRecordHistoryEnabled() && rd.bookID != "" {
 				if !(f.progressSync.banner.visible && f.progressSync.banner.bookID == rd.bookID) {
-					a.fqRecordReadProgressOnOpen(srcID, rd.bookID, itemID, ch.Title, effOrder, initPara, initRatio, !sameBook)
+					a.fqRecordReadProgressOnOpen(srcID, rd.bookID, activeItemID, ch.Title, effOrder, initPara, initRatio, !sameBook)
+					if recoveredFromStale {
+						f.reloadLocal()
+					}
 				}
 			}
 			rd.lastSavedPara = initPara
@@ -568,6 +624,75 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 			a.fqReaderOnChapterLoadedComments(f, rd)
 		})
 	}()
+}
+
+func fqContainsChapterItem(chapters []fq.ChapterMeta, itemID string) bool {
+	if itemID == "" {
+		return false
+	}
+	for _, ch := range chapters {
+		if ch.ItemID == itemID {
+			return true
+		}
+	}
+	return false
+}
+
+func fqResolveChapterByOrder(chapters []fq.ChapterMeta, order int) (fq.ChapterMeta, int, bool) {
+	if len(chapters) == 0 {
+		return fq.ChapterMeta{}, 0, false
+	}
+	if order > 0 {
+		for i, ch := range chapters {
+			ord := fqChapterOrder(ch.Order, ch.RealOrder, i+1)
+			if ord == order {
+				return ch, ord, true
+			}
+		}
+		idx := min(max(order-1, 0), len(chapters)-1)
+		ch := chapters[idx]
+		return ch, fqChapterOrder(ch.Order, ch.RealOrder, idx+1), true
+	}
+	ch := chapters[0]
+	return ch, fqChapterOrder(ch.Order, ch.RealOrder, 1), true
+}
+
+func fqResolveFallbackChapter(ctx context.Context, svc *fq.Service, sourceID, bookID, staleItemID string, order int) (fq.ChapterMeta, int, *fq.Directory, bool) {
+	if svc == nil || bookID == "" {
+		return fq.ChapterMeta{}, 0, nil, false
+	}
+	dir, err := svc.Directory(ctx, sourceID, bookID, true)
+	if err != nil || dir == nil || len(dir.Chapters) == 0 {
+		return fq.ChapterMeta{}, 0, nil, false
+	}
+	if fqContainsChapterItem(dir.Chapters, staleItemID) {
+		return fq.ChapterMeta{}, 0, dir, false
+	}
+	ch, ord, ok := fqResolveChapterByOrder(dir.Chapters, order)
+	if !ok || ch.ItemID == "" || ch.ItemID == staleItemID {
+		return fq.ChapterMeta{}, 0, dir, false
+	}
+	return ch, ord, dir, true
+}
+
+func fqFormatChapterError(err error, bookExists bool) string {
+	if err == nil {
+		return ""
+	}
+	if fq.IsBookUnavailable(err) {
+		if bookExists {
+			return tl("该章节在当前渠道暂不可用，请刷新目录或切换书源")
+		}
+		return tl("该书在当前渠道已下架或停止合作")
+	}
+	return err.Error()
+}
+
+func (f *fqApp) fqTTSArmedFor(sourceID, bookID, itemID string) bool {
+	return f != nil && f.tts.autoStartItem != "" &&
+		f.tts.autoStartSource == sourceID &&
+		f.tts.autoStartBook == bookID &&
+		f.tts.autoStartItem == itemID
 }
 
 func (rd *fqReaderState) prepareChapter(ch *fq.ChapterContent) {

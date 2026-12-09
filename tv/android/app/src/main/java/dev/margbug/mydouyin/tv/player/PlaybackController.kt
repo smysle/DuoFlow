@@ -270,6 +270,24 @@ class PlaybackController(
     fun togglePlayPause() { player?.let { it.playWhenReady = !it.playWhenReady } }
     fun playWhenReady(playing: Boolean) { player?.playWhenReady = playing }
 
+    /** Pauses playback for the sleep timer and prevents lifecycle resume from restarting audio. */
+    fun pauseForSleep() {
+        resumePlaying = false
+        boosted = false
+        player?.let {
+            it.setPlaybackSpeed(speed)
+            it.playWhenReady = false
+        }
+        isPlaying = false
+    }
+
+    /** Resumes playback if a stream was paused mid-play by the sleep timer (not after episode end). */
+    fun resumeFromSleep() {
+        if (session == null || endedFired) return
+        resumePlaying = true
+        player?.playWhenReady = true
+    }
+
     fun seekBy(seconds: Int) {
         val p = player ?: return
         val dur = p.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE

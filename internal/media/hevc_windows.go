@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,18 +79,19 @@ func mfDecoderInstalled(subtype mfGUID) bool {
 	input := struct{ major, sub mfGUID }{mfMediaTypeVideo, subtype}
 	var activates uintptr
 	var n uint32
-	// The x64 ABI passes the 16-byte category GUID by reference.
-	hr, _, _ := procMFTEnumEx.Call(uintptr(unsafe.Pointer(&mftCategoryVideoDecoder)), flags,
-		uintptr(unsafe.Pointer(&input)), 0, uintptr(unsafe.Pointer(&activates)), uintptr(unsafe.Pointer(&n)))
-	if mfFailed(hr) || activates == 0 {
+	hr := callMFTEnumExForArch(runtime.GOARCH, procMFTEnumEx.Call, mftCategoryVideoDecoder, flags,
+		unsafe.Pointer(&input), nil, &activates, &n)
+	if activates != 0 {
+		defer procCoTaskMemFree.Call(activates)
+	}
+	if mfFailed(hr) || activates == 0 || n == 0 {
 		return false
 	}
 	for i := range uintptr(n) {
 		activate := *(*uintptr)(unsafe.Add(mfCPtr(activates), i*unsafe.Sizeof(uintptr(0))))
 		mfRelease(&activate)
 	}
-	procCoTaskMemFree.Call(activates)
-	return n > 0
+	return true
 }
 
 // d3d11DecodeProfile reports whether the default adapter's video device

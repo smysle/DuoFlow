@@ -233,7 +233,7 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 	var shelfProgress []CloudProgress
 	if obj, perr := decodeJSONObject(body); perr == nil {
 		for _, row := range mapSlice(mapObj(obj, "data"), "book_shelf_info") {
-			if cp, ok := parseCloudProgressRow(row); ok {
+			if cp, ok := parseMultiDetailCloudProgressRow(row); ok {
 				shelfProgress = append(shelfProgress, cp)
 			}
 		}

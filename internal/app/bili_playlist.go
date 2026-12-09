@@ -79,6 +79,9 @@ func newBiliPlaylist(source biliPlaylistSource, folderID int64, folderTitle stri
 	}
 	keepItemIdx := -1
 	for i, v := range items {
+		if v.Invalid {
+			continue
+		}
 		bvid := strings.TrimSpace(v.BVID)
 		if bvid == "" || pl.seen[bvid] {
 			continue
@@ -213,6 +216,9 @@ func (pl *biliPlaylist) appendItems(more []bili.Video, hasMore bool) int {
 	}
 	var added []int
 	for _, v := range more {
+		if v.Invalid {
+			continue
+		}
 		bvid := strings.TrimSpace(v.BVID)
 		if bvid == "" || pl.seen[bvid] {
 			continue
@@ -279,8 +285,18 @@ func (a *app) biliOpenFavFolderPlaylist(folderID int64, folderTitle string, fl *
 	if fl == nil {
 		return
 	}
+	if startIdx >= 0 && startIdx < len(fl.items) {
+		v := fl.items[startIdx]
+		if v.Invalid || strings.TrimSpace(v.BVID) == "" {
+			a.toast = "该视频已失效"
+			return
+		}
+	}
 	pl := newBiliPlaylist(biliPlaylistFavFolder, folderID, folderTitle, fl.items, startIdx, order, fl.hasMore, 0)
 	if pl == nil {
+		if len(fl.items) > 0 {
+			a.toast = "没有可播放的有效视频"
+		}
 		return
 	}
 	a.biliOpenPlaylist(pl)
@@ -373,6 +389,10 @@ func (a *app) biliLoadPlaylistMore(pl *biliPlaylist) {
 // biliPlaylistActionBar renders the "播放全部 / 倒序播放 / 随机播放" bar at the
 // top of MyBili Watch Later and favorite folder views (#397).
 func (a *app) biliPlaylistActionBar(c *ui.Context, key string, inset float32, total int, onPlay func(order biliPlayOrder)) {
+	a.biliPlaylistActionBarWithExtra(c, key, inset, total, onPlay, nil)
+}
+
+func (a *app) biliPlaylistActionBarWithExtra(c *ui.Context, key string, inset float32, total int, onPlay func(order biliPlayOrder), extra func()) {
 	ui.Row(c.Key("bili-pl-bar:"+key)).Padding(8, inset+barGutter, 4, inset).Gap(8).AlignItems(ui.Center).Children(func() {
 		playAll := ui.ButtonBase(c.Key("bili-pl-all:" + key)).Row().Height(32).PaddingX(14).Gap(6).Radius(16).
 			AlignItems(ui.Center).FocusRing(false).Label(tl("播放全部"))
@@ -409,6 +429,9 @@ func (a *app) biliPlaylistActionBar(c *ui.Context, key string, inset float32, to
 		ui.Spacer(c)
 		if total > 0 {
 			ui.Text(c, tl(fmt.Sprintf("共 %d 个视频", total))).FontSize(12).TextColor(pal.faint).SingleLine()
+		}
+		if extra != nil {
+			extra()
 		}
 	})
 }

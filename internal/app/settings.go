@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,8 @@ type settings struct {
 	StartPage        string        `json:"startPage,omitempty"`   // 抖音's launch page: "" for 引力场, "picks" or "feed" (#257)
 	ModeOrder        []string      `json:"modeOrder,omitempty"`   // the modes' order in the lists, by appMode.String; nil for appMode's (#197)
 	HiddenModes      []string      `json:"hiddenModes,omitempty"` // the modes the lists leave out
+	DockOrder        []string      `json:"dockOrder,omitempty"`   // Douyin's sidebar order by dyDockID; nil for default (#449)
+	HiddenDock       []string      `json:"hiddenDock,omitempty"`  // Douyin's hidden sidebar entries (#449)
 	EdgeDockOff      bool          `json:"edgeDockOff,omitempty"` // the window's left edge brings no mode dock out
 	HGDirect         *bool         `json:"hgDirect,omitempty"`
 	HGSignerURL      string        `json:"hgSignerURL,omitempty"`
@@ -90,6 +93,7 @@ type settings struct {
 	BiliDrawerWidth  float32       `json:"biliDrawerWidth,omitempty"` // MyBili video's side panel's, as its edge left it; 0 for the default (#349)
 	DockLabels       bool          `json:"dockLabels,omitempty"`      // 侧栏显示文字: each dock entry's name under its icon (#151)
 	DockAway         bool          `json:"dockAway,omitempty"`        // 播放时隐藏侧栏: the dock out of the way while a video plays (#331)
+	SoftwareRender   bool          `json:"softwareRender,omitempty"`  // Windows 兼容渲染模式 (MYGO_GPU=0, #457)
 	Companion        bool          `json:"companion,omitempty"`       // 客厅伴侣服务: serve paired MyDouyin TVs on the LAN
 	UIScale          float32       `json:"uiScale,omitempty"`         // 界面大小, one of uiScales; 0 for 100%
 	YTQuality        int           `json:"ytQuality,omitempty"`       // MyYouTube's 固定画质, a height of ytQualities; 0 for 自动 (#128)
@@ -133,6 +137,7 @@ type settings struct {
 
 	// PluginMarketURLs are custom remote Plugin Market index URLs added by the user.
 	PluginMarketURLs []string `json:"pluginMarketURLs,omitempty"`
+	PluginAutoUpdate bool     `json:"pluginAutoUpdate,omitempty"`
 }
 
 func (s settings) equal(other settings) bool {
@@ -197,6 +202,7 @@ func (s settings) equal(other settings) bool {
 		s.PlaybackSpeed == other.PlaybackSpeed &&
 		maps.Equal(s.ModeSpeeds, other.ModeSpeeds) &&
 		slices.Equal(s.PluginMarketURLs, other.PluginMarketURLs) &&
+		s.PluginAutoUpdate == other.PluginAutoUpdate &&
 		s.SpeedStep == other.SpeedStep &&
 		s.Muted == other.Muted &&
 		s.AutoUpdate == other.AutoUpdate &&
@@ -205,6 +211,8 @@ func (s settings) equal(other settings) bool {
 		s.StartPage == other.StartPage &&
 		slices.Equal(s.ModeOrder, other.ModeOrder) &&
 		slices.Equal(s.HiddenModes, other.HiddenModes) &&
+		slices.Equal(s.DockOrder, other.DockOrder) &&
+		slices.Equal(s.HiddenDock, other.HiddenDock) &&
 		s.EdgeDockOff == other.EdgeDockOff &&
 		d1 == d2 &&
 		s.HGSignerURL == other.HGSignerURL &&
@@ -237,6 +245,7 @@ func (s settings) equal(other settings) bool {
 		s.BiliDrawerWidth == other.BiliDrawerWidth &&
 		s.DockLabels == other.DockLabels &&
 		s.DockAway == other.DockAway &&
+		s.SoftwareRender == other.SoftwareRender &&
 		s.Companion == other.Companion &&
 		s.UIScale == other.UIScale &&
 		s.YTQuality == other.YTQuality &&
@@ -308,6 +317,7 @@ func (a *app) loadSettings(file string) {
 	a.dmOverBars = s.DanmakuOverBars
 	a.setDanmakuBlock(s.DanmakuBlock)
 	a.pluginMarketURLs = slices.Clone(s.PluginMarketURLs)
+	a.pluginAutoUpdate = s.PluginAutoUpdate
 	reg := a.initPluginRegistryForSettingsFile(file, s.ProxyURL)
 	a.orbit.theme = s.Theme
 	a.mode = parseModeWith(s.Mode, reg)
@@ -321,6 +331,7 @@ func (a *app) loadSettings(file string) {
 		a.launchPage = s.StartPage
 	}
 	a.modes, a.dockOff = parseModeLayoutWithRegistry(s.ModeOrder, s.HiddenModes, reg), s.EdgeDockOff
+	a.dyDock = parseDyDockLayout(s.DockOrder, s.HiddenDock)
 	a.hgDirect = hgDirect
 	a.hgSignerURL = strings.TrimSpace(s.HGSignerURL)
 	a.hgSignerToken = strings.TrimSpace(s.HGSignerToken)
@@ -398,6 +409,7 @@ func (a *app) loadSettings(file string) {
 	a.commentsBelow, a.commentsH, a.commentsW = s.CommentsBelow, max(0, s.CommentsHeight), max(0, s.CommentsWidth)
 	a.biliDrawerW = max(0, s.BiliDrawerWidth)
 	a.dockLabels, a.dockAwayWhilePlaying = s.DockLabels, s.DockAway
+	a.softwareRender = s.SoftwareRender
 	a.comp.on = s.Companion // started once the hub's log is open (Run)
 	if slices.Contains(uiScales, s.UIScale) {
 		a.uiScale = s.UIScale
@@ -487,6 +499,7 @@ func (a *app) current() settings {
 		aiSubCfg = &norm
 	}
 	modeOrder, hiddenModes := a.modes.names()
+	dockOrder, hiddenDock := a.dyDock.names()
 	return settings{
 		AutoNext:         a.autoNext,
 		ReverseNext:      a.reverseNext,
@@ -519,6 +532,8 @@ func (a *app) current() settings {
 		StartPage:        a.launchPage,
 		ModeOrder:        modeOrder,
 		HiddenModes:      hiddenModes,
+		DockOrder:        dockOrder,
+		HiddenDock:       hiddenDock,
 		EdgeDockOff:      a.dockOff,
 		HGDirect:         &hgDirect,
 		HGSignerURL:      strings.TrimSpace(a.hgSignerURL),
@@ -553,6 +568,7 @@ func (a *app) current() settings {
 		BiliDrawerWidth:  a.biliDrawerW,
 		DockLabels:       a.dockLabels,
 		DockAway:         a.dockAwayWhilePlaying,
+		SoftwareRender:   a.softwareRender,
 		Companion:        a.comp.on,
 		UIScale:          onOff(a.uiScale == 1, 0, a.uiScale),
 		YTQuality:        a.ytQuality,
@@ -581,6 +597,7 @@ func (a *app) current() settings {
 		FQSidecarChapterPath: strings.TrimSpace(a.fqSidecarChapterPath),
 		FQTTS:                a.exportFQTTSSettings(),
 		PluginMarketURLs:     slices.Clone(a.pluginMarketURLs),
+		PluginAutoUpdate:     a.pluginAutoUpdate,
 	}
 }
 
@@ -892,7 +909,10 @@ func (a *app) settingsDialog(c *ui.Context) {
 								} else {
 									ui.Icon(c, settingsPageIcons[p]).Size(15, 15).TextColor(onOff(on, pal.strong, pal.muted))
 								}
-								ui.Text(c, tl(name)).FontSize(13).FontWeight(onOff(on, 600, 500)).TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
+								ui.Text(c, tl(name)).FontSize(13).FontWeight(onOff(on, 600, 500)).TextColor(onOff(on, pal.strong, pal.muted)).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+								if p == settingsPlugins && a.pluginUpdateCount() > 0 {
+									ui.Box(c.Key("settings-nav-plg-dot")).Size(6, 6).Radius(3).Background(pal.accent)
+								}
 							})
 							if b.Clicked() {
 								a.settingsQuery = ""
@@ -1474,6 +1494,12 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 				}
 			})
 		})
+		if s.searching() || !(collapsible && a.isModeCollapsed(modeDouyin)) {
+			if s.searching() {
+				s.breadcrumb = "各模式专属 · 抖音"
+			}
+			a.dyDockSettings(c, s)
+		}
 
 	case modeTikTok:
 		a.settingsModeCard(s, modeTikTok, "TikTok（MyTikTok）", isCurrent, collapsible, func() {
@@ -1915,6 +1941,13 @@ func (a *app) settingsLookBody(s *settingsUI) {
 				ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(a.seeThrough*100)))).FontSize(13).TextColor(pal.muted).Width(36)
 			})
 		})
+		if runtime.GOOS == "windows" {
+			s.row("兼容渲染模式（禁用 GPU 界面渲染）", "遇到画面泛白、过曝、花屏或与游戏监控叠加层冲突时开启，重启后生效", func() {
+				if ui.Switch(c.Key("softwareRender"), &a.softwareRender).Label(tl("兼容渲染模式开关")).Changed() {
+					a.toast = tl(onOff(a.softwareRender, "已开启兼容渲染模式，重启 MyDouyin 后生效", "已恢复 GPU 加速渲染，重启 MyDouyin 后生效"))
+				}
+			})
+		}
 	})
 }
 

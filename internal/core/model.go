@@ -234,6 +234,8 @@ type PlaySession struct {
 	Title               string            `json:"title"`
 	Subtitle            string            `json:"subtitle"`
 	Author              string            `json:"author"`
+	AuthorID            string            `json:"authorId,omitempty"`
+	AuthorAvatar        string            `json:"authorAvatar,omitempty"`
 	Cover               string            `json:"cover"`
 	IsLive              bool              `json:"isLive"`
 	IsVertical          bool              `json:"isVertical"`
@@ -288,6 +290,7 @@ type DanmakuItem struct {
 
 type SearchSection struct {
 	Source Mode        `json:"source"`
+	Kind   string      `json:"kind,omitempty"`
 	Label  string      `json:"label"`
 	Items  []MediaCard `json:"items"`
 	Error  string      `json:"error"`

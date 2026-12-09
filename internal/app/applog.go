@@ -187,6 +187,10 @@ func (a *app) diagnostics() string {
 	if g := gpuNames(); len(g) > 0 {
 		fmt.Fprintf(&b, "显卡：%s\n", strings.Join(g, "；"))
 	}
+	fmt.Fprintf(&b, "渲染模式：%s\n", a.renderModeSummary())
+	for _, line := range displayDiagnostics() {
+		fmt.Fprintln(&b, line)
+	}
 	fmt.Fprintf(&b, "HEVC 硬解：%s\n", onOff(media.SupportsHEVCHardware(), "支持", "不支持"))
 	fmt.Fprintf(&b, "当前模式：%s\n", a.mode)
 	if res := processResources(); res != "" {
@@ -280,4 +284,111 @@ func firstLines(d []byte, n int) []byte {
 func (a *app) copyDiagnostics() {
 	mygo.Clipboard.WriteText(a.diagnostics())
 	a.toast = "诊断信息已复制，粘贴到 issue 的「诊断信息」一栏"
+}
+
+func (a *app) renderModeSummary() string {
+	var parts []string
+	if os.Getenv("MYGO_GPU") == "0" {
+		parts = append(parts, "软件渲染（MYGO_GPU=0）")
+	} else {
+		parts = append(parts, "GPU 加速")
+	}
+	if os.Getenv("MYGO_PARTIAL") == "0" {
+		parts = append(parts, "全量重绘（MYGO_PARTIAL=0）")
+	}
+	if a.softwareRender && os.Getenv("MYGO_GPU") != "0" {
+		parts = append(parts, "兼容渲染待重启生效")
+	}
+	return strings.Join(parts, "，")
+}
+
+// applySoftwareRenderEnv activates MyGo's software UI renderer (MYGO_GPU=0) on
+// Windows when the user enabled compatibility rendering and did not set
+// MYGO_GPU explicitly in the process environment.
+func applySoftwareRenderEnv(goos string, enabled bool) bool {
+	if goos != "windows" || !enabled {
+		return false
+	}
+	if _, set := os.LookupEnv("MYGO_GPU"); set {
+		return false
+	}
+	_ = os.Setenv("MYGO_GPU", "0")
+	return true
+}
+
+func formatDXGIColorSpace(cs uint32) string {
+	switch cs {
+	case 0: // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+		return "SDR (sRGB)"
+	case 1: // DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+		return "HDR (scRGB)"
+	case 12: // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+		return "HDR10 (PQ/BT.2020)"
+	default:
+		return fmt.Sprintf("ColorSpace(%d)", cs)
+	}
+}
+
+func formatDXGIDisplay(primary bool, w, h int, bits, colorSpace uint32, maxLuminance float32) string {
+	label := "副屏"
+	if primary {
+		label = "主屏"
+	}
+	var parts []string
+	if w > 0 && h > 0 {
+		parts = append(parts, fmt.Sprintf("%dx%d", w, h))
+	}
+	if bits > 0 {
+		parts = append(parts, fmt.Sprintf("%dbit", bits))
+		parts = append(parts, formatDXGIColorSpace(colorSpace))
+	}
+	if (colorSpace == 1 || colorSpace == 12) && maxLuminance > 0 {
+		parts = append(parts, fmt.Sprintf("Max %.0f nits", maxLuminance))
+	}
+	if len(parts) == 0 {
+		return label
+	}
+	return label + " " + strings.Join(parts, " ")
+}
+
+// overlayDLLPrefixes identifies well-known DXGI/D3D11 OSD, capture, and
+// post-processing hook DLLs by lowercase basename prefix.
+var overlayDLLPrefixes = []string{
+	"rtsshooks",
+	"rivatuner",
+	"gamepp",
+	"gpphook",
+	"gpp_hook",
+	"gpp64",
+	"gpp32",
+	"gpp_osd",
+	"gppdx",
+	"reshade",
+	"specialk",
+	"nvcamera",
+	"nvspcap",
+	"nvpresent",
+	"discordhook",
+	"gameoverlayrenderer",
+	"graphics-hook",
+	"owclient",
+	"overwolf",
+	"nahimicosd",
+	"fraps",
+	"d3dgear",
+	"bandicam",
+	"bdcap",
+}
+
+func matchOverlayDLL(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if !strings.HasSuffix(lower, ".dll") {
+		return false
+	}
+	for _, p := range overlayDLLPrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
 }

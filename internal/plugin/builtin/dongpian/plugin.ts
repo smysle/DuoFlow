@@ -210,10 +210,14 @@ const DEFAULT_USER_AGENT =
 
 const DEFAULT_PAGE_LIMIT = 24;
 const EPISODE_BATCH_LIMIT = 48;
+const EPISODE_FETCH_CONCURRENCY = 4;
 const MAX_ALL_EPISODES = 2000;
+const MAX_OFFICIAL_RESOLVE_FAILURES = 3;
+const DEAD_PROVIDER_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_DANMAKU_COLOR = 0xffffff;
-const MAX_DANMAKU_WINDOWS = 36;
-const DANMAKU_FETCH_CONCURRENCY = 6;
+const MAX_DANMAKU_WINDOWS = 64;
+const DANMAKU_FETCH_CONCURRENCY = 3;
+const LEGACY_HOST_DANMAKU_CAP = 38000;
 
 const IGNORED_COOKIE_ATTRS = new Set([
   "path",
@@ -939,14 +943,10 @@ export async function episodes(variantID: string, offset: number, limit: number)
 export async function allEpisodes(variantID: string): Promise<EpisodeItem[]> {
   const all: EpisodeItem[] = [];
   const seen = new Set<string>();
-  let offset = 0;
-  while (all.length < MAX_ALL_EPISODES) {
-    const page = await episodes(variantID, offset, EPISODE_BATCH_LIMIT);
-    if (!page.episodes || page.episodes.length === 0) {
-      break;
-    }
+  const appendUnique = (list: EpisodeItem[] | undefined): number => {
+    if (!Array.isArray(list) || list.length === 0) return 0;
     let added = 0;
-    for (const ep of page.episodes) {
+    for (const ep of list) {
       const key = firstNonEmpty(ep.id, ep.token, ep.key);
       if (key && seen.has(key)) continue;
       if (key) seen.add(key);
@@ -954,6 +954,55 @@ export async function allEpisodes(variantID: string): Promise<EpisodeItem[]> {
       added++;
       if (all.length >= MAX_ALL_EPISODES) break;
     }
+    return added;
+  };
+
+  const firstPage = await episodes(variantID, 0, EPISODE_BATCH_LIMIT);
+  if (!firstPage.episodes || firstPage.episodes.length === 0) {
+    return all;
+  }
+  const firstAdded = appendUnique(firstPage.episodes);
+  let offset = firstPage.episodes.length;
+  if (!firstPage.has_more || firstAdded === 0 || all.length >= MAX_ALL_EPISODES) {
+    return all;
+  }
+
+  const targetTotal = Math.min(firstPage.total_count, MAX_ALL_EPISODES);
+  if (targetTotal > offset) {
+    const offsets: number[] = [];
+    for (let off = offset; off < targetTotal; off += EPISODE_BATCH_LIMIT) {
+      offsets.push(off);
+    }
+    const pages: Array<EpisodePage | null> = new Array(offsets.length).fill(null);
+    let nextIdx = 0;
+    const workerCount = Math.min(EPISODE_FETCH_CONCURRENCY, offsets.length);
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(
+        (async () => {
+          while (nextIdx < offsets.length) {
+            const idx = nextIdx++;
+            pages[idx] = await episodes(variantID, offsets[idx], EPISODE_BATCH_LIMIT);
+          }
+        })(),
+      );
+    }
+    await Promise.all(workers);
+    for (const pg of pages) {
+      if (pg && pg.episodes) {
+        appendUnique(pg.episodes);
+      }
+      if (all.length >= MAX_ALL_EPISODES) break;
+    }
+    return all;
+  }
+
+  while (all.length < MAX_ALL_EPISODES) {
+    const page = await episodes(variantID, offset, EPISODE_BATCH_LIMIT);
+    if (!page.episodes || page.episodes.length === 0) {
+      break;
+    }
+    const added = appendUnique(page.episodes);
     offset += page.episodes.length;
     if (!page.has_more || added === 0 || (page.total_count > 0 && offset >= page.total_count)) {
       break;
@@ -1041,6 +1090,32 @@ export async function resolveEpisode(episodeToken: string): Promise<EpisodeResol
   };
 }
 
+function isSessionRequiredResponse(status: number, rawText: string): boolean {
+  if (status !== 401) return false;
+  return (
+    rawText.includes("playback_user_session_required") ||
+    rawText.includes("login_required") ||
+    rawText.includes("User session is required") ||
+    rawText.includes("登录后播放")
+  );
+}
+
+function isGlobalOfficialBlockError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return (
+    msg.includes("HTTP 401") ||
+    msg.includes("HTTP 402") ||
+    msg.includes("HTTP 429") ||
+    msg.includes("token_quota_exceeded") ||
+    msg.includes("playback_token_insufficient") ||
+    msg.includes("insufficient_quota") ||
+    msg.includes("playback_user_session_required") ||
+    msg.includes("今日可用额度已用完") ||
+    msg.includes("词元不足") ||
+    msg.includes("登录后播放")
+  );
+}
+
 export async function resolveLine(ticket: string): Promise<LineOption> {
   let clean = trimStr(ticket);
   if (clean.startsWith("resolve://")) {
@@ -1049,9 +1124,21 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
   if (!clean) {
     throw new Error("dongpian: empty resolve ticket");
   }
-  const raw = await doSignedJSON<any>("POST", "/v1/playback/resolve-line?view=compact", {
-    ticket: clean,
-  });
+  const bodyText = JSON.stringify({ ticket: clean });
+  let res = await doSignedRequestText("POST", "/v1/playback/resolve-line?view=compact", bodyText);
+  if (isSessionRequiredResponse(res.status, res.rawText) && !hasActiveSessionCookie()) {
+    try {
+      await ensureSessionCookie();
+      if (hasActiveSessionCookie()) {
+        res = await doSignedRequestText("POST", "/v1/playback/resolve-line?view=compact", bodyText);
+      }
+    } catch {}
+  }
+  if (res.status < 200 || res.status >= 300) {
+    throw parseAPIError(res.status, res.rawText);
+  }
+  const trimmed = res.rawText.trim();
+  const raw = trimmed ? JSON.parse(trimmed) : {};
   const lo = wireToLineOption(raw?.line ? raw.line : raw);
   if (!isHTTPStreamURL(lo.url)) {
     throw new Error("dongpian: resolved line missing stream URL");
@@ -1061,6 +1148,32 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
   }
   lo.resolve_required = false;
   return lo;
+}
+
+function isProviderRecentlyDead(providerID: string): boolean {
+  const prov = trimStr(providerID).toLowerCase();
+  if (!prov) return false;
+  const raw = trimStr(host.kvGet("dead_prov:" + prov));
+  if (!raw) return false;
+  const ts = Number.parseInt(raw, 10);
+  if (!Number.isFinite(ts)) return false;
+  if (host.nowMillis() - ts > DEAD_PROVIDER_TTL_MS) {
+    host.kvSet("dead_prov:" + prov, null);
+    return false;
+  }
+  return true;
+}
+
+function markProviderDead(providerID: string): void {
+  const prov = trimStr(providerID).toLowerCase();
+  if (!prov) return;
+  host.kvSet("dead_prov:" + prov, String(Math.trunc(host.nowMillis())));
+}
+
+function clearProviderDead(providerID: string): void {
+  const prov = trimStr(providerID).toLowerCase();
+  if (!prov) return;
+  host.kvSet("dead_prov:" + prov, null);
 }
 
 export async function resolvePlayable(
@@ -1075,7 +1188,8 @@ export async function resolvePlayable(
   const prefLower = pref.toLowerCase();
   const exactPreferred: LineOption[] = [];
   const providerPreferred: LineOption[] = [];
-  const official: LineOption[] = [];
+  const officialHealthy: LineOption[] = [];
+  const officialDemoted: LineOption[] = [];
   const direct: LineOption[] = [];
 
   for (const line of ep.lines) {
@@ -1091,24 +1205,37 @@ export async function resolvePlayable(
       continue;
     }
     if (line.resolve_required) {
-      official.push(line);
+      if (isProviderRecentlyDead(line.provider_id)) {
+        officialDemoted.push(line);
+      } else {
+        officialHealthy.push(line);
+      }
     } else {
       direct.push(line);
     }
   }
 
+  const official = [...officialHealthy, ...officialDemoted];
   const preferred = [...exactPreferred, ...providerPreferred];
+  const preferredSet = new Set<LineOption>(preferred);
   const candidates =
     prefLower === "direct"
       ? [...preferred, ...direct, ...official]
       : [...preferred, ...official, ...direct];
 
   let lastErr: unknown = null;
+  let skipRemainingOfficial = false;
+  let officialFailures = 0;
   for (const cand of candidates) {
+    const needsTicketResolve = Boolean(cand.resolve_required || cand.url.startsWith("resolve://"));
+    if (needsTicketResolve && skipRemainingOfficial) {
+      continue;
+    }
     let resolved = cand;
-    if (cand.resolve_required || cand.url.startsWith("resolve://")) {
+    if (needsTicketResolve) {
       try {
         const line = await resolveLine(cand.url);
+        clearProviderDead(cand.provider_id);
         resolved = {
           ...line,
           provider_id: line.provider_id || cand.provider_id,
@@ -1116,6 +1243,17 @@ export async function resolvePlayable(
         };
       } catch (err) {
         lastErr = err;
+        officialFailures++;
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (msg.includes("HTTP 404") || msg.includes("播放资源暂时不可用")) {
+          markProviderDead(cand.provider_id);
+        }
+        if (
+          isGlobalOfficialBlockError(err) ||
+          (!preferredSet.has(cand) && officialFailures >= MAX_OFFICIAL_RESOLVE_FAILURES)
+        ) {
+          skipRemainingOfficial = true;
+        }
         continue;
       }
     }
@@ -1175,16 +1313,37 @@ function parseDanmakuColor(v: unknown): number {
   return DEFAULT_DANMAKU_COLOR;
 }
 
-function parseSingleDanmaku(raw: any): DanmakuItem | null {
+function isPayloadTimebaseMillis(data: any, fallbackMillis: boolean): boolean {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return fallbackMillis;
+  }
+  const tb = trimStr(data.timebase).toLowerCase();
+  if (tb === "milliseconds" || tb === "ms") return true;
+  if (tb === "seconds" || tb === "sec" || tb === "s") return false;
+  const sv = trimStr(data.schema_version).toLowerCase();
+  if (sv.startsWith("danmuku.") || sv.startsWith("danmaku.")) return true;
+  if (
+    typeof data.from_ms === "number" ||
+    typeof data.to_ms === "number" ||
+    typeof data.segment_duration_ms === "number"
+  ) {
+    return true;
+  }
+  return fallbackMillis;
+}
+
+function parseSingleDanmaku(raw: any, timebaseMs = false): DanmakuItem | null {
   if (Array.isArray(raw)) {
     if (raw.length < 5) return null;
     const text = trimStr(raw[4]);
     if (!text) return null;
-    const timeSec = parseFlexibleFloat(raw[0]);
+    const rawTime = parseFlexibleFloat(raw[0]);
+    const isMillis =
+      timebaseMs || (raw.length >= 6 && typeof raw[5] === "string" && raw[5].startsWith("dmc_"));
     const mode = normalizeDanmakuMode(parseFlexibleInt(raw[1]));
     const color = parseDanmakuColor(raw[2]);
     return {
-      time_ms: Math.max(0, timeSec * 1000),
+      time_ms: Math.max(0, isMillis ? rawTime : rawTime * 1000),
       text,
       color,
       mode,
@@ -1201,8 +1360,8 @@ function parseSingleDanmaku(raw: any): DanmakuItem | null {
   if (typeof raw.p === "string" && raw.p.trim() !== "") {
     const parts = raw.p.split(",");
     if (parts.length >= 1) {
-      const sec = Number.parseFloat(parts[0].trim());
-      if (Number.isFinite(sec)) timeMs = sec * 1000;
+      const pt = Number.parseFloat(parts[0].trim());
+      if (Number.isFinite(pt)) timeMs = timebaseMs ? pt : pt * 1000;
     }
     if (parts.length >= 2) {
       const pm = Number.parseInt(parts[1].trim(), 10);
@@ -1219,7 +1378,7 @@ function parseSingleDanmaku(raw: any): DanmakuItem | null {
   } else if (typeof raw.time_ms === "number" && Number.isFinite(raw.time_ms)) {
     timeMs = raw.time_ms;
   } else if (typeof raw.time === "number" && Number.isFinite(raw.time)) {
-    timeMs = raw.time * 1000;
+    timeMs = timebaseMs ? raw.time : raw.time * 1000;
   }
 
   if (typeof raw.mode === "number") {
@@ -1242,11 +1401,11 @@ function parseSingleDanmaku(raw: any): DanmakuItem | null {
   };
 }
 
-function parseDanmakuList(list: unknown): DanmakuItem[] {
+function parseDanmakuList(list: unknown, timebaseMs = false): DanmakuItem[] {
   if (!Array.isArray(list)) return [];
   const out: DanmakuItem[] = [];
   for (const elem of list) {
-    const item = parseSingleDanmaku(elem);
+    const item = parseSingleDanmaku(elem, timebaseMs);
     if (item) out.push(item);
   }
   return out;
@@ -1258,17 +1417,22 @@ function appendDanmakuItems(dst: DanmakuItem[], src: DanmakuItem[]): void {
   }
 }
 
-function parseDanmakuPayload(data: any, baseURL: string): { items: DanmakuItem[]; windowURLs: string[] } {
+function parseDanmakuPayload(
+  data: any,
+  baseURL: string,
+  fallbackMillis = false,
+): { items: DanmakuItem[]; windowURLs: string[]; timebaseMs: boolean } {
+  const timebaseMs = isPayloadTimebaseMillis(data, fallbackMillis);
   if (Array.isArray(data)) {
-    return { items: parseDanmakuList(data), windowURLs: [] };
+    return { items: parseDanmakuList(data, timebaseMs), windowURLs: [], timebaseMs };
   }
   if (!data || typeof data !== "object") {
-    return { items: [], windowURLs: [] };
+    return { items: [], windowURLs: [], timebaseMs };
   }
   const items: DanmakuItem[] = [];
   for (const key of ["items", "danmaku", "danmuku", "comments", "data"]) {
     if (Array.isArray(data[key]) && data[key].length > 0) {
-      appendDanmakuItems(items, parseDanmakuList(data[key]));
+      appendDanmakuItems(items, parseDanmakuList(data[key], timebaseMs));
     }
   }
   const windowURLs: string[] = [];
@@ -1277,7 +1441,8 @@ function parseDanmakuPayload(data: any, baseURL: string): { items: DanmakuItem[]
     if (!Array.isArray(ws)) continue;
     for (const w of ws) {
       if (Array.isArray(w?.items) && w.items.length > 0) {
-        appendDanmakuItems(items, parseDanmakuList(w.items));
+        const wMillis = isPayloadTimebaseMillis(w, timebaseMs);
+        appendDanmakuItems(items, parseDanmakuList(w.items, wMillis));
       } else if (trimStr(w?.url)) {
         const rawU = trimStr(w.url);
         try {
@@ -1288,7 +1453,7 @@ function parseDanmakuPayload(data: any, baseURL: string): { items: DanmakuItem[]
       }
     }
   }
-  return { items, windowURLs };
+  return { items, windowURLs, timebaseMs };
 }
 
 async function fetchDanmakuJSON(rawURL: string): Promise<{ data: any; resolvedURL: string }> {
@@ -1319,7 +1484,7 @@ async function fetchDanmakuJSON(rawURL: string): Promise<{ data: any; resolvedUR
 
 export async function danmaku(
   episodeID: string,
-  emitBatch?: (batch: DanmakuItem[]) => void,
+  emitBatch?: (batch: DanmakuItem[]) => boolean | void,
 ): Promise<DanmakuItem[]> {
   const epID = trimStr(episodeID);
   if (!epID) {
@@ -1339,56 +1504,80 @@ export async function danmaku(
 
   if (items.length === 0 && parsed.windowURLs.length > 0) {
     const windowURLs = parsed.windowURLs.slice(0, MAX_DANMAKU_WINDOWS);
+    const manifestMillis = parsed.timebaseMs;
+
+    if (emitBatch) {
+      const legacyReturn: DanmakuItem[] = [];
+      let hostAccumulates = false;
+      const pushBatch = (batch: DanmakuItem[]): void => {
+        if (batch.length === 0) return;
+        if (emitBatch(batch) === true) {
+          hostAccumulates = true;
+          legacyReturn.length = 0;
+          return;
+        }
+        if (!hostAccumulates && legacyReturn.length < LEGACY_HOST_DANMAKU_CAP) {
+          const room = LEGACY_HOST_DANMAKU_CAP - legacyReturn.length;
+          for (let i = 0; i < batch.length && i < room; i++) {
+            legacyReturn.push(batch[i]);
+          }
+        }
+      };
+
+      try {
+        const w0 = await fetchDanmakuJSON(windowURLs[0]);
+        const p0 = parseDanmakuPayload(w0.data, w0.resolvedURL, manifestMillis);
+        pushBatch(p0.items);
+      } catch {}
+      if (windowURLs.length > 1) {
+        let nextIdx = 1;
+        const workerCount = Math.min(DANMAKU_FETCH_CONCURRENCY, windowURLs.length - 1);
+        const workers: Array<Promise<void>> = [];
+        for (let w = 0; w < workerCount; w++) {
+          workers.push(
+            (async () => {
+              while (nextIdx < windowURLs.length) {
+                const idx = nextIdx++;
+                try {
+                  const wRes = await fetchDanmakuJSON(windowURLs[idx]);
+                  const wParsed = parseDanmakuPayload(wRes.data, wRes.resolvedURL, manifestMillis);
+                  pushBatch(wParsed.items);
+                } catch {}
+              }
+            })(),
+          );
+        }
+        await Promise.all(workers);
+      }
+      if (hostAccumulates || legacyReturn.length === 0) {
+        return [];
+      }
+      legacyReturn.sort((a, b) => a.time_ms - b.time_ms);
+      return legacyReturn;
+    }
+
     const perWindow: DanmakuItem[][] = new Array(windowURLs.length);
     for (let i = 0; i < windowURLs.length; i++) {
       perWindow[i] = [];
     }
-
-    try {
-      const w0 = await fetchDanmakuJSON(windowURLs[0]);
-      const p0 = parseDanmakuPayload(w0.data, w0.resolvedURL);
-      perWindow[0] = p0.items;
-      if (emitBatch && p0.items.length > 0) {
-        emitBatch(p0.items);
-      }
-    } catch {
-      // skip failed opening window
-    }
-
-    if (windowURLs.length > 1) {
-      let nextIdx = 1;
-      const workerCount = Math.min(DANMAKU_FETCH_CONCURRENCY, windowURLs.length - 1);
-      const workers: Array<Promise<void>> = [];
-      for (let w = 0; w < workerCount; w++) {
-        workers.push(
-          (async () => {
-            while (nextIdx < windowURLs.length) {
-              const idx = nextIdx++;
-              try {
-                const wRes = await fetchDanmakuJSON(windowURLs[idx]);
-                const wParsed = parseDanmakuPayload(wRes.data, wRes.resolvedURL);
-                perWindow[idx] = wParsed.items;
-              } catch {
-                // skip failed window
-              }
-            }
-          })(),
-        );
-      }
-      await Promise.all(workers);
-
-      if (emitBatch) {
-        const rest: DanmakuItem[] = [];
-        for (let i = 1; i < perWindow.length; i++) {
-          if (perWindow[i].length > 0) {
-            appendDanmakuItems(rest, perWindow[i]);
+    let nextIdx = 0;
+    const workerCount = Math.min(DANMAKU_FETCH_CONCURRENCY, windowURLs.length);
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(
+        (async () => {
+          while (nextIdx < windowURLs.length) {
+            const idx = nextIdx++;
+            try {
+              const wRes = await fetchDanmakuJSON(windowURLs[idx]);
+              const wParsed = parseDanmakuPayload(wRes.data, wRes.resolvedURL, manifestMillis);
+              perWindow[idx] = wParsed.items;
+            } catch {}
           }
-        }
-        if (rest.length > 0) {
-          emitBatch(rest);
-        }
-      }
+        })(),
+      );
     }
+    await Promise.all(workers);
 
     items = [];
     for (let i = 0; i < perWindow.length; i++) {
@@ -1397,7 +1586,12 @@ export async function danmaku(
       }
     }
   } else if (emitBatch && items.length > 0) {
-    emitBatch(items);
+    if (emitBatch(items) === true) {
+      return [];
+    }
+    if (items.length > LEGACY_HOST_DANMAKU_CAP) {
+      items = items.slice(0, LEGACY_HOST_DANMAKU_CAP);
+    }
   }
   items.sort((a, b) => a.time_ms - b.time_ms);
   return items;

@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.remote
 
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.isUserCard
 
 /** The keys a 5-key remote has, plus the media/channel keys richer remotes add. */
 enum class RemoteKey { UP, DOWN, LEFT, RIGHT, OK, BACK, MENU, PLAY_PAUSE, PLAY, PAUSE, CHANNEL_UP, CHANNEL_DOWN, FAST_FORWARD, REWIND, NEXT, PREVIOUS }
@@ -11,7 +12,7 @@ enum class KeyPhase { DOWN, UP }
 /** One key event. [repeat] counts auto-repeats of a held key (0 for the first DOWN). */
 data class KeyInput(val key: RemoteKey, val phase: KeyPhase = KeyPhase.DOWN, val repeat: Int = 0)
 
-enum class ModalKind { PHONE_REMOTE, LOGIN, LOGOUT }
+enum class ModalKind { PHONE_REMOTE, LOGIN, LOGOUT, SLEEP_TIMER }
 
 /** Where remote input goes. Focus *inside* a layer (rows, drawers, lists) stays with Compose. */
 sealed interface RemoteState {
@@ -20,6 +21,7 @@ sealed interface RemoteState {
     data object BrowseContent : Browse
     data class ModePicker(val returnTo: Browse) : RemoteState
     data object DetailSheet : RemoteState
+    data object CreatorSheet : RemoteState
     data class Modal(val kind: ModalKind, val returnTo: RemoteState) : RemoteState
     data class LongPlayer(
         val live: Boolean,
@@ -50,6 +52,7 @@ sealed interface UiIntent {
     data object OpenModePicker : UiIntent
     data object ModeChosen : UiIntent
     data object OpenDetail : UiIntent
+    data object OpenCreator : UiIntent
     data class PlayLong(val live: Boolean) : UiIntent
     data object PlayShort : UiIntent
     data object PlayerSurfaceClick : UiIntent
@@ -106,6 +109,9 @@ object RemoteMachine {
         RemoteState.DetailSheet -> onDown(state, input) {
             if (it == RemoteKey.BACK) Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent)) else pass(state)
         }
+        RemoteState.CreatorSheet -> onDown(state, input) {
+            if (it == RemoteKey.BACK) Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent)) else pass(state)
+        }
         is RemoteState.Modal -> onDown(state, input) {
             if (it == RemoteKey.BACK) closeModal(state) else pass(state)
         }
@@ -120,6 +126,10 @@ object RemoteMachine {
         UiIntent.OpenModePicker -> (state as? RemoteState.Browse)?.let { Transition(RemoteState.ModePicker(it)) } ?: Transition(state)
         UiIntent.ModeChosen -> Transition(RemoteState.BrowseContent, listOf(Effect.FocusContent))
         UiIntent.OpenDetail -> Transition(RemoteState.DetailSheet)
+        UiIntent.OpenCreator -> when (state) {
+            is RemoteState.LongPlayer, is RemoteState.ShortFeed -> Transition(RemoteState.CreatorSheet, listOf(Effect.ClosePlayer))
+            else -> Transition(RemoteState.CreatorSheet)
+        }
         is UiIntent.PlayLong -> Transition(RemoteState.LongPlayer(intent.live, returnTarget(state)))
         UiIntent.PlayShort -> Transition(RemoteState.ShortFeed(returnTarget(state)))
         UiIntent.PlayerSurfaceClick -> playerSurfaceClick(state)
@@ -192,9 +202,10 @@ object RemoteMachine {
         else -> Transition(state)
     }
 
-    /** Where a player returns on Back: the detail page it came from, else the content area. */
+    /** Where a player returns on Back: the detail or creator page it came from, else the content area. */
     private fun returnTarget(state: RemoteState): RemoteState = when (state) {
         RemoteState.DetailSheet -> RemoteState.DetailSheet
+        RemoteState.CreatorSheet -> RemoteState.CreatorSheet
         is RemoteState.LongPlayer -> state.returnTo
         is RemoteState.ShortFeed -> state.returnTo
         is RemoteState.Reader -> state.returnTo
@@ -360,9 +371,10 @@ object RemoteMachine {
 }
 
 /** What OK on a card does (contract §6.3 state diagram). */
-enum class OpenAction { DETAIL, LONG_PLAYER, LIVE_PLAYER, SHORT_FEED }
+enum class OpenAction { DETAIL, LONG_PLAYER, LIVE_PLAYER, SHORT_FEED, CREATOR }
 
 fun openActionFor(card: MediaCard): OpenAction = when {
+    card.isUserCard -> OpenAction.CREATOR
     card.isLive || card.source == Mode.LIVE -> OpenAction.LIVE_PLAYER
     card.source.vertical || card.isVertical -> OpenAction.SHORT_FEED
     card.source == Mode.BILI || card.source == Mode.YOUTUBE ->

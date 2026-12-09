@@ -1843,6 +1843,19 @@ public struct ShortFeedStage: View {
                         Task { await controller.selectEpisode(nextEp) }
                         return
                     }
+                    if let nextSeason = controller.session?.nextCard {
+                        feedCards = [nextSeason]
+                        currentIndex = 0
+                        let nextReq = PlayRequest(
+                            source: nextSeason.source,
+                            id: nextSeason.id,
+                            episodeIndex: nextSeason.episodeIndex,
+                            quality: preferredQualityForCard(nextSeason),
+                            extra: nextSeason.extra
+                        )
+                        Task { await controller.play(card: nextSeason, request: nextReq, settings: controller.currentSettings) }
+                        return
+                    }
                 } else if currentIndex + 1 < feedCards.count {
                     currentIndex += 1
                     return

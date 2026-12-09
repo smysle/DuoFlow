@@ -597,3 +597,52 @@ func TestCompareCloudProgressRulesAndStorePersistence(t *testing.T) {
 		t.Fatalf("reloaded shelf item mismatch: ok=%v %+v", ok, got)
 	}
 }
+
+func TestCloudShelfProgressIgnoresLatestChapterPreviewAndNonReadBookType(t *testing.T) {
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-tt-agw-login", "1")
+		switch r.URL.Path {
+		case "/reading/bookapi/bookshelf/info/v:version/":
+			_, _ = io.WriteString(w, `{"code":0,"message":"SUCCESS","data":{"book_shelf_info":[`+
+				`{"book_id":"7100000021","book_type":0,"item_id":"preview-1","last_chapter_item_id":"latest-999","group_id":"grp-1","add_shelf_time":1796600000},`+
+				`{"book_id":"7100000022","book_type":0,"read_chapter_id":"read-42","serial_index":42,"read_timestamp_ms":`+strconv.FormatInt(base.UnixMilli(), 10)+`}`+
+				`]}}`)
+		case "/api/bookshelf/multidetail":
+			_, _ = io.WriteString(w, `{"code":0,"message":"success","data":{"detail_list":[`+
+				`{"book_id":"7100000021","book_name":"书一","book_type":1,"read_chapter_id":"audio-10","read_chapter_order":10},`+
+				`{"book_id":"7100000022","book_name":"书二","book_type":0}`+
+				`]}}`)
+		case "/api/book/simple/info":
+			_, _ = io.WriteString(w, `{"code":0,"message":"success","data":{"bookList":[]}}`)
+		case "/reading/bookapi/read_history/list/v:version/":
+			_, _ = io.WriteString(w, `{"code":0,"message":"SUCCESS","data":{"has_more":false,"data_list":[`+
+				`{"book_id_str":"7100000021","book_type":0,"last_chapter_item_id":"latest-999","read_chapter_id":"hist-read-15","chapter_index":15,"read_timestamp_ms":`+strconv.FormatInt(base.UnixMilli(), 10)+`}`+
+				`]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := newTestCloudService(t, srv, func() time.Time { return base })
+	if _, err := svc.SetAuthCookieString("sessionid=sess-ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SyncCloudShelf(context.Background()); err != nil {
+		t.Fatalf("SyncCloudShelf: %v", err)
+	}
+
+	b21, ok := svc.GetShelfItem(BuiltinSourceID, "7100000021")
+	if !ok {
+		t.Fatal("book 21 missing")
+	}
+	if b21.LastItemID != "hist-read-15" || b21.LastOrder != 15 {
+		t.Fatalf("book 21 should prefer read_chapter_id over last_chapter_item_id and ignore book_type=1 audio item: %+v", b21)
+	}
+	b22, ok := svc.GetShelfItem(BuiltinSourceID, "7100000022")
+	if !ok || b22.LastItemID != "read-42" || b22.LastOrder != 42 {
+		t.Fatalf("book 22 should adopt explicit book_shelf_info read_chapter_id: %+v", b22)
+	}
+}

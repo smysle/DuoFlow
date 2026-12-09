@@ -1719,20 +1719,17 @@ func (a *app) fqStartOrResume(d *fqDetailState) {
 	f := a.ensureFQ()
 	if item, ok := f.shelfLookup(d.sourceID, d.bookID); ok {
 		if item.LastItemID != "" {
-			a.fqOpenChapter(d.sourceID, d.bookID, item.LastItemID, item.LastOrder)
-			return
+			// When the book's chapter list is already loaded, skip a stale
+			// LastItemID that no longer appears in the directory and fall back
+			// to the matching order below.
+			if len(d.chapters) == 0 || fqContainsChapterItem(d.chapters, item.LastItemID) {
+				a.fqOpenChapter(d.sourceID, d.bookID, item.LastItemID, item.LastOrder)
+				return
+			}
 		}
 		if item.LastOrder > 0 && len(d.chapters) > 0 {
-			for i, ch := range d.chapters {
-				ord := fqChapterOrder(ch.Order, ch.RealOrder, i+1)
-				if ord == item.LastOrder {
-					a.fqOpenChapter(d.sourceID, d.bookID, ch.ItemID, ord)
-					return
-				}
-			}
-			if item.LastOrder <= len(d.chapters) {
-				ch := d.chapters[item.LastOrder-1]
-				a.fqOpenChapter(d.sourceID, d.bookID, ch.ItemID, fqChapterOrder(ch.Order, ch.RealOrder, item.LastOrder))
+			if ch, ord, ok := fqResolveChapterByOrder(d.chapters, item.LastOrder); ok {
+				a.fqOpenChapter(d.sourceID, d.bookID, ch.ItemID, ord)
 				return
 			}
 		}

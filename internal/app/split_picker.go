@@ -38,21 +38,65 @@ type splitHist struct {
 }
 
 const (
-	splitPickRecent = 10
-	splitPickFeed   = 12
+	splitPickRecent    = 10
+	splitPickFeed      = 12
+	splitPickFeedWide  = 24
+	splitWideThreshold = float32(720)
 
 	// A pick is a poster for the portrait sources (红果, 人人, MyTV) and a
-	// 16:9 cover for the rest, as many to a row as are this wide, a list
-	// row each where two 16:9 covers do not fit.
-	splitPickPad    = float32(12)
-	splitPickGap    = float32(10)
-	splitPosterMin  = float32(104)
-	splitWideMin    = float32(168)
-	splitShelfPost  = float32(96) // 继续看's, scrolled sideways
-	splitShelfWide  = float32(164)
-	splitPosterTall = float32(4) / 3
-	splitWideTall   = float32(9) / 16
+	// 16:9 cover for the rest. Wide panes (detached secondary windows or zoomed
+	// split panes) align with the main screen's card scale; narrow docked panes
+	// stay compact and fall back to list rows when two 16:9 covers do not fit.
+	splitPosterMin     = float32(132)
+	splitPosterMinWide = float32(172)
+	splitWideMin       = float32(210)
+	splitWideMinWide   = float32(260)
+	splitPosterTall    = float32(4) / 3
+	splitWideTall      = float32(9) / 16
 )
+
+type splitPickStyle struct {
+	wide      bool
+	pad       float32
+	gap       float32
+	rowGap    float32
+	radius    float32
+	titleSize float32
+	subSize   float32
+	headSize  float32
+	badgeSize float32
+	tileGap   float32
+	cols      int
+	tileW     float32
+}
+
+func splitPickLayout(w float32, portrait bool) splitPickStyle {
+	wide := w >= splitWideThreshold
+	st := splitPickStyle{
+		wide:      wide,
+		pad:       onOff(wide, float32(24), 16),
+		gap:       onOff(wide, onOff(portrait, float32(16), 18), 12),
+		rowGap:    onOff(wide, onOff(portrait, float32(22), 24), 14),
+		radius:    onOff(wide, float32(10), 9),
+		titleSize: onOff(wide, onOff(portrait, float32(13.5), 14), 13),
+		subSize:   11.5,
+		headSize:  onOff(wide, float32(16), 14),
+		badgeSize: onOff(wide, float32(11), 10.5),
+		tileGap:   onOff(wide, float32(7), 6),
+	}
+	room := max(120, w-2*st.pad-barGutter-4)
+	minW := onOff(wide,
+		onOff(portrait, splitPosterMinWide, splitWideMinWide),
+		onOff(portrait, splitPosterMin, splitWideMin),
+	)
+	st.cols = max(1, int((room+st.gap)/(minW+st.gap)))
+	if st.cols >= 2 {
+		st.tileW = float32(int((room - st.gap*float32(st.cols-1)) / float32(st.cols)))
+	} else {
+		st.tileW = onOff(portrait, min(float32(132), max(96, room*0.44)), min(float32(210), max(164, room*0.72)))
+	}
+	return st
+}
 
 // splitPlay starts it in the side pane, from where it stopped: no mode
 // switches, and the main pane plays on.
@@ -157,7 +201,11 @@ func (a *app) splitFeed(m appMode) (items []hub.Item, loading bool, errText stri
 			a.hgLoadDiscover(hgDiscoverChannels[0], true)
 		}
 		for _, s := range l.items {
-			items = append(items, hub.Item{Source: hub.Hongguo, ID: s.ID, Title: s.Title, Author: strings.Join(s.Actors, " "), Cover: s.CoverURL})
+			author := strings.Join(s.Actors, " ")
+			if author == "" {
+				author = hgSeriesSubtitle(s)
+			}
+			items = append(items, hub.Item{Source: hub.Hongguo, ID: s.ID, Title: s.Title, Author: author, Cover: s.CoverURL})
 		}
 		return items, l.loading, l.err.Message
 	case modeBili:
@@ -287,14 +335,19 @@ func (a *app) sidePicker(c *ui.Context, playing bool, w float32) {
 		p.gen++
 		p.mode, p.query, p.searched, p.results, p.searching, p.searchErr = m, "", "", nil, false, ""
 	}
+	wide := w >= splitWideThreshold
+	pad := onOff(wide, float32(24), 16)
 	ui.Column(c.Key("split-picker")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(pal.bg).Children(func() {
-		ui.Row(c.Key("split-picker-head")).Padding(10, 10, 6, 10).Gap(8).AlignItems(ui.Center).Children(func() {
-			field := ui.Row(c.Key("split-picker-field")).Grow(1).Shrink(1).MinWidth(0).Height(34).Radius(10).PaddingStart(12).
+		ui.Row(c.Key("split-picker-head")).Padding(onOff(wide, float32(14), 10), pad+barGutter, onOff(wide, float32(6), 6), pad).Gap(10).AlignItems(ui.Center).Children(func() {
+			field := ui.Row(c.Key("split-picker-field")).Grow(1).Shrink(1).MinWidth(0).Height(onOff(wide, float32(36), 34)).Radius(onOff(wide, float32(12), 10)).PaddingStart(onOff(wide, float32(14), 12)).
 				AlignItems(ui.Center).Background(pal.searchTint).Border(1, onOff(c.Focused(p.searchBox), pal.focusBorder, pal.searchBorder))
+			if wide {
+				field.MaxWidth(560).Shadow(0, 6, 18, -8, pal.searchShadow)
+			}
 			field.Children(func() {
-				ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.faint)
+				ui.Icon(c, iconSearch).Size(onOff(wide, float32(14), 13), onOff(wide, float32(14), 13)).TextColor(pal.faint)
 				in := ui.TextInputBase(c.Key("split-picker-search"), &p.query).Bind(&p.searchBox).Grow(1).Shrink(1).MinWidth(0).Margin(0, 8).
-					Placeholder(tl("在 " + a.modeTitle(m) + " 里搜索")).FontSize(13).Label(tl("副栏搜索框"))
+					Placeholder(tl("在 " + a.modeTitle(m) + " 里搜索")).FontSize(onOff(wide, float32(13.5), 13)).Label(tl("副栏搜索框"))
 				if in.Submitted() {
 					a.splitPickerSearch()
 				}
@@ -310,7 +363,7 @@ func (a *app) sidePicker(c *ui.Context, playing bool, w float32) {
 				p.open = false
 			}
 		})
-		ui.Scroll(c.Key("split-picker-body")).Grow(1).Padding(0, 0, 12, 0).Children(func() {
+		ui.Scroll(c.Key("split-picker-body")).Grow(1).Padding(0, 0, onOff(wide, float32(20), 12), 0).Children(func() {
 			if p.searched != "" && strings.TrimSpace(p.query) != "" {
 				a.sidePickerResults(c, w)
 				return
@@ -322,23 +375,25 @@ func (a *app) sidePicker(c *ui.Context, playing bool, w float32) {
 
 func (a *app) sidePickerResults(c *ui.Context, w float32) {
 	p := &a.split.picker
+	st := splitPickLayout(w, a.hubPortrait(modeHubSource(a.split.side)))
 	switch {
 	case p.searching:
-		sidePickerHead(c, "搜索「"+p.searched+"」", "搜索中…")
+		sidePickerHead(c, st, "搜索「"+p.searched+"」", "搜索中…")
 	case p.searchErr != "":
-		sidePickerHead(c, "搜索「"+p.searched+"」", "没搜到："+p.searchErr)
+		sidePickerHead(c, st, "搜索「"+p.searched+"」", "没搜到："+p.searchErr)
 	case len(p.results) == 0:
-		sidePickerHead(c, "搜索「"+p.searched+"」", "没有结果")
+		sidePickerHead(c, st, "搜索「"+p.searched+"」", "没有结果")
 	default:
-		sidePickerHead(c, "搜索「"+p.searched+"」", "")
+		sidePickerHead(c, st, "搜索「"+p.searched+"」", "")
 	}
 	a.sidePickerGrid(c, "found", p.results, w)
 }
 
 func (a *app) sidePickerHome(c *ui.Context, m appMode, w float32) {
+	st := splitPickLayout(w, a.hubPortrait(modeHubSource(m)))
 	if _, mainPlaying := a.playback(a.mode); mainPlaying && sideable(a.mode) {
 		mainTitle := a.modeTitle(a.mode)
-		b := ui.ButtonBase(c.Key("split-pin-main")).Row().Margin(4, 10).Padding(10, 12).Gap(10).Radius(10).AlignItems(ui.Center).
+		b := ui.ButtonBase(c.Key("split-pin-main")).Row().Margin(4, st.pad+barGutter, 4, st.pad).Padding(10, 14).Gap(10).Radius(10).AlignItems(ui.Center).
 			FocusRing(false).Background(pal.raised).Border(1, pal.hairline).Label(tl("把主栏的 " + mainTitle + " 放到副栏"))
 		if b.Hovered() {
 			b.Background(pal.hover)
@@ -356,19 +411,20 @@ func (a *app) sidePickerHome(c *ui.Context, m appMode, w float32) {
 		}
 	}
 	if recent := a.splitRecent(modeHubSource(m)); len(recent) > 0 {
-		sidePickerHead(c, "最近观看", "")
-		a.sidePickerShelf(c, recent[:min(splitPickRecent, len(recent))])
+		sidePickerHead(c, st, "最近观看", "")
+		a.sidePickerShelf(c, recent[:min(splitPickRecent, len(recent))], w)
 	}
 	feed, loading, errText := a.splitFeed(m)
 	switch {
 	case len(feed) > 0:
-		sidePickerHead(c, "推荐", "")
+		sidePickerHead(c, st, "推荐", "")
 	case loading:
-		sidePickerHead(c, "推荐", "正在加载…")
+		sidePickerHead(c, st, "推荐", "正在加载…")
 	case errText != "":
-		sidePickerHead(c, "推荐", "没加载出来："+errText)
+		sidePickerHead(c, st, "推荐", "没加载出来："+errText)
 	}
-	a.sidePickerGrid(c, "feed", feed[:min(splitPickFeed, len(feed))], w)
+	feedLimit := onOff(st.wide, splitPickFeedWide, splitPickFeed)
+	a.sidePickerGrid(c, "feed", feed[:min(feedLimit, len(feed))], w)
 }
 
 // sideModeSwitcher is the side bar's name at its top left, which opens the
@@ -376,7 +432,13 @@ func (a *app) sidePickerHome(c *ui.Context, m appMode, w float32) {
 // there while it plays, and the rest take the side's place.
 func (a *app) sideModeSwitcher(c *ui.Context) {
 	side := a.split.side
-	b := ui.ButtonBase(c.Key("split-side-mode")).Row().Height(30).Padding(0, 7, 0, 5).Gap(6).Radius(8).Margin(0, 4, 0, 0).
+	detached := a.split.detached
+	b := ui.ButtonBase(c.Key("split-side-mode")).Row().
+		Height(onOff(detached, float32(34), 30)).
+		Padding(0, onOff(detached, float32(10), 7), 0, onOff(detached, float32(6), 5)).
+		Gap(onOff(detached, float32(7), 6)).
+		Radius(onOff(detached, float32(10), 8)).
+		Margin(0, 4, 0, 0).
 		AlignItems(ui.Center).FocusRing(false).Label(tl("副栏模式"))
 	openNow := a.split.menu == sideMenuMode
 	switch {
@@ -387,10 +449,12 @@ func (a *app) sideModeSwitcher(c *ui.Context) {
 	}
 	b.Children(func() {
 		if side != modeNone {
-			ui.Image(c, a.modeLogo(side)).Size(20, 20)
+			logoSize := onOff(detached, float32(22), 20)
+			ui.Image(c, a.modeLogo(side)).Size(logoSize, logoSize)
 		}
-		ui.Text(c, tl(onOff(side == modeNone, "选择模式", a.modeTitle(side)))).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine()
-		ui.Icon(c, iconChevronDown).Size(12, 12).TextColor(onOff(openNow || b.Hovered(), pal.text, pal.muted))
+		ui.Text(c, tl(onOff(side == modeNone, "选择模式", a.modeTitle(side)))).FontSize(onOff(detached, float32(15.5), 13)).FontWeight(700).TextColor(pal.strong).SingleLine()
+		chevSize := onOff(detached, float32(13), 12)
+		ui.Icon(c, iconChevronDown).Size(chevSize, chevSize).TextColor(onOff(openNow || b.Hovered(), pal.text, pal.muted))
 	})
 	if b.Clicked() {
 		a.toggleSideMenu(sideMenuMode)
@@ -538,32 +602,56 @@ func (a *app) sideModeItem(c *ui.Context, m appMode) {
 	a.pickSideMode(m, inMain)
 }
 
-func sidePickerHead(c *ui.Context, title, note string) {
-	ui.Row(c.Key("split-picker-sec:"+title)).Padding(12, 14, 4, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl(title)).FontSize(13).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
+func sidePickerHead(c *ui.Context, st splitPickStyle, title, note string) {
+	ui.Row(c.Key("split-picker-sec:"+title)).Padding(onOff(st.wide, float32(18), 12), st.pad+barGutter, onOff(st.wide, float32(10), 6), st.pad).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, tl(title)).FontSize(st.headSize).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 		if note != "" {
-			ui.Text(c, tl(note)).FontSize(12).TextColor(pal.faint).SingleLine().Shrink(1).MinWidth(0)
+			ui.Text(c, tl(note)).FontSize(12.5).TextColor(pal.faint).SingleLine().Shrink(1).MinWidth(0)
 		}
 	})
 }
 
+func splitTileSub(it hub.Item, portrait bool) string {
+	title := hubItemTitle(it)
+	var sub []string
+	if s := strings.TrimSpace(it.Author); s != "" && s != strings.TrimSpace(title) {
+		sub = append(sub, s)
+	}
+	if !portrait { // a poster has these on it
+		if it.Episode > 0 {
+			sub = append(sub, fmt.Sprintf("第 %d 集", it.Episode))
+		}
+		sub = append(sub, hubProgressText(it))
+	}
+	return strings.Join(rrNonEmpty(sub...), " · ")
+}
+
 // sidePickerShelf is 继续看: what was watched, in one row that scrolls
-// sideways, so the home's picks start near the top.
-func (a *app) sidePickerShelf(c *ui.Context, items []hub.Item) {
+// sideways using the same tile width, padding, and gap as the grid below so
+// cards align cleanly across sections.
+func (a *app) sidePickerShelf(c *ui.Context, items []hub.Item, w float32) {
 	items = splitPickable(items)
 	if len(items) == 0 {
 		return
 	}
 	portrait := a.hubPortrait(items[0].Source)
-	// Under the cover, two lines of title, and on a 16:9 one who made it.
-	w, tall, textH := splitShelfWide, splitWideTall, float32(58)
-	if portrait {
-		w, tall, textH = splitShelfPost, splitPosterTall, 42
+	st := splitPickLayout(w, portrait)
+	tall := onOff(portrait, splitPosterTall, splitWideTall)
+	hasSub := false
+	for _, it := range items {
+		if splitTileSub(it, portrait) != "" {
+			hasSub = true
+			break
+		}
 	}
-	ui.ScrollHorizontal(c.Key("split-pick-shelf")).Height(w*tall+textH+barGutter).
-		Padding(0, splitPickPad, barGutter, splitPickPad).Gap(splitPickGap).AlignItems(ui.Start).Children(func() {
+	textH := st.tileGap + st.titleSize*2.7 + 6
+	if hasSub {
+		textH += st.tileGap + st.subSize*1.45
+	}
+	ui.ScrollHorizontal(c.Key("split-pick-shelf")).Height(st.tileW*tall+textH+barGutter).
+		Padding(0, st.pad+barGutter, barGutter, st.pad).Gap(st.gap).AlignItems(ui.Start).Children(func() {
 		for _, it := range items {
-			a.sidePickerTile(c, "recent", it, w, portrait)
+			a.sidePickerTile(c, "recent", it, st, portrait)
 		}
 	})
 }
@@ -576,28 +664,20 @@ func (a *app) sidePickerGrid(c *ui.Context, section string, items []hub.Item, w 
 		return
 	}
 	portrait := a.hubPortrait(items[0].Source)
-	room := w - 2*splitPickPad - 4 // the divider and rounding
-	cols, tileW := splitPickCols(room, portrait)
-	if cols < 2 {
+	st := splitPickLayout(w, portrait)
+	if st.cols < 2 {
 		for _, it := range items {
 			a.sidePickerCard(c, section, it)
 		}
 		return
 	}
-	for i := 0; i < len(items); i += cols {
-		ui.Row(c.Key(fmt.Sprintf("split-pick-row:%s:%d", section, i))).Padding(4, splitPickPad, 8, splitPickPad).Gap(splitPickGap).AlignItems(ui.Start).Children(func() {
-			for _, it := range items[i:min(i+cols, len(items))] {
-				a.sidePickerTile(c, section, it, tileW, portrait)
+	for i := 0; i < len(items); i += st.cols {
+		ui.Row(c.Key(fmt.Sprintf("split-pick-row:%s:%d", section, i))).Padding(0, st.pad+barGutter, st.rowGap, st.pad).Gap(st.gap).AlignItems(ui.Start).Children(func() {
+			for _, it := range items[i:min(i+st.cols, len(items))] {
+				a.sidePickerTile(c, section, it, st, portrait)
 			}
 		})
 	}
-}
-
-// splitPickCols is how many picks a row room wide holds, and how wide each is.
-func splitPickCols(room float32, portrait bool) (int, float32) {
-	minW := onOff(portrait, splitPosterMin, splitWideMin)
-	cols := max(1, int((room+splitPickGap)/(minW+splitPickGap)))
-	return cols, float32(int((room - splitPickGap*float32(cols-1)) / float32(cols)))
 }
 
 // splitPickable is items without those that cannot be opened.
@@ -611,21 +691,23 @@ func splitPickable(items []hub.Item) []hub.Item {
 	return out
 }
 
-// sidePickerTile is one pick, w wide: its cover, with the episode (posters)
-// or the length (16:9) on it and how far it was watched under it, its title
-// and who made it. A click plays it in the side pane.
-func (a *app) sidePickerTile(c *ui.Context, section string, it hub.Item, w float32, portrait bool) {
+// sidePickerTile is one pick laid out to match the main screen's card scale:
+// cover with subtle border, corner badge, progress bar, title, and subtitle.
+// A click plays it in the side pane.
+func (a *app) sidePickerTile(c *ui.Context, section string, it hub.Item, st splitPickStyle, portrait bool) {
 	title := hubItemTitle(it)
+	w := st.tileW
 	h := w * onOff(portrait, splitPosterTall, splitWideTall)
-	b := ui.ButtonBase(c.Key("split-pick:" + section + ":" + it.Key())).Column().Width(w).Shrink(0).Gap(6).AlignItems(ui.Stretch).FocusRing(false).Label(tl(title))
+	b := ui.ButtonBase(c.Key("split-pick:" + section + ":" + it.Key())).Column().Width(w).Shrink(0).Gap(st.tileGap).AlignItems(ui.Stretch).FocusRing(false).Label(tl(title))
 	hot := b.Hovered() || b.FocusVisible()
 	b.Children(func() {
-		ui.Box(c.Key("thumb")).Width(w).Height(h).Radius(8).Clip().Background(pal.well).Children(func() {
+		ui.Box(c.Key("thumb")).Width(w).Height(h).Radius(st.radius).Clip().Background(pal.well).
+			Border(1, onOff(hot, pal.cardHoverBd, pal.cardBorder)).Children(func() {
 			if bmp := a.hubCover(it.Source, it.Cover, coverEdge); bmp != nil {
 				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 			}
 			if hot {
-				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.1))
+				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
 			}
 			badge := ""
 			switch {
@@ -635,32 +717,22 @@ func (a *app) sidePickerTile(c *ui.Context, section string, it hub.Item, w float
 				badge = clock(it.Duration)
 			}
 			if badge != "" {
-				pill := ui.Row(c).Absolute().Padding(1, 5).Radius(4).Background(ui.RGBA(0, 0, 0, 0.62))
+				pill := ui.Row(c).Absolute().Padding(2, 6).Radius(5).Background(ui.RGBA(0, 0, 0, 0.64))
 				if portrait {
-					pill.Top(5).Left(5)
+					pill.Top(6).Left(6)
 				} else {
-					pill.Bottom(5).Right(5)
+					pill.Bottom(6).Right(6)
 				}
-				pill.Children(func() { ui.Text(c, tl(badge)).FontSize(10.5).FontWeight(600).TextColor(white).SingleLine() })
+				pill.Children(func() { ui.Text(c, tl(badge)).FontSize(st.badgeSize).FontWeight(600).TextColor(white).SingleLine() })
 			}
 			if it.Progress > 0 && it.Duration > 0 {
 				frac := min(1, float32(it.Progress)/float32(it.Duration))
 				ui.Box(c).Absolute().Left(0).Bottom(0).Height(3).Width(w * frac).Background(a.hubSourceColor(it.Source))
 			}
 		})
-		ui.Text(c, tl(title)).FontSize(12.5).FontWeight(600).TextColor(onOff(hot, pal.strong, pal.text)).TextAlign(ui.Start).MaxLines(2)
-		var sub []string
-		if s := strings.TrimSpace(it.Author); s != "" && s != strings.TrimSpace(title) {
-			sub = append(sub, s)
-		}
-		if !portrait { // a poster has these on it
-			if it.Episode > 0 {
-				sub = append(sub, fmt.Sprintf("第 %d 集", it.Episode))
-			}
-			sub = append(sub, hubProgressText(it))
-		}
-		if s := strings.Join(rrNonEmpty(sub...), " · "); s != "" {
-			ui.Text(c, tl(s)).FontSize(11).TextColor(pal.muted).TextAlign(ui.Start).SingleLine()
+		ui.Text(c, tl(title)).FontSize(st.titleSize).FontWeight(600).TextColor(onOff(hot, pal.strong, pal.text)).TextAlign(ui.Start).MaxLines(2)
+		if s := splitTileSub(it, portrait); s != "" {
+			ui.Text(c, tl(s)).FontSize(st.subSize).TextColor(pal.muted).TextAlign(ui.Start).SingleLine()
 		}
 	})
 	if b.Clicked() {

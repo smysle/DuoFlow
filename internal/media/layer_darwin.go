@@ -19,10 +19,11 @@ type Layer struct {
 	layer, view, mask, surface objc.ID
 	window                     uintptr
 	frame                      [8]float64
-	cover, hidden, masked      bool
+	fit                        ui.Fit
+	hidden, masked             bool
 	radius                     float32
 	turns                      int
-	gravities                  [2]objc.ID
+	gravities                  [3]objc.ID
 }
 
 type layerRect struct {
@@ -51,10 +52,10 @@ func (l *Live) NewLayer() (*Layer, error) {
 		return nil, err
 	}
 	defer purego.Dlclose(handle)
-	var gravities [2]objc.ID
+	var gravities [3]objc.ID
 	var copyPointer func(*objc.ID, uintptr, uintptr) uintptr
 	purego.RegisterLibFunc(&copyPointer, purego.RTLD_DEFAULT, "memcpy")
-	for i, name := range []string{"AVLayerVideoGravityResizeAspect", "AVLayerVideoGravityResizeAspectFill"} {
+	for i, name := range []string{"AVLayerVideoGravityResizeAspect", "AVLayerVideoGravityResizeAspectFill", "AVLayerVideoGravityResize"} {
 		address, err := purego.Dlsym(handle, name)
 		if err != nil {
 			return nil, err
@@ -103,6 +104,16 @@ func (v *Layer) Place(window uintptr, x, y, w, h float64, cover bool) error {
 
 // PlaceIn clips a full picture to its scroll viewport without changing its aspect ratio.
 func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radius float32, turns int) error {
+	fit := ui.Contain
+	if cover {
+		fit = ui.Cover
+	}
+	return v.PlaceInFit(window, picture, clip, fit, radius, turns)
+}
+
+// PlaceInFit places and clips the layer using the requested video fit mode
+// (Contain, Cover, or FillBox for stretch).
+func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, radius float32, turns int) error {
 	defer autorelease()()
 	x, y, w, h := float64(picture.X), float64(picture.Y), float64(picture.W), float64(picture.H)
 	mx, my, mw, mh := float64(clip.X-picture.X), float64(clip.Y-picture.Y), float64(clip.W), float64(clip.H)
@@ -175,7 +186,7 @@ func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radiu
 		v.hidden = false
 	}
 	frame := [8]float64{x, y, w, h, mx, my, mw, mh}
-	if !moved && v.frame == frame && v.cover == cover && v.radius == radius && v.turns == turns {
+	if !moved && v.frame == frame && v.fit == fit && v.radius == radius && v.turns == turns {
 		return nil
 	}
 	transaction := objc.ID(objc.GetClass("CATransaction"))
@@ -204,11 +215,14 @@ func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radiu
 	}
 	v.layer.Send(sel("setCornerRadius:"), float64(radius))
 	gravity := v.gravities[0]
-	if cover {
+	switch fit {
+	case ui.Cover:
 		gravity = v.gravities[1]
+	case ui.FillBox:
+		gravity = v.gravities[2]
 	}
 	v.layer.Send(sel("setVideoGravity:"), gravity)
-	v.frame, v.cover, v.radius, v.turns = frame, cover, radius, turns
+	v.frame, v.fit, v.radius, v.turns = frame, fit, radius, turns
 	return nil
 }
 

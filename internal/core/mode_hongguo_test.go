@@ -208,3 +208,192 @@ func TestHGCoreTitleAndMatching(t *testing.T) {
 		t.Fatal("unexpected match for unrelated title")
 	}
 }
+
+type fakeHGMultiSeasonService struct {
+	hg.Service
+
+	cdn          string
+	seriesByID   map[string]hg.Series
+	episodesByID map[string][]hg.Episode
+	seasonsByID  map[string][]hg.Season
+	seasonsErr   error
+	seasonsCalls int
+}
+
+func (f *fakeHGMultiSeasonService) MediaClient() *http.Client { return nil }
+func (f *fakeHGMultiSeasonService) GetSeries(_ context.Context, id string) (hg.Series, error) {
+	if s, ok := f.seriesByID[id]; ok {
+		return s, nil
+	}
+	return hg.Series{ID: id}, nil
+}
+func (f *fakeHGMultiSeasonService) ListEpisodes(_ context.Context, id string) ([]hg.Episode, error) {
+	return f.episodesByID[id], nil
+}
+func (f *fakeHGMultiSeasonService) Seasons(_ context.Context, id string) ([]hg.Season, error) {
+	f.seasonsCalls++
+	if f.seasonsErr != nil {
+		return nil, f.seasonsErr
+	}
+	return f.seasonsByID[id], nil
+}
+func (f *fakeHGMultiSeasonService) ResolvePlayback(_ context.Context, epID string) (hg.Playback, error) {
+	return hg.Playback{
+		EpisodeID: epID,
+		Duration:  90 * time.Second,
+		Streams: []hg.Stream{
+			{Definition: "720p", Codec: "h264", URL: f.cdn + "/ok/hg-" + epID + ".mp4", Width: 720, Height: 1280},
+		},
+	}, nil
+}
+
+func TestHongguoPlayLastEpisodeSetsNextCardToNextSeason(t *testing.T) {
+	cdn := fakeCDN(t)
+	allSeasons := []hg.Season{
+		{SeriesID: "1001", Title: "好一个乖乖女第一季", Label: "第1季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseFinished, Current: true},
+		{SeriesID: "1002", Title: "好一个乖乖女第二季", Label: "第2季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseReleased},
+		{SeriesID: "1003", Title: "好一个乖乖女第三季", Label: "第3季", EpisodeCount: 0, ReleaseStatus: hg.ReleaseUpcoming, StatusText: "待上线"},
+	}
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"1001": {ID: "1001", Title: "好一个乖乖女第一季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseFinished},
+			"1002": {ID: "1002", Title: "好一个乖乖女第二季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseReleased},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"1001": {
+				{ID: "s1-e1", Index: 1, Title: "第1集", Duration: 90 * time.Second},
+				{ID: "s1-e2", Index: 2, Title: "第2集", Duration: 95 * time.Second},
+			},
+			"1002": {
+				{ID: "s2-e1", Index: 1, Title: "第1集", Duration: 88 * time.Second},
+				{ID: "s2-e2", Index: 2, Title: "第2集", Duration: 92 * time.Second},
+			},
+		},
+		seasonsByID: map[string][]hg.Season{
+			"1001": allSeasons,
+			"1002": allSeasons,
+		},
+	}
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	c := startCore(t, Config{})
+
+	// Episode 1 of Season 1 advances to Episode 2 of Season 1 without fetching seasons.
+	s1e1, body := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: "1001", EpisodeIndex: 0})
+	if body != "FAKE-VIDEO:/ok/hg-s1-e1.mp4" {
+		t.Fatalf("s1e1 body = %q", body)
+	}
+	if s1e1.NextCard == nil || s1e1.NextCard.ID != "1001" || s1e1.NextCard.Episode != 2 {
+		t.Fatalf("s1e1 NextCard = %+v, want season 1 episode 2", s1e1.NextCard)
+	}
+	if svc.seasonsCalls != 0 {
+		t.Fatalf("seasonsCalls = %d on non-final episode, want 0", svc.seasonsCalls)
+	}
+
+	// Final episode of Season 1 resolves NextCard to Episode 1 of Season 2.
+	s1e2, body := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: "1001", EpisodeIndex: 1})
+	if body != "FAKE-VIDEO:/ok/hg-s1-e2.mp4" {
+		t.Fatalf("s1e2 body = %q", body)
+	}
+	if s1e2.NextCard == nil {
+		t.Fatal("s1e2 NextCard = nil, want Season 2 Episode 1")
+	}
+	if s1e2.NextCard.Source != ModeHongguo || s1e2.NextCard.ID != "1002" || s1e2.NextCard.Episode != 1 ||
+		s1e2.NextCard.Badge != "第2季" || s1e2.NextCard.Subtitle != "第1集" || !s1e2.NextCard.IsVertical {
+		t.Fatalf("s1e2 NextCard = %+v, want Season 2 Episode 1 card", s1e2.NextCard)
+	}
+
+	// Following NextCard plays Season 2 Episode 1.
+	nextReq := PlayRequest{Source: s1e2.NextCard.Source, ID: s1e2.NextCard.ID, EpisodeIndex: s1e2.NextCard.Episode - 1}
+	s2e1, body := playAndFetch(t, c, nextReq)
+	if body != "FAKE-VIDEO:/ok/hg-s2-e1.mp4" || s2e1.ID != "1002" || s2e1.CurrentEpisodeIndex != 0 {
+		t.Fatalf("s2e1 = %+v body = %q", s2e1, body)
+	}
+
+	// Final episode of Season 2 stops before upcoming Season 3.
+	s2e2, _ := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: "1002", EpisodeIndex: 1})
+	if s2e2.NextCard != nil {
+		t.Fatalf("s2e2 NextCard = %+v, want nil because Season 3 is upcoming", s2e2.NextCard)
+	}
+}
+
+func TestHongguoPlayLastEpisodeGuardsUnplayableAndCyclicSeasons(t *testing.T) {
+	cdn := fakeCDN(t)
+	cases := []struct {
+		name       string
+		currentID  string
+		seasons    []hg.Season
+		seasonsErr error
+	}{
+		{
+			name:      "final available season does not loop back to season 1",
+			currentID: "1002",
+			seasons: []hg.Season{
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseFinished},
+				{SeriesID: "1002", Title: "第二季", Label: "第2季", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished, Current: true},
+			},
+		},
+		{
+			name:      "cyclic season list back to season 1 is rejected",
+			currentID: "1002",
+			seasons: []hg.Season{
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseFinished},
+				{SeriesID: "1002", Title: "第二季", Label: "第2季", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished, Current: true},
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 2, ReleaseStatus: hg.ReleaseFinished},
+			},
+		},
+		{
+			name:      "reservation status text season is skipped as unplayable",
+			currentID: "1001",
+			seasons: []hg.Season{
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished, Current: true},
+				{SeriesID: "1002", Title: "第二季", Label: "第2季", EpisodeCount: 0, StatusText: "预约上线"},
+			},
+		},
+		{
+			name:      "reservation id prefix season is rejected",
+			currentID: "1001",
+			seasons: []hg.Season{
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished, Current: true},
+				{SeriesID: "reservation:1002", Title: "第二季", Label: "第2季", EpisodeCount: 10, ReleaseStatus: hg.ReleaseReleased},
+			},
+		},
+		{
+			name:      "does not skip over unreleased immediate next season to reach season 3",
+			currentID: "1001",
+			seasons: []hg.Season{
+				{SeriesID: "1001", Title: "第一季", Label: "第1季", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished, Current: true},
+				{SeriesID: "1002", Title: "第二季", Label: "第2季", EpisodeCount: 0, ReleaseStatus: hg.ReleaseUpcoming, StatusText: "待上线"},
+				{SeriesID: "1003", Title: "第三季", Label: "第3季", EpisodeCount: 50, ReleaseStatus: hg.ReleaseReleased},
+			},
+		},
+		{
+			name:       "seasons upstream failure leaves playback ok with nil NextCard",
+			currentID:  "1001",
+			seasonsErr: errors.New("seasons rpc failed"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeHGMultiSeasonService{
+				cdn: cdn.URL,
+				seriesByID: map[string]hg.Series{
+					tc.currentID: {ID: tc.currentID, Title: "测试剧", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished},
+				},
+				episodesByID: map[string][]hg.Episode{
+					tc.currentID: {{ID: tc.currentID + "-e1", Index: 1, Title: "第1集", Duration: 60 * time.Second}},
+				},
+				seasonsByID: map[string][]hg.Season{tc.currentID: tc.seasons},
+				seasonsErr:  tc.seasonsErr,
+			}
+			swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+			c := startCore(t, Config{})
+
+			sess, _ := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: tc.currentID, EpisodeIndex: 0})
+			if sess.NextCard != nil {
+				t.Fatalf("NextCard = %+v, want nil", sess.NextCard)
+			}
+		})
+	}
+}

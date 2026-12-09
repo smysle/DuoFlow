@@ -77,23 +77,36 @@ type Video struct {
 
 // Format describes one adaptive stream entry from streamingData.adaptiveFormats.
 type Format struct {
-	Itag          int
-	LastModified  uint64
-	Xtags         string
-	MimeType      string
-	Codecs        string
-	Width         int
-	Height        int
-	FPS           int
-	Bitrate       int
-	QualityLabel  string
-	AudioChannels int
-	AudioTrackID  string
-	IsHDR         bool
-	IsDRC         bool
-	IsVideo       bool
-	IsAudio       bool
-	URL           string
+	Itag              int
+	LastModified      uint64
+	Xtags             string
+	MimeType          string
+	Codecs            string
+	Width             int
+	Height            int
+	FPS               int
+	Bitrate           int
+	QualityLabel      string
+	AudioChannels     int
+	AudioTrackID      string
+	AudioTrackName    string
+	AudioIsDefault    bool
+	AudioIsOriginal   bool
+	AudioIsAutoDubbed bool
+	IsHDR             bool
+	IsDRC             bool
+	IsVideo           bool
+	IsAudio           bool
+	URL               string
+}
+
+// AudioTrack describes one selectable audio track advertised by streamingData.
+type AudioTrack struct {
+	ID           string
+	Name         string
+	IsDefault    bool
+	IsOriginal   bool
+	IsAutoDubbed bool
 }
 
 // Res is the format's resolution as a quality picker names it (1080 for
@@ -408,10 +421,90 @@ func AvailableHeights(formats []Format, allowAV1 bool) []int {
 	return out
 }
 
+// AvailableAudioTracks returns deduplicated compatible audio tracks with
+// non-empty IDs, ordered with the original track first, then non-auto-dubbed
+// and default tracks.
+func AvailableAudioTracks(formats []Format) []AudioTrack {
+	seen := map[string]int{}
+	var out []AudioTrack
+	for _, f := range formats {
+		if !isCompatibleAudio(f) || f.AudioTrackID == "" {
+			continue
+		}
+		name := strings.TrimSpace(f.AudioTrackName)
+		if idx, ok := seen[f.AudioTrackID]; ok {
+			if out[idx].Name == "" && name != "" {
+				out[idx].Name = name
+			}
+			out[idx].IsDefault = out[idx].IsDefault || f.AudioIsDefault
+			out[idx].IsAutoDubbed = out[idx].IsAutoDubbed || f.AudioIsAutoDubbed
+			out[idx].IsOriginal = (out[idx].IsOriginal || f.AudioIsOriginal) && !out[idx].IsAutoDubbed
+			continue
+		}
+		seen[f.AudioTrackID] = len(out)
+		out = append(out, AudioTrack{
+			ID:           f.AudioTrackID,
+			Name:         name,
+			IsDefault:    f.AudioIsDefault,
+			IsOriginal:   f.AudioIsOriginal && !f.AudioIsAutoDubbed,
+			IsAutoDubbed: f.AudioIsAutoDubbed,
+		})
+	}
+	for i := range out {
+		if out[i].Name == "" {
+			out[i].Name = fallbackAudioTrackName(out[i].ID)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return compareAudioTrackPriority(
+			out[i].IsOriginal, out[i].IsAutoDubbed, out[i].IsDefault,
+			out[j].IsOriginal, out[j].IsAutoDubbed, out[j].IsDefault,
+		) < 0
+	})
+	return out
+}
+
+func fallbackAudioTrackName(id string) string {
+	if dot := strings.LastIndexByte(id, '.'); dot > 0 {
+		return id[:dot]
+	}
+	return id
+}
+
+func compareAudioTrackPriority(aOrig, aAuto, aDef, bOrig, bAuto, bDef bool) int {
+	if aOrig != bOrig {
+		if aOrig {
+			return -1
+		}
+		return 1
+	}
+	if aAuto != bAuto {
+		if !aAuto {
+			return -1
+		}
+		return 1
+	}
+	if aDef != bDef {
+		if aDef {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
 // PickFormats selects the best compatible video and audio SABR formats.
 // wantHeight == 0 selects the highest compatible resolution (preferring 1080p
 // AVC when preferH264 is true or AV1 is unavailable).
 func PickFormats(formats []Format, wantHeight int, preferH264, allowAV1 bool) (video *Format, audio *Format) {
+	return PickFormatsWithAudio(formats, wantHeight, "", preferH264, allowAV1)
+}
+
+// PickFormatsWithAudio selects the best compatible video and audio SABR
+// formats, restricting audio selection to wantAudioTrackID when present. When
+// wantAudioTrackID is empty, it prefers the original non-auto-dubbed track
+// over YouTube's IP-default dubbed track.
+func PickFormatsWithAudio(formats []Format, wantHeight int, wantAudioTrackID string, preferH264, allowAV1 bool) (video *Format, audio *Format) {
 	var vids []Format
 	for _, f := range formats {
 		if isCompatibleVideo(f, allowAV1) {
@@ -459,9 +552,26 @@ func PickFormats(formats []Format, wantHeight int, preferH264, allowAV1 bool) (v
 			auds = append(auds, f)
 		}
 	}
+	if wantAudioTrackID != "" {
+		var matched []Format
+		for _, f := range auds {
+			if f.AudioTrackID == wantAudioTrackID {
+				matched = append(matched, f)
+			}
+		}
+		if len(matched) > 0 {
+			auds = matched
+		}
+	}
 	if len(auds) > 0 {
-		sort.Slice(auds, func(i, j int) bool {
-			// Prefer non-DRC standard stereo original track with highest bitrate (itag 140/141).
+		sort.SliceStable(auds, func(i, j int) bool {
+			if cmp := compareAudioTrackPriority(
+				auds[i].AudioIsOriginal, auds[i].AudioIsAutoDubbed, auds[i].AudioIsDefault,
+				auds[j].AudioIsOriginal, auds[j].AudioIsAutoDubbed, auds[j].AudioIsDefault,
+			); cmp != 0 {
+				return cmp < 0
+			}
+			// Prefer non-DRC standard stereo track with highest bitrate (itag 140/141).
 			if auds[i].IsDRC != auds[j].IsDRC {
 				return !auds[i].IsDRC
 			}

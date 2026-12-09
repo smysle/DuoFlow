@@ -133,6 +133,7 @@ type biliMineState struct {
 	foldersGen     int
 	activeFolderID int64
 	favLists       map[int64]*biliVideoList
+	favBatch       biliFavBatchState
 
 	watchLater        []bili.Video
 	watchLaterLoaded  bool
@@ -167,6 +168,7 @@ func (m *biliMineState) resetAll() {
 	m.foldersGen++
 	m.activeFolderID = 0
 	m.favLists = map[int64]*biliVideoList{}
+	m.resetFavBatch()
 	m.watchLater = nil
 	m.watchLaterLoaded = false
 	m.watchLaterLoading = false
@@ -499,7 +501,10 @@ func (a *app) biliLoadMineFolders() {
 				if m.activeFolderID == 0 {
 					m.activeFolderID = folders[0].ID
 				}
-				a.biliLoadFavFolderVideos(m.activeFolderID, false)
+				fl := m.favList(m.activeFolderID)
+				if !fl.loaded && !fl.loading {
+					a.biliLoadFavFolderVideos(m.activeFolderID, false)
+				}
 			}
 		})
 	}()
@@ -661,6 +666,9 @@ func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 	ui.Column(c.Key("bili-mine-header")).Padding(8, inset+barGutter, 0, inset).Children(func() {
 		ui.Row(c.Key("bili-mine-bar")).Height(42).Gap(24).AlignItems(ui.Center).Children(func() {
 			if a.biliUnderlineTab(c, "bmine-hist", "历史记录", m.tab == biliMineTabHistory) {
+				if m.tab != biliMineTabHistory {
+					m.resetFavBatch()
+				}
 				m.tab = biliMineTabHistory
 				a.biliEnsureMineLoaded()
 			}
@@ -669,6 +677,9 @@ func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 				a.biliEnsureMineLoaded()
 			}
 			if a.biliUnderlineTab(c, "bmine-wl", "稍后再看", m.tab == biliMineTabWatchLater) {
+				if m.tab != biliMineTabWatchLater {
+					m.resetFavBatch()
+				}
 				m.tab = biliMineTabWatchLater
 				a.biliEnsureMineLoaded()
 			}
@@ -819,6 +830,9 @@ func (a *app) biliMineFavoritesBody(c *ui.Context, b *biliApp, m *biliMineState)
 			for _, f := range m.folders {
 				lbl := fmt.Sprintf("%s (%d)", f.Title, f.Count)
 				if a.biliPill(c, fmt.Sprintf("bfavf:%d", f.ID), lbl, m.activeFolderID == f.ID) {
+					if m.activeFolderID != f.ID {
+						m.resetFavBatch()
+					}
 					m.activeFolderID = f.ID
 					fl := m.favList(f.ID)
 					if !fl.loaded && !fl.loading {
@@ -851,12 +865,21 @@ func (a *app) biliMineFavoritesBody(c *ui.Context, b *biliApp, m *biliMineState)
 				break
 			}
 		}
-		if len(fl.items) > 0 {
-			a.biliPlaylistActionBar(c, fmt.Sprintf("fav-%d", folderID), inset, max(len(fl.items), folderCount), func(order biliPlayOrder) {
-				a.biliOpenFavFolderPlaylist(folderID, folderTitle, fl, -1, order)
-			})
+		if len(fl.items) > 0 || m.favBatch.active {
+			a.biliFavFolderActionBar(c, m, folderID, folderTitle, folderCount, fl, inset)
 		}
-		fl.onOpen = func(idx int, _ bili.Video) {
+		if m.favBatch.active {
+			fl.isSelected = func(v bili.Video) bool {
+				return v.AID > 0 && m.favBatch.selected[v.AID]
+			}
+		} else {
+			fl.isSelected = nil
+		}
+		fl.onOpen = func(idx int, v bili.Video) {
+			if m.favBatch.active {
+				m.toggleFavSelection(v.AID)
+				return
+			}
 			a.biliOpenFavFolderPlaylist(folderID, folderTitle, fl, idx, biliPlayOrderSeq)
 		}
 		a.biliVideoGrid(c, b, fmt.Sprintf("fav:%d", folderID), fl, "该收藏夹暂无视频", func() {

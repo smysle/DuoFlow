@@ -383,7 +383,8 @@ func parseCloudProgressRow(row map[string]any) (CloudProgress, bool) {
 	}
 	itemID := rowString(row,
 		"item_id_str", "item_id",
-		"last_chapter_item_id", "read_chapter_id", "last_read_item_id", "read_item_id",
+		"read_chapter_id", "last_read_item_id", "read_item_id",
+		"last_chapter_item_id",
 		"group_id_str", "group_id", "vid", "chapter_id",
 	)
 	order := rowPositiveInt(row,
@@ -432,6 +433,9 @@ func parseCloudProgressRow(row map[string]any) (CloudProgress, bool) {
 // (item_id/order/title) returned for item_id="0" requests never leak as progress.
 func parseMultiDetailCloudProgressRow(row map[string]any) (CloudProgress, bool) {
 	if row == nil {
+		return CloudProgress{}, false
+	}
+	if bt, ok := rowInt64(row, "book_type"); ok && bt != cloudBookTypeRead {
 		return CloudProgress{}, false
 	}
 	bookID := rowString(row, "book_id_str", "book_id")

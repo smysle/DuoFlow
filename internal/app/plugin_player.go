@@ -24,10 +24,17 @@ import (
 const (
 	pluginPlayerDrawerDefaultMinW = 1040
 	pluginPlayerEpisodeGroupSize  = 50
+	pluginPlayerFirstEpisodeBatch = 48
 	pluginPlayerSaveEvery         = 5 * time.Second
+	pluginResolvedLineTTL         = 50 * time.Second
 )
 
 var pluginPlayerSpeeds = []float64{2, 1.5, 1.25, 1, 0.75, 0.5}
+
+type cachedPluginLine struct {
+	line       plugin.LineOption
+	resolvedAt time.Time
+}
 
 type pluginPlayer struct {
 	pluginID string
@@ -37,6 +44,7 @@ type pluginPlayer struct {
 	episodes       []plugin.EpisodeItem
 	epIdx          int
 	epGroup        int
+	wantEpID       string
 	wantEpToken    string
 	wantEpNum      int
 	wantProviderID string
@@ -46,10 +54,14 @@ type pluginPlayer struct {
 	detailErr     string
 	detailGen     int
 
-	stream      plugin.ResolvedStream
-	lines       []plugin.LineOption
-	autoRetried bool
-	pl          players
+	stream           plugin.ResolvedStream
+	lines            []plugin.LineOption
+	linesExpanded    bool
+	switchingLineKey string
+	resolvedLines    map[string]cachedPluginLine
+	failedLines      map[string]bool
+	autoRetried      bool
+	pl               players
 	loading     bool
 	status      string
 	cancel      context.CancelFunc
@@ -169,7 +181,7 @@ func (pl *pluginPlayer) currentEpisodeID() string {
 	if ep, ok := pl.currentEpisode(); ok && strings.TrimSpace(ep.ID) != "" {
 		return strings.TrimSpace(ep.ID)
 	}
-	return ""
+	return strings.TrimSpace(pl.wantEpID)
 }
 
 func (pl *pluginPlayer) currentEpisodeNum() int {
@@ -208,6 +220,13 @@ func (pl *pluginPlayer) activeLineLabel() string {
 	if pl == nil {
 		return "线路"
 	}
+	if pl.switchingLineKey != "" {
+		for _, l := range pl.lines {
+			if pluginLineKey(l) == pl.switchingLineKey {
+				return pluginLineOptionLabel(l)
+			}
+		}
+	}
 	if lbl := strings.TrimSpace(pl.stream.Label); lbl != "" {
 		return lbl
 	}
@@ -223,6 +242,39 @@ func (pl *pluginPlayer) activeLineLabel() string {
 		return p
 	}
 	return "线路"
+}
+
+func (pl *pluginPlayer) resetEpisodeLinesState() {
+	if pl == nil {
+		return
+	}
+	pl.switchingLineKey = ""
+	pl.resolvedLines = nil
+	pl.failedLines = nil
+}
+
+func (pl *pluginPlayer) cacheResolvedLine(key string, resolved plugin.LineOption) {
+	if pl == nil || key == "" || strings.TrimSpace(resolved.URL) == "" {
+		return
+	}
+	if pl.resolvedLines == nil {
+		pl.resolvedLines = map[string]cachedPluginLine{}
+	}
+	pl.resolvedLines[key] = cachedPluginLine{
+		line:       resolved,
+		resolvedAt: time.Now(),
+	}
+}
+
+func (pl *pluginPlayer) lookupCachedLine(key string) (plugin.LineOption, bool) {
+	if pl == nil || key == "" || len(pl.resolvedLines) == 0 {
+		return plugin.LineOption{}, false
+	}
+	c, ok := pl.resolvedLines[key]
+	if !ok || strings.TrimSpace(c.line.URL) == "" || time.Since(c.resolvedAt) >= pluginResolvedLineTTL {
+		return plugin.LineOption{}, false
+	}
+	return c.line, true
 }
 
 func (pl *pluginPlayer) stageKey() string {
@@ -241,6 +293,7 @@ func (pl *pluginPlayer) releasePlayer() {
 		pl.cancel = nil
 	}
 	pl.loading = false
+	pl.switchingLineKey = ""
 	pl.loadGen++
 	pl.pl.close()
 	pl.pl = players{}
@@ -453,6 +506,26 @@ func pluginLineOptionLabel(l plugin.LineOption) string {
 		return q + " · " + strings.TrimSpace(l.ProviderID)
 	}
 	return pluginFirstNonEmpty(l.Quality, l.ProviderID, l.ID, "线路")
+}
+
+func pluginLineKey(l plugin.LineOption) string {
+	if id := strings.TrimSpace(l.ID); id != "" {
+		return "id:" + strings.ToLower(id)
+	}
+	if u := strings.TrimSpace(l.URL); u != "" && !l.ResolveRequired {
+		return "url:" + u
+	}
+	return "prov:" + strings.ToLower(strings.TrimSpace(l.ProviderID)) + ":" + strings.ToLower(strings.TrimSpace(l.Label))
+}
+
+func pluginIsLineSelected(pl *pluginPlayer, l plugin.LineOption) bool {
+	if pl == nil {
+		return false
+	}
+	if pl.switchingLineKey != "" {
+		return pluginLineKey(l) == pl.switchingLineKey
+	}
+	return pluginIsLineActive(pl, l)
 }
 
 func pluginIsLineActive(pl *pluginPlayer, l plugin.LineOption) bool {
@@ -685,8 +758,10 @@ func (a *app) pluginStepEpisodeFor(p *pluginApp, delta int) {
 	}
 	if delta == 1 && len(pl.episodes) == 0 && strings.TrimSpace(pl.stream.NextEpisodeToken) != "" {
 		nextTok := strings.TrimSpace(pl.stream.NextEpisodeToken)
+		pl.wantEpID = ""
 		pl.wantEpToken = nextTok
 		pl.wantEpNum++
+		pl.resetEpisodeLinesState()
 		pl.dmLoaded, pl.dmLoading, pl.danmaku, pl.dm = false, false, nil, dmField{}
 		a.pluginResolveAndPlay(p, pl, nextTok, pl.wantProviderID, 0)
 	}
@@ -701,6 +776,7 @@ func (a *app) pluginPlayEpisodeFor(p *pluginApp, idx int) {
 	ep := pl.episodes[idx]
 	pl.epIdx = idx
 	pl.epGroup = idx / pluginPlayerEpisodeGroupSize
+	pl.wantEpID = strings.TrimSpace(ep.ID)
 	pl.wantEpToken = strings.TrimSpace(ep.Token)
 	pl.wantEpNum = ep.Number
 	if pl.wantEpNum <= 0 {
@@ -710,6 +786,8 @@ func (a *app) pluginPlayEpisodeFor(p *pluginApp, idx int) {
 	pl.lastAt = 0
 	pl.finished = false
 	pl.autoRetried = false
+	pl.stream.EpisodeID = ""
+	pl.resetEpisodeLinesState()
 	pl.danmaku = nil
 	pl.dm = dmField{}
 	pl.dmLoaded = false
@@ -737,7 +815,7 @@ func (a *app) pluginOpenCardFor(p *pluginApp, card plugin.CatalogCard) {
 			if card.ContentKind == "" {
 				card.ContentKind = saved.ContentKind
 			}
-			a.pluginOpenWorkAt(p, card, saved.EpisodeToken, saved.EpisodeNum, saved.ProviderID, pluginSecDuration(saved.PositionSec))
+			a.pluginOpenWorkWithEpisodeID(p, card, saved.EpisodeID, saved.EpisodeToken, saved.EpisodeNum, saved.ProviderID, pluginSecDuration(saved.PositionSec))
 			return
 		}
 	}
@@ -745,13 +823,13 @@ func (a *app) pluginOpenCardFor(p *pluginApp, card plugin.CatalogCard) {
 }
 
 func (a *app) pluginOpenHistoryEntryFor(p *pluginApp, e plugin.HistoryEntry) {
-	a.pluginOpenWorkAt(p, plugin.CatalogCard{
+	a.pluginOpenWorkWithEpisodeID(p, plugin.CatalogCard{
 		ID:          e.VariantID,
 		Title:       e.Title,
 		PosterURL:   e.PosterURL,
 		ContentKind: e.ContentKind,
 		Remarks:     e.Remarks,
-	}, e.EpisodeToken, e.EpisodeNum, e.ProviderID, pluginSecDuration(e.PositionSec))
+	}, e.EpisodeID, e.EpisodeToken, e.EpisodeNum, e.ProviderID, pluginSecDuration(e.PositionSec))
 }
 
 func (a *app) pluginOpenShortDramaFor(p *pluginApp, it plugin.ShortDramaItem) {
@@ -764,7 +842,7 @@ func (a *app) pluginOpenShortDramaFor(p *pluginApp, it plugin.ShortDramaItem) {
 		epNum = 1
 	}
 	prov := pluginFirstNonEmpty(it.Entry.ProviderID, p.preferredProviderID)
-	a.pluginOpenWorkAt(p, card, it.Entry.Token, epNum, prov, 0)
+	a.pluginOpenWorkWithEpisodeID(p, card, it.Entry.EpisodeID, it.Entry.Token, epNum, prov, 0)
 }
 
 func (a *app) pluginHubOpen(id string, it hub.Item) {
@@ -778,6 +856,7 @@ func (a *app) pluginHubOpen(id string, it hub.Item) {
 		PosterURL: it.Cover,
 		Remarks:   it.Author,
 	}
+	epID := ""
 	epTok := ""
 	epNum := it.Episode
 	prov := p.preferredProviderID
@@ -788,6 +867,7 @@ func (a *app) pluginHubOpen(id string, it hub.Item) {
 				prov = saved.ProviderID
 			}
 			if epNum <= 0 || epNum == saved.EpisodeNum {
+				epID = saved.EpisodeID
 				epTok = saved.EpisodeToken
 				if epNum <= 0 {
 					epNum = saved.EpisodeNum
@@ -798,10 +878,14 @@ func (a *app) pluginHubOpen(id string, it hub.Item) {
 			}
 		}
 	}
-	a.pluginOpenWorkAt(p, card, epTok, epNum, prov, resume)
+	a.pluginOpenWorkWithEpisodeID(p, card, epID, epTok, epNum, prov, resume)
 }
 
 func (a *app) pluginOpenWorkAt(p *pluginApp, card plugin.CatalogCard, epToken string, epNum int, providerID string, resume time.Duration) {
+	a.pluginOpenWorkWithEpisodeID(p, card, "", epToken, epNum, providerID, resume)
+}
+
+func (a *app) pluginOpenWorkWithEpisodeID(p *pluginApp, card plugin.CatalogCard, epID, epToken string, epNum int, providerID string, resume time.Duration) {
 	if p == nil {
 		return
 	}
@@ -833,6 +917,7 @@ func (a *app) pluginOpenWorkAt(p *pluginApp, card plugin.CatalogCard, epToken st
 		card:           card,
 		detail:         plugin.WorkDetail{Card: card},
 		epIdx:          -1,
+		wantEpID:       strings.TrimSpace(epID),
 		wantEpToken:    strings.TrimSpace(epToken),
 		wantEpNum:      epNum,
 		wantProviderID: strings.TrimSpace(providerID),
@@ -851,6 +936,9 @@ func (a *app) pluginOpenWorkAt(p *pluginApp, card plugin.CatalogCard, epToken st
 	p.player = pl
 
 	if pl.wantEpToken != "" {
+		if pl.wantEpID != "" && !a.dmOff && p.hasCap(plugin.CapDanmaku) {
+			a.pluginEnsureDanmakuFor(p, pl)
+		}
 		a.pluginResolveAndPlay(p, pl, pl.wantEpToken, pl.wantProviderID, pl.resume)
 		if card.ID != "" {
 			a.pluginLoadDetailAndEpisodes(p, pl, false)
@@ -884,18 +972,89 @@ func (a *app) pluginLoadDetailAndEpisodes(p *pluginApp, pl *pluginPlayer, startP
 	pl.detailLoading = true
 	pl.detailErr = ""
 	variantID := pl.card.ID
+	wantEpNum := pl.wantEpNum
 	inst := p.inst
+
+	initOffset := 0
+	if startPlayback && wantEpNum > pluginPlayerFirstEpisodeBatch {
+		initOffset = ((wantEpNum - 1) / pluginPlayerFirstEpisodeBatch) * pluginPlayerFirstEpisodeBatch
+	}
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
-		detail, detailErr := inst.Detail(ctx, variantID)
-		eps, epsErr := inst.AllEpisodes(ctx, variantID)
-		if (epsErr != nil || len(eps) == 0) && ctx.Err() == nil {
-			if page, perr := inst.Episodes(ctx, variantID, 0, 100); perr == nil && len(page.Episodes) > 0 {
-				eps = page.Episodes
+		defer cancel()
+
+		type detailRes struct {
+			detail plugin.WorkDetail
+			err    error
+		}
+		detailCh := make(chan detailRes, 1)
+		go func() {
+			d, derr := inst.Detail(ctx, variantID)
+			detailCh <- detailRes{detail: d, err: derr}
+		}()
+
+		var (
+			eps           []plugin.EpisodeItem
+			epsErr        error
+			needFullFetch bool
+			launchedPlay  bool
+		)
+		if startPlayback {
+			firstPage, perr := inst.Episodes(ctx, variantID, initOffset, pluginPlayerFirstEpisodeBatch)
+			if perr == nil && len(firstPage.Episodes) > 0 {
+				eps = firstPage.Episodes
+				needFullFetch = firstPage.HasMore || initOffset > 0 || (firstPage.TotalCount > len(firstPage.Episodes))
+				initSnap := slices.Clone(eps)
+				launchedPlay = true
+				a.post(func() {
+					if !a.pluginAlive(p) || p.player != pl || pl.detailGen != gen {
+						return
+					}
+					pl.episodes = initSnap
+					pick := pluginMatchEpisodeIndex(initSnap, pl.wantEpToken, pl.wantEpNum)
+					pl.epIdx = pick
+					pl.epGroup = max(0, pick) / pluginPlayerEpisodeGroupSize
+					tok := pl.currentEpisodeToken()
+					if tok == "" && len(pl.episodes) > 0 {
+						pl.epIdx = 0
+						pl.epGroup = 0
+						tok = strings.TrimSpace(pl.episodes[0].Token)
+					}
+					if tok == "" {
+						pl.errMsg = "暂无可播放的剧集源"
+						return
+					}
+					if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && p.hasCap(plugin.CapDanmaku) {
+						a.pluginEnsureDanmakuFor(p, pl)
+					}
+					a.pluginResolveAndPlay(p, pl, tok, pl.wantProviderID, pl.resume)
+				})
+			} else {
+				needFullFetch = true
+			}
+		} else {
+			needFullFetch = true
+		}
+
+		if needFullFetch {
+			fullEps, ferr := inst.AllEpisodes(ctx, variantID)
+			if (ferr != nil || len(fullEps) == 0) && len(eps) == 0 && ctx.Err() == nil {
+				if page, perr := inst.Episodes(ctx, variantID, 0, 100); perr == nil && len(page.Episodes) > 0 {
+					fullEps = page.Episodes
+					ferr = nil
+				}
+			}
+			if ferr == nil && len(fullEps) > 0 {
+				eps = fullEps
 				epsErr = nil
+			} else if len(eps) == 0 {
+				epsErr = ferr
 			}
 		}
-		cancel()
+
+		dres := <-detailCh
+		detail, detailErr := dres.detail, dres.err
 
 		a.post(func() {
 			if !a.pluginAlive(p) || p.player != pl || pl.detailGen != gen {
@@ -925,12 +1084,14 @@ func (a *app) pluginLoadDetailAndEpisodes(p *pluginApp, pl *pluginPlayer, startP
 				pl.card = detail.Card
 			}
 			if epsErr == nil && len(eps) > 0 {
+				activeTok := pl.currentEpisodeToken()
+				activeNum := pl.currentEpisodeNum()
 				pl.episodes = eps
-				pick := pluginMatchEpisodeIndex(eps, pl.wantEpToken, pl.wantEpNum)
+				pick := pluginMatchEpisodeIndex(eps, pluginFirstNonEmpty(activeTok, pl.wantEpToken), max(activeNum, pl.wantEpNum))
 				pl.epIdx = pick
 				pl.epGroup = max(0, pick) / pluginPlayerEpisodeGroupSize
 			}
-			if startPlayback {
+			if startPlayback && !launchedPlay {
 				tok := pl.currentEpisodeToken()
 				if tok == "" && len(pl.episodes) > 0 {
 					pl.epIdx = 0
@@ -945,7 +1106,7 @@ func (a *app) pluginLoadDetailAndEpisodes(p *pluginApp, pl *pluginPlayer, startP
 					a.pluginEnsureDanmakuFor(p, pl)
 				}
 				a.pluginResolveAndPlay(p, pl, tok, pl.wantProviderID, pl.resume)
-			} else if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && pl.pl.vp != nil && p.hasCap(plugin.CapDanmaku) {
+			} else if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && (pl.pl.vp != nil || pl.currentEpisodeID() != "") && p.hasCap(plugin.CapDanmaku) {
 				a.pluginEnsureDanmakuFor(p, pl)
 			}
 		})
@@ -1120,6 +1281,18 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			if stream.ProviderID != "" {
 				pl.wantProviderID = stream.ProviderID
 			}
+			for _, ln := range pl.lines {
+				if pluginIsLineActive(pl, ln) {
+					pl.cacheResolvedLine(pluginLineKey(ln), plugin.LineOption{
+						ID:         ln.ID,
+						ProviderID: stream.ProviderID,
+						Label:      pluginFirstNonEmpty(stream.Label, ln.Label),
+						URL:        stream.StreamURL,
+						URLKind:    stream.URLKind,
+					})
+					break
+				}
+			}
 			if pref != "" && !pluginStreamMatchesPreference(stream, pref) {
 				a.toast = "所选线路暂不可用，已自动切换备用线路"
 			}
@@ -1158,93 +1331,263 @@ func (a *app) pluginSelectLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 	if p == nil || pl == nil {
 		return
 	}
-	if pluginIsLineActive(pl, line) && pl.pl.vp != nil && pl.errMsg == "" {
+	lineKey := pluginLineKey(line)
+	if pl.switchingLineKey == "" && pluginIsLineActive(pl, line) && pl.pl.vp != nil && pl.pl.vp.Err() == nil && pl.errMsg == "" && !pl.loading {
 		return
 	}
-	pos := pl.currentPos()
+	if pl.switchingLineKey != "" && pl.switchingLineKey == lineKey && pl.loading {
+		return
+	}
+
+	hadHealthyVideo := pl.pl.vp != nil && pl.pl.vp.Err() == nil
+	wasPaused := hadHealthyVideo && pl.paused
+	fallbackPos := pl.currentPos()
+	if fallbackPos <= 0 {
+		fallbackPos = pl.resume
+	}
 	tok := pl.currentEpisodeToken()
+	lbl := pluginLineOptionLabel(line)
+
+	if !hadHealthyVideo {
+		pl.releasePlayer()
+	} else if pl.cancel != nil {
+		pl.cancel()
+		pl.cancel = nil
+	}
+
 	pl.wantProviderID = strings.TrimSpace(line.ProviderID)
+	if pl.wantProviderID != "" {
+		p.preferredProviderID = pl.wantProviderID
+	}
 	pl.autoRetried = false
-	pl.releasePlayer()
-	a.toast = "已切换线路"
+	pl.switchingLineKey = lineKey
+	ctx, cancel := context.WithCancel(context.Background())
+	pl.cancel = cancel
+	pl.loading = true
+	pl.loadGen++
+	pl.errMsg = ""
+	pl.status = fmt.Sprintf("正在切换 %s…", lbl)
 
-	if !line.ResolveRequired && strings.TrimSpace(line.URL) != "" {
-		ctx, cancel := context.WithCancel(context.Background())
-		pl.cancel = cancel
-		pl.loading = true
-		pl.loadGen++
-		pl.errMsg = ""
-		pl.status = "正在连接直连播放线路…"
-		gen := pl.loadGen
-		pauseOnOpen := a.pauseOnOpen()
-		native := a.win != nil && media.NativeAvailable
-		openFn := a.openPluginStream
-		if openFn == nil {
-			openFn = a.openHGStreamDefault
+	gen := pl.loadGen
+	pauseOnOpen := a.pauseOnOpen()
+	native := a.win != nil && media.NativeAvailable
+	openFn := a.openPluginStream
+	if openFn == nil {
+		openFn = a.openHGStreamDefault
+	}
+	inst := p.inst
+	var mc *http.Client
+	if inst != nil {
+		mc = inst.MediaClient()
+	}
+	headers := pl.stream.Headers
+	cachedOpt, hasCached := pl.lookupCachedLine(lineKey)
+
+	pref := pl.wantProviderID
+	if pref != "" {
+		shared := 0
+		for _, opt := range pl.lines {
+			if strings.EqualFold(strings.TrimSpace(opt.ProviderID), pref) {
+				shared++
+			}
 		}
-		var mc *http.Client
-		if p.inst != nil {
-			mc = p.inst.MediaClient()
+		if shared > 1 {
+			pref = pluginFirstNonEmpty(line.ID, line.Label, pref)
 		}
-		rawURL := strings.TrimSpace(line.URL)
-		go func() {
-			mediaPlayers, err := openFn(ctx, rawURL, media.StreamOptions{Headers: pl.stream.Headers, Client: mc}, native)
-			a.post(func() {
-				if !a.pluginAlive(p) || p.player != pl || pl.loadGen != gen || ctx.Err() != nil {
-					mediaPlayers.close()
-					cancel()
-					return
-				}
-				pl.loading = false
-				pl.cancel = nil
-				pl.status = ""
-				cancel()
-				if err != nil {
-					mediaPlayers.close()
-					pl.errMsg = err.Error()
-					return
-				}
-				pl.stream.StreamURL = rawURL
-				pl.stream.URLKind = line.URLKind
-				pl.stream.ProviderID = line.ProviderID
-				pl.stream.Label = pluginLineOptionLabel(line)
-				pl.pl = mediaPlayers
-				pl.finished = false
-				pl.applySpeed(a.speedOf(p.mode()))
-				if pos > 0 {
-					pl.seekMedia(pos)
-				}
-				volumeNow.Store(a.loudness())
-				pl.paused = pauseOnOpen()
-				if pl.paused {
-					pl.pauseMedia()
+	}
+
+	go func() {
+		var (
+			targetLine  = line
+			newLines    []plugin.LineOption
+			cacheTicket bool
+			err         error
+		)
+
+		switch {
+		case hasCached:
+			targetLine = cachedOpt
+			if targetLine.ProviderID == "" {
+				targetLine.ProviderID = line.ProviderID
+			}
+			if targetLine.Label == "" {
+				targetLine.Label = lbl
+			}
+		case !line.ResolveRequired && strings.TrimSpace(line.URL) != "":
+			targetLine.URL = strings.TrimSpace(line.URL)
+		case line.ResolveRequired && strings.TrimSpace(line.URL) != "" && inst != nil:
+			ticket := strings.TrimPrefix(strings.TrimSpace(line.URL), "resolve://")
+			rctx, rcancel := context.WithTimeout(ctx, pluginRequestTimeout)
+			resolved, rerr := inst.ResolveLine(rctx, ticket)
+			if errors.Is(rerr, plugin.ErrUnsupported) && tok != "" {
+				stream, perr := inst.ResolvePlayable(rctx, tok, pref)
+				if perr == nil {
+					resolved = plugin.LineOption{
+						ID:         line.ID,
+						ProviderID: pluginFirstNonEmpty(stream.ProviderID, line.ProviderID),
+						Label:      pluginFirstNonEmpty(stream.Label, lbl),
+						URL:        stream.StreamURL,
+						URLKind:    stream.URLKind,
+					}
+					newLines = stream.Lines
+					rerr = nil
 				} else {
-					pl.playMedia(a.sound(p.mode()))
+					rerr = perr
 				}
-				if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && p.hasCap(plugin.CapDanmaku) {
-					a.pluginEnsureDanmakuFor(p, pl)
-				}
-				a.pluginCheckpointFor(p, true)
-			})
-		}()
-		return
-	}
-
-	if tok != "" {
-		pref := pl.wantProviderID
-		if pref != "" {
-			shared := 0
-			for _, opt := range pl.lines {
-				if strings.EqualFold(strings.TrimSpace(opt.ProviderID), pref) {
-					shared++
+			} else if rerr != nil && ctx.Err() == nil && tok != "" && strings.Contains(strings.ToLower(rerr.Error()), "ticket") {
+				if epRes, eerr := inst.ResolveEpisode(rctx, tok); eerr == nil && len(epRes.Lines) > 0 {
+					newLines = epRes.Lines
+					for _, fresh := range epRes.Lines {
+						if pluginLineKey(fresh) == lineKey && strings.TrimSpace(fresh.URL) != "" {
+							ftk := strings.TrimPrefix(strings.TrimSpace(fresh.URL), "resolve://")
+							if ftk != "" && ftk != ticket {
+								resolved, rerr = inst.ResolveLine(rctx, ftk)
+							}
+							break
+						}
+					}
 				}
 			}
-			if shared > 1 {
-				pref = pluginFirstNonEmpty(line.ID, line.Label, pref)
+			rcancel()
+			if rerr != nil {
+				err = rerr
+			} else {
+				if resolved.ID == "" {
+					resolved.ID = line.ID
+				}
+				if resolved.ProviderID == "" {
+					resolved.ProviderID = line.ProviderID
+				}
+				if resolved.Label == "" {
+					resolved.Label = lbl
+				}
+				targetLine = resolved
+				cacheTicket = true
+			}
+		case tok != "" && inst != nil:
+			rctx, rcancel := context.WithTimeout(ctx, pluginRequestTimeout)
+			stream, perr := inst.ResolvePlayable(rctx, tok, pref)
+			rcancel()
+			if perr != nil {
+				err = perr
+			} else {
+				targetLine = plugin.LineOption{
+					ID:         line.ID,
+					ProviderID: pluginFirstNonEmpty(stream.ProviderID, line.ProviderID),
+					Label:      pluginFirstNonEmpty(stream.Label, lbl),
+					URL:        stream.StreamURL,
+					URLKind:    stream.URLKind,
+				}
+				if len(stream.Headers) > 0 {
+					headers = stream.Headers
+				}
+				newLines = stream.Lines
+			}
+		default:
+			err = errors.New("未解析到有效视频流地址")
+		}
+
+		var mediaPlayers players
+		rawURL := strings.TrimSpace(targetLine.URL)
+		if err == nil {
+			if rawURL == "" {
+				err = errors.New("未解析到有效视频流地址")
+			} else {
+				mediaPlayers, err = openFn(ctx, rawURL, media.StreamOptions{Headers: headers, Client: mc}, native)
 			}
 		}
-		a.pluginResolveAndPlay(p, pl, tok, pref, pos)
-	}
+
+		a.post(func() {
+			if !a.pluginAlive(p) || p.player != pl || pl.loadGen != gen || ctx.Err() != nil {
+				mediaPlayers.close()
+				cancel()
+				return
+			}
+			pl.loading = false
+			pl.cancel = nil
+			pl.status = ""
+			pl.switchingLineKey = ""
+			cancel()
+
+			if len(newLines) > 0 {
+				if enriched := p.enrichLines(newLines); len(enriched) > 0 {
+					pl.lines = enriched
+				}
+			}
+			if err != nil {
+				mediaPlayers.close()
+				if pl.failedLines == nil {
+					pl.failedLines = map[string]bool{}
+				}
+				pl.failedLines[lineKey] = true
+				if pl.pl.vp != nil && pl.pl.vp.Err() == nil {
+					if pl.stream.ProviderID != "" {
+						pl.wantProviderID = pl.stream.ProviderID
+					}
+					a.toast = tl(fmt.Sprintf("%s 暂不可用", lbl))
+				} else {
+					pl.errMsg = err.Error()
+				}
+				return
+			}
+
+			if cacheTicket {
+				pl.cacheResolvedLine(lineKey, targetLine)
+			}
+			if pl.failedLines != nil {
+				delete(pl.failedLines, lineKey)
+			}
+
+			swapPos := fallbackPos
+			keepAliveVideo := pl.pl.vp != nil && pl.pl.vp.Err() == nil
+			if keepAliveVideo {
+				if cur := pl.currentPos(); cur > 0 {
+					swapPos = cur
+				}
+				wasPaused = pl.paused
+			}
+			pl.pl.close()
+			pl.pl = mediaPlayers
+
+			pl.stream.StreamURL = rawURL
+			if targetLine.URLKind != "" {
+				pl.stream.URLKind = targetLine.URLKind
+			}
+			pl.stream.ProviderID = targetLine.ProviderID
+			pl.stream.Label = pluginLineOptionLabel(targetLine)
+			if len(headers) > 0 {
+				pl.stream.Headers = headers
+			}
+			if targetLine.ProviderID != "" {
+				pl.wantProviderID = targetLine.ProviderID
+			}
+			pl.errMsg = ""
+			pl.finished = false
+
+			if dur := pl.duration(); dur > 2*time.Second && swapPos >= dur-time.Second {
+				swapPos = 0
+			}
+			pl.applySpeed(a.speedOf(p.mode()))
+			if swapPos > 0 {
+				pl.seekMedia(swapPos)
+			}
+			volumeNow.Store(a.loudness())
+			if keepAliveVideo {
+				pl.paused = wasPaused
+			} else {
+				pl.paused = pauseOnOpen()
+			}
+			if pl.paused {
+				pl.pauseMedia()
+			} else {
+				pl.playMedia(a.sound(p.mode()))
+			}
+			if !a.dmOff && !pl.dmLoaded && !pl.dmLoading && p.hasCap(plugin.CapDanmaku) {
+				a.pluginEnsureDanmakuFor(p, pl)
+			}
+			a.pluginCheckpointFor(p, true)
+		})
+	}()
 }
 
 func pluginStreamMatchesPreference(stream plugin.ResolvedStream, pref string) bool {
@@ -1408,7 +1751,7 @@ func (a *app) pluginTick(p *pluginApp, pl *pluginPlayer, at, dur time.Duration) 
 	if verr := pl.pl.vp.Err(); verr != nil && !errors.Is(verr, io.EOF) && !pl.loading {
 		if !pl.autoRetried && len(pl.lines) > 1 {
 			for _, l := range pl.lines {
-				if !pluginIsLineActive(pl, l) {
+				if !pluginIsLineActive(pl, l) && !pl.failedLines[pluginLineKey(l)] {
 					pl.autoRetried = true
 					a.pluginSelectLine(p, pl, l)
 					return
@@ -1441,8 +1784,10 @@ func (a *app) pluginTick(p *pluginApp, pl *pluginPlayer, at, dur time.Duration) 
 			nextTok := strings.TrimSpace(pl.stream.NextEpisodeToken)
 			a.post(func() {
 				if a.pluginAlive(p) && p.player == pl {
+					pl.wantEpID = ""
 					pl.wantEpToken = nextTok
 					pl.wantEpNum++
+					pl.resetEpisodeLinesState()
 					pl.dmLoaded, pl.dmLoading, pl.danmaku, pl.dm = false, false, nil, dmField{}
 					a.pluginResolveAndPlay(p, pl, nextTok, pl.wantProviderID, 0)
 				}
@@ -1498,7 +1843,7 @@ func (a *app) pluginSideLines(p *pluginApp, pl *pluginPlayer) func() []sideOptio
 			l := line
 			out = append(out, sideOption{
 				label: pluginLineOptionLabel(l),
-				on:    pluginIsLineActive(pl, l),
+				on:    pluginIsLineSelected(pl, l),
 				pick:  func() { a.pluginSelectLine(p, pl, l) },
 			})
 		}
@@ -1643,45 +1988,81 @@ func (a *app) pluginLineAndDanmakuBar(c *ui.Context, p *pluginApp, pl *pluginPla
 	hasDM := p.hasCap(plugin.CapDanmaku)
 	ui.Column(c.Key(prefix+"-line-dm-bar")).Radius(0, 0, 8, 8).Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		if len(pl.lines) > 0 {
-			ui.Row(c.Key(prefix+"-lines-row")).Padding(8, 12).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, tl("播放线路")).FontSize(12).FontWeight(600).TextColor(pal.muted).Shrink(0)
-				maxShow := min(12, len(pl.lines))
-				for i := range maxShow {
-					l := pl.lines[i]
-					active := pluginIsLineActive(pl, l)
-					lbl := pluginLineOptionLabel(l)
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-line-pill:%d:%s:%s", prefix, i, l.ProviderID, l.ID))).
-						Height(25).PaddingX(10).Radius(6).Center().FocusRing(false).Label(rawStr(lbl))
-					if active {
-						btn.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.45))
-					} else {
-						btn.Background(onOff(btn.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
+			linesRow := func() {
+				ui.Row(c.Key(prefix+"-lines-row")).Padding(8, 12).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, tl("播放线路")).FontSize(12).FontWeight(600).TextColor(pal.muted).Shrink(0)
+					maxShow := len(pl.lines)
+					if !pl.linesExpanded {
+						maxShow = min(12, len(pl.lines))
 					}
-					btn.Children(func() {
-						rawText(c, lbl).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-							TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
-					})
-					if btn.Clicked() {
-						a.pluginSelectLine(p, pl, l)
+					shownSelected := false
+					renderLinePill := func(i int, l plugin.LineOption) {
+						selected := pluginIsLineSelected(pl, l)
+						if selected {
+							shownSelected = true
+						}
+						failed := pl.failedLines[pluginLineKey(l)] && !selected
+						lbl := pluginLineOptionLabel(l)
+						btn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-line-pill:%d:%s:%s", prefix, i, l.ProviderID, l.ID))).
+							Height(25).PaddingX(10).Radius(6).Center().FocusRing(false).Label(rawStr(lbl))
+						if selected {
+							btn.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.45))
+						} else {
+							btn.Background(onOff(btn.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
+						}
+						textCol := pal.text
+						if selected {
+							textCol = pal.accent
+						} else if failed {
+							textCol = pal.faint
+						}
+						btn.Children(func() {
+							rawText(c, lbl).FontSize(11.5).FontWeight(onOff(selected, 600, 500)).
+								TextColor(textCol).SingleLine()
+						})
+						if btn.Clicked() {
+							a.pluginSelectLine(p, pl, l)
+						}
 					}
-				}
-				if len(pl.lines) > maxShow {
-					moreBtn := ui.ButtonBase(c.Key(prefix+"-lines-more")).Height(25).PaddingX(9).Radius(6).Center().
-						FocusRing(false).Label(tl("更多线路")).Background(pal.pillBg).Border(1, pal.hairline)
-					moreBtn.Children(func() {
-						ui.Text(c, tl(fmt.Sprintf("全部 %d 条线路", len(pl.lines)))).FontSize(11.5).TextColor(pal.muted).SingleLine()
-					})
-					if moreBtn.Clicked() {
-						pl.lineOpen = !pl.lineOpen
+					for i := range maxShow {
+						renderLinePill(i, pl.lines[i])
 					}
-				}
-				if !hasDM && !pl.drawerOpen {
-					ui.Spacer(c)
-					if openSideButton(c, prefix+"-open-sidebar") {
-						pl.drawerOpen = true
+					if !pl.linesExpanded && !shownSelected {
+						for i := maxShow; i < len(pl.lines); i++ {
+							if pluginIsLineSelected(pl, pl.lines[i]) {
+								renderLinePill(i, pl.lines[i])
+								break
+							}
+						}
 					}
-				}
-			})
+					if len(pl.lines) > 12 {
+						moreLbl := fmt.Sprintf("全部 %d 条线路", len(pl.lines))
+						if pl.linesExpanded {
+							moreLbl = "收起线路"
+						}
+						moreBtn := ui.ButtonBase(c.Key(prefix+"-lines-more")).Height(25).PaddingX(9).Radius(6).Center().
+							FocusRing(false).Label(tl(onOff(pl.linesExpanded, "收起线路", "更多线路"))).Border(1, pal.hairline)
+						moreBtn.Background(onOff(moreBtn.Hovered(), pal.hover, pal.pillBg))
+						moreBtn.Children(func() {
+							ui.Text(c, tl(moreLbl)).FontSize(11.5).TextColor(pal.muted).SingleLine()
+						})
+						if moreBtn.Clicked() {
+							pl.linesExpanded = !pl.linesExpanded
+						}
+					}
+					if !hasDM && !pl.drawerOpen {
+						ui.Spacer(c)
+						if openSideButton(c, prefix+"-open-sidebar") {
+							pl.drawerOpen = true
+						}
+					}
+				})
+			}
+			if pl.linesExpanded && len(pl.lines) > 20 {
+				ui.Scroll(c.Key(prefix + "-lines-scroll")).MaxHeight(118).FillWidth().Children(linesRow)
+			} else {
+				linesRow()
+			}
 			if hasDM {
 				ui.Box(c).Height(1).Background(pal.hairline)
 			}
@@ -2071,10 +2452,20 @@ func (a *app) pluginStageStatusOverlay(c *ui.Context, p *pluginApp, pl *pluginPl
 				}
 				if len(pl.lines) > 1 {
 					if ui.Button(c.Key(prefix+"-err-switch-line"), tl("切换备用线路")).Clicked() {
+						picked := false
 						for _, l := range pl.lines {
-							if !pluginIsLineActive(pl, l) {
+							if !pluginIsLineActive(pl, l) && !pl.failedLines[pluginLineKey(l)] {
 								a.pluginSelectLine(p, pl, l)
+								picked = true
 								break
+							}
+						}
+						if !picked {
+							for _, l := range pl.lines {
+								if !pluginIsLineActive(pl, l) {
+									a.pluginSelectLine(p, pl, l)
+									break
+								}
 							}
 						}
 					}
@@ -2087,12 +2478,20 @@ func (a *app) pluginStageStatusOverlay(c *ui.Context, p *pluginApp, pl *pluginPl
 		seekSpinner(c, prefix+"-seek-wait")
 	}
 	if pl.loading || (pl.detailLoading && pl.pl.vp == nil) {
-		ui.Column(c.Key(prefix + "-player-loading")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().ZIndex(13).Children(func() {
-			ui.Row(c).Padding(10, 16).Radius(10).Background(ui.RGBA(0, 0, 0, 0.62)).PassThrough().Children(func() {
-				defStatus := fmt.Sprintf("正在解析 %s 播放线路…", p.displayLabel())
-				ui.Text(c, tl(pluginFirstNonEmpty(pl.status, defStatus))).FontSize(13).TextColor(white).PassThrough()
+		defStatus := fmt.Sprintf("正在解析 %s 播放线路…", p.displayLabel())
+		statusTxt := pluginFirstNonEmpty(pl.status, defStatus)
+		if pl.pl.vp != nil && pl.pl.vp.Err() == nil && pl.switchingLineKey != "" {
+			ui.Row(c.Key(prefix+"-player-switching")).Absolute().Top(14).Right(14).Padding(7, 12).Radius(8).
+				Background(ui.RGBA(0, 0, 0, 0.66)).PassThrough().ZIndex(13).Children(func() {
+				ui.Text(c, tl(statusTxt)).FontSize(12).FontWeight(600).TextColor(white).PassThrough()
 			})
-		})
+		} else {
+			ui.Column(c.Key(prefix + "-player-loading")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().ZIndex(13).Children(func() {
+				ui.Row(c).Padding(10, 16).Radius(10).Background(ui.RGBA(0, 0, 0, 0.62)).PassThrough().Children(func() {
+					ui.Text(c, tl(statusTxt)).FontSize(13).TextColor(white).PassThrough()
+				})
+			})
+		}
 	}
 }
 
@@ -2321,16 +2720,23 @@ func (a *app) pluginLineMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) {
 		ui.Scroll(c.Key(prefix + "-line-menu-scroll")).MaxHeight(300).Gap(2).Children(func() {
 			for i, opt := range pl.lines {
 				l := opt
-				active := pluginIsLineActive(pl, l)
+				active := pluginIsLineSelected(pl, l)
+				failed := pl.failedLines[pluginLineKey(l)] && !active
 				optLbl := pluginLineOptionLabel(l)
 				row := ui.ButtonBase(c.Key(fmt.Sprintf("%s-line-opt:%d:%s", prefix, i, l.ID))).Role(ui.RoleMenuItemRadio).Checked(active).
 					Height(30).PaddingX(10).Radius(7).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(rawStr(optLbl))
 				if row.Hovered() {
 					row.Background(vid.press)
 				}
+				textCol := vid.text
+				if active {
+					textCol = vid.accent
+				} else if failed {
+					textCol = vid.faint
+				}
 				row.Children(func() {
 					rawText(c, optLbl).FontSize(12.5).FontWeight(onOff(active, 700, 500)).
-						TextColor(onOff(active, vid.accent, vid.text)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+						TextColor(textCol).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				})
 				if row.Clicked() {
 					pl.lineOpen = false

@@ -713,7 +713,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 			})
 			ui.Box(c).Height(1).Background(pal.hairline)
 		}
-		ui.Row(c.Key("split-side-bar")).Height(44).PaddingX(10).Gap(4).AlignItems(ui.Center).Background(pal.raised).Children(func() {
+		ui.Row(c.Key("split-side-bar")).Height(onOff(detached, float32(52), 44)).PaddingX(onOff(detached, float32(16), 10)).Gap(onOff(detached, float32(6), 4)).AlignItems(ui.Center).Background(pal.raised).Children(func() {
 			if detached {
 				a.detachedSideHeader(c, sp, book, sideW)
 				return
@@ -742,6 +742,9 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 				a.splitClose()
 			}
 		})
+		if detached {
+			ui.Box(c).Height(1).Background(pal.hairline)
+		}
 		if book {
 			ui.Column(c.Key("split-side-book")).Grow(1).MinHeight(0).Clip().Children(func() { a.fqView(c) })
 			return

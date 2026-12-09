@@ -56,6 +56,12 @@ type adapter interface {
 	Close()
 }
 
+// multiSearcher is an optional adapter capability for modes whose single-mode
+// search returns categorized sections (e.g. users, live rooms, videos).
+type multiSearcher interface {
+	SearchMulti(ctx context.Context, q, cursor string) ([]SearchSection, error)
+}
+
 // FeedQuery is GET /modes/{mode}/feed.
 type FeedQuery struct {
 	Channel string

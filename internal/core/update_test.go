@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"douyin/internal/netproxy"
 )
 
 // The names v0.2.91 published, as SHA256SUMS lists them.
@@ -209,5 +214,50 @@ func TestUpdateSaysWhenTheBoxIsCurrent(t *testing.T) {
 	call(t, c, "GET", "/api/v1/update?abis=armeabi-v7a", nil, &u)
 	if u.Newer || u.Latest != "0.2.91" || u.Asset != "" {
 		t.Fatalf("current box = %+v", u)
+	}
+}
+
+func TestUpdateCheckFallsBackToGitHubWhenPrimaryR2Stalls(t *testing.T) {
+	var sums strings.Builder
+	for _, name := range releasedAPKs {
+		name = strings.Replace(name, "0.2.91", "0.3.1", 1)
+		fmt.Fprintf(&sums, "%s  %s\n", strings.Repeat("a", 64), name)
+	}
+	oldClient := updateClient
+	updateClient = &http.Client{
+		Transport: netproxy.WithReleaseMirror(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "dl.imclawd.tech" {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			switch strings.TrimPrefix(req.URL.Path, "/margbug01/MyDouyin/releases/latest/download/") {
+			case "SHA256SUMS":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums.String())), Request: req}, nil
+			case "update-linux-amd64.json":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"version":"0.3.1","notes":"- 修复更新\n"}`)), Request: req}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			}
+		})),
+	}
+	t.Cleanup(func() { updateClient = oldClient })
+
+	c := startCore(t, Config{AppVersion: "0.3.0-tv"})
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.Info().APIBaseURL+"/api/v1/update?abis=armeabi-v7a,armeabi", nil)
+	req.Header.Set("Authorization", "Bearer "+c.Info().Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("checkUpdate request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("checkUpdate with stalled R2 primary = %d: %s", resp.StatusCode, b)
+	}
+	var u TVUpdate
+	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil || !u.Newer || u.Latest != "0.3.1" || u.Asset != "mydouyin-tv-0.3.1-armeabi-v7a.apk" {
+		t.Fatalf("decoded update = %+v, err=%v", u, err)
 	}
 }

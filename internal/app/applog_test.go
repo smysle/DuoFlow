@@ -122,3 +122,72 @@ func TestCrashLogRestoredAfterOverwrite(t *testing.T) {
 		t.Fatalf("diagnostics missed restored crash log:\n%s", d)
 	}
 }
+
+func TestDisplayDiagnosticsFormattingAndOverlayMatch(t *testing.T) {
+	t.Parallel()
+	if got := formatDXGIDisplay(true, 2560, 1440, 10, 12, 1000); got != "主屏 2560x1440 10bit HDR10 (PQ/BT.2020) Max 1000 nits" {
+		t.Fatalf("HDR10 display = %q", got)
+	}
+	if got := formatDXGIDisplay(false, 1920, 1080, 8, 0, 270); got != "副屏 1920x1080 8bit SDR (sRGB)" {
+		t.Fatalf("SDR display = %q", got)
+	}
+	if got := formatDXGIDisplay(true, 3840, 2160, 10, 1, 600); got != "主屏 3840x2160 10bit HDR (scRGB) Max 600 nits" {
+		t.Fatalf("scRGB display = %q", got)
+	}
+	for _, wantMatch := range []string{"RTSSHooks64.dll", "GamePP64.dll", "nvspcap64.dll", "NvCamera64.dll", "ReShade64.dll", "NahimicOSD.dll"} {
+		if !matchOverlayDLL(wantMatch) {
+			t.Errorf("expected overlay DLL match for %q", wantMatch)
+		}
+	}
+	for _, wantSkip := range []string{"d3d11.dll", "dxgi.dll", "gpprefcl.dll", "kernel32.dll", "MyDouyin.exe"} {
+		if matchOverlayDLL(wantSkip) {
+			t.Errorf("unexpected overlay DLL match for %q", wantSkip)
+		}
+	}
+}
+
+func TestSoftwareRenderSettingAndEnv(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := &app{settingsFile: file, softwareRender: true}
+	if err := a.flushSettings(); err != nil {
+		t.Fatalf("flushSettings: %v", err)
+	}
+
+	loaded := &app{}
+	loaded.loadSettings(file)
+	if !loaded.softwareRender {
+		t.Fatal("softwareRender did not survive settings round-trip")
+	}
+	if !loaded.current().equal(a.current()) {
+		t.Fatal("settings.equal mismatch after softwareRender round-trip")
+	}
+
+	// Non-Windows platforms ignore softwareRender env activation.
+	t.Setenv("MYGO_GPU", "")
+	os.Unsetenv("MYGO_GPU")
+	if applySoftwareRenderEnv("darwin", true) {
+		t.Fatal("applySoftwareRenderEnv should be no-op on darwin")
+	}
+	// Windows enables MYGO_GPU=0 when unset and softwareRender is on.
+	if !applySoftwareRenderEnv("windows", true) {
+		t.Fatal("applySoftwareRenderEnv should enable MYGO_GPU=0 on windows")
+	}
+	if got := os.Getenv("MYGO_GPU"); got != "0" {
+		t.Fatalf("MYGO_GPU = %q, want 0", got)
+	}
+	if got := loaded.diagnostics(); !strings.Contains(got, "渲染模式：软件渲染（MYGO_GPU=0）") {
+		t.Fatalf("diagnostics missing software render mode:\n%s", got)
+	}
+
+	// Explicit MYGO_GPU env var is never overwritten.
+	t.Setenv("MYGO_GPU", "1")
+	if applySoftwareRenderEnv("windows", true) {
+		t.Fatal("applySoftwareRenderEnv overwrote explicit MYGO_GPU")
+	}
+	if got := os.Getenv("MYGO_GPU"); got != "1" {
+		t.Fatalf("MYGO_GPU = %q, want 1", got)
+	}
+	if got := loaded.renderModeSummary(); !strings.Contains(got, "兼容渲染待重启生效") {
+		t.Fatalf("renderModeSummary = %q, want pending-restart note", got)
+	}
+}
