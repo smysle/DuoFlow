@@ -32,7 +32,7 @@
 
 <br>
 
-<img src="docs/screenshots/hero.webp" width="880" alt="DuoFlow 客户端界面展示">
+<img src="docs/screenshots/duoflow-hero.webp" width="900" alt="DuoFlow iPhone Duo 客户端界面展示">
 
 </div>
 
@@ -40,6 +40,16 @@
 > **开源协议与上游致谢**：DuoFlow 基于开源项目 [margbug01/MyDouyin](https://github.com/margbug01/MyDouyin) 遵循 [Apache License 2.0](LICENSE) 衍生开发，保留全部上游核心引擎、桌面端与 Android TV 能力，并深度新增面向 **iPhone Duo 折叠屏与 iOS 17+** 的原生 SwiftUI + 内嵌纯 Go 核心（`DuoFlowCore.xcframework`）客户端。完整第三方声明见 [NOTICE](NOTICE)。
 >
 > DuoFlow 与抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、番茄小说、虎牙、斗鱼、喜马拉雅等平台均无官方关联。所有账号凭证、观看历史与片源均仅保存在本地，零遥测收集；TVBox / 网盘 / 直播源与插件均由用户自行添加，请自行确保合法合规使用。
+
+---
+
+## 界面预览（iPhone Duo 展开态实机截图）
+
+| 多平台发现页（展开 180° · 左侧完整导航栏） | 折痕分栏播放与 60/120Hz 弹幕 |
+| :---: | :---: |
+| <img src="docs/screenshots/duoflow-discover.webp" width="430" alt="多平台发现页"> | <img src="docs/screenshots/duoflow-player.webp" width="430" alt="折痕分栏播放与弹幕"> |
+| **物理折痕双页书本阅读（番茄小说）** | **双栏设置、插件管理与客厅伴侣** |
+| <img src="docs/screenshots/duoflow-reader.webp" width="430" alt="物理折痕双页书本阅读"> | <img src="docs/screenshots/duoflow-settings.webp" width="430" alt="双栏设置与伴侣"> |
 
 ---
 

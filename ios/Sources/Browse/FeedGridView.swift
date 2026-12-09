@@ -644,6 +644,19 @@ internal struct MediaCardCoverView: View {
         onAccentColor ?? DuoTheme.onAccentColor(for: card.source)
     }
 
+    /// Suppresses `card.badge` when it merely duplicates the bottom-right formatted duration pill.
+    private var effectiveTopBadge: String? {
+        let trimmed = card.badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if bottomTrailingBadge != nil,
+           trimmed.contains(":"),
+           trimmed.unicodeScalars.allSatisfy({ CharacterSet.decimalDigits.contains($0) || $0 == ":" })
+        {
+            return nil
+        }
+        return trimmed
+    }
+
     private var episodeTag: String? {
         if card.episode > 0 && card.totalEpisodes > 0 {
             return card.source.isReaderMode
@@ -729,8 +742,8 @@ internal struct MediaCardCoverView: View {
                             foreground: DuoTheme.background
                         )
                         .padding(6)
-                    } else if !card.badge.isEmpty {
-                        badgePill(text: card.badge, fill: Color.black.opacity(0.68))
+                    } else if let badge = effectiveTopBadge {
+                        badgePill(text: badge, fill: Color.black.opacity(0.68))
                             .padding(6)
                     } else if let ep = episodeTag {
                         badgePill(text: ep, fill: Color.black.opacity(0.68))
@@ -752,7 +765,7 @@ internal struct MediaCardCoverView: View {
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Color.black.opacity(0.62)))
                         .padding(6)
-                    } else if !card.badge.isEmpty, let ep = episodeTag {
+                    } else if effectiveTopBadge != nil, let ep = episodeTag {
                         badgePill(text: ep, fill: Color.black.opacity(0.62))
                             .padding(6)
                     }

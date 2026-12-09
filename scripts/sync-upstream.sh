@@ -74,6 +74,7 @@ git diff --binary "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
 	':(exclude)README.en.md' \
 	':(exclude)NOTICE' \
 	':(exclude)AGENTS.md' \
+	':(exclude)docs/screenshots/duoflow-*' \
 	':(exclude)ios/**' \
 	':(exclude)cmd/ioscore/**' \
 	':(exclude)scripts/build-ios*.sh' \

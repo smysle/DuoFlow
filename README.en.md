@@ -32,7 +32,7 @@
 
 <br>
 
-<img src="docs/screenshots/hero.webp" width="880" alt="DuoFlow Client Showcase">
+<img src="docs/screenshots/duoflow-hero.webp" width="900" alt="DuoFlow iPhone Duo Client Showcase">
 
 </div>
 
@@ -40,6 +40,16 @@
 > **License & Upstream Attribution**: DuoFlow is derived from [margbug01/MyDouyin](https://github.com/margbug01/MyDouyin) under the [Apache License 2.0](LICENSE). It preserves the pure-Go core, desktop client, and Android TV client while adding a native **iPhone Duo / iOS 17+** SwiftUI client powered by an in-process Go XCFramework (`DuoFlowCore.xcframework`). See [NOTICE](NOTICE) for full copyright and third-party notices.
 >
 > DuoFlow is an independent open-source project with zero official affiliation with any content platform. All sessions, history, and user-added subscriptions stay strictly local with zero telemetry.
+
+---
+
+## Screenshots (iPhone Duo Unfolded)
+
+| Multi-Platform Discover (180° Unfolded) | Split-Screen Playback & 60/120Hz Danmaku |
+| :---: | :---: |
+| <img src="docs/screenshots/duoflow-discover.webp" width="430" alt="Multi-Platform Discover"> | <img src="docs/screenshots/duoflow-player.webp" width="430" alt="Split-Screen Playback and Danmaku"> |
+| **Crease-Aligned Two-Page Spread Reader** | **Adaptive Settings, Plugins & Companion** |
+| <img src="docs/screenshots/duoflow-reader.webp" width="430" alt="Two-Page Spread Reader"> | <img src="docs/screenshots/duoflow-settings.webp" width="430" alt="Adaptive Settings and Companion"> |
 
 ---
 
