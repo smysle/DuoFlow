@@ -19,6 +19,7 @@ public enum DuoTheme {
     public static let accentPurple = Color(hex: "#A855F7")
     public static let accent = Color(hex: "#FE2C55")
     public static let qrPlaceholderInk = Color(hex: "#52525B")
+    public static let audioStageBackdrop = Color(hex: "#0A0706")
 
     // Fanqie warm dark paper & daylight sepia palette
     public static let readerDarkPaper = Color(hex: "#15140F")
@@ -28,6 +29,11 @@ public enum DuoTheme {
     public static let readerLightInk = Color(hex: "#24221F")
     public static let readerLightMuted = Color(hex: "#5F594F")
     public static let readerNotice = Color(hex: "#D99A44")
+    public static let readerNoticeLight = Color(hex: "#9A5B13")
+
+    public static func readerNotice(darkPaper: Bool) -> Color {
+        darkPaper ? readerNotice : readerNoticeLight
+    }
 
     public static func canvasBackground(oledBlack: Bool) -> Color {
         oledBlack ? oledBackground : background

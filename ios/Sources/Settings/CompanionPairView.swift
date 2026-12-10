@@ -14,17 +14,29 @@ private final class CompanionBonjourScanner: ObservableObject {
     @Published private(set) var notice: String = ""
 
     private let worker: BonjourBrowserWorker
+    private var scanGeneration: UInt64 = 0
 
     init() {
         self.worker = BonjourBrowserWorker()
-        self.worker.onUpdate = { [weak self] peers in
+        self.worker.onUpdate = { [weak self] generation, peers in
             Task { @MainActor in
-                self?.peers = peers
+                guard let self, self.scanGeneration == generation else { return }
+                self.peers = peers
             }
         }
-        self.worker.onNotice = { [weak self] message in
+        self.worker.onNotice = { [weak self] generation, message in
             Task { @MainActor in
-                self?.notice = message
+                guard let self, self.scanGeneration == generation else { return }
+                self.notice = message
+            }
+        }
+        self.worker.onScanningStopped = { [weak self] generation, message in
+            Task { @MainActor in
+                guard let self, self.scanGeneration == generation else { return }
+                self.isScanning = false
+                if let message {
+                    self.notice = message
+                }
             }
         }
     }
@@ -34,13 +46,18 @@ private final class CompanionBonjourScanner: ObservableObject {
     }
 
     func start() {
+        scanGeneration &+= 1
+        let generation = scanGeneration
         isScanning = true
+        peers = []
         notice = ""
-        worker.start()
+        worker.start(generation: generation)
     }
 
     func stop() {
+        scanGeneration &+= 1
         isScanning = false
+        peers = []
         worker.stop()
     }
 }
@@ -48,11 +65,13 @@ private final class CompanionBonjourScanner: ObservableObject {
 private final class BonjourBrowserWorker: @unchecked Sendable {
     static let serviceType = "_mydouyin-companion._tcp"
 
-    var onUpdate: (([CompanionPeer]) -> Void)?
-    var onNotice: ((String) -> Void)?
+    var onUpdate: (@Sendable (UInt64, [CompanionPeer]) -> Void)?
+    var onNotice: (@Sendable (UInt64, String) -> Void)?
+    var onScanningStopped: (@Sendable (UInt64, String?) -> Void)?
 
     private let queue = DispatchQueue(label: "com.smysle.duoflow.companion.bonjour")
     private var browser: NWBrowser?
+    private var currentGeneration: UInt64 = 0
     private var resolvers: [String: NWConnection] = [:]
     private var resolvedPeers: [String: CompanionPeer] = [:]
 
@@ -69,31 +88,45 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
         resolvedPeers.removeAll()
     }
 
-    func start() {
+    func start(generation: UInt64) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.stopLocked()
+            self.stopLocked(emitEmpty: false)
+            self.currentGeneration = generation
             let params = NWParameters()
             params.includePeerToPeer = false
             let browser = NWBrowser(
                 for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil),
                 using: params
             )
-            browser.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
+            browser.stateUpdateHandler = { [weak self, weak browser] state in
+                guard let self, let browser, self.browser === browser, self.currentGeneration == generation else { return }
                 switch state {
                 case .failed(let error):
-                    self.onNotice?("Bonjour 局域网发现受限（\(error.localizedDescription)），已回退到 Core 探测与手动输入。")
+                    browser.stateUpdateHandler = nil
+                    browser.browseResultsChangedHandler = nil
+                    browser.cancel()
+                    self.browser = nil
+                    self.onScanningStopped?(
+                        generation,
+                        "Bonjour 局域网发现受限（\(error.localizedDescription)），已回退到 Core 探测与手动输入。"
+                    )
+                case .cancelled:
+                    browser.stateUpdateHandler = nil
+                    browser.browseResultsChangedHandler = nil
+                    self.browser = nil
+                    self.onScanningStopped?(generation, nil)
                 case .waiting(let error):
-                    self.onNotice?("等待局域网权限或网络就绪（\(error.localizedDescription)）…")
+                    self.onNotice?(generation, "等待局域网权限或网络就绪（\(error.localizedDescription)）…")
                 case .ready:
-                    self.onNotice?("")
+                    self.onNotice?(generation, "")
                 default:
                     break
                 }
             }
-            browser.browseResultsChangedHandler = { [weak self] results, _ in
-                self?.handleResultsLocked(results)
+            browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+                guard let self, let browser, self.browser === browser, self.currentGeneration == generation else { return }
+                self.handleResultsLocked(results)
             }
             self.browser = browser
             browser.start(queue: self.queue)
@@ -102,11 +135,12 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
 
     func stop() {
         queue.async { [weak self] in
-            self?.stopLocked()
+            self?.stopLocked(emitEmpty: true)
         }
     }
 
-    private func stopLocked() {
+    private func stopLocked(emitEmpty: Bool) {
+        let generation = currentGeneration
         browser?.stateUpdateHandler = nil
         browser?.browseResultsChangedHandler = nil
         browser?.cancel()
@@ -117,7 +151,9 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
         }
         resolvers.removeAll()
         resolvedPeers.removeAll()
-        onUpdate?([])
+        if emitEmpty {
+            onUpdate?(generation, [])
+        }
     }
 
     private func handleResultsLocked(_ results: Set<NWBrowser.Result>) {
@@ -204,7 +240,13 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
                 if self.resolvers[key] === conn {
                     self.resolvers.removeValue(forKey: key)
                 }
-            case .failed, .cancelled:
+            case .failed:
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+                if self.resolvers[key] === conn {
+                    self.resolvers.removeValue(forKey: key)
+                }
+            case .cancelled:
                 conn.stateUpdateHandler = nil
                 if self.resolvers[key] === conn {
                     self.resolvers.removeValue(forKey: key)
@@ -229,7 +271,7 @@ private final class BonjourBrowserWorker: @unchecked Sendable {
         let sorted = resolvedPeers.values.sorted { lhs, rhs in
             lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
-        onUpdate?(sorted)
+        onUpdate?(currentGeneration, sorted)
     }
 
     private static func extractHostPort(from endpoint: NWEndpoint) -> (String, Int)? {
@@ -305,6 +347,7 @@ public struct CompanionPairView: View {
     public let isActive: Bool
     public let onToast: ((String) -> Void)?
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bonjourScanner = CompanionBonjourScanner()
 
     @State private var goDiscoveredPeers: [CompanionPeer] = []
@@ -369,6 +412,9 @@ public struct CompanionPairView: View {
             syncDiscoveryLifecycle()
         }
         .onChange(of: isActive) { _, _ in
+            syncDiscoveryLifecycle()
+        }
+        .onChange(of: scenePhase) { _, _ in
             syncDiscoveryLifecycle()
         }
         .onChange(of: status.paired) { _, _ in
@@ -786,7 +832,7 @@ public struct CompanionPairView: View {
     // MARK: - Actions
 
     private func syncDiscoveryLifecycle() {
-        if isActive && !status.paired {
+        if isActive && scenePhase == .active && !status.paired {
             if !bonjourScanner.isScanning && !isGoDiscovering {
                 startCombinedDiscovery()
             }
@@ -796,6 +842,10 @@ public struct CompanionPairView: View {
     }
 
     private func startCombinedDiscovery(clearFeedback: Bool = false) {
+        guard scenePhase == .active else {
+            stopDiscovery()
+            return
+        }
         discoveryTask?.cancel()
         discoveryGeneration += 1
         let generation = discoveryGeneration

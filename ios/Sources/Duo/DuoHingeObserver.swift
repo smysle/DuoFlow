@@ -35,15 +35,57 @@ private final class DuoChromeStateOwner: ObservableObject {
     let state = DuoChromeState()
 }
 
+// MARK: - App-Wide Orientation Lock Bridge
+
+/// App-wide supported orientation state synchronized from `DuoHingeHostViewController`
+/// so `UIApplicationDelegate` / `UIWindowSceneDelegate` enforce stage `.portrait` / `.landscape`
+/// orientation locks against physical device rotation.
+@MainActor
+public enum DuoOrientationLock {
+    public private(set) static var supportedInterfaceOrientations: UIInterfaceOrientationMask = .allButUpsideDown
+
+    public static func setPreference(_ preference: DuoOrientationPreference) {
+        supportedInterfaceOrientations = mask(for: preference)
+    }
+
+    public static func mask(for preference: DuoOrientationPreference) -> UIInterfaceOrientationMask {
+        switch preference {
+        case .automatic:
+            return .allButUpsideDown
+        case .portrait:
+            return .portrait
+        case .landscape:
+            return .landscape
+        }
+    }
+}
+
+public extension DuoLayoutMetrics {
+    /// Quantizes raw hardware hinge radians to whole degrees so sub-degree sensor jitter
+    /// does not invalidate every `@ObservedObject var postureStore` screen across the app.
+    static func quantizedHingeAngleRadians(_ rawAngle: CGFloat?) -> CGFloat? {
+        guard let rawAngle, rawAngle.isFinite, rawAngle >= 0 else {
+            return nil
+        }
+        return (rawAngle * 180.0 / .pi).rounded() * .pi / 180.0
+    }
+}
+
 private struct DuoChromePreferencesModifier: ViewModifier {
     @ObservedObject var chromeState: DuoChromeState
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         let prefs = chromeState.preferences
-        content
+        let base = content
             .statusBarHidden(prefs.prefersStatusBarHidden)
             .persistentSystemOverlays(prefs.prefersHomeIndicatorAutoHidden ? .hidden : .automatic)
             .defersSystemGestures(on: prefs.deferSystemGestures ? .all : [])
+        if #available(iOS 27.1, *) {
+            base.toolbarVerticalBehavior(prefs.disableVerticalBar ? .disabled : .automatic)
+        } else {
+            base
+        }
     }
 }
 
@@ -274,7 +316,7 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     }
 
     public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        Self.orientationMask(for: chromePreferences.orientation)
+        DuoOrientationLock.mask(for: chromePreferences.orientation)
     }
 
     @available(iOS 27.1, *)
@@ -291,6 +333,10 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         let previous = chromePreferences
         guard previous != newPreferences else { return }
         chromePreferences = newPreferences
+
+        if previous.orientation != newPreferences.orientation {
+            DuoOrientationLock.setPreference(newPreferences.orientation)
+        }
 
         if onChromePreferencesChange != nil {
             DispatchQueue.main.async { [weak self] in
@@ -340,6 +386,7 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
+        DuoOrientationLock.setPreference(.automatic)
         pendingMetrics = nil
         isPublishScheduled = false
         pendingSafeAreaInsets = nil
@@ -389,26 +436,19 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         }
     }
 
-    private static func orientationMask(for preference: DuoOrientationPreference) -> UIInterfaceOrientationMask {
-        switch preference {
-        case .automatic:
-            return .allButUpsideDown
-        case .portrait:
-            return .portrait
-        case .landscape:
-            return .landscape
-        }
-    }
-
     private func applyOrientationPreferenceIfNeeded() {
         guard !isTornDown, isViewLoaded else { return }
+        let desired = chromePreferences.orientation
+        DuoOrientationLock.setPreference(desired)
         guard let windowScene = view.window?.windowScene else { return }
 
-        let desired = chromePreferences.orientation
         lastAppliedOrientation = desired
 
-        let mask = Self.orientationMask(for: desired)
+        let mask = DuoOrientationLock.mask(for: desired)
         setNeedsUpdateOfSupportedInterfaceOrientations()
+        if let rootVC = view.window?.rootViewController, rootVC !== self {
+            rootVC.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
         let geometryPreferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
         windowScene.requestGeometryUpdate(geometryPreferences) { _ in
             // Gracefully ignore orientation update rejections on devices/postures
@@ -441,9 +481,7 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
                 guard let self, !self.isTornDown else { return }
                 if let hinge = update.hinge {
                     self.latestHingeStatus = Self.mapHingeStatus(hinge.status)
-                    self.latestHingeAngleRadians = (hinge.angle.isFinite && hinge.angle >= 0)
-                        ? hinge.angle
-                        : nil
+                    self.latestHingeAngleRadians = DuoLayoutMetrics.quantizedHingeAngleRadians(hinge.angle)
                 } else {
                     self.latestHingeStatus = .unknown
                     self.latestHingeAngleRadians = nil

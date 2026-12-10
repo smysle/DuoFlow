@@ -173,6 +173,11 @@ public final class NativeReverseBridge: NSObject {
                 await Self.injectCookies(overseasCookies, into: proxyStore)
             }
         }
+
+        let targetDomains = Self.resolveTargetDomains(for: mode, fallbackCookies: cookies)
+        if !targetDomains.isEmpty {
+            tearDownWebViewsMatching(domains: targetDomains)
+        }
     }
 
     /// Deletes matching domain cookies for `mode` from both `.default()` and `proxyDataStore`,
@@ -183,17 +188,7 @@ public final class NativeReverseBridge: NSObject {
             await syncTask.value
         }
 
-        var targetDomains = Self.cookieClearDomains(for: mode)
-        if targetDomains.isEmpty {
-            let extraDomains = removedCached.compactMap { cookie -> String? in
-                let cleaned = cookie.domain?
-                    .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
-                    .lowercased() ?? ""
-                return cleaned.isEmpty ? nil : cleaned
-            }
-            targetDomains.append(contentsOf: extraDomains)
-        }
-
+        let targetDomains = Self.resolveTargetDomains(for: mode, fallbackCookies: removedCached)
         guard !targetDomains.isEmpty else { return }
 
         await Self.deleteMatchingCookies(domains: targetDomains, from: WKWebsiteDataStore.default())
@@ -201,6 +196,22 @@ public final class NativeReverseBridge: NSObject {
             await Self.deleteMatchingCookies(domains: targetDomains, from: proxyStore)
         }
         tearDownWebViewsMatching(domains: targetDomains)
+    }
+
+    private static func resolveTargetDomains(for mode: CoreMode, fallbackCookies: [WebAuthCookie]) -> [String] {
+        var targetDomains = cookieClearDomains(for: mode)
+        if targetDomains.isEmpty {
+            var seen = Set<String>()
+            for cookie in fallbackCookies {
+                let cleaned = cookie.domain?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+                    .lowercased() ?? ""
+                if !cleaned.isEmpty, seen.insert(cleaned).inserted {
+                    targetDomains.append(cleaned)
+                }
+            }
+        }
+        return targetDomains
     }
 
     // MARK: - WebSocket Loop
@@ -283,9 +294,12 @@ public final class NativeReverseBridge: NSObject {
 
     // MARK: - Serialized WKWebView Evaluation & Idle Teardown
 
-    private func acquireEvalLock() async throws {
+    private func acquireEvalLock(deadline: Date) async throws {
         guard isRunning, !Task.isCancelled else {
             throw BridgeError.cancelled
+        }
+        guard deadline.timeIntervalSinceNow > 0 else {
+            throw BridgeError.timedOut
         }
         if !isEvaluating {
             isEvaluating = true
@@ -293,26 +307,40 @@ public final class NativeReverseBridge: NSObject {
             return
         }
         let waiterID = UUID()
+        let clampedSeconds = min(max(0.01, deadline.timeIntervalSinceNow), 3600.0)
+        let waiterTimeoutTask = Task { @MainActor [weak self] in
+            let ns = UInt64(clampedSeconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.failEvalWaiter(id: waiterID, error: BridgeError.timedOut)
+        }
+        defer {
+            waiterTimeoutTask.cancel()
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 guard isRunning, !Task.isCancelled else {
                     continuation.resume(throwing: BridgeError.cancelled)
                     return
                 }
+                guard deadline.timeIntervalSinceNow > 0 else {
+                    continuation.resume(throwing: BridgeError.timedOut)
+                    return
+                }
                 evalWaiters.append((id: waiterID, continuation: continuation))
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.cancelEvalWaiter(id: waiterID)
+                self?.failEvalWaiter(id: waiterID, error: BridgeError.cancelled)
             }
         }
         cancelIdleTeardownTimer()
     }
 
-    private func cancelEvalWaiter(id: UUID) {
+    private func failEvalWaiter(id: UUID, error: Error) {
         guard let index = evalWaiters.firstIndex(where: { $0.id == id }) else { return }
         let waiter = evalWaiters.remove(at: index)
-        waiter.continuation.resume(throwing: BridgeError.cancelled)
+        waiter.continuation.resume(throwing: error)
     }
 
     private func cancelAllEvalWaiters() {
@@ -418,9 +446,6 @@ public final class NativeReverseBridge: NSObject {
     }
 
     private func evalInWebView(_ params: WebEvalParams) async throws -> WebEvalResult {
-        try await acquireEvalLock()
-        defer { releaseEvalLock() }
-
         guard isRunning, !Task.isCancelled else {
             throw BridgeError.cancelled
         }
@@ -432,10 +457,23 @@ public final class NativeReverseBridge: NSObject {
         let timeoutMs = params.timeoutMs > 0 ? params.timeoutMs : Self.defaultEvalTimeoutMs
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
 
+        try await acquireEvalLock(deadline: deadline)
+        defer { releaseEvalLock() }
+
+        guard isRunning, !Task.isCancelled else {
+            throw BridgeError.cancelled
+        }
+        guard deadline.timeIntervalSinceNow > 0 else {
+            throw BridgeError.timedOut
+        }
+
         if proxyDataStore != nil && Self.shouldUseProxyPool(for: targetURL) {
             await ensureProxyCookiesSynced()
             guard isRunning, !Task.isCancelled else {
                 throw BridgeError.cancelled
+            }
+            guard deadline.timeIntervalSinceNow > 0 else {
+                throw BridgeError.timedOut
             }
         }
 

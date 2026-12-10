@@ -896,6 +896,81 @@ public struct CookieImportSheet: View {
         parsedCookies = Self.parseCookies(trimmed, defaultDomain: effectiveDefaultDomain)
     }
 
+    private struct LiveWrappedCookiePayload: Encodable {
+        let platform: String
+        let cookies: [WebAuthCookie]
+    }
+
+    /// Produces a canonical backend submission payload matching `parseCookies(_:defaultDomain:)` so
+    /// every input format previewed green in `CookieImportSheet` submits consistently across modes.
+    public static func canonicalPayload(
+        raw trimmed: String,
+        format: DetectedInputFormat,
+        cookies: [WebAuthCookie],
+        mode: CoreMode
+    ) -> String {
+        guard mode != .renren, !cookies.isEmpty else {
+            return trimmed
+        }
+
+        func encodeCookiesJSON() -> String? {
+            guard let encoded = try? JSONEncoder().encode(cookies) else { return nil }
+            return String(data: encoded, encoding: .utf8)
+        }
+
+        switch format {
+        case .netscape, .curl:
+            let supportsNativeNetscapeAndCurl = (mode == .douyin || mode == .tiktok || mode == .fanqie)
+            if !supportsNativeNetscapeAndCurl, let json = encodeCookiesJSON() {
+                return json
+            }
+            return trimmed
+
+        case .cookieHeader:
+            return encodeCookiesJSON() ?? trimmed
+
+        case .jsonObject:
+            let obj = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any]
+            let hasWrappedCookies = (obj?["cookies"] != nil || obj?["cookie"] != nil)
+            let explicitPlatform = (obj?["platform"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if mode == .live, let platform = explicitPlatform, !platform.isEmpty {
+                let wrapped = LiveWrappedCookiePayload(platform: platform, cookies: cookies)
+                if let encoded = try? JSONEncoder().encode(wrapped),
+                   let json = String(data: encoded, encoding: .utf8) {
+                    return json
+                }
+                return trimmed
+            }
+
+            if hasWrappedCookies {
+                let hasBiliRefreshToken = mode == .bili
+                    && ((obj?["refresh_token"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                let hasXimalayaDeviceID = mode == .ximalaya
+                    && (((obj?["deviceId"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        || ((obj?["device_id"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false))
+                if hasBiliRefreshToken || hasXimalayaDeviceID {
+                    return trimmed
+                }
+                return encodeCookiesJSON() ?? trimmed
+            }
+
+            // Preserve flat session JSON objects for Bilibili (`sessdata`/`refresh_token`)
+            // and Ximalaya (`uid`/`token`/`deviceId`) where Go parses session metadata directly.
+            if mode == .bili || mode == .ximalaya {
+                return trimmed
+            }
+            return encodeCookiesJSON() ?? trimmed
+
+        case .jsonArray, .empty, .renrenToken, .rawText:
+            return trimmed
+        }
+    }
+
     @MainActor
     private func submitImport() async {
         guard !isSubmitting else { return }
@@ -907,19 +982,12 @@ public struct CookieImportSheet: View {
 
         let format = isRenren ? .renrenToken : Self.detectFormat(trimmed)
         let cookies = isRenren ? [] : Self.parseCookies(trimmed, defaultDomain: effectiveDefaultDomain)
-
-        // Modes whose Go handler only accepts JSON or k=v; (bili, live, ximalaya, plugins) benefit
-        // from converting Netscape cookies.txt / Copy as cURL into a canonical JSON [WebAuthCookie] array.
-        let payloadText: String
-        let supportsNativeNetscapeAndCurl = (mode == .douyin || mode == .tiktok || mode == .fanqie)
-        if !isRenren && !supportsNativeNetscapeAndCurl && (format == .netscape || format == .curl),
-           !cookies.isEmpty,
-           let encoded = try? JSONEncoder().encode(cookies),
-           let jsonString = String(data: encoded, encoding: .utf8) {
-            payloadText = jsonString
-        } else {
-            payloadText = trimmed
-        }
+        let payloadText = Self.canonicalPayload(
+            raw: trimmed,
+            format: format,
+            cookies: cookies,
+            mode: mode
+        )
 
         isSubmitting = true
         errorMessage = ""
@@ -1091,8 +1159,7 @@ public struct CookieImportSheet: View {
         // Fallback for escaped cmd/PowerShell headers containing "cookie:"
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = line.lowercased()
-            if let range = lower.range(of: "cookie:") {
+            if let range = line.range(of: "cookie:", options: .caseInsensitive) {
                 var value = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\\\"'^ "))
                 if !value.isEmpty {
@@ -1152,8 +1219,8 @@ public struct CookieImportSheet: View {
 
     private static func parseCookieHeader(_ raw: String, defaultDomain: String?) -> [WebAuthCookie] {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("cookie:") {
-            trimmed = String(trimmed.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "cookie:", options: [.caseInsensitive, .anchored]) {
+            trimmed = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
 

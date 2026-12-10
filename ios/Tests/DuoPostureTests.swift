@@ -423,4 +423,61 @@ final class DuoPostureTests: XCTestCase {
         XCTAssertNil(DuoCreaseRegion.resolvePrimary(from: [], in: bounds))
         XCTAssertNil(DuoCreaseRegion.resolvePrimary(from: regions, in: .zero))
     }
+
+    func testHingeAngleQuantizationAbsorbsSubDegreeSensorJitter() {
+        let deg89_7 = CGFloat(89.7) * .pi / 180.0
+        let deg90_0 = CGFloat(90.0) * .pi / 180.0
+        let deg90_3 = CGFloat(90.3) * .pi / 180.0
+        let deg90_7 = CGFloat(90.7) * .pi / 180.0
+
+        let q1 = DuoLayoutMetrics.quantizedHingeAngleRadians(deg89_7)
+        let q2 = DuoLayoutMetrics.quantizedHingeAngleRadians(deg90_0)
+        let q3 = DuoLayoutMetrics.quantizedHingeAngleRadians(deg90_3)
+        let q4 = DuoLayoutMetrics.quantizedHingeAngleRadians(deg90_7)
+
+        XCTAssertEqual(q1, q2)
+        XCTAssertEqual(q2, q3)
+        XCTAssertNotEqual(q2, q4)
+
+        let m1 = DuoLayoutMetrics.resolve(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: q1,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        let m2 = DuoLayoutMetrics.resolve(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: q3,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(m1, m2)
+
+        XCTAssertEqual(DuoLayoutMetrics.quantizedHingeAngleRadians(0), 0)
+        XCTAssertEqual(DuoLayoutMetrics.quantizedHingeAngleRadians(.pi), .pi)
+        XCTAssertNil(DuoLayoutMetrics.quantizedHingeAngleRadians(nil))
+        XCTAssertNil(DuoLayoutMetrics.quantizedHingeAngleRadians(-0.1))
+        XCTAssertNil(DuoLayoutMetrics.quantizedHingeAngleRadians(.nan))
+        XCTAssertNil(DuoLayoutMetrics.quantizedHingeAngleRadians(.infinity))
+    }
+
+    @MainActor
+    func testDuoOrientationLockTracksPreferenceMasks() {
+        defer { DuoOrientationLock.setPreference(.automatic) }
+
+        DuoOrientationLock.setPreference(.landscape)
+        XCTAssertEqual(DuoOrientationLock.supportedInterfaceOrientations, .landscape)
+
+        DuoOrientationLock.setPreference(.portrait)
+        XCTAssertEqual(DuoOrientationLock.supportedInterfaceOrientations, .portrait)
+
+        DuoOrientationLock.setPreference(.automatic)
+        XCTAssertEqual(DuoOrientationLock.supportedInterfaceOrientations, .allButUpsideDown)
+    }
 }

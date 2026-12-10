@@ -121,6 +121,51 @@ func TestParseBiliSessionJSONCookies(t *testing.T) {
 	if sess.SESSDATA != "abc123" || sess.BiliJCT != "csrf456" || sess.DedeUserID != "42" {
 		t.Fatalf("unexpected parsed bili session: %+v", sess)
 	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "json string with Cookie header prefix",
+			raw:  `"Cookie: SESSDATA=abc123; bili_jct=csrf456; DedeUserID=42"`,
+		},
+		{
+			name: "json string with lowercase cookie prefix",
+			raw:  `"cookie: SESSDATA=abc123; bili_jct=csrf456; DedeUserID=42"`,
+		},
+		{
+			name: "raw Cookie header string",
+			raw:  `Cookie: SESSDATA=abc123; bili_jct=csrf456; DedeUserID=42`,
+		},
+		{
+			name: "json object wrapping cookies array",
+			raw:  `{"cookies":[{"name":"SESSDATA","value":"abc123"},{"name":"bili_jct","value":"csrf456"},{"name":"DedeUserID","value":"42"}]}`,
+		},
+		{
+			name: "json object wrapping cookies string with prefix",
+			raw:  `{"cookies":"Cookie: SESSDATA=abc123; bili_jct=csrf456; DedeUserID=42"}`,
+		},
+		{
+			name: "json object with cookie field and prefix",
+			raw:  `{"cookie":"Cookie: SESSDATA=abc123; bili_jct=csrf456; DedeUserID=42"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseBiliSession([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("parseBiliSession(%s): %v", tc.name, err)
+			}
+			if got.SESSDATA != "abc123" || got.BiliJCT != "csrf456" || got.DedeUserID != "42" {
+				t.Fatalf("parseBiliSession(%s) = %+v", tc.name, got)
+			}
+		})
+	}
+
+	if _, err := parseBiliSession([]byte(`not json`)); err == nil {
+		t.Fatal("expected error for invalid non-JSON input")
+	}
 }
 
 func TestCoreResumeInvalidatesLiveSessionsPreservesVOD(t *testing.T) {
@@ -207,6 +252,94 @@ func TestCoreResumeInvalidatesLiveSessionsPreservesVOD(t *testing.T) {
 	}
 	if again.SessionsInvalidated || again.PortsChanged {
 		t.Fatalf("idempotent Resume = %+v, want PortsChanged=false SessionsInvalidated=false", again)
+	}
+}
+
+func TestCoreResumeReleasesInvalidatedNonLiveVODScope(t *testing.T) {
+	avcFLV, err := os.ReadFile(filepath.Join("..", "..", "testdata", "flv", "avc_aac.flv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopFLV := make(chan struct{})
+	flvSrv := httptest.NewServer(pacedLiveFLVHandler(avcFLV, stopFLV, nil))
+	t.Cleanup(flvSrv.Close)
+	t.Cleanup(func() { close(stopFLV) })
+
+	vodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("vod-body-ok"))
+	}))
+	t.Cleanup(vodSrv.Close)
+
+	root := t.TempDir()
+	c, err := Start(filepath.Join(root, "data"), filepath.Join(root, "cache"), Config{
+		DeviceID:        "ios-vod-flv-resume-test",
+		DeviceName:      "iPhone VOD FLV Test",
+		AppVersion:      "0.3.2-ios",
+		EnableRemoteWeb: false,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer c.Stop()
+
+	healthyVOD := newScope(c.env)
+	healthyURL, err := healthyVOD.Stream(context.Background(), vodSrv.URL+"/movie.mp4", media.StreamOptions{}, true)
+	if err != nil {
+		t.Fatalf("healthyVOD.Stream: %v", err)
+	}
+	c.addSession(healthyVOD)
+
+	// Simulate an incomplete VOD FLV scope (vod=true, so isLive()==false, but its
+	// loopback route is an FLV puller canceled and dropped by SuspendLoopback).
+	flvURL, flvRelease, err := media.ExposeCoreProxy(context.Background(), flvSrv.URL+"/vod.flv", media.StreamOptions{}, false)
+	if err != nil {
+		t.Fatalf("ExposeCoreProxy FLV: %v", err)
+	}
+	incompleteVODFLV := newScope(c.env)
+	incompleteVODFLV.mu.Lock()
+	incompleteVODFLV.streamURLs = append(incompleteVODFLV.streamURLs, flvURL)
+	incompleteVODFLV.releases = append(incompleteVODFLV.releases, flvRelease)
+	incompleteVODFLV.mu.Unlock()
+	_ = incompleteVODFLV.Subtitle("vtt", func(context.Context) (string, error) { return "WEBVTT\n", nil })
+	c.addSession(incompleteVODFLV)
+
+	if incompleteVODFLV.isLive() {
+		t.Fatal("expected incompleteVODFLV.isLive() == false")
+	}
+
+	c.Suspend()
+	resumed, err := c.Resume()
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if !resumed.SessionsInvalidated {
+		t.Fatalf("expected SessionsInvalidated=true, got %+v", resumed)
+	}
+	if !incompleteVODFLV.released {
+		t.Fatal("expected invalidated non-live VOD FLV scope to be released on Resume")
+	}
+	if healthyVOD.released {
+		t.Fatal("expected healthy VOD scope to survive Resume")
+	}
+	c.mu.Lock()
+	remaining := len(c.sessions)
+	keptID := ""
+	if remaining == 1 {
+		keptID = c.sessions[0].id
+	}
+	c.mu.Unlock()
+	if remaining != 1 || keptID != healthyVOD.id {
+		t.Fatalf("c.sessions after Resume = %d (id=%q), want 1 (id=%q)", remaining, keptID, healthyVOD.id)
+	}
+	c.env.mu.Lock()
+	subCount := len(c.env.subtitles)
+	c.env.mu.Unlock()
+	if subCount != 0 {
+		t.Fatalf("subtitle leaked from dropped VOD FLV scope: count=%d", subCount)
+	}
+	if body := string(mustGet200(t, healthyURL)); body != "vod-body-ok" {
+		t.Fatalf("healthy VOD after resume = %q, want vod-body-ok", body)
 	}
 }
 

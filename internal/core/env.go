@@ -134,12 +134,13 @@ type subtitleEntry struct {
 // PlayScope is one play session's streams and subtitles: the server
 // releases them all when the session falls out of use.
 type PlayScope struct {
-	e        *env
-	id       string
-	mu       sync.Mutex
-	releases []func()
-	released bool
-	live     bool
+	e          *env
+	id         string
+	mu         sync.Mutex
+	releases   []func()
+	streamURLs []string
+	released   bool
+	live       bool
 }
 
 func newScope(e *env) *PlayScope {
@@ -159,6 +160,25 @@ func (s *PlayScope) isLive() bool {
 	return live
 }
 
+// invalidated reports whether the scope is live or has any loopback proxy
+// route that was dropped (for example, an incomplete VOD FLV scan canceled
+// during SuspendLoopback).
+func (s *PlayScope) invalidated() bool {
+	s.mu.Lock()
+	live := s.live
+	urls := append([]string(nil), s.streamURLs...)
+	s.mu.Unlock()
+	if live {
+		return true
+	}
+	for _, u := range urls {
+		if !media.HasLoopbackRoute(u) {
+			return true
+		}
+	}
+	return false
+}
+
 // Stream exposes source through the loopback media proxy for as long as
 // the session lives, and returns the URL the player opens.
 func (s *PlayScope) Stream(ctx context.Context, source string, opts media.StreamOptions, vod bool) (string, error) {
@@ -166,10 +186,18 @@ func (s *PlayScope) Stream(ctx context.Context, source string, opts media.Stream
 	if err != nil {
 		return "", err
 	}
+	s.mu.Lock()
 	if !vod || (opts.SABR != nil && opts.SABR.Live) {
-		s.markLive()
+		s.live = true
 	}
-	s.onRelease(release)
+	if s.released {
+		s.mu.Unlock()
+		release()
+		return u, nil
+	}
+	s.streamURLs = append(s.streamURLs, u)
+	s.releases = append(s.releases, release)
+	s.mu.Unlock()
 	return u, nil
 }
 
@@ -211,7 +239,7 @@ func (s *PlayScope) OnRelease(f func()) { s.onRelease(f) }
 func (s *PlayScope) release() {
 	s.mu.Lock()
 	fs := s.releases
-	s.releases, s.released = nil, true
+	s.releases, s.streamURLs, s.released = nil, nil, true
 	s.mu.Unlock()
 	for _, f := range fs {
 		f()

@@ -1252,33 +1252,61 @@ func parseBiliSession(raw []byte) (bili.Session, error) {
 		return s, biliSessionOK(s)
 	}
 	cookies := map[string]string{}
+	addCookie := func(k, v string) {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			return
+		}
+		if v != "" || cookies[k] == "" {
+			cookies[k] = v
+		}
+	}
+	addWebCookies := func(list []webCookie) {
+		for _, c := range list {
+			addCookie(c.Name, c.Value)
+		}
+	}
 	var header string
 	var list []webCookie
 	if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
-		for _, c := range list {
-			if k := strings.TrimSpace(c.Name); k != "" {
-				if v := strings.TrimSpace(c.Value); v != "" || cookies[k] == "" {
-					cookies[k] = v
+		addWebCookies(list)
+	} else if json.Unmarshal(raw, &header) != nil {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			trimmed := strings.TrimSpace(string(raw))
+			if !strings.Contains(trimmed, "=") || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+				return s, errBadRequest("登录数据不是 JSON")
+			}
+			header = trimmed
+		} else {
+			if rawCookies, ok := obj["cookies"]; ok {
+				var wrapped []webCookie
+				var cookieStr string
+				if json.Unmarshal(rawCookies, &wrapped) == nil && len(wrapped) > 0 {
+					addWebCookies(wrapped)
+				} else if json.Unmarshal(rawCookies, &cookieStr) == nil {
+					header = cookieStr
+				}
+			}
+			if rawCookie, ok := obj["cookie"]; ok && header == "" {
+				_ = json.Unmarshal(rawCookie, &header)
+			}
+			for k, rawVal := range obj {
+				var str string
+				if json.Unmarshal(rawVal, &str) == nil {
+					addCookie(k, str)
 				}
 			}
 		}
-	} else if json.Unmarshal(raw, &header) != nil {
-		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return s, errBadRequest("登录数据不是 JSON")
-		}
-		if c, ok := m["cookie"].(string); ok {
-			header = c
-		}
-		for k, v := range m {
-			if str, ok := v.(string); ok {
-				cookies[k] = str
-			}
-		}
 	}
-	for _, part := range strings.Split(header, ";") {
+	header = strings.TrimSpace(header)
+	if len(header) >= len("cookie:") && strings.EqualFold(header[:len("cookie:")], "cookie:") {
+		header = strings.TrimSpace(header[len("cookie:"):])
+	}
+	for _, part := range strings.FieldsFunc(header, func(r rune) bool { return r == ';' || r == '\r' || r == '\n' }) {
 		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
-			cookies[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			addCookie(k, v)
 		}
 	}
 	s = bili.Session{

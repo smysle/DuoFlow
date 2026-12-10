@@ -831,7 +831,6 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 		return cur, err
 	}
 	if old.ProxyURL != cur.ProxyURL {
-		_ = media.SetProxy(cur.ProxyURL)
 		if c.plugins != nil {
 			_ = c.plugins.SetProxy(cur.ProxyURL)
 		}

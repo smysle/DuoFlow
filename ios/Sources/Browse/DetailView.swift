@@ -200,7 +200,7 @@ public struct DetailView: View {
         HStack(spacing: 12) {
             Button(action: onClose) {
                 HStack(spacing: 5) {
-                    Image(systemName: "chevron.left")
+                    Image(systemName: "chevron.backward")
                         .font(.subheadline.weight(.semibold))
                     Text("返回")
                         .font(.subheadline.weight(.medium))
@@ -702,7 +702,8 @@ public struct DetailView: View {
                                 aspect: cardAspect,
                                 accent: DuoTheme.accentColor(for: relatedCard.source, modeInfos: modeInfos),
                                 imageLoader: imageLoader,
-                                fixedWidth: width
+                                fixedWidth: width,
+                                onAccentColor: DuoTheme.onAccentColor(for: relatedCard.source, modeInfos: modeInfos)
                             ) {
                                 onSelectRelated?(relatedCard)
                             }

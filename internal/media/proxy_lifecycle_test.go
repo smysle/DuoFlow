@@ -8,11 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"sync/atomic"
 	"testing"
-
-	"douyin/internal/netproxy"
 )
 
 func TestStreamProxySuspendResumePreservesRoutesAndPort(t *testing.T) {
@@ -208,49 +205,6 @@ func TestStreamProxySuspendResumeInvalidatesLiveRoutes(t *testing.T) {
 	p.suspend()
 }
 
-func TestLocalProxyFuncHonorsRuntimeSystemAndExplicitProxy(t *testing.T) {
-	t.Cleanup(func() {
-		_ = SetProxy("")
-		_ = netproxy.SetRuntimeSystemProxy("")
-	})
-	_ = SetProxy("")
-	if err := netproxy.SetRuntimeSystemProxy("http://127.0.0.1:8888"); err != nil {
-		t.Fatalf("SetRuntimeSystemProxy: %v", err)
-	}
-
-	extReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "cdn.example.com", Path: "/video.mp4"}}
-	got, err := localProxyFunc(extReq)
-	if err != nil || got == nil || got.String() != "http://127.0.0.1:8888" {
-		t.Fatalf("runtime system proxy = (%v, %v), want http://127.0.0.1:8888", got, err)
-	}
-
-	// Loopback and private LAN hosts must bypass proxy.
-	for _, host := range []string{"127.0.0.1:8080", "localhost:8080", "192.168.1.50:5244"} {
-		localReq := &http.Request{URL: &url.URL{Scheme: "http", Host: host, Path: "/clip.mp4"}}
-		if u, err := localProxyFunc(localReq); err != nil || u != nil {
-			t.Fatalf("local host %s proxy = (%v, %v), want (nil, nil)", host, u, err)
-		}
-	}
-
-	// Explicit settings.proxyUrl overrides runtime system proxy.
-	if err := SetProxy("http://127.0.0.1:9999"); err != nil {
-		t.Fatalf("SetProxy: %v", err)
-	}
-	got, err = localProxyFunc(extReq)
-	if err != nil || got == nil || got.String() != "http://127.0.0.1:9999" {
-		t.Fatalf("explicit proxy = (%v, %v), want http://127.0.0.1:9999", got, err)
-	}
-
-	// Clearing explicit proxy falls back to runtime system proxy again.
-	if err := SetProxy(""); err != nil {
-		t.Fatalf("clear SetProxy: %v", err)
-	}
-	got, err = localProxyFunc(extReq)
-	if err != nil || got == nil || got.String() != "http://127.0.0.1:8888" {
-		t.Fatalf("fallback runtime system proxy = (%v, %v), want http://127.0.0.1:8888", got, err)
-	}
-}
-
 func TestVODCacheEvictAll(t *testing.T) {
 	pool := newVODCachePool(4<<20, 2<<20, 64<<10)
 	r1 := pool.newRoute(512 << 10)
@@ -324,6 +278,53 @@ func TestStreamProxyRejectsRegisterWhileSuspended(t *testing.T) {
 		t.Fatalf("routes leaked after racing suspend: %d", nRoutes)
 	}
 
+	// Racing suspend -> resume (with port rebind) during preflight must still
+	// fail with errProxySuspended so stale addr/cachedBody are never registered.
+	rebindEntered := make(chan struct{})
+	rebindRelease := make(chan struct{})
+	rebindUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(rebindEntered)
+		<-rebindRelease
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"))
+	}))
+	defer rebindUpstream.Close()
+
+	pRebind := &streamProxy{
+		routes: make(map[string]*proxyRoute),
+		client: rebindUpstream.Client(),
+	}
+	rebindErrCh := make(chan error, 1)
+	go func() {
+		_, rel, rerr := pRebind.registerOptions(context.Background(), rebindUpstream.URL+"/index.m3u8", StreamOptions{}, true)
+		if rel != nil {
+			rel()
+		}
+		rebindErrCh <- rerr
+	}()
+	<-rebindEntered
+	origAddr := pRebind.listenAddr()
+	pRebind.suspend()
+	blocker, err := net.Listen("tcp", origAddr)
+	if err != nil {
+		t.Fatalf("occupy %s: %v", origAddr, err)
+	}
+	defer blocker.Close()
+	if _, changed, _, rerr := pRebind.resume(); rerr != nil || !changed {
+		t.Fatalf("resume after port rebind: changed=%v err=%v", changed, rerr)
+	}
+	close(rebindRelease)
+	if rerr := <-rebindErrCh; !errors.Is(rerr, errProxySuspended) {
+		t.Fatalf("registerOptions racing suspend->resume err = %v, want %v", rerr, errProxySuspended)
+	}
+	pRebind.mu.RLock()
+	rebindRoutes := len(pRebind.routes)
+	pRebind.mu.RUnlock()
+	if rebindRoutes != 0 {
+		t.Fatalf("stale pre-suspend route inserted after resume: %d", rebindRoutes)
+	}
+	pRebind.suspend()
+
 	// Failed resume bind must keep p.suspended == true so registerAt stays blocked.
 	p3 := &streamProxy{
 		listen: "127.0.0.1:99999",
@@ -370,5 +371,65 @@ func TestCoreVODNonPassthroughHev1Rewrite(t *testing.T) {
 	}
 	if !bytes.Contains(got, []byte("hvc1")) || bytes.Contains(got, []byte("hev1")) {
 		t.Fatalf("expected hev1->hvc1 rewrite in non-passthrough VOD proxy, got %q", got)
+	}
+}
+
+func TestHasLoopbackRouteReportsDroppedRoutes(t *testing.T) {
+	vodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("vod-ok"))
+	}))
+	defer vodSrv.Close()
+
+	vodURL, releaseVOD, err := ExposeCoreProxy(context.Background(), vodSrv.URL+"/vod.mp4", StreamOptions{}, true)
+	if err != nil {
+		t.Fatalf("ExposeCoreProxy: %v", err)
+	}
+	defer releaseVOD()
+
+	if !HasLoopbackRoute(vodURL) {
+		t.Fatalf("HasLoopbackRoute(%q) = false, want true", vodURL)
+	}
+	if HasLoopbackRoute("http://127.0.0.1:1/not-a-route") {
+		t.Fatal("HasLoopbackRoute unexpectedly true for non-route path")
+	}
+
+	// Inject an incomplete VOD FLV route on localProxy and verify SuspendLoopback drops it.
+	tok := "test-incomplete-vod-flv"
+	addr, err := LoopbackAddr()
+	if err != nil {
+		t.Fatalf("LoopbackAddr: %v", err)
+	}
+	var canceled atomic.Bool
+	localProxy.mu.Lock()
+	localProxy.routes[tok] = &proxyRoute{
+		flv:    &flvPlan{live: false, complete: false},
+		cancel: func() { canceled.Store(true) },
+	}
+	localProxy.mu.Unlock()
+	t.Cleanup(func() {
+		localProxy.mu.Lock()
+		delete(localProxy.routes, tok)
+		localProxy.mu.Unlock()
+	})
+
+	flvURL := "http://" + addr + "/s/" + tok + "/stream.m3u8"
+	if !HasLoopbackRoute(flvURL) {
+		t.Fatal("expected incomplete VOD FLV route present before suspend")
+	}
+
+	SuspendLoopback()
+	_, _, liveInvalidated, err := ResumeLoopback()
+	if err != nil {
+		t.Fatalf("ResumeLoopback: %v", err)
+	}
+	if !liveInvalidated || !canceled.Load() {
+		t.Fatalf("expected incomplete VOD FLV canceled: liveInvalidated=%v canceled=%v", liveInvalidated, canceled.Load())
+	}
+	if HasLoopbackRoute(flvURL) {
+		t.Fatal("HasLoopbackRoute still true for dropped incomplete VOD FLV route")
+	}
+	if !HasLoopbackRoute(vodURL) {
+		t.Fatal("HasLoopbackRoute became false for surviving VOD route")
 	}
 }

@@ -11,14 +11,14 @@ internal func browseErrorDetail(from error: Error) -> ErrorDetail {
     return ErrorDetail(code: "io", message: message, action: .retry)
 }
 
-internal func browseCardAspect(for card: MediaCard, modeIsVertical: Bool = false) -> String {
+internal func browseCardAspect(for card: MediaCard) -> String {
     if card.isLive || !card.isVertical {
         return card.aspect.isEmpty ? "16:9" : card.aspect
     }
     if card.aspect == "2:3" || card.aspect == "3:4" || card.aspect == "9:16" {
         return card.aspect
     }
-    return (card.isVertical || modeIsVertical) ? "9:16" : (card.aspect.isEmpty ? "16:9" : card.aspect)
+    return "9:16"
 }
 
 internal struct IdentifiableMediaCard: Identifiable {
@@ -68,6 +68,16 @@ public struct CachedFeedState: Equatable {
     }
 }
 
+public struct FeedFolderCrumb: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+
+    public init(id: String, title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
 /// Bounded LRU cache for channels and paginated feed pages across mode/channel switches inside Browse.
 @MainActor
 public final class FeedCacheStore: ObservableObject {
@@ -82,6 +92,7 @@ public final class FeedCacheStore: ObservableObject {
     @Published public private(set) var channelErrors: [CoreMode: ErrorDetail] = [:]
     @Published public private(set) var selectedChannelIdByMode: [CoreMode: String] = [:]
     @Published public private(set) var feeds: [String: CachedFeedState] = [:]
+    @Published public private(set) var folderStacksByKey: [String: [FeedFolderCrumb]] = [:]
     @Published public private(set) var loadingShelfKeys: Set<String> = []
     @Published public private(set) var shelfErrors: [String: ErrorDetail] = [:]
 
@@ -92,6 +103,7 @@ public final class FeedCacheStore: ObservableObject {
     private var channelTokens: [CoreMode: UUID] = [:]
     private var activeLoadMoreCursorByKey: [String: String] = [:]
     private var activeShelfCursorByKey: [String: String] = [:]
+    private var shelfRequestTokens: [String: UUID] = [:]
 
     public init() {}
 
@@ -163,6 +175,19 @@ public final class FeedCacheStore: ObservableObject {
         feeds[feedKey(mode: mode, channelId: channelId)] ?? CachedFeedState()
     }
 
+    public func folderStack(mode: CoreMode, channelId: String) -> [FeedFolderCrumb] {
+        folderStacksByKey[feedKey(mode: mode, channelId: channelId)] ?? []
+    }
+
+    public func setFolderStack(_ stack: [FeedFolderCrumb], mode: CoreMode, channelId: String) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        if stack.isEmpty {
+            folderStacksByKey.removeValue(forKey: key)
+        } else {
+            folderStacksByKey[key] = stack
+        }
+    }
+
     public func ensureFeed(mode: CoreMode, channelId: String, client: any CoreClientProtocol) async {
         lastClient = client
         let key = feedKey(mode: mode, channelId: channelId)
@@ -226,6 +251,9 @@ public final class FeedCacheStore: ObservableObject {
         } else {
             nextFilter[filterKey] = value
         }
+        if filterKey != "folder" || value.isEmpty {
+            folderStacksByKey.removeValue(forKey: key)
+        }
         await loadFeed(
             mode: mode,
             channelId: channelId,
@@ -249,6 +277,9 @@ public final class FeedCacheStore: ObservableObject {
         resetTokens[key] = token
         activeLoadMoreCursorByKey.removeValue(forKey: key)
         clearShelfTransientState(forFeedKey: key)
+        if (filter["folder"] ?? "").isEmpty {
+            folderStacksByKey.removeValue(forKey: key)
+        }
 
         var state = feeds[key] ?? CachedFeedState()
         state.filter = filter
@@ -326,7 +357,9 @@ public final class FeedCacheStore: ObservableObject {
             guard requestTokens[key] == token else { return }
             activeLoadMoreCursorByKey.removeValue(forKey: key)
 
-            var merged = currentPage
+            guard let latestState = feeds[key], var merged = latestState.page else {
+                return
+            }
             let existingKeys = Set(merged.items.map { $0.uniqueKey })
             let freshItems = nextPage.items.filter { !existingKeys.contains($0.uniqueKey) }
             merged.items.append(contentsOf: freshItems)
@@ -345,7 +378,7 @@ public final class FeedCacheStore: ObservableObject {
 
             feeds[key] = CachedFeedState(
                 page: merged,
-                filter: state.filter,
+                filter: latestState.filter,
                 isLoading: false,
                 isLoadingMore: false,
                 error: nil,
@@ -396,6 +429,8 @@ public final class FeedCacheStore: ObservableObject {
 
         let currentCursor = shelf.cursor
         let feedResetToken = resetTokens[key]
+        let shelfToken = UUID()
+        shelfRequestTokens[sKey] = shelfToken
         activeShelfCursorByKey[sKey] = currentCursor
         loadingShelfKeys.insert(sKey)
         shelfErrors.removeValue(forKey: sKey)
@@ -407,13 +442,13 @@ public final class FeedCacheStore: ObservableObject {
                 cursor: currentCursor,
                 filter: state.filter
             )
-            guard resetTokens[key] == feedResetToken else {
-                loadingShelfKeys.remove(sKey)
-                activeShelfCursorByKey.removeValue(forKey: sKey)
-                return
-            }
+            guard shelfRequestTokens[sKey] == shelfToken else { return }
+            shelfRequestTokens.removeValue(forKey: sKey)
             loadingShelfKeys.remove(sKey)
             activeShelfCursorByKey.removeValue(forKey: sKey)
+            guard resetTokens[key] == feedResetToken else {
+                return
+            }
 
             guard var latestState = feeds[key],
                   var latestPage = latestState.page,
@@ -444,11 +479,17 @@ public final class FeedCacheStore: ObservableObject {
             feeds[key] = latestState
             touchFeedKey(key)
         } catch is CancellationError {
-            loadingShelfKeys.remove(sKey)
-            activeShelfCursorByKey.removeValue(forKey: sKey)
+            if shelfRequestTokens[sKey] == shelfToken {
+                shelfRequestTokens.removeValue(forKey: sKey)
+                loadingShelfKeys.remove(sKey)
+                activeShelfCursorByKey.removeValue(forKey: sKey)
+            }
         } catch {
+            guard shelfRequestTokens[sKey] == shelfToken else { return }
+            shelfRequestTokens.removeValue(forKey: sKey)
             loadingShelfKeys.remove(sKey)
             activeShelfCursorByKey.removeValue(forKey: sKey)
+            guard resetTokens[key] == feedResetToken else { return }
             shelfErrors[sKey] = browseErrorDetail(from: error)
         }
     }
@@ -488,6 +529,11 @@ public final class FeedCacheStore: ObservableObject {
         if let keep = keepingActiveKey, let activeState = feeds[keep] {
             feeds = [keep: activeState]
             feedAccessOrder = [keep]
+            if let stack = folderStacksByKey[keep] {
+                folderStacksByKey = [keep: stack]
+            } else {
+                folderStacksByKey.removeAll()
+            }
             if let token = requestTokens[keep] {
                 requestTokens = [keep: token]
             } else {
@@ -507,8 +553,10 @@ public final class FeedCacheStore: ObservableObject {
             loadingShelfKeys = loadingShelfKeys.filter { $0.hasPrefix(keepPrefix) }
             shelfErrors = shelfErrors.filter { $0.key.hasPrefix(keepPrefix) }
             activeShelfCursorByKey = activeShelfCursorByKey.filter { $0.key.hasPrefix(keepPrefix) }
+            shelfRequestTokens = shelfRequestTokens.filter { $0.key.hasPrefix(keepPrefix) }
         } else {
             feeds.removeAll()
+            folderStacksByKey.removeAll()
             feedAccessOrder.removeAll()
             requestTokens.removeAll()
             resetTokens.removeAll()
@@ -516,6 +564,7 @@ public final class FeedCacheStore: ObservableObject {
             loadingShelfKeys.removeAll()
             shelfErrors.removeAll()
             activeShelfCursorByKey.removeAll()
+            shelfRequestTokens.removeAll()
         }
         invalidationEpoch &+= 1
     }
@@ -528,6 +577,9 @@ public final class FeedCacheStore: ObservableObject {
         let prefix = "\(mode.id)/"
         for key in Array(feeds.keys) where key.hasPrefix(prefix) {
             feeds.removeValue(forKey: key)
+        }
+        for key in Array(folderStacksByKey.keys) where key.hasPrefix(prefix) {
+            folderStacksByKey.removeValue(forKey: key)
         }
         for key in Array(requestTokens.keys) where key.hasPrefix(prefix) {
             requestTokens.removeValue(forKey: key)
@@ -545,6 +597,9 @@ public final class FeedCacheStore: ObservableObject {
         for key in Array(activeShelfCursorByKey.keys) where key.hasPrefix(prefix) {
             activeShelfCursorByKey.removeValue(forKey: key)
         }
+        for key in Array(shelfRequestTokens.keys) where key.hasPrefix(prefix) {
+            shelfRequestTokens.removeValue(forKey: key)
+        }
         feedAccessOrder.removeAll { $0.hasPrefix(prefix) }
         invalidationEpoch &+= 1
     }
@@ -555,6 +610,7 @@ public final class FeedCacheStore: ObservableObject {
         channelErrors.removeAll()
         selectedChannelIdByMode.removeAll()
         feeds.removeAll()
+        folderStacksByKey.removeAll()
         feedAccessOrder.removeAll()
         requestTokens.removeAll()
         resetTokens.removeAll()
@@ -563,6 +619,7 @@ public final class FeedCacheStore: ObservableObject {
         loadingShelfKeys.removeAll()
         shelfErrors.removeAll()
         activeShelfCursorByKey.removeAll()
+        shelfRequestTokens.removeAll()
         invalidationEpoch &+= 1
     }
 
@@ -574,6 +631,9 @@ public final class FeedCacheStore: ObservableObject {
         }
         for sKey in Array(activeShelfCursorByKey.keys) where sKey.hasPrefix(prefix) {
             activeShelfCursorByKey.removeValue(forKey: sKey)
+        }
+        for sKey in Array(shelfRequestTokens.keys) where sKey.hasPrefix(prefix) {
+            shelfRequestTokens.removeValue(forKey: sKey)
         }
     }
 
@@ -617,6 +677,7 @@ public final class FeedCacheStore: ObservableObject {
             let evicted = feedAccessOrder.removeFirst()
             if evicted == key { continue }
             feeds.removeValue(forKey: evicted)
+            folderStacksByKey.removeValue(forKey: evicted)
             requestTokens.removeValue(forKey: evicted)
             resetTokens.removeValue(forKey: evicted)
             activeLoadMoreCursorByKey.removeValue(forKey: evicted)
@@ -644,13 +705,47 @@ internal struct MediaCardCoverView: View {
         onAccentColor ?? DuoTheme.onAccentColor(for: card.source)
     }
 
-    /// Suppresses `card.badge` when it merely duplicates the bottom-right formatted duration pill.
+    /// Parses strict ASCII `M+:SS` or `H+:MM:SS` durations (with 2-digit `00...59` minutes/seconds).
+    private static func parseDurationBadgeSeconds(_ text: String) -> Int? {
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+        for part in parts {
+            guard !part.isEmpty,
+                  part.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
+                return nil
+            }
+        }
+        if parts.count == 2 {
+            guard parts[1].count == 2,
+                  let minutes = Int(parts[0]),
+                  let seconds = Int(parts[1]),
+                  minutes >= 0, minutes <= 99_999,
+                  (0...59).contains(seconds) else {
+                return nil
+            }
+            return minutes * 60 + seconds
+        } else {
+            guard parts[1].count == 2,
+                  parts[2].count == 2,
+                  let hours = Int(parts[0]),
+                  let minutes = Int(parts[1]),
+                  let seconds = Int(parts[2]),
+                  hours >= 0, hours <= 9_999,
+                  (0...59).contains(minutes),
+                  (0...59).contains(seconds) else {
+                return nil
+            }
+            return hours * 3600 + minutes * 60 + seconds
+        }
+    }
+
+    /// Suppresses `card.badge` only when it strictly duplicates the bottom-right formatted duration pill.
     private var effectiveTopBadge: String? {
         let trimmed = card.badge.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if bottomTrailingBadge != nil,
-           trimmed.contains(":"),
-           trimmed.unicodeScalars.allSatisfy({ CharacterSet.decimalDigits.contains($0) || $0 == ":" })
+           let parsedSec = Self.parseDurationBadgeSeconds(trimmed),
+           card.durationSec <= 0 || abs(parsedSec - card.durationSec) <= 1
         {
             return nil
         }
@@ -823,6 +918,7 @@ public struct MediaCardTile: View {
     public var fixedWidth: CGFloat?
     public var showSourceBadge: Bool
     public var sourceLabel: String?
+    public var onAccentColor: Color?
     public var subtitleOverride: String?
     public var bottomTrailingBadgeOverride: String?
     public var onTap: () -> Void
@@ -835,6 +931,7 @@ public struct MediaCardTile: View {
         fixedWidth: CGFloat? = nil,
         showSourceBadge: Bool = false,
         sourceLabel: String? = nil,
+        onAccentColor: Color? = nil,
         subtitleOverride: String? = nil,
         bottomTrailingBadgeOverride: String? = nil,
         onTap: @escaping () -> Void
@@ -846,6 +943,7 @@ public struct MediaCardTile: View {
         self.fixedWidth = fixedWidth
         self.showSourceBadge = showSourceBadge
         self.sourceLabel = sourceLabel
+        self.onAccentColor = onAccentColor
         self.subtitleOverride = subtitleOverride
         self.bottomTrailingBadgeOverride = bottomTrailingBadgeOverride
         self.onTap = onTap
@@ -885,6 +983,7 @@ public struct MediaCardTile: View {
                     imageLoader: imageLoader,
                     showSourceBadge: showSourceBadge,
                     sourceLabel: sourceLabel,
+                    onAccentColor: onAccentColor,
                     bottomTrailingBadge: bottomTrailingBadge
                 )
                 VStack(alignment: .leading, spacing: 2) {
@@ -914,11 +1013,6 @@ public struct MediaCardTile: View {
 
 // MARK: - Feed Grid View
 
-private struct FeedFolderCrumb: Equatable, Identifiable {
-    let id: String
-    let title: String
-}
-
 public struct FeedGridView: View {
     private let client: any CoreClientProtocol
     private let imageLoader: any CoverImageLoaderProtocol
@@ -934,8 +1028,6 @@ public struct FeedGridView: View {
     private let onOpenLogin: (CoreMode) -> Void
     private let onOpenSettings: () -> Void
     private let onOpenSources: (() -> Void)?
-
-    @State private var folderStacksByKey: [String: [FeedFolderCrumb]] = [:]
 
     public init(
         client: any CoreClientProtocol,
@@ -973,12 +1065,8 @@ public struct FeedGridView: View {
         DuoTheme.accentColor(for: mode, modeInfos: [modeInfo])
     }
 
-    private var activeFeedKey: String {
-        cacheStore.feedKey(mode: mode, channelId: channel.id)
-    }
-
     private var activeFolderStack: [FeedFolderCrumb] {
-        folderStacksByKey[activeFeedKey] ?? []
+        cacheStore.folderStack(mode: mode, channelId: channel.id)
     }
 
     private var feedState: CachedFeedState {
@@ -999,12 +1087,9 @@ public struct FeedGridView: View {
             feedBody(channel: channel)
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack))
-        .onChange(of: cacheStore.invalidationEpoch) { _, _ in
-            folderStacksByKey.removeAll()
-        }
         .task(id: taskKey) {
             if (feedState.filter["folder"] ?? "").isEmpty && !activeFolderStack.isEmpty {
-                folderStacksByKey[activeFeedKey] = []
+                cacheStore.setFolderStack([], mode: mode, channelId: channel.id)
             }
             await cacheStore.ensureFeed(mode: mode, channelId: channel.id, client: client)
         }
@@ -1016,7 +1101,7 @@ public struct FeedGridView: View {
                 popFolderOneLevel()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
+                    Image(systemName: "chevron.backward")
                         .font(.caption.weight(.semibold))
                     Text("返回上级")
                 }
@@ -1026,7 +1111,7 @@ public struct FeedGridView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     Button("全部") {
-                        folderStacksByKey[activeFeedKey] = []
+                        cacheStore.setFolderStack([], mode: mode, channelId: channel.id)
                         applyFolderFilter(folderId: "")
                     }
                     .font(.caption.weight(.medium))
@@ -1041,7 +1126,11 @@ public struct FeedGridView: View {
                         let isCurrent = idx == activeFolderStack.count - 1
                         Button(crumb.title) {
                             guard !isCurrent else { return }
-                            folderStacksByKey[activeFeedKey] = Array(activeFolderStack.prefix(idx + 1))
+                            cacheStore.setFolderStack(
+                                Array(activeFolderStack.prefix(idx + 1)),
+                                mode: mode,
+                                channelId: channel.id
+                            )
                             applyFolderFilter(folderId: crumb.id)
                         }
                         .font(.caption.weight(isCurrent ? .semibold : .medium))
@@ -1067,19 +1156,19 @@ public struct FeedGridView: View {
     }
 
     private func pushFolder(_ card: MediaCard) {
-        var stack = folderStacksByKey[activeFeedKey] ?? []
+        var stack = activeFolderStack
         if stack.last?.id == card.id { return }
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         stack.append(FeedFolderCrumb(id: card.id, title: title.isEmpty ? "文件夹" : title))
-        folderStacksByKey[activeFeedKey] = stack
+        cacheStore.setFolderStack(stack, mode: mode, channelId: channel.id)
         applyFolderFilter(folderId: card.id)
     }
 
     private func popFolderOneLevel() {
-        var stack = folderStacksByKey[activeFeedKey] ?? []
+        var stack = activeFolderStack
         guard !stack.isEmpty else { return }
         stack.removeLast()
-        folderStacksByKey[activeFeedKey] = stack
+        cacheStore.setFolderStack(stack, mode: mode, channelId: channel.id)
         applyFolderFilter(folderId: stack.last?.id ?? "")
     }
 
@@ -1373,7 +1462,7 @@ public struct FeedGridView: View {
                                     let isSelected = selectedValue == option.value
                                     Button(option.label) {
                                         if group.key != "folder" && !activeFolderStack.isEmpty {
-                                            folderStacksByKey[activeFeedKey] = []
+                                            cacheStore.setFolderStack([], mode: mode, channelId: channelId)
                                         }
                                         Task {
                                             await cacheStore.setFilter(
@@ -1401,12 +1490,12 @@ public struct FeedGridView: View {
         let allVerticalNonLive = !shelf.items.isEmpty && shelf.items.allSatisfy { $0.isVertical && !$0.isLive }
         let shelfAspect: String = {
             if modeInfo.isVertical && shelf.aspect == "16:9" && allVerticalNonLive {
-                return shelf.items.first.map { browseCardAspect(for: $0, modeIsVertical: true) } ?? "9:16"
+                return shelf.items.first.map { browseCardAspect(for: $0) } ?? "9:16"
             }
             if !shelf.aspect.isEmpty {
                 return shelf.aspect
             }
-            return shelf.items.first.map { browseCardAspect(for: $0, modeIsVertical: modeInfo.isVertical) } ?? "16:9"
+            return shelf.items.first.map { browseCardAspect(for: $0) } ?? "16:9"
         }()
         let entries = stableCardEntries(shelf.items)
         let sKey = cacheStore.shelfKey(mode: mode, channelId: channel.id, shelfId: shelf.id)
@@ -1451,7 +1540,7 @@ public struct FeedGridView: View {
                     ForEach(entries) { entry in
                         let tileAspect: String = {
                             if entry.card.isLive || !entry.card.isVertical {
-                                return browseCardAspect(for: entry.card, modeIsVertical: false)
+                                return browseCardAspect(for: entry.card)
                             }
                             return shelfAspect
                         }()
@@ -1465,7 +1554,8 @@ public struct FeedGridView: View {
                             aspect: tileAspect,
                             accent: accent,
                             imageLoader: imageLoader,
-                            fixedWidth: tileWidth
+                            fixedWidth: tileWidth,
+                            onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: [modeInfo])
                         ) {
                             handleCardTap(entry.card, context: shelf.items)
                         }
@@ -1547,12 +1637,12 @@ public struct FeedGridView: View {
             }
             if predominantlyVertical {
                 if let firstV = items.first(where: { $0.isVertical && !$0.isLive }) {
-                    return browseCardAspect(for: firstV, modeIsVertical: modeInfo.isVertical)
+                    return browseCardAspect(for: firstV)
                 }
                 return "9:16"
             }
             if let first = items.first {
-                return browseCardAspect(for: first, modeIsVertical: false)
+                return browseCardAspect(for: first)
             }
             return "16:9"
         }()
@@ -1564,15 +1654,13 @@ public struct FeedGridView: View {
         return VStack(spacing: 16) {
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(entries) { entry in
-                    let tileAspect = browseCardAspect(
-                        for: entry.card,
-                        modeIsVertical: modeInfo.isVertical && entry.card.isVertical && !entry.card.isLive
-                    )
+                    let tileAspect = browseCardAspect(for: entry.card)
                     MediaCardTile(
                         card: entry.card,
                         aspect: tileAspect,
                         accent: accent,
-                        imageLoader: imageLoader
+                        imageLoader: imageLoader,
+                        onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: [modeInfo])
                     ) {
                         handleCardTap(entry.card, context: items)
                     }

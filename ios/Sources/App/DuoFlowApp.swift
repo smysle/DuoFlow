@@ -1,6 +1,34 @@
 import SwiftUI
 import UIKit
 
+@MainActor
+private final class DuoFlowSceneDelegate: NSObject, UIWindowSceneDelegate {
+    @available(iOS 27.0, *)
+    func supportedInterfaceOrientations(for windowScene: UIWindowScene) -> UIInterfaceOrientationMask {
+        DuoOrientationLock.supportedInterfaceOrientations
+    }
+}
+
+@MainActor
+private final class DuoFlowAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = DuoFlowSceneDelegate.self
+        return config
+    }
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        DuoOrientationLock.supportedInterfaceOrientations
+    }
+}
+
 /// Non-publishing owner so `DuoFlowApp.body` does not re-evaluate `DuoHingeHost`
 /// on every `AppStore` toast, mode, or navigation update.
 @MainActor
@@ -10,6 +38,7 @@ private final class AppStoreOwner: ObservableObject {
 
 @main
 public struct DuoFlowApp: App {
+    @UIApplicationDelegateAdaptor(DuoFlowAppDelegate.self) private var appDelegate
     @StateObject private var owner = AppStoreOwner()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -235,6 +264,7 @@ private struct RootContentView: View {
                         onOpenSettings: {
                             store.openSettingsTab()
                         },
+                        onToast: { store.showToast($0) },
                         onPlayChannel: { channel, all in
                             store.playLiveChannel(channel, allChannels: all)
                         }

@@ -44,6 +44,7 @@ public struct SearchView: View {
     @State private var suggestTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
     @State private var sectionPaginationTasks: [String: Task<Void, Never>] = [:]
+    @State private var sectionPaginationTokens: [String: UUID] = [:]
     @State private var suppressNextSuggest: Bool = false
     @State private var lastSuggestMode: CoreMode?
     @State private var lastSearchMode: CoreMode?
@@ -590,10 +591,7 @@ public struct SearchView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 12) {
                                 ForEach(mediaEntries) { entry in
-                                    let tileAspect = browseCardAspect(
-                                        for: entry.card,
-                                        modeIsVertical: entry.card.isVertical && !entry.card.isLive
-                                    )
+                                    let tileAspect = browseCardAspect(for: entry.card)
                                     let tileIsPortrait = tileAspect == "2:3" || tileAspect == "3:4" || tileAspect == "9:16"
                                     let tileWidth: CGFloat = tileIsPortrait
                                         ? (metrics.supportsSideBySide ? 148 : 126)
@@ -604,7 +602,8 @@ public struct SearchView: View {
                                         aspect: tileAspect,
                                         accent: sectionAccent,
                                         imageLoader: imageLoader,
-                                        fixedWidth: tileWidth
+                                        fixedWidth: tileWidth,
+                                        onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: modeInfos)
                                     ) {
                                         onOpenCard(entry.card, mediaItems)
                                     }
@@ -618,15 +617,13 @@ public struct SearchView: View {
                             let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnCount)
                             LazyVGrid(columns: columns, spacing: 14) {
                                 ForEach(run.entries) { entry in
-                                    let tileAspect = browseCardAspect(
-                                        for: entry.card,
-                                        modeIsVertical: entry.card.isVertical && !entry.card.isLive
-                                    )
+                                    let tileAspect = browseCardAspect(for: entry.card)
                                     MediaCardTile(
                                         card: entry.card,
                                         aspect: tileAspect,
                                         accent: sectionAccent,
-                                        imageLoader: imageLoader
+                                        imageLoader: imageLoader,
+                                        onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: modeInfos)
                                     ) {
                                         onOpenCard(entry.card, mediaItems)
                                     }
@@ -814,10 +811,7 @@ public struct SearchView: View {
         }
 
         for entry in entries {
-            let cardAspect = browseCardAspect(
-                for: entry.card,
-                modeIsVertical: entry.card.isVertical && !entry.card.isLive
-            )
+            let cardAspect = browseCardAspect(for: entry.card)
             let isPortrait = cardAspect == "2:3" || cardAspect == "3:4" || cardAspect == "9:16"
             if currentIsPortrait == nil {
                 currentIsPortrait = isPortrait
@@ -914,6 +908,7 @@ public struct SearchView: View {
             task.cancel()
         }
         sectionPaginationTasks.removeAll()
+        sectionPaginationTokens.removeAll()
         loadingMoreSections.removeAll()
         sectionLoadMoreErrors.removeAll()
     }
@@ -1017,18 +1012,23 @@ public struct SearchView: View {
         let sectionId = section.id
         let sectionKind = section.kind
         let sourceMode = section.source
+        let token = UUID()
         sectionPaginationTasks[sectionId]?.cancel()
+        sectionPaginationTokens[sectionId] = token
         loadingMoreSections.insert(sectionId)
         sectionLoadMoreErrors.removeValue(forKey: sectionId)
 
         sectionPaginationTasks[sectionId] = Task {
             do {
                 let response = try await client.search(query: querySnapshot, mode: sourceMode, cursor: cursor)
+                guard sectionPaginationTokens[sectionId] == token else { return }
                 guard !Task.isCancelled, isActive, submittedQuery == querySnapshot else {
+                    sectionPaginationTokens.removeValue(forKey: sectionId)
                     loadingMoreSections.remove(sectionId)
                     sectionPaginationTasks.removeValue(forKey: sectionId)
                     return
                 }
+                sectionPaginationTokens.removeValue(forKey: sectionId)
                 loadingMoreSections.remove(sectionId)
                 sectionPaginationTasks.removeValue(forKey: sectionId)
 
@@ -1078,9 +1078,14 @@ public struct SearchView: View {
                     sections = currentSections
                 }
             } catch is CancellationError {
-                loadingMoreSections.remove(sectionId)
-                sectionPaginationTasks.removeValue(forKey: sectionId)
+                if sectionPaginationTokens[sectionId] == token {
+                    sectionPaginationTokens.removeValue(forKey: sectionId)
+                    loadingMoreSections.remove(sectionId)
+                    sectionPaginationTasks.removeValue(forKey: sectionId)
+                }
             } catch {
+                guard sectionPaginationTokens[sectionId] == token else { return }
+                sectionPaginationTokens.removeValue(forKey: sectionId)
                 loadingMoreSections.remove(sectionId)
                 sectionPaginationTasks.removeValue(forKey: sectionId)
                 guard isActive, submittedQuery == querySnapshot else { return }

@@ -337,6 +337,7 @@ public struct HistoryView: View {
                 imageLoader: imageLoader,
                 showSourceBadge: true,
                 sourceLabel: modeLabel(for: card.source),
+                onAccentColor: DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos),
                 subtitleOverride: resumeSummaryText(for: card),
                 bottomTrailingBadgeOverride: resumeTimestampText(for: card)
             ) {

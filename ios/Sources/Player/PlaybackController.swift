@@ -262,6 +262,9 @@ public final class PlaybackController: ObservableObject {
     private var commentsCursor: String = ""
     private var transientRetryCount: Int = 0
     private var isSurfaceReadyForDisplay: Bool = false
+    private var stageCallbacksOwnerID: UUID?
+    private var activeSurfaceOwnerID: UUID?
+    private var subtitleAutoSelectAttemptedSessionId: String?
     private var lastAudioSessionMode: AVAudioSession.Mode?
     @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
     private var isRestoringFromPiP: Bool = false
@@ -288,6 +291,8 @@ public final class PlaybackController: ObservableObject {
 
     private var pipController: AVPictureInPictureController?
     private var pipDelegateBridge: PiPDelegateBridge?
+    private var retiringPiPController: AVPictureInPictureController?
+    private var retiringPiPDelegateBridge: PiPDelegateBridge?
     private var pipPossibleObservation: NSKeyValueObservation?
     private let observerBag = ObserverBag()
 
@@ -402,14 +407,91 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
-    // MARK: - Surface Readiness
+    // MARK: - Stage Ownership, Surface Readiness & Session Matching
 
-    /// Called by `AVPlayerSurface` when `AVPlayerLayer.isReadyForDisplay` changes.
+    /// Registers stage-owned playback callbacks bound to `ownerID` so a fading-out stage's `.onDisappear`
+    /// can never clobber an incoming stage's callbacks during `.transition(.opacity)` swaps.
+    public func registerStageCallbacks(
+        ownerID: UUID,
+        onPlaybackEnded: (() -> Void)? = nil,
+        canAutoAdvanceNext: (() -> Bool)? = nil,
+        onRemoteNextTrack: (() -> Void)? = nil,
+        onRemotePreviousTrack: (() -> Void)? = nil
+    ) {
+        stageCallbacksOwnerID = ownerID
+        self.onPlaybackEnded = onPlaybackEnded
+        self.canAutoAdvanceNext = canAutoAdvanceNext
+        self.onRemoteNextTrack = onRemoteNextTrack
+        self.onRemotePreviousTrack = onRemotePreviousTrack
+    }
+
+    /// Clears stage-owned callbacks ONLY if `ownerID` is still the active stage owner.
+    @discardableResult
+    public func clearStageCallbacks(ownerID: UUID) -> Bool {
+        guard stageCallbacksOwnerID == ownerID else { return false }
+        stageCallbacksOwnerID = nil
+        onPlaybackEnded = nil
+        canAutoAdvanceNext = nil
+        onRemoteNextTrack = nil
+        onRemotePreviousTrack = nil
+        return true
+    }
+
+    /// Claims `AVPlayerSurface` readiness ownership for a newly mounted `AVPlayerSurface` instance.
+    public func attachSurface(ownerID: UUID) {
+        activeSurfaceOwnerID = ownerID
+        isSurfaceReadyForDisplay = false
+    }
+
+    /// Releases `AVPlayerSurface` readiness ownership ONLY if `ownerID` still owns the active surface.
+    public func detachSurface(ownerID: UUID) {
+        guard activeSurfaceOwnerID == ownerID else { return }
+        activeSurfaceOwnerID = nil
+        isSurfaceReadyForDisplay = false
+    }
+
+    /// Called by `AVPlayerSurface` when `AVPlayerLayer.isReadyForDisplay` changes for an owned surface.
+    public func setSurfaceReadyForDisplay(_ ready: Bool, ownerID: UUID) {
+        if activeSurfaceOwnerID == nil {
+            activeSurfaceOwnerID = ownerID
+        }
+        guard activeSurfaceOwnerID == ownerID else { return }
+        isSurfaceReadyForDisplay = ready
+        if ready && session != nil && player.currentItem != nil && !isLoading {
+            hasRenderedFirstFrame = true
+        }
+    }
+
+    /// Called by `AVPlayerSurface` when `AVPlayerLayer.isReadyForDisplay` changes (legacy unowned overload).
     public func setSurfaceReadyForDisplay(_ ready: Bool) {
         isSurfaceReadyForDisplay = ready
         if ready && session != nil && player.currentItem != nil && !isLoading {
             hasRenderedFirstFrame = true
         }
+    }
+
+    /// Returns true when the controller is already playing the exact same active session without error,
+    /// allowing stage remounts (PiP restore, audio mini-bar reopen) to reattach seamlessly without restarting.
+    public func isSameActiveSession(
+        card: MediaCard,
+        request: PlayRequest,
+        requireAudioBackground: Bool = false
+    ) -> Bool {
+        if requireAudioBackground && !isAudioBackgroundActive {
+            return false
+        }
+        let qualityMatches = requireAudioBackground
+            ? (request.quality.isEmpty || lastRequest?.quality == request.quality)
+            : (lastRequest?.quality == request.quality)
+        return session != nil
+            && player.currentItem != nil
+            && errorMessage == nil
+            && currentCard?.source == card.source
+            && currentCard?.id == card.id
+            && lastRequest?.routeId == request.routeId
+            && lastRequest?.episodeIndex == request.episodeIndex
+            && lastRequest?.episodeId == request.episodeId
+            && qualityMatches
     }
 
     // MARK: - Playback Lifecycle
@@ -480,6 +562,7 @@ public final class PlaybackController: ObservableObject {
         subtitleCues = []
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
+        subtitleAutoSelectAttemptedSessionId = nil
         comments = []
         commentsCursor = ""
         commentsHasMore = true
@@ -653,6 +736,7 @@ public final class PlaybackController: ObservableObject {
         subtitleCues = []
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
+        subtitleAutoSelectAttemptedSessionId = nil
         comments = []
         commentsCursor = ""
         commentsHasMore = false
@@ -660,6 +744,15 @@ public final class PlaybackController: ObservableObject {
         sleepTimerRemainingSec = nil
         sleepAfterCurrentTrack = false
         endedFired = false
+
+        // Clean up any retiring PiP controller and any orphaned off-stage PiP layer left alive after `dismantleUIView`.
+        cleanupRetiringPiPController()
+        if let pip = pipController,
+           !isPiPActive,
+           (activeSurfaceOwnerID == nil || pip.playerLayer.superlayer == nil)
+        {
+            cleanupDetachedPiPController(pip)
+        }
 
         updateRemoteCommandStates(isLive: false)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -694,8 +787,7 @@ public final class PlaybackController: ObservableObject {
             }
             if let currentSession = session,
                !currentSession.isLive,
-               durationSec > 1,
-               currentTimeSec >= durationSec - 0.5
+               (endedFired || (durationSec > 0 && currentTimeSec >= durationSec - 0.5))
             {
                 replayFromStart()
                 return
@@ -874,6 +966,9 @@ public final class PlaybackController: ObservableObject {
         selectedSubtitleTrack = track
         subtitleCues = []
         subtitleErrorMessage = nil
+        if track != nil {
+            subtitleAutoSelectAttemptedSessionId = session?.sessionId
+        }
 
         guard let track, !track.url.isEmpty else { return }
         let trackId = track.id
@@ -1050,14 +1145,28 @@ public final class PlaybackController: ObservableObject {
                 selectedSubtitleTrack = nil
                 subtitleCues = []
                 subtitleErrorMessage = nil
+                subtitleAutoSelectAttemptedSessionId = nil
             } else if !currentSession.subtitles.isEmpty {
+                let toggledOn = !wereSubtitlesOn
                 let bilingualToggled = (previous != nil && wasBilingual != settings.subtitleBilingual)
-                let needsInitialSelect = (!wereSubtitlesOn || selectedSubtitleTrack == nil) && autoSelectSubtitleIfNeeded
-                if needsInitialSelect || bilingualToggled {
-                    let preferred = bestSubtitleTrack(in: currentSession.subtitles, preferBilingual: settings.subtitleBilingual)
-                    if let preferred, preferred.id != selectedSubtitleTrack?.id {
-                        Task { [weak self] in
-                            await self?.selectSubtitleTrack(preferred)
+                if toggledOn && !autoSelectSubtitleIfNeeded {
+                    // Caller turned subtitles on specifically for an explicit manual track pick;
+                    // record the session so subsequent `saveInlineSettings` round-trips never race it.
+                    subtitleAutoSelectAttemptedSessionId = currentSession.sessionId
+                } else {
+                    let notYetAttempted = subtitleAutoSelectAttemptedSessionId != currentSession.sessionId
+                    let needsInitialSelect = autoSelectSubtitleIfNeeded
+                        && (toggledOn || (selectedSubtitleTrack == nil && notYetAttempted))
+                    if needsInitialSelect || bilingualToggled {
+                        subtitleAutoSelectAttemptedSessionId = currentSession.sessionId
+                        let preferred = bestSubtitleTrack(
+                            in: currentSession.subtitles,
+                            preferBilingual: settings.subtitleBilingual
+                        )
+                        if let preferred, preferred.id != selectedSubtitleTrack?.id {
+                            Task { [weak self] in
+                                await self?.selectSubtitleTrack(preferred)
+                            }
                         }
                     }
                 }
@@ -1090,31 +1199,72 @@ public final class PlaybackController: ObservableObject {
 
     // MARK: - Picture in Picture
 
+    private func cleanupRetiringPiPController() {
+        guard let retiring = retiringPiPController else { return }
+        if retiring.playerLayer !== pipController?.playerLayer {
+            retiring.playerLayer.player = nil
+        }
+        retiring.delegate = nil
+        retiringPiPController = nil
+        retiringPiPDelegateBridge = nil
+    }
+
+    private func cleanupDetachedPiPController(_ target: AVPictureInPictureController) {
+        if pipController === target {
+            pipPossibleObservation?.invalidate()
+            pipPossibleObservation = nil
+            target.delegate = nil
+            if target.playerLayer.superlayer == nil || activeSurfaceOwnerID == nil {
+                target.playerLayer.player = nil
+            }
+            pipController = nil
+            pipDelegateBridge = nil
+            isPiPSupported = false
+            isPiPActive = false
+            isRestoringFromPiP = false
+        }
+    }
+
     public func attachPiPController(_ controller: AVPictureInPictureController?) {
         pipPossibleObservation?.invalidate()
         pipPossibleObservation = nil
-        if pipController !== controller {
-            isRestoringFromPiP = false
+
+        if let existing = pipController, existing !== controller {
+            if controller != nil && (isRestoringFromPiP || existing.isPictureInPictureActive) {
+                // Retain the outgoing PiP controller & delegate until `didStopPictureInPicture` finishes
+                // so the iOS PiP-restore stop animation completes cleanly without losing delegate callbacks.
+                cleanupRetiringPiPController()
+                retiringPiPController = existing
+                retiringPiPDelegateBridge = pipDelegateBridge
+            } else {
+                existing.delegate = nil
+                if existing.playerLayer !== controller?.playerLayer && existing.playerLayer.superlayer == nil {
+                    existing.playerLayer.player = nil
+                }
+                isRestoringFromPiP = false
+            }
         }
-        pipController?.delegate = nil
         pipController = controller
 
         guard let controller else {
+            pipDelegateBridge = nil
             isPiPSupported = false
-            isPiPActive = false
+            isPiPActive = retiringPiPController?.isPictureInPictureActive ?? false
             return
         }
 
         let bridge = PiPDelegateBridge(owner: self)
         pipDelegateBridge = bridge
         controller.delegate = bridge
-        isPiPActive = controller.isPictureInPictureActive
+        isPiPActive = controller.isPictureInPictureActive || (retiringPiPController?.isPictureInPictureActive ?? false)
         isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported() && controller.isPictureInPicturePossible
 
         pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] pip, _ in
             let possible = pip.isPictureInPicturePossible
+            let pipID = ObjectIdentifier(pip)
             Task { @MainActor [weak self] in
-                self?.isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported() && possible
+                guard let self, let currentPiP = self.pipController, ObjectIdentifier(currentPiP) == pipID else { return }
+                self.isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported() && possible
             }
         }
     }
@@ -1370,6 +1520,7 @@ public final class PlaybackController: ObservableObject {
         }
 
         if settings.subtitles && !resolved.subtitles.isEmpty {
+            subtitleAutoSelectAttemptedSessionId = resolved.sessionId
             if let preferred = bestSubtitleTrack(in: resolved.subtitles, preferBilingual: settings.subtitleBilingual) {
                 Task { [weak self] in
                     await self?.selectSubtitleTrack(preferred)
@@ -1532,6 +1683,7 @@ public final class PlaybackController: ObservableObject {
                     return
                 }
                 self.isAudioSeeking = false
+                self.lastAudioDriftSeekClock = ProcessInfo.processInfo.systemUptime
                 if resumeAfter {
                     self.syncAudioPlayerPlayState()
                 }
@@ -1645,9 +1797,14 @@ public final class PlaybackController: ObservableObject {
 
     private static let audioSessionQueue = DispatchQueue(label: "com.smysle.duoflow.audioSession", qos: .userInitiated)
 
-    private func configureAudioSession(isAudioMode: Bool, force: Bool = false) {
+    private func configureAudioSession(
+        isAudioMode: Bool,
+        force: Bool = false,
+        completion: (@MainActor @Sendable () -> Void)? = nil
+    ) {
         let mode: AVAudioSession.Mode = isAudioMode ? .spokenAudio : .moviePlayback
         if !force && lastAudioSessionMode == mode {
+            completion?()
             return
         }
         lastAudioSessionMode = mode
@@ -1658,6 +1815,11 @@ public final class PlaybackController: ObservableObject {
                 try audioSession.setActive(true)
             } catch {
                 // Best-effort configuration (Simulator or background restrictions may fail silently).
+            }
+            if let completion {
+                Task { @MainActor in
+                    completion()
+                }
             }
         }
     }
@@ -1704,11 +1866,20 @@ public final class PlaybackController: ObservableObject {
                     let shouldResume = self.wasPlayingBeforeInterruption
                     self.wasPlayingBeforeInterruption = false
                     if shouldResume, options.contains(.shouldResume), self.player.currentItem != nil {
-                        self.configureAudioSession(isAudioMode: self.isAudioBackgroundActive, force: true)
+                        let generation = self.playGeneration
                         self.shouldAutoPlayWhenReady = true
-                        self.applyEffectiveRate(startPlaying: true)
-                        self.syncAudioPlayerPlayState()
-                        self.updateNowPlayingInfo()
+                        self.configureAudioSession(isAudioMode: self.isAudioBackgroundActive, force: true) { [weak self] in
+                            guard let self,
+                                  self.playGeneration == generation,
+                                  self.shouldAutoPlayWhenReady,
+                                  self.player.currentItem != nil
+                            else {
+                                return
+                            }
+                            self.applyEffectiveRate(startPlaying: true)
+                            self.syncAudioPlayerPlayState()
+                            self.updateNowPlayingInfo()
+                        }
                     }
                 @unknown default:
                     break
@@ -2029,7 +2200,7 @@ public final class PlaybackController: ObservableObject {
             let empty = observedItem.isPlaybackBufferEmpty
             Task { @MainActor [weak self] in
                 guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
-                if empty && self.shouldAutoPlayWhenReady {
+                if empty && self.shouldAutoPlayWhenReady && self.player.timeControlStatus != .playing {
                     self.isBuffering = true
                     self.isPlaying = false
                     self.audioPlayer?.pause()
@@ -2252,6 +2423,14 @@ public final class PlaybackController: ObservableObject {
             }
         }
 
+        // Reconcile stuck buffering flags when AVPlayer is actively playing (e.g. transient `isPlaybackBufferEmpty` during HLS ABR switch).
+        if player.timeControlStatus == .playing && pendingSeekSec == nil && (isBuffering || !isPlaying) {
+            isBuffering = false
+            isPlaying = true
+            syncAudioPlayerPlayState()
+            updateNowPlayingInfo()
+        }
+
         let nowClock = ProcessInfo.processInfo.systemUptime
 
         // First-frame shutter fallback if layer was already ready across `replaceCurrentItem`.
@@ -2423,22 +2602,41 @@ public final class PlaybackController: ObservableObject {
         }
 
         func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            let pipID = ObjectIdentifier(pictureInPictureController)
             Task { @MainActor [weak self] in
                 guard let owner = self?.owner else { return }
+                guard let currentPiP = owner.pipController, ObjectIdentifier(currentPiP) == pipID else { return }
                 owner.isRestoringFromPiP = false
                 owner.isPiPActive = true
             }
         }
 
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            let pipID = ObjectIdentifier(pictureInPictureController)
             Task { @MainActor [weak self] in
                 guard let owner = self?.owner else { return }
+                if let retiring = owner.retiringPiPController, ObjectIdentifier(retiring) == pipID {
+                    owner.cleanupRetiringPiPController()
+                    owner.isRestoringFromPiP = false
+                    owner.isPiPActive = owner.pipController?.isPictureInPictureActive ?? false
+                    owner.onPiPStateEndedOrFailedInBackground?()
+                    return
+                }
+                guard let currentPiP = owner.pipController, ObjectIdentifier(currentPiP) == pipID else { return }
                 let wasRestoring = owner.isRestoringFromPiP
                 owner.isRestoringFromPiP = false
                 owner.isPiPActive = false
                 owner.onPiPStateEndedOrFailedInBackground?()
                 if !wasRestoring {
                     owner.onPiPStoppedWhileOffStage?()
+                    // If the off-stage callback did not tear down the controller (e.g., audio background mode),
+                    // still release the orphaned detached `AVPlayerLayer` so it never leaks.
+                    if let activePiP = owner.pipController,
+                       ObjectIdentifier(activePiP) == pipID,
+                       (owner.activeSurfaceOwnerID == nil || activePiP.playerLayer.superlayer == nil)
+                    {
+                        owner.cleanupDetachedPiPController(activePiP)
+                    }
                 }
             }
         }
@@ -2447,8 +2645,14 @@ public final class PlaybackController: ObservableObject {
             _ pictureInPictureController: AVPictureInPictureController,
             failedToStartPictureInPictureWithError error: Error
         ) {
+            let pipID = ObjectIdentifier(pictureInPictureController)
             Task { @MainActor [weak self] in
                 guard let owner = self?.owner else { return }
+                if let retiring = owner.retiringPiPController, ObjectIdentifier(retiring) == pipID {
+                    owner.cleanupRetiringPiPController()
+                    return
+                }
+                guard let currentPiP = owner.pipController, ObjectIdentifier(currentPiP) == pipID else { return }
                 owner.isRestoringFromPiP = false
                 owner.isPiPActive = false
                 owner.onPiPStateEndedOrFailedInBackground?()
@@ -2464,18 +2668,23 @@ public final class PlaybackController: ObservableObject {
             restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
         ) {
             let owner = self.owner
+            let pipID = ObjectIdentifier(pictureInPictureController)
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    owner?.isRestoringFromPiP = true
-                    owner?.onPiPRestoreRequested?()
+                    if let currentPiP = owner?.pipController, ObjectIdentifier(currentPiP) == pipID {
+                        owner?.isRestoringFromPiP = true
+                        owner?.onPiPRestoreRequested?()
+                    }
                 }
                 completionHandler(true)
             } else {
                 let box = UncheckedCompletionBox(invoke: completionHandler)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        owner?.isRestoringFromPiP = true
-                        owner?.onPiPRestoreRequested?()
+                        if let currentPiP = owner?.pipController, ObjectIdentifier(currentPiP) == pipID {
+                            owner?.isRestoringFromPiP = true
+                            owner?.onPiPRestoreRequested?()
+                        }
                     }
                     box.invoke(true)
                 }

@@ -52,33 +52,28 @@ public struct ShortFeedStage: View {
         }
     }
 
+    @State private var stageOwnerID = UUID()
     @State private var feedCards: [MediaCard]
     @State private var currentIndex: Int
     @State private var hasConsumedInitialRequest: Bool = false
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
     @State private var paginationTask: Task<Void, Never>?
-    @State private var showHUD: Bool = true
     @State private var isFullCinema: Bool = false
     @State private var forceAspectFill: Bool? = nil
     @State private var sessionPreferredQuality: String? = nil
     @State private var lockState: PlayerTouchLock = .open
     @State private var isScrubbing: Bool = false
-    @State private var hudHideTask: Task<Void, Never>?
-    @State private var gestureOverlay: PlayerGestureOverlayState?
-    @State private var gestureBadgeHideTask: Task<Void, Never>?
-    @State private var lastTapClock: CFTimeInterval = 0
-    @State private var lastTapLocation: CGPoint = .zero
-    @State private var preTapShowHUD: Bool = true
     @State private var selectedSideTab: SideTab = .comments
     @State private var activeSheet: ActiveSheet?
     @State private var suppressSwipeEnd: Bool = false
     @State private var isSwipingVertically: Bool = false
     @State private var dragOffsetY: CGFloat = 0
-    @State private var lastBoostEndedClock: CFTimeInterval = 0
+    @StateObject private var hud = PlayerHUDController()
     @StateObject private var settingsBuffer = PlayerDebouncedSettingsBuffer()
 
     @GestureState private var isHoldBoosting: Bool = false
+    @GestureState private var isSwipeGestureActive: Bool = false
 
     public init(
         cards: [MediaCard],
@@ -121,6 +116,18 @@ public struct ShortFeedStage: View {
 
     private var effectiveSettings: CoreSettings {
         settingsBuffer.effectiveSettings(base: settings)
+    }
+
+    private var settingsActions: PlayerSettingsBindings {
+        settingsBuffer.bindings(base: settings, controller: controller, onCommit: onSettingsChange)
+    }
+
+    private var canAutoHideHUD: Bool {
+        !isScrubbing
+            && activeSheet == nil
+            && !lockState.isLocked
+            && controller.errorMessage == nil
+            && controller.showsPauseControl
     }
 
     private var currentCard: MediaCard? {
@@ -168,10 +175,11 @@ public struct ShortFeedStage: View {
             containerSize: metrics.containerSize,
             splitRatio: 0.56
         ).showsSecondary
+        let isFolded = !baseSplitShowsSecondary && !metrics.isTabletop
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
-        let effectiveShowHUD = showHUD || controller.errorMessage != nil
-        let isFullscreenActive = (canToggleFullCinema && isFullCinema)
-            || (!baseSplitShowsSecondary && !metrics.isTabletop && !effectiveShowHUD)
+        let effectiveShowHUD = hud.showHUD || controller.errorMessage != nil
+        let isEdgeToEdge = isFolded || (canToggleFullCinema && isFullCinema)
+        let hideSystemChrome = (canToggleFullCinema && isFullCinema) || (isFolded && !effectiveShowHUD)
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -181,6 +189,8 @@ public struct ShortFeedStage: View {
                 emptyFeedState
             } else {
                 // Single unconditional DuoSplitContainer keeping AVPlayerSurface permanently at slot 0.
+                // Folded mode stays continuously edge-to-edge independent of `showHUD` so toggling HUD
+                // never resizes `AVPlayerSurface`/`DanmakuOverlay` or shifts `SpatialTapGesture` coordinates.
                 DuoSplitContainer(
                     metrics: metrics,
                     splitRatio: 0.56,
@@ -189,7 +199,7 @@ public struct ShortFeedStage: View {
                     videoSurfaceStage(
                         metrics: metrics,
                         canToggleFullCinema: canToggleFullCinema,
-                        isFullscreenActive: isFullscreenActive
+                        isEdgeToEdge: isEdgeToEdge
                     )
                 } secondary: {
                     if metrics.isTabletop {
@@ -198,7 +208,7 @@ public struct ShortFeedStage: View {
                         unfoldedSidePanel
                     }
                 }
-                .ignoresSafeArea(isFullscreenActive ? .all : [])
+                .ignoresSafeArea(isEdgeToEdge ? .all : [])
             }
 
             PlayerStageToastOverlay(controller: controller)
@@ -206,9 +216,9 @@ public struct ShortFeedStage: View {
         .preferredColorScheme(.dark)
         .duoChromePreferences(
             DuoChromePreferences(
-                prefersStatusBarHidden: isFullscreenActive,
-                prefersHomeIndicatorAutoHidden: isFullscreenActive,
-                deferSystemGestures: isFullscreenActive,
+                prefersStatusBarHidden: hideSystemChrome,
+                prefersHomeIndicatorAutoHidden: hideSystemChrome,
+                deferSystemGestures: hideSystemChrome,
                 orientation: .automatic,
                 disableVerticalBar: true
             )
@@ -224,22 +234,20 @@ public struct ShortFeedStage: View {
         }
         .onChange(of: controller.errorMessage) { _, err in
             if err != nil {
-                hudHideTask?.cancel()
-                showHUD = true
+                hud.forceShowHUD()
             }
         }
         .onChange(of: controller.isPlaying) { _, playing in
             if !playing && !controller.isBuffering && !controller.isLoading {
-                hudHideTask?.cancel()
-                showHUD = true
-            } else if playing && showHUD {
+                hud.forceShowHUD()
+            } else if playing && hud.showHUD {
                 scheduleHUDAutoHide()
             }
         }
         .onChange(of: activeSheet?.id) { _, sheetId in
             if sheetId != nil {
-                hudHideTask?.cancel()
-            } else if showHUD {
+                hud.cancelAutoHide()
+            } else if hud.showHUD {
                 scheduleHUDAutoHide()
             }
         }
@@ -272,8 +280,16 @@ public struct ShortFeedStage: View {
                 Task { await controller.loadComments(reset: true) }
             }
         }
+        .onChange(of: isSwipeGestureActive) { _, active in
+            if !active && (isSwipingVertically || dragOffsetY != 0) {
+                isSwipingVertically = false
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    dragOffsetY = 0
+                }
+            }
+        }
         .onChange(of: isHoldBoosting) { _, boosting in
-            if boosting && !isLive && !isSwipingVertically {
+            if boosting && !isLive && !isSwipingVertically && controller.showsPauseControl {
                 suppressSwipeEnd = true
                 if dragOffsetY != 0 {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
@@ -283,7 +299,7 @@ public struct ShortFeedStage: View {
                 controller.setBoost2x(true)
             } else if !boosting {
                 if controller.isBoosted2x {
-                    lastBoostEndedClock = ProcessInfo.processInfo.systemUptime
+                    hud.noteBoostEnded()
                 }
                 controller.setBoost2x(false)
                 DispatchQueue.main.async {
@@ -291,22 +307,22 @@ public struct ShortFeedStage: View {
                 }
             }
         }
+        .onChange(of: controller.showsPauseControl) { _, showsPause in
+            if !showsPause && isHoldBoosting && controller.isBoosted2x {
+                controller.setBoost2x(false)
+            }
+        }
         .onDisappear {
-            flushPendingSliderSettings()
+            settingsActions.flush()
             paginationTask?.cancel()
             paginationTask = nil
             isLoadingMoreCards = false
-            hudHideTask?.cancel()
-            hudHideTask = nil
-            gestureBadgeHideTask?.cancel()
-            gestureBadgeHideTask = nil
-            controller.setBoost2x(false)
-            controller.onPlaybackEnded = nil
-            controller.canAutoAdvanceNext = nil
-            controller.onRemoteNextTrack = nil
-            controller.onRemotePreviousTrack = nil
+            hud.cancelAll()
+            if controller.clearStageCallbacks(ownerID: stageOwnerID) {
+                controller.setBoost2x(false)
+            }
         }
-        .sheet(item: $activeSheet, onDismiss: { flushPendingSliderSettings() }) { sheet in
+        .sheet(item: $activeSheet, onDismiss: { settingsActions.flush() }) { sheet in
             sheetView(for: sheet)
         }
     }
@@ -316,18 +332,23 @@ public struct ShortFeedStage: View {
     private func videoSurfaceStage(
         metrics: DuoLayoutMetrics,
         canToggleFullCinema: Bool,
-        isFullscreenActive: Bool
+        isEdgeToEdge: Bool
     ) -> some View {
         let isFolded = !canToggleFullCinema && !metrics.isTabletop
-        let effectiveShowHUD = showHUD || controller.errorMessage != nil
-        let showFloatingDock = isFolded && effectiveShowHUD && !lockState.isLocked
-        let showBottomControls = !metrics.isTabletop && effectiveShowHUD && !lockState.isLocked
-        let showTopChrome = !lockState.isLocked && (effectiveShowHUD || metrics.isTabletop)
+        let hasError = controller.errorMessage != nil
+        let effectiveShowHUD = hud.showHUD || hasError
+        let showFloatingDock = isFolded && effectiveShowHUD && !lockState.isLocked && !hasError
+        let showBottomControls = !metrics.isTabletop && effectiveShowHUD && !lockState.isLocked && !hasError
+        let showTopChrome = !metrics.isTabletop && !lockState.isLocked && effectiveShowHUD
         let danmakuSupported = controller.session?.danmaku.supported ?? false
         let hasSubtitles = !(controller.session?.subtitles.isEmpty ?? true)
         let hasRoutes = (controller.session?.routes.count ?? 0) > 1
-        let topSafePad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.top) : 10
-        let bottomSafePad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.bottom) : 10
+        let topSafePad: CGFloat = isEdgeToEdge ? max(10, metrics.safeAreaInsets.top) : 10
+        let bottomSafePad: CGFloat = isEdgeToEdge ? max(10, metrics.safeAreaInsets.bottom) : 10
+        let topLeadingPad: CGFloat = isEdgeToEdge ? max(10, metrics.safeAreaInsets.leading + 6) : 10
+        let topTrailingPad: CGFloat = isEdgeToEdge ? max(10, metrics.safeAreaInsets.trailing + 6) : 10
+        let leadingSafePad: CGFloat = isEdgeToEdge ? max(14, metrics.safeAreaInsets.leading + 8) : 14
+        let trailingSafePad: CGFloat = isEdgeToEdge ? max(14, metrics.safeAreaInsets.trailing + 8) : 14
 
         return GeometryReader { geo in
             let isCompactTopBar = geo.size.width < 430
@@ -358,8 +379,14 @@ public struct ShortFeedStage: View {
                     onDetachPiP: { pip in
                         controller.detachPiPController(pip)
                     },
-                    onReadyForDisplayChanged: { ready in
-                        controller.setSurfaceReadyForDisplay(ready)
+                    onAttachSurface: { ownerID in
+                        controller.attachSurface(ownerID: ownerID)
+                    },
+                    onDetachSurface: { ownerID in
+                        controller.detachSurface(ownerID: ownerID)
+                    },
+                    onSurfaceReadyForDisplayChanged: { ready, ownerID in
+                        controller.setSurfaceReadyForDisplay(ready, ownerID: ownerID)
                     }
                 )
                 .offset(y: metrics.isTabletop ? 0 : dragOffsetY)
@@ -385,7 +412,11 @@ public struct ShortFeedStage: View {
                     bilingual: effectiveSettings.subtitleBilingual,
                     isBilingualTrack: controller.selectedSubtitleTrack?.bilingual ?? false,
                     fontScale: effectiveSettings.subtitleSize,
-                    bottomPadding: subtitleBottomPadding(isFolded: isFolded, isTabletop: metrics.isTabletop) + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0),
+                    bottomPadding: subtitleBottomPadding(
+                        isFolded: isFolded,
+                        isTabletop: metrics.isTabletop,
+                        effectiveShowHUD: effectiveShowHUD
+                    ) + (isEdgeToEdge ? metrics.safeAreaInsets.bottom : 0),
                     isPlaying: controller.isActivelyAdvancing,
                     progressState: controller.progressState,
                     timeProvider: { controller.livePlaybackTimeSec() }
@@ -402,7 +433,7 @@ public struct ShortFeedStage: View {
                     && !controller.showsPauseControl
                     && !controller.isLoading
                     && !controller.isBuffering
-                    && controller.errorMessage == nil
+                    && !hasError
                 {
                     Button {
                         controller.togglePlayPause()
@@ -427,124 +458,100 @@ public struct ShortFeedStage: View {
                     PlayerBoost2xBadge(topPadding: topSafePad + 44)
                 }
 
-                if let gestureOverlay {
+                if let gestureOverlay = hud.gestureOverlay {
                     PlayerGestureOverlayBadge(state: gestureOverlay, accent: accent)
                         .transition(.opacity)
                 }
 
-                if let errorMessage = controller.errorMessage {
-                    PlayerErrorOverlay(
-                        message: errorMessage,
-                        action: controller.errorAction,
-                        accent: accent,
-                        needsExternalPlayer: controller.needsExternalPlayer,
-                        onRetry: { Task { await retryCurrentCard() } },
-                        onOpenLogin: onOpenLogin.map { cb in { cb(activeSource) } },
-                        onOpenSettings: onOpenSettings,
-                        onOpenExternalPlayer: { activeSheet = .externalPlayer }
-                    )
-                    .padding(20)
-                }
-
-                // Top chrome bar (hides cleanly on single tap just like LongPlayerStage; always reachable in Tabletop or on tap).
+                // Top chrome bar (hides cleanly on single tap just like LongPlayerStage; Tabletop Back lives in `tabletopTouchDeck`).
                 if showTopChrome {
                     VStack {
                         HStack(spacing: isCompactTopBar ? 2 : 4) {
                             closeCircleButton
                             indexCounterPill
                             Spacer(minLength: 4)
-                            if !metrics.isTabletop {
-                                if danmakuSupported {
-                                    if isCompactTopBar {
-                                        PlayerCircleIconButton(
-                                            systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble",
-                                            foreground: effectiveSettings.danmaku ? accent : .white.opacity(0.75),
-                                            accessibilityLabel: effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕"
-                                        ) {
-                                            toggleDanmaku()
-                                            scheduleHUDAutoHide()
-                                        }
-                                    } else {
-                                        Button {
-                                            toggleDanmaku()
-                                            scheduleHUDAutoHide()
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
-                                                Text(effectiveSettings.danmaku ? "弹幕开" : "弹幕关")
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(effectiveSettings.danmaku ? accent : .white.opacity(0.75))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 8)
-                                            .background(Capsule().fill(Color.black.opacity(0.52)))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
-                                    }
-                                }
-
-                                if hasSubtitles {
+                            if danmakuSupported {
+                                if isCompactTopBar {
                                     PlayerCircleIconButton(
-                                        systemName: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
-                                        foreground: effectiveSettings.subtitles ? accent : .white,
-                                        accessibilityLabel: "字幕设置"
+                                        systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble",
+                                        foreground: effectiveSettings.danmaku ? accent : .white.opacity(0.75),
+                                        accessibilityLabel: effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕"
                                     ) {
-                                        activeSheet = .subtitle
+                                        toggleDanmaku()
+                                        scheduleHUDAutoHide()
                                     }
+                                } else {
+                                    Button {
+                                        toggleDanmaku()
+                                        scheduleHUDAutoHide()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
+                                            Text(effectiveSettings.danmaku ? "弹幕开" : "弹幕关")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(effectiveSettings.danmaku ? accent : .white.opacity(0.75))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(Color.black.opacity(0.52)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
                                 }
+                            }
 
-                                if controller.isPiPSupported {
+                            if controller.isPiPSupported {
+                                PlayerCircleIconButton(
+                                    systemName: controller.isPiPActive ? "pip.exit" : "pip.enter",
+                                    accessibilityLabel: "画中画"
+                                ) {
+                                    controller.togglePiP()
+                                    scheduleHUDAutoHide()
+                                }
+                            }
+
+                            if canToggleFullCinema {
+                                if isCompactTopBar {
                                     PlayerCircleIconButton(
-                                        systemName: controller.isPiPActive ? "pip.exit" : "pip.enter",
-                                        accessibilityLabel: "画中画"
+                                        systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right",
+                                        accessibilityLabel: isFullCinema ? "退出全屏并显示侧栏" : "全屏播放"
                                     ) {
-                                        controller.togglePiP()
-                                    }
-                                }
-
-                                if canToggleFullCinema {
-                                    if isCompactTopBar {
-                                        PlayerCircleIconButton(
-                                            systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right",
-                                            accessibilityLabel: isFullCinema ? "退出全屏并显示侧栏" : "全屏播放"
-                                        ) {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                isFullCinema.toggle()
-                                            }
-                                            scheduleHUDAutoHide()
+                                        withAnimation(.easeInOut(duration: 0.22)) {
+                                            isFullCinema.toggle()
                                         }
-                                    } else {
-                                        Button {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                isFullCinema.toggle()
-                                            }
-                                            scheduleHUDAutoHide()
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right")
-                                                Text(isFullCinema ? "显示侧栏" : "全屏")
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 8)
-                                            .background(Capsule().fill(Color.black.opacity(0.52)))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
+                                        scheduleHUDAutoHide()
                                     }
+                                } else {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.22)) {
+                                            isFullCinema.toggle()
+                                        }
+                                        scheduleHUDAutoHide()
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: isFullCinema ? "sidebar.right" : "arrow.up.left.and.arrow.down.right")
+                                            Text(isFullCinema ? "显示侧栏" : "全屏")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(Color.black.opacity(0.52)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                 }
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.leading, topLeadingPad)
+                        .padding(.trailing, topTrailingPad)
                         .padding(.top, topSafePad)
                         Spacer()
                     }
                     .transition(.opacity)
                 }
 
-                // Bottom metadata, floating right action dock (Folded), and scrub bar.
+                // Bottom metadata, floating right action dock (Folded), and scrub bar (hidden on error so error actions stay uncovered).
                 if showBottomControls {
                     VStack(spacing: 8) {
                         Spacer(minLength: 0)
@@ -574,7 +581,8 @@ public struct ShortFeedStage: View {
 
                                 floatingActionDock(maxHeight: max(180, geo.size.height * 0.50))
                             }
-                            .padding(.horizontal, 14)
+                            .padding(.leading, leadingSafePad)
+                            .padding(.trailing, trailingSafePad)
                         } else {
                             // Unfolded or Full-Cinema bottom bar (NO duplicate fullscreen button; full quick drawers in cinema).
                             VStack(spacing: 8) {
@@ -585,6 +593,7 @@ public struct ShortFeedStage: View {
                                         accessibilityLabel: controller.showsPauseControl ? "暂停" : "播放"
                                     ) {
                                         controller.togglePlayPause()
+                                        scheduleHUDAutoHide()
                                     }
 
                                     VStack(alignment: .leading, spacing: 2) {
@@ -613,6 +622,7 @@ public struct ShortFeedStage: View {
                                                         tint: actions.liked ? accent : .white
                                                     ) {
                                                         Task { await controller.toggleInteraction(.like) }
+                                                        scheduleHUDAutoHide()
                                                     }
                                                 }
                                                 if actions.canCollect {
@@ -622,6 +632,7 @@ public struct ShortFeedStage: View {
                                                         tint: actions.collected ? accent : .white
                                                     ) {
                                                         Task { await controller.toggleInteraction(.collect) }
+                                                        scheduleHUDAutoHide()
                                                     }
                                                 }
                                                 cinemaPillButton(icon: "bubble.right.fill", label: "评论", tint: .white) {
@@ -673,12 +684,14 @@ public struct ShortFeedStage: View {
                                             ) {
                                                 let currentlyFilled = (gravity == .resizeAspectFill)
                                                 forceAspectFill = !currentlyFilled
+                                                scheduleHUDAutoHide()
                                             }
                                         }
                                     }
                                     .frame(maxWidth: geo.size.width * 0.56)
                                 }
-                                .padding(.horizontal, 14)
+                                .padding(.leading, leadingSafePad)
+                                .padding(.trailing, trailingSafePad)
                             }
                         }
 
@@ -694,13 +707,14 @@ public struct ShortFeedStage: View {
                                 onDraggingChanged: { dragging in
                                     isScrubbing = dragging
                                     if dragging {
-                                        hudHideTask?.cancel()
+                                        hud.cancelAutoHide()
                                     } else {
                                         scheduleHUDAutoHide()
                                     }
                                 }
                             )
-                            .padding(.horizontal, 14)
+                            .padding(.leading, leadingSafePad)
+                            .padding(.trailing, trailingSafePad)
                         }
                     }
                     .padding(.bottom, bottomSafePad)
@@ -715,14 +729,32 @@ public struct ShortFeedStage: View {
                     .transition(.opacity)
                 }
 
+                if let errorMessage = controller.errorMessage {
+                    PlayerErrorOverlay(
+                        message: errorMessage,
+                        action: controller.errorAction,
+                        accent: accent,
+                        needsExternalPlayer: controller.needsExternalPlayer,
+                        compact: geo.size.height < 280,
+                        onRetry: { Task { await retryCurrentCard() } },
+                        onOpenLogin: onOpenLogin.map { cb in { cb(activeSource) } },
+                        onOpenSettings: onOpenSettings,
+                        onOpenExternalPlayer: { activeSheet = .externalPlayer }
+                    )
+                    .padding(.top, showTopChrome ? (topSafePad + 48) : topSafePad)
+                    .padding(.bottom, bottomSafePad)
+                    .padding(.leading, leadingSafePad)
+                    .padding(.trailing, trailingSafePad)
+                }
+
                 // Touch screen lock layer: aligned with HUD visibility.
                 if !metrics.isTabletop {
                     PlayerTouchLockOverlay(
                         lock: $lockState,
-                        controlsVisible: effectiveShowHUD,
+                        controlsVisible: effectiveShowHUD && !hasError,
                         onUnlock: { revealHUD() }
                     )
-                    .padding(.leading, isFullscreenActive ? metrics.safeAreaInsets.leading : 0)
+                    .padding(.leading, isEdgeToEdge ? metrics.safeAreaInsets.leading : 0)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -747,19 +779,29 @@ public struct ShortFeedStage: View {
     private func gestureCatcherLayer(stageSize: CGSize) -> some View {
         let tapGesture = SpatialTapGesture()
             .onEnded { value in
-                handleSpatialTap(at: value.location, stageSize: stageSize)
+                hud.handleSpatialTap(
+                    at: value.location,
+                    stageSize: stageSize,
+                    isBlocked: isHoldBoosting || isSwipingVertically,
+                    isLive: isLive,
+                    controller: controller,
+                    canAutoHide: { canAutoHideHUD }
+                )
             }
 
         let boostGesture = LongPressGesture(minimumDuration: 0.34, maximumDistance: 18)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($isHoldBoosting) { value, state, _ in
-                guard !isLive && !isSwipingVertically else { return }
+                guard !isLive && !isSwipingVertically && controller.showsPauseControl else { return }
                 if case .second(true, _) = value {
                     state = true
                 }
             }
 
         let swipeGesture = DragGesture(minimumDistance: 18)
+            .updating($isSwipeGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 guard !isHoldBoosting && !suppressSwipeEnd else { return }
                 let dx = value.translation.width
@@ -798,58 +840,8 @@ public struct ShortFeedStage: View {
             .simultaneousGesture(boostGesture)
     }
 
-    private func handleSpatialTap(at location: CGPoint, stageSize: CGSize) {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard !isHoldBoosting && !isSwipingVertically && (now - lastBoostEndedClock) > 0.25 else {
-            return
-        }
-        let deltaT = now - lastTapClock
-        let dist = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
-
-        if deltaT > 0 && deltaT <= 0.26 && dist < 64 {
-            // Double tap: restore pre-tap HUD visibility and run zone action (center play/pause, sides ±10s).
-            lastTapClock = 0
-            showHUD = preTapShowHUD
-            let width = max(stageSize.width, 1)
-            if !isLive && location.x < width * 0.30 {
-                controller.seekBy(-10)
-                showTransientGestureBadge(.seekStep(-10))
-                if showHUD {
-                    scheduleHUDAutoHide()
-                } else {
-                    hudHideTask?.cancel()
-                }
-            } else if !isLive && location.x > width * 0.70 {
-                controller.seekBy(10)
-                showTransientGestureBadge(.seekStep(10))
-                if showHUD {
-                    scheduleHUDAutoHide()
-                } else {
-                    hudHideTask?.cancel()
-                }
-            } else {
-                controller.togglePlayPause()
-                revealHUD()
-            }
-            return
-        }
-
-        // Single tap: instant HUD show/hide toggle with ZERO 300ms delay (standard video player UX).
-        preTapShowHUD = showHUD
-        lastTapClock = now
-        lastTapLocation = location
-        withAnimation(.easeInOut(duration: 0.16)) {
-            showHUD.toggle()
-        }
-        if showHUD {
-            scheduleHUDAutoHide()
-        } else {
-            hudHideTask?.cancel()
-        }
-    }
-
-    private func subtitleBottomPadding(isFolded: Bool, isTabletop: Bool) -> CGFloat {
-        if isTabletop || !showHUD || lockState.isLocked {
+    private func subtitleBottomPadding(isFolded: Bool, isTabletop: Bool, effectiveShowHUD: Bool) -> CGFloat {
+        if isTabletop || !effectiveShowHUD || lockState.isLocked || controller.errorMessage != nil {
             return 16
         }
         return isFolded ? 154 : 88
@@ -1081,75 +1073,87 @@ public struct ShortFeedStage: View {
         .background(DuoTheme.surface)
     }
 
-    // MARK: - Floating Dock (Bounded height for 678pt cover screen)
+    // MARK: - Floating Dock (Bounded height for 678pt cover screen; ViewThatFits avoids dead ScrollView strip)
 
     private func floatingActionDock(maxHeight: CGFloat) -> some View {
+        let stack = floatingActionDockStack
+        return ViewThatFits(in: .vertical) {
+            stack
+            ScrollView(.vertical, showsIndicators: false) {
+                stack
+            }
+        }
+        .frame(maxWidth: 52, maxHeight: maxHeight, alignment: .bottom)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var floatingActionDockStack: some View {
         let actions = controller.session?.actions ?? PlayActions()
-        return ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 10) {
-                if actions.canLike {
-                    dockButton(
-                        icon: actions.liked ? "heart.fill" : "heart",
-                        label: actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "赞",
-                        tint: actions.liked ? accent : .white
-                    ) {
-                        Task { await controller.toggleInteraction(.like) }
-                    }
-                }
-
-                if actions.canCollect {
-                    dockButton(
-                        icon: actions.collected ? "star.fill" : "star",
-                        label: actions.collected ? "已藏" : "收藏",
-                        tint: actions.collected ? accent : .white
-                    ) {
-                        Task { await controller.toggleInteraction(.collect) }
-                    }
-                }
-
-                if actions.canFollow {
-                    dockButton(
-                        icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
-                        label: actions.followed ? "已关" : "关注",
-                        tint: actions.followed ? accent : .white
-                    ) {
-                        Task { await controller.toggleInteraction(.follow) }
-                    }
-                }
-
+        return VStack(spacing: 10) {
+            if actions.canLike {
                 dockButton(
-                    icon: "bubble.right.fill",
-                    label: actions.commentCount > 0 ? DuoFormatters.count(actions.commentCount) : "评论",
-                    tint: .white
+                    icon: actions.liked ? "heart.fill" : "heart",
+                    label: actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "赞",
+                    tint: actions.liked ? accent : .white
                 ) {
-                    activeSheet = .comments
-                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
-                }
-
-                if hasEpisodes {
-                    dockButton(icon: "list.number", label: "选集", tint: .white) {
-                        activeSheet = .episodes
-                    }
-                }
-
-                if !(controller.session?.subtitles.isEmpty ?? true) {
-                    dockButton(
-                        icon: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
-                        label: "字幕",
-                        tint: effectiveSettings.subtitles ? accent : .white
-                    ) {
-                        activeSheet = .subtitle
-                    }
-                }
-
-                dockButton(icon: "slider.horizontal.3", label: "更多", tint: .white) {
-                    activeSheet = .qualitySpeed
+                    Task { await controller.toggleInteraction(.like) }
+                    scheduleHUDAutoHide()
                 }
             }
-            .padding(.vertical, 4)
+
+            if actions.canCollect {
+                dockButton(
+                    icon: actions.collected ? "star.fill" : "star",
+                    label: actions.collected ? "已藏" : "收藏",
+                    tint: actions.collected ? accent : .white
+                ) {
+                    Task { await controller.toggleInteraction(.collect) }
+                    scheduleHUDAutoHide()
+                }
+            }
+
+            if actions.canFollow {
+                dockButton(
+                    icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
+                    label: actions.followed ? "已关" : "关注",
+                    tint: actions.followed ? accent : .white
+                ) {
+                    Task { await controller.toggleInteraction(.follow) }
+                    scheduleHUDAutoHide()
+                }
+            }
+
+            dockButton(
+                icon: "bubble.right.fill",
+                label: actions.commentCount > 0 ? DuoFormatters.count(actions.commentCount) : "评论",
+                tint: .white
+            ) {
+                activeSheet = .comments
+                Task { await controller.loadComments(reset: controller.comments.isEmpty) }
+            }
+
+            if hasEpisodes {
+                dockButton(icon: "list.number", label: "选集", tint: .white) {
+                    activeSheet = .episodes
+                }
+            }
+
+            if !(controller.session?.subtitles.isEmpty ?? true) {
+                dockButton(
+                    icon: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
+                    label: "字幕",
+                    tint: effectiveSettings.subtitles ? accent : .white
+                ) {
+                    activeSheet = .subtitle
+                }
+            }
+
+            dockButton(icon: "slider.horizontal.3", label: "更多", tint: .white) {
+                activeSheet = .qualitySpeed
+            }
         }
-        .frame(maxWidth: 52, maxHeight: maxHeight)
-        .fixedSize(horizontal: true, vertical: false)
+        .padding(.vertical, 4)
+        .frame(width: 48)
     }
 
     private func dockButton(icon: String, label: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -1202,7 +1206,6 @@ public struct ShortFeedStage: View {
                         items: controller.session?.routes ?? [],
                         accent: accent,
                         style: .list,
-                        gridMinimumWidth: 96,
                         title: \.name,
                         isActive: \.active
                     ) { route in
@@ -1222,10 +1225,10 @@ public struct ShortFeedStage: View {
                         settings: effectiveSettings,
                         accent: accent,
                         onImmediateChange: { autoSelect, mutate in
-                            updateSettingsImmediate(autoSelectSubtitle: autoSelect, mutate)
+                            settingsActions.immediate(autoSelectSubtitle: autoSelect, mutate)
                         },
                         onDebouncedSliderChange: { mutate in
-                            updateSettingsDebounced(mutate)
+                            settingsActions.debounced(mutate)
                         }
                     )
                     .padding(16)
@@ -1239,10 +1242,10 @@ public struct ShortFeedStage: View {
                         settings: effectiveSettings,
                         accent: accent,
                         onImmediateChange: { mutate in
-                            updateSettingsImmediate(mutate)
+                            settingsActions.immediate(mutate)
                         },
                         onDebouncedSliderChange: { mutate in
-                            updateSettingsDebounced(mutate)
+                            settingsActions.debounced(mutate)
                         }
                     )
                     .padding(16)
@@ -1518,10 +1521,10 @@ public struct ShortFeedStage: View {
                     settings: effectiveSettings,
                     accent: accent,
                     onImmediateChange: { autoSelect, mutate in
-                        updateSettingsImmediate(autoSelectSubtitle: autoSelect, mutate)
+                        settingsActions.immediate(autoSelectSubtitle: autoSelect, mutate)
                     },
                     onDebouncedSliderChange: { mutate in
-                        updateSettingsDebounced(mutate)
+                        settingsActions.debounced(mutate)
                     }
                 )
             }
@@ -1530,7 +1533,7 @@ public struct ShortFeedStage: View {
                 Toggle(
                     isOn: Binding(
                         get: { effectiveSettings.autoNext },
-                        set: { newVal in updateSettingsImmediate { $0.autoNext = newVal } }
+                        set: { newVal in settingsActions.immediate { $0.autoNext = newVal } }
                     )
                 ) {
                     Text("播完自动连播下一条")
@@ -1697,49 +1700,11 @@ public struct ShortFeedStage: View {
     }
 
     private func revealHUD() {
-        withAnimation(.easeInOut(duration: 0.16)) {
-            showHUD = true
-        }
-        scheduleHUDAutoHide()
+        hud.revealHUD(canAutoHide: { canAutoHideHUD })
     }
 
     private func scheduleHUDAutoHide() {
-        hudHideTask?.cancel()
-        guard !isScrubbing,
-              activeSheet == nil,
-              controller.errorMessage == nil,
-              controller.showsPauseControl
-        else {
-            return
-        }
-        hudHideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
-            guard !Task.isCancelled else { return }
-            guard !isScrubbing,
-                  activeSheet == nil,
-                  controller.errorMessage == nil,
-                  controller.showsPauseControl
-            else {
-                return
-            }
-            withAnimation(.easeInOut(duration: 0.22)) {
-                showHUD = false
-            }
-        }
-    }
-
-    private func showTransientGestureBadge(_ state: PlayerGestureOverlayState) {
-        gestureBadgeHideTask?.cancel()
-        withAnimation(.easeOut(duration: 0.12)) {
-            gestureOverlay = state
-        }
-        gestureBadgeHideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 750_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                gestureOverlay = nil
-            }
-        }
+        hud.scheduleAutoHide(canAutoHide: { canAutoHideHUD })
     }
 
     private func syncExternalCards(_ incoming: [MediaCard]) {
@@ -1878,15 +1843,7 @@ public struct ShortFeedStage: View {
         }
 
         let isSameActiveSession = initialStartSec == nil
-            && controller.session != nil
-            && controller.player.currentItem != nil
-            && controller.errorMessage == nil
-            && controller.currentCard?.source == card.source
-            && controller.currentCard?.id == card.id
-            && controller.lastRequest?.routeId == request.routeId
-            && controller.lastRequest?.episodeIndex == request.episodeIndex
-            && controller.lastRequest?.episodeId == request.episodeId
-            && controller.lastRequest?.quality == request.quality
+            && controller.isSameActiveSession(card: card, request: request)
         if !isSameActiveSession {
             await controller.play(
                 card: card,
@@ -1912,7 +1869,7 @@ public struct ShortFeedStage: View {
     }
 
     private func toggleDanmaku() {
-        updateSettingsImmediate { $0.danmaku.toggle() }
+        settingsActions.immediate { $0.danmaku.toggle() }
     }
 
     private func retryCurrentCard() async {
@@ -1928,61 +1885,41 @@ public struct ShortFeedStage: View {
     }
 
     private func wireControllerCallbacks() {
-        controller.onPlaybackEnded = {
-            if controller.currentSettings.autoNext {
-                if isEpisodeStepping {
-                    if let session = controller.session,
-                       let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
-                       idx + 1 < session.episodes.count
+        controller.registerStageCallbacks(
+            ownerID: stageOwnerID,
+            onPlaybackEnded: {
+                if controller.currentSettings.autoNext {
+                    if isEpisodeStepping {
+                        if let session = controller.session,
+                           let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
+                           idx + 1 < session.episodes.count
+                        {
+                            let nextEp = session.episodes[idx + 1].index
+                            Task { await controller.selectEpisode(nextEp) }
+                            return
+                        }
+                    } else if currentIndex + 1 < feedCards.count {
+                        currentIndex += 1
+                        return
+                    } else if let session = controller.session,
+                              let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
+                              idx + 1 < session.episodes.count
                     {
                         let nextEp = session.episodes[idx + 1].index
                         Task { await controller.selectEpisode(nextEp) }
                         return
                     }
-                } else if currentIndex + 1 < feedCards.count {
-                    currentIndex += 1
-                    return
-                } else if let session = controller.session,
-                          let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
-                          idx + 1 < session.episodes.count
-                {
-                    let nextEp = session.episodes[idx + 1].index
-                    Task { await controller.selectEpisode(nextEp) }
-                    return
+                    if let nextSeason = controller.session?.nextCard {
+                        advanceToNextSeason(nextSeason)
+                        return
+                    }
                 }
-                if let nextSeason = controller.session?.nextCard {
-                    advanceToNextSeason(nextSeason)
-                    return
-                }
-            }
-            // Race-free loop from 0:00 when auto-next is disabled or at end of feed.
-            controller.replayFromStart()
-        }
-        controller.canAutoAdvanceNext = { canStepNext }
-        controller.onRemoteNextTrack = { stepCard(by: 1) }
-        controller.onRemotePreviousTrack = { stepCard(by: -1) }
-    }
-
-    private func updateSettingsImmediate(autoSelectSubtitle: Bool = true, _ mutate: (inout CoreSettings) -> Void) {
-        settingsBuffer.updateImmediate(
-            base: settings,
-            controller: controller,
-            autoSelectSubtitle: autoSelectSubtitle,
-            onCommit: onSettingsChange,
-            mutate
+                // Race-free loop from 0:00 when auto-next is disabled or at end of feed.
+                controller.replayFromStart()
+            },
+            canAutoAdvanceNext: { canStepNext },
+            onRemoteNextTrack: { stepCard(by: 1) },
+            onRemotePreviousTrack: { stepCard(by: -1) }
         )
-    }
-
-    private func updateSettingsDebounced(_ mutate: (inout CoreSettings) -> Void) {
-        settingsBuffer.updateDebounced(
-            base: settings,
-            controller: controller,
-            onCommit: onSettingsChange,
-            mutate
-        )
-    }
-
-    private func flushPendingSliderSettings() {
-        settingsBuffer.flush(onCommit: onSettingsChange)
     }
 }

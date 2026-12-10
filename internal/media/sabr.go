@@ -261,8 +261,8 @@ func (ts *sabrTrackState) putSegAt(segNum int, data []byte, startMs, durMs int64
 	}
 }
 
-// liveRun returns the newest run of consecutive cached segments with known
-// times, oldest first, at most limit long.
+// liveRunLocked returns the newest run of consecutive cached segments with
+// known times, oldest first, at most limit long. Caller holds ts.mu.
 func (ts *sabrTrackState) liveRunLocked(limit int) []int {
 	newest := 0
 	for n := range ts.segCache {
@@ -286,6 +286,8 @@ func (ts *sabrTrackState) liveRunLocked(limit int) []int {
 	return run
 }
 
+// liveRun returns the newest run of consecutive cached segments with known
+// times, oldest first, at most limit long.
 func (ts *sabrTrackState) liveRun(limit int) []int {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -312,12 +314,12 @@ func (ts *sabrTrackState) liveDurLocked(segNum int) int64 {
 // liveBuffered reports the newest run as the range a live request has
 // buffered, so the server sends what follows it.
 func (ts *sabrTrackState) liveBuffered() *sabrBufferedRange {
-	run := ts.liveRun(sabrSegCacheLimit)
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	run := ts.liveRunLocked(sabrSegCacheLimit)
 	if len(run) == 0 {
 		return nil
 	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
 	first, last := run[0], run[len(run)-1]
 	startMs := ts.segTime[first][0]
 	return &sabrBufferedRange{

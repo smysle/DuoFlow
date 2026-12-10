@@ -312,12 +312,29 @@ internal struct PlayerErrorOverlay: View {
     let action: ErrorAction
     let accent: Color
     var needsExternalPlayer: Bool = false
+    var compact: Bool = false
     let onRetry: () -> Void
     var onOpenLogin: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
     var onOpenExternalPlayer: (() -> Void)? = nil
 
     var body: some View {
+        let content = Group {
+            if compact {
+                compactCard
+            } else {
+                standardCard
+            }
+        }
+        return ViewThatFits(in: .vertical) {
+            content
+            ScrollView(.vertical, showsIndicators: false) {
+                content
+            }
+        }
+    }
+
+    private var standardCard: some View {
         VStack(spacing: 12) {
             DuoErrorBanner(
                 message: message,
@@ -333,6 +350,211 @@ internal struct PlayerErrorOverlay: View {
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: DuoTheme.warning))
             }
+        }
+    }
+
+    private var compactCard: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(DuoTheme.warning)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if action == .login, let onOpenLogin {
+                        Button("前往登录", action: onOpenLogin)
+                            .buttonStyle(DuoPillButtonStyle(active: true, accent: accent, compact: true))
+                    }
+                    if (action == .proxy || action == .companion), let onOpenSettings {
+                        Button(action == .proxy ? "配置代理" : "配对伴侣", action: onOpenSettings)
+                            .buttonStyle(DuoPillButtonStyle(active: true, accent: accent, compact: true))
+                    }
+                    Button("重试", action: onRetry)
+                        .buttonStyle(DuoPillButtonStyle(active: action == .none || action == .retry, accent: accent, compact: true))
+                    if needsExternalPlayer, let onOpenExternalPlayer {
+                        Button(action: onOpenExternalPlayer) {
+                            Label("外部播放器", systemImage: "arrow.up.forward.app.fill")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: true, accent: DuoTheme.warning, compact: true))
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 380)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface.opacity(0.96)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
+    }
+}
+
+// MARK: - Shared Spatial Tap, 4.0s HUD Auto-Hide & Gesture Badge Controller
+
+/// Unifies instant single-tap HUD toggling, double-tap play/pause & ±10s seek, 4.0s HUD auto-hide
+/// (matching Android `PlayerScreens.kt:354`), and transient gesture badges across video player stages.
+@MainActor
+internal final class PlayerHUDController: ObservableObject {
+    static let autoHideDelayNs: UInt64 = 4_000_000_000
+
+    @Published var showHUD: Bool = true
+    @Published var gestureOverlay: PlayerGestureOverlayState? = nil
+
+    private var hudHideTask: Task<Void, Never>?
+    private var gestureBadgeHideTask: Task<Void, Never>?
+    private var lastTapClock: CFTimeInterval = 0
+    private var lastTapLocation: CGPoint = .zero
+    private var preTapShowHUD: Bool = true
+    private var lastBoostEndedClock: CFTimeInterval = 0
+
+    deinit {
+        hudHideTask?.cancel()
+        gestureBadgeHideTask?.cancel()
+    }
+
+    func cancelAll() {
+        hudHideTask?.cancel()
+        hudHideTask = nil
+        gestureBadgeHideTask?.cancel()
+        gestureBadgeHideTask = nil
+    }
+
+    func cancelAutoHide() {
+        hudHideTask?.cancel()
+        hudHideTask = nil
+    }
+
+    func noteBoostEnded() {
+        lastBoostEndedClock = ProcessInfo.processInfo.systemUptime
+    }
+
+    func forceShowHUD() {
+        cancelAutoHide()
+        showHUD = true
+    }
+
+    func revealHUD(canAutoHide: @escaping () -> Bool) {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showHUD = true
+        }
+        scheduleAutoHide(canAutoHide: canAutoHide)
+    }
+
+    func scheduleAutoHide(canAutoHide: @escaping () -> Bool) {
+        hudHideTask?.cancel()
+        guard canAutoHide() else {
+            hudHideTask = nil
+            return
+        }
+        hudHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.autoHideDelayNs)
+            guard !Task.isCancelled, let self, canAutoHide() else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                self.showHUD = false
+            }
+        }
+    }
+
+    func showTransientGestureBadge(_ state: PlayerGestureOverlayState, durationNs: UInt64 = 750_000_000) {
+        gestureBadgeHideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.12)) {
+            gestureOverlay = state
+        }
+        gestureBadgeHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                self.gestureOverlay = nil
+            }
+        }
+    }
+
+    func setLiveGestureOverlay(_ state: PlayerGestureOverlayState?) {
+        gestureBadgeHideTask?.cancel()
+        gestureBadgeHideTask = nil
+        gestureOverlay = state
+    }
+
+    func scheduleGestureBadgeHide(afterNs durationNs: UInt64 = 700_000_000) {
+        gestureBadgeHideTask?.cancel()
+        gestureBadgeHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                self.gestureOverlay = nil
+            }
+        }
+    }
+
+    func clearGestureOverlay() {
+        gestureBadgeHideTask?.cancel()
+        gestureBadgeHideTask = nil
+        gestureOverlay = nil
+    }
+
+    func handleSpatialTap(
+        at location: CGPoint,
+        stageSize: CGSize,
+        isBlocked: Bool,
+        isLive: Bool,
+        controller: PlaybackController,
+        canAutoHide: @escaping () -> Bool
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !isBlocked && (now - lastBoostEndedClock) > 0.25 else {
+            return
+        }
+        let deltaT = now - lastTapClock
+        let dist = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
+
+        if deltaT > 0 && deltaT <= 0.26 && dist < 64 {
+            // Double tap: restore pre-tap HUD visibility and run zone action (center play/pause, sides ±10s).
+            lastTapClock = 0
+            showHUD = preTapShowHUD
+            let width = max(stageSize.width, 1)
+            if !isLive && location.x < width * 0.30 {
+                controller.seekBy(-10)
+                showTransientGestureBadge(.seekStep(-10))
+                if showHUD {
+                    scheduleAutoHide(canAutoHide: canAutoHide)
+                } else {
+                    cancelAutoHide()
+                }
+            } else if !isLive && location.x > width * 0.70 {
+                controller.seekBy(10)
+                showTransientGestureBadge(.seekStep(10))
+                if showHUD {
+                    scheduleAutoHide(canAutoHide: canAutoHide)
+                } else {
+                    cancelAutoHide()
+                }
+            } else {
+                controller.togglePlayPause()
+                revealHUD(canAutoHide: canAutoHide)
+            }
+            return
+        }
+
+        // Single tap: instant HUD show/hide toggle with ZERO 300ms delay.
+        preTapShowHUD = showHUD
+        lastTapClock = now
+        lastTapLocation = location
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showHUD.toggle()
+        }
+        if showHUD {
+            scheduleAutoHide(canAutoHide: canAutoHide)
+        } else {
+            cancelAutoHide()
         }
     }
 }
@@ -400,6 +622,46 @@ internal final class PlayerDebouncedSettingsBuffer: ObservableObject {
             onCommit(pending)
         }
     }
+
+    func bindings(
+        base: CoreSettings,
+        controller: PlaybackController,
+        onCommit: @escaping (CoreSettings) -> Void
+    ) -> PlayerSettingsBindings {
+        PlayerSettingsBindings(buffer: self, base: base, controller: controller, onCommit: onCommit)
+    }
+}
+
+/// Lightweight value-type helper eliminating duplicated debounced-settings wrappers across stages.
+@MainActor
+internal struct PlayerSettingsBindings {
+    let buffer: PlayerDebouncedSettingsBuffer
+    let base: CoreSettings
+    let controller: PlaybackController
+    let onCommit: (CoreSettings) -> Void
+
+    func immediate(autoSelectSubtitle: Bool = true, _ mutate: (inout CoreSettings) -> Void) {
+        buffer.updateImmediate(
+            base: base,
+            controller: controller,
+            autoSelectSubtitle: autoSelectSubtitle,
+            onCommit: onCommit,
+            mutate
+        )
+    }
+
+    func debounced(_ mutate: (inout CoreSettings) -> Void) {
+        buffer.updateDebounced(
+            base: base,
+            controller: controller,
+            onCommit: onCommit,
+            mutate
+        )
+    }
+
+    func flush() {
+        buffer.flush(onCommit: onCommit)
+    }
 }
 
 // MARK: - Shared Slider Row & Danmaku Settings Content
@@ -409,6 +671,7 @@ internal struct PlayerSliderRow: View {
     let valueText: String
     @Binding var value: Double
     let range: ClosedRange<Double>
+    var step: Double? = nil
     let accent: Color
 
     var body: some View {
@@ -422,14 +685,19 @@ internal struct PlayerSliderRow: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(DuoTheme.textPrimary)
             }
-            Slider(value: $value, in: range)
-                .tint(accent)
+            if let step {
+                Slider(value: $value, in: range, step: step)
+                    .tint(accent)
+            } else {
+                Slider(value: $value, in: range)
+                    .tint(accent)
+            }
         }
     }
 }
 
 /// Unified danmaku settings panel (toggle, density, opacity, font scale, area, and case-insensitive blocklist)
-/// shared across `ShortFeedStage` and `LongPlayerStage`.
+/// shared across `ShortFeedStage` and `LongPlayerStage`, aligned with `SettingsView`.
 internal struct PlayerDanmakuSettingsContent: View {
     let settings: CoreSettings
     let accent: Color
@@ -441,7 +709,13 @@ internal struct PlayerDanmakuSettingsContent: View {
     @FocusState private var isBlockKeywordFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let clampedDensity = DuoPlaybackLimits.clamp(settings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity)
+        let clampedOpacity = DuoPlaybackLimits.clamp(settings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity)
+        let clampedSize = DuoPlaybackLimits.clamp(settings.danmakuSize, to: DuoPlaybackLimits.danmakuSize)
+        let clampedArea = DuoPlaybackLimits.clamp(settings.danmakuArea, to: DuoPlaybackLimits.danmakuArea)
+        let trimmedKeyword = newBlockKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 12) {
             Toggle(
                 "开启弹幕",
                 isOn: Binding(
@@ -453,45 +727,49 @@ internal struct PlayerDanmakuSettingsContent: View {
 
             PlayerSliderRow(
                 title: "弹幕密度",
-                valueText: String(format: "%.0f%%", settings.danmakuDensity * 100),
+                valueText: "\(Int((clampedDensity * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuDensity, to: DuoPlaybackLimits.danmakuDensity) },
+                    get: { clampedDensity },
                     set: { val in onDebouncedSliderChange { $0.danmakuDensity = val } }
                 ),
                 range: DuoPlaybackLimits.danmakuDensity,
+                step: 0.1,
                 accent: accent
             )
 
             PlayerSliderRow(
-                title: "不透明度",
-                valueText: String(format: "%.0f%%", settings.danmakuOpacity * 100),
+                title: "弹幕字号",
+                valueText: "\(Int((clampedSize * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuOpacity, to: DuoPlaybackLimits.danmakuOpacity) },
-                    set: { val in onDebouncedSliderChange { $0.danmakuOpacity = val } }
-                ),
-                range: DuoPlaybackLimits.danmakuOpacity,
-                accent: accent
-            )
-
-            PlayerSliderRow(
-                title: "字号缩放",
-                valueText: String(format: "%.2g×", settings.danmakuSize),
-                value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuSize, to: DuoPlaybackLimits.danmakuSize) },
+                    get: { clampedSize },
                     set: { val in onDebouncedSliderChange { $0.danmakuSize = val } }
                 ),
                 range: DuoPlaybackLimits.danmakuSize,
+                step: 0.1,
                 accent: accent
             )
 
             PlayerSliderRow(
-                title: "显示区域",
-                valueText: String(format: "%.0f%%", settings.danmakuArea * 100),
+                title: "弹幕不透明度",
+                valueText: "\(Int((clampedOpacity * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.danmakuArea, to: DuoPlaybackLimits.danmakuArea) },
+                    get: { clampedOpacity },
+                    set: { val in onDebouncedSliderChange { $0.danmakuOpacity = val } }
+                ),
+                range: DuoPlaybackLimits.danmakuOpacity,
+                step: 0.05,
+                accent: accent
+            )
+
+            PlayerSliderRow(
+                title: "弹幕显示区域",
+                valueText: "\(Int((clampedArea * 100).rounded()))%",
+                value: Binding(
+                    get: { clampedArea },
                     set: { val in onDebouncedSliderChange { $0.danmakuArea = val } }
                 ),
                 range: DuoPlaybackLimits.danmakuArea,
+                step: 0.05,
                 accent: accent
             )
 
@@ -524,7 +802,8 @@ internal struct PlayerDanmakuSettingsContent: View {
                     Button("添加") {
                         addBlockKeyword()
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                    .buttonStyle(DuoPillButtonStyle(active: !trimmedKeyword.isEmpty, accent: accent))
+                    .disabled(trimmedKeyword.isEmpty)
                 }
                 if !settings.danmakuBlock.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -769,7 +1048,7 @@ internal struct PlayerCommentsPanel: View {
             if controller.comments.isEmpty && controller.isLoadingComments {
                 VStack(spacing: 10) {
                     ProgressView().tint(.white)
-                    Text("加载评论中...")
+                    Text("加载评论中…")
                         .font(.footnote)
                         .foregroundStyle(DuoTheme.textSecondary)
                 }
@@ -865,7 +1144,7 @@ internal struct PlayerCommentsPanel: View {
                                     if controller.isLoadingComments {
                                         ProgressView().tint(.white)
                                     }
-                                    Text(controller.isLoadingComments ? "加载中..." : "加载更多评论")
+                                    Text(controller.isLoadingComments ? "加载中…" : "加载更多评论")
                                 }
                                 .frame(maxWidth: .infinity)
                             }
@@ -960,14 +1239,16 @@ internal struct PlayerSubtitleSettingsContent: View {
             )
             .tint(accent)
 
+            let clampedSubtitleSize = DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize)
             PlayerSliderRow(
-                title: "字幕大小",
-                valueText: String(format: "%.2g×", settings.subtitleSize),
+                title: "字幕字号",
+                valueText: "\(Int((clampedSubtitleSize * 100).rounded()))%",
                 value: Binding(
-                    get: { DuoPlaybackLimits.clamp(settings.subtitleSize, to: DuoPlaybackLimits.subtitleSize) },
+                    get: { clampedSubtitleSize },
                     set: { val in onDebouncedSliderChange { $0.subtitleSize = val } }
                 ),
                 range: DuoPlaybackLimits.subtitleSize,
+                step: 0.1,
                 accent: accent
             )
 

@@ -752,4 +752,255 @@ final class AppRoutingAndStateTests: XCTestCase {
 
         XCTAssertNil(defaults.string(forKey: lastModeKey))
     }
+
+    @MainActor
+    func testResolveCardDestinationFallsBackToTappedCardWhenExcludedFromFilteredQueue() {
+        // 1. Vertical-mode plugin card (`modeInfo.isVertical == true, card.isVertical == false`) is excluded
+        //    from `$0.isVertical` filter — must open `[tappedCard]` rather than `filtered[0]`.
+        let pluginMode = CoreMode("plugin-vertical")
+        let pluginModeInfo = ModeInfo(
+            id: pluginMode,
+            name: "VerticalPlugin",
+            label: "竖屏插件",
+            isVertical: true
+        )
+        let otherVerticalCard = MediaCard(
+            source: pluginMode,
+            id: "pv-other",
+            title: "队列首位竖屏卡",
+            totalEpisodes: 1,
+            isVertical: true
+        )
+        let tappedLandscapePluginCard = MediaCard(
+            source: pluginMode,
+            id: "pv-tapped",
+            title: "被点击的非竖屏标记卡",
+            totalEpisodes: 1,
+            isVertical: false
+        )
+        let pluginDest = AppStore.resolveCardDestination(
+            tappedLandscapePluginCard,
+            queue: [otherVerticalCard],
+            modeInfos: [pluginModeInfo]
+        )
+        if case .shortFeed(let cards, let idx, _, _)? = pluginDest {
+            XCTAssertEqual(cards, [tappedLandscapePluginCard])
+            XCTAssertEqual(idx, 0)
+        } else {
+            XCTFail("Expected fallback to [tappedLandscapePluginCard], got \(String(describing: pluginDest))")
+        }
+
+        // 2. Douyin card absent from `filtered` (e.g. unrelated queue or multi-ep) must never open `filtered[0]`.
+        let otherDouyin = MediaCard(source: .douyin, id: "dy-other", title: "其他抖音", isVertical: true)
+        let tappedDouyin = MediaCard(source: .douyin, id: "dy-target", title: "目标抖音", totalEpisodes: 2, isVertical: true)
+        let douyinDest = AppStore.resolveCardDestination(tappedDouyin, queue: [otherDouyin, tappedDouyin], modeInfos: [])
+        if case .shortFeed(let cards, let idx, _, _)? = douyinDest {
+            XCTAssertEqual(cards, [tappedDouyin])
+            XCTAssertEqual(idx, 0)
+        } else {
+            XCTFail("Expected fallback to [tappedDouyin], got \(String(describing: douyinDest))")
+        }
+
+        // 3. YouTube Short absent from `queue` must open `[tappedShort]` instead of `shortsQueue[0]`.
+        let otherShort = MediaCard(source: .youtube, id: "yt-s-other", title: "其他 Short", isVertical: true)
+        let tappedShort = MediaCard(source: .youtube, id: "yt-s-target", title: "目标 Short", isVertical: true)
+        let ytDest = AppStore.resolveCardDestination(tappedShort, queue: [otherShort], modeInfos: [])
+        if case .shortFeed(let cards, let idx, _, _)? = ytDest {
+            XCTAssertEqual(cards, [tappedShort])
+            XCTAssertEqual(idx, 0)
+        } else {
+            XCTFail("Expected fallback to [tappedShort], got \(String(describing: ytDest))")
+        }
+    }
+
+    @MainActor
+    func testPushDestinationStopsActiveNonPiPPlayerWhenPushingReaderOrDetail() async {
+        final class MinimalStubClient: CoreClientProtocol, @unchecked Sendable {
+            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
+            var nextPlaySession: PlaySession = PlaySession(
+                sessionId: "s-vid",
+                source: .bili,
+                id: "BV1",
+                title: "视频",
+                streamUrl: "http://127.0.0.1:1/v.m3u8",
+                streamType: "hls"
+            )
+
+            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
+            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
+            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
+            func modes() async throws -> [ModeInfo] { [] }
+            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
+            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
+            func detail(card: MediaCard) async throws -> Detail { Detail() }
+            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
+            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
+            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
+            func deleteRecent(query: String) async throws {}
+            func play(request: PlayRequest) async throws -> PlaySession { nextPlaySession }
+            func reportProgress(_ report: ProgressReport) async throws {}
+            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
+            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
+            func subtitleText(url: String) async throws -> String { "" }
+            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
+            func history(limit: Int) async throws -> [MediaCard] { [] }
+            func deleteHistory(source: CoreMode, id: String) async throws {}
+            func clearAllHistory() async throws {}
+            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
+            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
+            func deleteTVBoxSource(id: String, kind: String) async throws {}
+            func activateTVBoxSource(id: String) async throws {}
+            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
+            func liveGroups() async throws -> [LiveGroup] { [] }
+            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
+            func saveReadProgress(_ progress: ReadProgress) async throws {}
+            func authStatus() async throws -> AuthStatus { AuthStatus() }
+            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
+            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
+            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
+            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
+            func logout(mode: CoreMode) async throws {}
+            func plugins() async throws -> [PluginInfo] { [] }
+            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
+            func deletePlugin(id: String) async throws {}
+            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
+            func settings() async throws -> CoreSettings { CoreSettings() }
+            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
+            func reportProxy(_ proxyURL: String) async throws {}
+            func discoverCompanions() async throws -> [CompanionPeer] { [] }
+            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
+            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
+            func companionSync() async throws {}
+            func unpair() async throws {}
+            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
+        }
+
+        let client = MinimalStubClient()
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        let store = AppStore()
+        store.playbackController = controller
+
+        let videoCard = MediaCard(source: .bili, id: "BV1", title: "视频")
+        let videoReq = PlayRequest(source: .bili, id: "BV1")
+        store.pushDestination(.longPlayer(card: videoCard, initialRequest: videoReq, queue: [], startAtSec: nil))
+        await controller.play(card: videoCard, request: videoReq, settings: CoreSettings(), autoPlay: false)
+        XCTAssertNotNil(controller.session)
+        XCTAssertFalse(controller.isAudioBackgroundActive)
+
+        // Pushing Reader over active non-PiP video player (e.g. Fanqie companion handoff) must stop playback.
+        let novel = MediaCard(source: .fanqie, id: "book-1", title: "测试小说")
+        store.openReader(book: novel, itemId: "ch-1")
+        XCTAssertEqual(store.destination, .reader(book: novel, initialItemId: "ch-1"))
+        XCTAssertNil(controller.session)
+
+        // Pushing Detail over active non-PiP ShortFeed (e.g. remote.open) must also stop playback.
+        let shortCard = MediaCard(source: .douyin, id: "dy-1", title: "短视频", isVertical: true)
+        let shortReq = PlayRequest(source: .douyin, id: "dy-1")
+        client.nextPlaySession = PlaySession(
+            sessionId: "s-dy",
+            source: .douyin,
+            id: "dy-1",
+            title: "短视频",
+            streamUrl: "http://127.0.0.1:1/dy.mp4",
+            streamType: "progressive"
+        )
+        store.pushDestination(.shortFeed(cards: [shortCard], startIndex: 0, initialRequest: nil, startAtSec: nil))
+        await controller.play(card: shortCard, request: shortReq, settings: CoreSettings(), autoPlay: false)
+        XCTAssertNotNil(controller.session)
+
+        let detailCard = MediaCard(source: .bili, id: "BV2", title: "详情页目标")
+        store.openCard(detailCard)
+        XCTAssertEqual(store.destination, .detail(detailCard))
+        XCTAssertNil(controller.session)
+
+        // Background audio session (Ximalaya) stays alive when navigating to Reader/Detail.
+        let audioCard = MediaCard(source: .ximalaya, id: "xm-9", title: "后台有声书")
+        let audioReq = PlayRequest(source: .ximalaya, id: "xm-9")
+        client.nextPlaySession = PlaySession(
+            sessionId: "s-xm",
+            source: .ximalaya,
+            id: "xm-9",
+            title: "后台有声书",
+            streamUrl: "http://127.0.0.1:1/xm.m4a",
+            streamType: "progressive"
+        )
+        store.pushDestination(.audioPlayer(card: audioCard, initialRequest: audioReq, startAtSec: nil))
+        await controller.play(card: audioCard, request: audioReq, settings: CoreSettings(), autoPlay: false)
+        XCTAssertTrue(controller.isAudioBackgroundActive)
+
+        store.openReader(book: novel, itemId: "ch-2")
+        XCTAssertEqual(store.destination, .reader(book: novel, initialItemId: "ch-2"))
+        XCTAssertNotNil(controller.session)
+        XCTAssertTrue(controller.isAudioBackgroundActive)
+
+        controller.stop()
+    }
+
+    @MainActor
+    func testResolveRestoredShortFeedPreservesPaginationAndIncludesPaginatedCard() {
+        let c0 = MediaCard(source: .douyin, id: "dy-0", title: "0", isVertical: true)
+        let c1 = MediaCard(source: .douyin, id: "dy-1", title: "1", isVertical: true)
+        let c2 = MediaCard(source: .douyin, id: "dy-2", title: "2", isVertical: true)
+        let c9 = MediaCard(source: .douyin, id: "dy-9", title: "9 (paginated)", isVertical: true)
+        let lastReq = PlayRequest(source: .douyin, id: "dy-9")
+
+        // 1. Multi-card Discover feed where activeCard is still in initial `cards`:
+        //    must keep `initialRequest == nil` so pagination remains enabled.
+        let inList = AppStore.resolveRestoredShortFeed(
+            savedCards: [c0, c1, c2],
+            savedStartIndex: 0,
+            savedRequest: nil,
+            activeCard: c1,
+            lastRequest: PlayRequest(source: .douyin, id: "dy-1"),
+            resumeSec: nil
+        )
+        if case .shortFeed(let cards, let idx, let req, _) = inList {
+            XCTAssertEqual(cards.map(\.id), ["dy-0", "dy-1", "dy-2"])
+            XCTAssertEqual(idx, 1)
+            XCTAssertNil(req)
+        } else {
+            XCTFail("Expected .shortFeed, got \(inList)")
+        }
+
+        // 2. Multi-card Discover feed where user paginated beyond initial `cards` before PiP:
+        //    must append `activeCard`, point `startIndex` to it, and preserve `initialRequest == nil`.
+        let paginated = AppStore.resolveRestoredShortFeed(
+            savedCards: [c0, c1, c2],
+            savedStartIndex: 0,
+            savedRequest: nil,
+            activeCard: c9,
+            lastRequest: lastReq,
+            resumeSec: 12.5
+        )
+        if case .shortFeed(let cards, let idx, let req, let startSec) = paginated {
+            XCTAssertEqual(cards.map(\.id), ["dy-0", "dy-1", "dy-2", "dy-9"])
+            XCTAssertEqual(idx, 3)
+            XCTAssertNil(req)
+            XCTAssertEqual(startSec, 12.5)
+        } else {
+            XCTFail("Expected .shortFeed, got \(paginated)")
+        }
+
+        // 3. Single-card episode-stepping short drama that advanced to next season:
+        //    must remain single-card `[drama2]` with explicit `lastRequest`.
+        let drama1 = MediaCard(source: .hongguo, id: "hg-1", title: "第一季", totalEpisodes: 60, isVertical: true)
+        let drama2 = MediaCard(source: .hongguo, id: "hg-2", title: "第二季", totalEpisodes: 50, isVertical: true)
+        let savedDramaReq = PlayRequest(source: .hongguo, id: "hg-1", episodeIndex: 10)
+        let nextSeasonReq = PlayRequest(source: .hongguo, id: "hg-2", episodeIndex: 2)
+        let singleDrama = AppStore.resolveRestoredShortFeed(
+            savedCards: [drama1],
+            savedStartIndex: 0,
+            savedRequest: savedDramaReq,
+            activeCard: drama2,
+            lastRequest: nextSeasonReq,
+            resumeSec: nil
+        )
+        if case .shortFeed(let cards, let idx, let req, _) = singleDrama {
+            XCTAssertEqual(cards, [drama2])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(req, nextSeasonReq)
+        } else {
+            XCTFail("Expected .shortFeed, got \(singleDrama)")
+        }
+    }
 }

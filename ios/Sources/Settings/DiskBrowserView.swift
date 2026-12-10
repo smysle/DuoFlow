@@ -185,19 +185,12 @@ public struct DiskBrowserView: View {
             List {
                 if !actionError.isEmpty {
                     Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(DuoTheme.danger)
-                            Text(actionError)
-                                .font(.footnote)
-                                .foregroundStyle(DuoTheme.textPrimary)
-                            Spacer()
-                            Button("关闭") { actionError = "" }
-                                .font(.caption)
-                                .buttonStyle(.borderless)
+                        DuoInlineErrorBanner(message: actionError) {
+                            actionError = ""
                         }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                     }
-                    .listRowBackground(DuoTheme.danger.opacity(0.16))
                 }
 
                 Section("已配置的网盘 · \(disks.count)") {
@@ -299,18 +292,12 @@ public struct DiskBrowserView: View {
             } else {
                 List {
                     if !actionError.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(DuoTheme.danger)
-                            Text(actionError)
-                                .font(.footnote)
-                                .foregroundStyle(DuoTheme.textPrimary)
-                            Spacer()
-                            Button("关闭") { actionError = "" }
-                                .font(.caption)
-                                .buttonStyle(.borderless)
+                        DuoInlineErrorBanner(message: actionError) {
+                            actionError = ""
                         }
-                        .listRowBackground(DuoTheme.danger.opacity(0.16))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 4, trailing: 14))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                     }
 
                     ForEach(entries) { entry in
@@ -334,12 +321,10 @@ public struct DiskBrowserView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.backward")
-                        .font(.caption.weight(.semibold))
                     Text(breadcrumbs.count > 1 ? "上一级" : "网盘")
-                        .font(.caption.weight(.semibold))
                 }
             }
-            .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
+            .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor, compact: true))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1299,5 +1300,61 @@ func TestSABRPutSegOversizedRetainsJustInserted(t *testing.T) {
 	}
 	if live.segBytes != len(oversized) || len(live.segOrder) != 1 {
 		t.Fatalf("live accounting: segBytes=%d len(segOrder)=%d", live.segBytes, len(live.segOrder))
+	}
+}
+
+func TestSABRLiveBufferedConcurrentWithTrimCache(t *testing.T) {
+	t.Parallel()
+	live := newSABRTrackState(SABRTrack{Itag: 136})
+	live.live = true
+	payload := bytes.Repeat([]byte{0x5A}, 1024)
+	for i := 1; i <= sabrLiveWindow+10; i++ {
+		live.putSegAt(i, payload, int64(i)*5000, 5000)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		next := sabrLiveWindow + 11
+		for ctx.Err() == nil {
+			live.putSegAt(next, payload, int64(next)*5000, 5000)
+			next++
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			live.trimCache()
+		}
+	}()
+	errCh := make(chan string, 1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			br := live.liveBuffered()
+			if br == nil {
+				continue
+			}
+			wantStart := int64(br.startSeg) * 5000
+			wantDur := int64(br.endSeg-br.startSeg+1) * 5000
+			if br.startMs != wantStart || br.durMs != wantDur || br.endSeg < br.startSeg {
+				select {
+				case errCh <- fmt.Sprintf("inconsistent liveBuffered %+v: want startMs=%d durMs=%d", br, wantStart, wantDur):
+				default:
+				}
+				cancel()
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
 	}
 }

@@ -426,18 +426,45 @@ func (c *Core) emitCompanionSynced(ctx context.Context, files []companion.File) 
 	if len(authModes) == 0 {
 		return
 	}
+	type authTarget struct {
+		mode    Mode
+		adapter adapter
+	}
+	targets := make([]authTarget, 0, len(authModes))
 	c.profileMu.RLock()
-	defer c.profileMu.RUnlock()
 	if c.stopped.Load() {
+		c.profileMu.RUnlock()
 		return
 	}
 	for _, m := range authModes {
-		if a := c.signInMode(m); a != nil {
-			st := a.Auth(ctx)
-			c.env.events.Emit(EvAuthUpdated, map[string]any{
-				"mode": m, "signedIn": st.SignedIn, "account": st.Account,
-			})
+		var a adapter
+		if _, isPlugin := c.pluginManifest(m); isPlugin {
+			// Skip unloaded plugins to avoid eagerly spinning up JS VMs during
+			// companion sync (Jetsam risk on iOS); /api/v1/auth/status hydrates
+			// unloaded plugins lazily on demand.
+			if l := c.lazyModeOf(m); l != nil {
+				a = l.loaded()
+			}
+		} else {
+			a = c.signInMode(m)
 		}
+		if a != nil {
+			targets = append(targets, authTarget{mode: m, adapter: a})
+		}
+	}
+	c.profileMu.RUnlock()
+
+	for _, t := range targets {
+		if c.stopped.Load() || ctx.Err() != nil {
+			return
+		}
+		st := t.adapter.Auth(ctx)
+		if c.stopped.Load() {
+			return
+		}
+		c.env.events.Emit(EvAuthUpdated, map[string]any{
+			"mode": t.mode, "signedIn": st.SignedIn, "account": st.Account,
+		})
 	}
 }
 

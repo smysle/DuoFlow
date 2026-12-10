@@ -555,21 +555,12 @@ public struct SettingsView: View {
 
     private var errorBannerSection: some View {
         Section {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(DuoTheme.danger)
-                Text(saveError)
-                    .font(.footnote)
-                    .foregroundStyle(DuoTheme.textPrimary)
-                Spacer()
-                Button("关闭") {
-                    saveError = ""
-                }
-                .font(.caption)
-                .buttonStyle(.borderless)
+            DuoInlineErrorBanner(message: saveError) {
+                saveError = ""
             }
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
         }
-        .listRowBackground(DuoTheme.danger.opacity(0.18))
     }
 
     // MARK: - Section 1: General & Playback
@@ -705,6 +696,7 @@ public struct SettingsView: View {
                         }
                         .font(.caption)
                         .buttonStyle(.borderless)
+                        .disabled(isSavingProxy)
                     }
                 }
             }
@@ -908,14 +900,13 @@ public struct SettingsView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text(keyword)
-                                    .font(.caption.weight(.medium))
                                     .lineLimit(1)
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(DuoTheme.textSecondary)
                             }
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: false, accent: activeAccent))
+                        .buttonStyle(DuoPillButtonStyle(active: false, accent: activeAccent, compact: true))
                     }
                 }
             }
@@ -926,7 +917,7 @@ public struct SettingsView: View {
     private func addDanmakuBlockKeyword() {
         let keyword = blockKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
-        if settings.danmakuBlock.contains(keyword) {
+        if settings.danmakuBlock.contains(where: { $0.caseInsensitiveCompare(keyword) == .orderedSame }) {
             blockKeywordDraft = ""
             onToast?("屏蔽词「\(keyword)」已存在")
             return
@@ -1099,19 +1090,12 @@ public struct SettingsView: View {
 
         if !pluginsError.isEmpty {
             Section {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(DuoTheme.danger)
-                    Text(pluginsError)
-                        .font(.footnote)
-                        .foregroundStyle(DuoTheme.textPrimary)
-                    Spacer()
-                    Button("关闭") { pluginsError = "" }
-                        .font(.caption)
-                        .buttonStyle(.borderless)
+                DuoInlineErrorBanner(message: pluginsError) {
+                    pluginsError = ""
                 }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
             }
-            .listRowBackground(DuoTheme.danger.opacity(0.16))
         }
 
         Section("已安装插件 · \(installedPlugins.count)") {
@@ -1226,9 +1210,8 @@ public struct SettingsView: View {
                             }
                             Text("校验")
                         }
-                        .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent))
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent, compact: true))
                     .disabled(isVerifyingAny || isDeleting)
 
                     Button {
@@ -1242,9 +1225,8 @@ public struct SettingsView: View {
                             }
                             Text("联网探测")
                         }
-                        .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent))
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: pluginAccent, compact: true))
                     .disabled(isVerifyingAny || isDeleting)
 
                     if !plugin.builtin {
@@ -1259,9 +1241,8 @@ public struct SettingsView: View {
                                 }
                                 Text("卸载")
                             }
-                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, destructive: true))
+                        .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, compact: true, destructive: true))
                         .disabled(isVerifyingAny || isDeleting)
                     }
                 }
@@ -1483,9 +1464,8 @@ public struct SettingsView: View {
                             onOpenWebLogin(mode)
                         } label: {
                             Label(signedIn ? "重新网页登录" : "网页登录", systemImage: "globe")
-                                .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn, accent: accent))
+                        .buttonStyle(DuoPillButtonStyle(active: !signedIn, accent: accent, compact: true))
                     }
 
                     if canQr {
@@ -1496,9 +1476,8 @@ public struct SettingsView: View {
                                 mode == .youtube ? "设备码登录" : "扫码登录",
                                 systemImage: mode == .youtube ? "key.viewfinder" : "qrcode"
                             )
-                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil, accent: accent))
+                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil, accent: accent, compact: true))
                     }
 
                     if canImport {
@@ -1509,9 +1488,8 @@ public struct SettingsView: View {
                                 mode == .renren ? "导入 Token" : "导入 Cookie",
                                 systemImage: mode == .renren ? "key.fill" : "doc.on.clipboard"
                             )
-                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil && !canQr, accent: accent))
+                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil && !canQr, accent: accent, compact: true))
                     }
 
                     if signedIn {
@@ -1526,9 +1504,8 @@ public struct SettingsView: View {
                                 }
                                 Text("退出登录")
                             }
-                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: false))
+                        .buttonStyle(DuoPillButtonStyle(active: false, compact: true))
                         .disabled(loggingOutMode == mode)
                     }
                 }

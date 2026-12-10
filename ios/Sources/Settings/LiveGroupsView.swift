@@ -22,7 +22,7 @@ public extension LiveChannel {
 /// Fetches `client.liveGroups()` and adapts to iPhone Duo posture without tearing down
 /// search focus or channel scroll state across fold/unfold transitions:
 /// - Unfolded Duo (`metrics.supportsSideBySide`): left groups sidebar (28%, non-crease-crushed) + adaptive channel grid
-/// - Folded / compact / portrait: top horizontal scrollable group pills + 2-column channel grid
+/// - Folded / compact / portrait: top horizontal scrollable group pills + adaptive channel grid
 public struct LiveGroupsView: View {
     private struct StableGroupItem: Identifiable {
         let id: String
@@ -123,13 +123,7 @@ public struct LiveGroupsView: View {
     }
 
     private var gridColumns: [GridItem] {
-        if metrics.supportsSideBySide {
-            return [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 12)]
-        }
-        return [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
-        ]
+        [GridItem(.adaptive(minimum: 164), spacing: 10)]
     }
 
     private func stableChannelItems(from channels: [LiveChannel]) -> [StableChannelItem] {
@@ -247,25 +241,9 @@ public struct LiveGroupsView: View {
     }
 
     private var refreshErrorBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(DuoTheme.danger)
-            Text(actionError)
-                .font(.footnote)
-                .foregroundStyle(DuoTheme.textPrimary)
-            Spacer(minLength: 0)
-            Button("关闭") {
-                actionError = ""
-            }
-            .font(.caption)
-            .buttonStyle(.borderless)
+        DuoInlineErrorBanner(message: actionError) {
+            actionError = ""
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(DuoTheme.danger.opacity(0.16))
-        )
         .padding(.horizontal, 14)
         .padding(.top, 10)
     }

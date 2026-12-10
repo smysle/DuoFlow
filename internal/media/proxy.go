@@ -31,7 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"douyin/internal/netproxy"
+	"golang.org/x/net/http/httpproxy"
 )
 
 const (
@@ -446,6 +446,7 @@ type streamProxy struct {
 	srv             *http.Server
 	running         bool
 	suspended       bool
+	suspendGen      uint64 // incremented on suspend() to reject stale pre-suspend registrations
 	liveInvalidated bool
 	routes          map[string]*proxyRoute
 }
@@ -467,31 +468,13 @@ func mediaCipherSuites() []uint16 {
 	return out
 }
 
-var localProxyResolver netproxy.Resolver
-
-// SetProxy sets an explicit upstream proxy URL for media routes using the
-// default proxy client (clearing it when raw is empty so runtime system proxy
-// and environment fallback take effect).
-func SetProxy(raw string) error {
-	if err := localProxyResolver.Set(raw); err != nil {
-		return err
-	}
-	DropIdleConnections()
-	return nil
-}
-
-func localProxyFunc(r *http.Request) (*url.URL, error) {
-	if r == nil || r.URL == nil || isPrivateOrLocalHost(r.URL.Hostname()) {
-		return nil, nil
-	}
-	return localProxyResolver.Proxy(r)
-}
-
 var localProxy = &streamProxy{
 	routes: make(map[string]*proxyRoute),
 	client: &http.Client{
 		Transport: &http.Transport{
-			Proxy: localProxyFunc,
+			Proxy: func(r *http.Request) (*url.URL, error) {
+				return httpproxy.FromEnvironment().ProxyFunc()(r.URL)
+			},
 			DialContext: (&net.Dialer{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
@@ -875,27 +858,36 @@ func normalizeLocalSource(source string) (string, bool, error) {
 }
 
 func (p *streamProxy) ensureStarted() (string, error) {
+	addr, _, err := p.ensureStartedGen()
+	return addr, err
+}
+
+func (p *streamProxy) ensureStartedGen() (string, uint64, error) {
 	p.mu.RLock()
 	if p.suspended {
 		p.mu.RUnlock()
-		return "", errProxySuspended
+		return "", 0, errProxySuspended
 	}
 	if p.running && p.addr != "" {
-		addr := p.addr
+		addr, gen := p.addr, p.suspendGen
 		p.mu.RUnlock()
-		return addr, nil
+		return addr, gen, nil
 	}
 	p.mu.RUnlock()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.suspended {
-		return "", errProxySuspended
+		return "", 0, errProxySuspended
 	}
 	if p.running && p.addr != "" {
-		return p.addr, nil
+		return p.addr, p.suspendGen, nil
 	}
-	return p.startLocked()
+	addr, err := p.startLocked()
+	if err != nil {
+		return "", 0, err
+	}
+	return addr, p.suspendGen, nil
 }
 
 func (p *streamProxy) startLocked() (string, error) {
@@ -950,6 +942,7 @@ func (p *streamProxy) suspend() {
 
 	p.mu.Lock()
 	p.suspended = true
+	p.suspendGen++
 	srv := p.srv
 	ln := p.ln
 	p.running = false
@@ -1014,9 +1007,9 @@ func (p *streamProxy) resume() (addr string, changed, liveInvalidated bool, err 
 	return cur, changed, liveInvalidated, nil
 }
 
-func (p *streamProxy) addRoute(token string, route *proxyRoute) error {
+func (p *streamProxy) addRoute(token string, route *proxyRoute, gen uint64) error {
 	p.mu.Lock()
-	if p.suspended {
+	if p.suspended || p.suspendGen != gen {
 		p.mu.Unlock()
 		route.dropHeadRest()
 		route.vodCache.Close()
@@ -1288,7 +1281,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		sourceHost = strings.ToLower(u.Hostname())
 		sourcePrivate = isPrivateOrLocalHost(sourceHost)
 	}
-	addr, err := p.ensureStarted()
+	addr, gen, err := p.ensureStartedGen()
 	if err != nil {
 		return "", nil, err
 	}
@@ -1344,7 +1337,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		}
 		dp.setOnBytes(route.noteBytes)
 		route.dash = dp
-		if err := p.addRoute(token, route); err != nil {
+		if err := p.addRoute(token, route, gen); err != nil {
 			return "", nil, err
 		}
 
@@ -1372,7 +1365,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 			return "", nil, serr
 		}
 		route.sabr = sp
-		if err := p.addRoute(token, route); err != nil {
+		if err := p.addRoute(token, route, gen); err != nil {
 			return "", nil, err
 		}
 		if opts.SABR.Live {
@@ -1710,7 +1703,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 	if ext != ".m3u8" || route.flv != nil || route.mkvPlan != nil || route.plan != nil {
 		route.split = nil
 	}
-	if err := p.addRoute(token, route); err != nil {
+	if err := p.addRoute(token, route, gen); err != nil {
 		return "", nil, err
 	}
 
@@ -1735,10 +1728,23 @@ func (p *streamProxy) routeOf(proxyURL string) *proxyRoute {
 	if err != nil {
 		return nil
 	}
-	token, _, _ := strings.Cut(strings.TrimPrefix(u.Path, "/s/"), "/")
+	rest, ok := strings.CutPrefix(u.Path, "/s/")
+	if !ok {
+		return nil
+	}
+	token, _, _ := strings.Cut(rest, "/")
+	if token == "" {
+		return nil
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.routes[token]
+}
+
+// HasLoopbackRoute reports whether proxyURL still refers to an active route
+// registered on the loopback proxy.
+func HasLoopbackRoute(proxyURL string) bool {
+	return localProxy.routeOf(proxyURL) != nil
 }
 
 // MKVTracksForProxy returns the playable audio tracks, active audio track

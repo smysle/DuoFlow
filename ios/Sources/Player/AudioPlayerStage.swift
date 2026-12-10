@@ -42,6 +42,7 @@ public struct AudioPlayerStage: View {
 
     private static let sleepPresetMinutes: [Int] = [15, 30, 45, 60]
 
+    @State private var stageOwnerID = UUID()
     @State private var activeSheet: ActiveSheet?
     @State private var selectedSleepPresetMinutes: Int?
 
@@ -108,14 +109,12 @@ public struct AudioPlayerStage: View {
         .preferredColorScheme(.dark)
         .duoChromePreferences(.default)
         .task(id: sessionTaskKey) {
-            let alreadyPlayingSameAudio = controller.isAudioBackgroundActive
-                && controller.session != nil
-                && controller.currentCard?.source == card.source
-                && controller.currentCard?.id == card.id
-                && controller.lastRequest?.routeId == initialRequest.routeId
-                && controller.lastRequest?.episodeIndex == initialRequest.episodeIndex
-                && controller.lastRequest?.episodeId == initialRequest.episodeId
-                && startAtSec == nil
+            let alreadyPlayingSameAudio = startAtSec == nil
+                && controller.isSameActiveSession(
+                    card: card,
+                    request: initialRequest,
+                    requireAudioBackground: true
+                )
             if !alreadyPlayingSameAudio {
                 await controller.play(
                     card: card,
@@ -123,6 +122,8 @@ public struct AudioPlayerStage: View {
                     settings: settings,
                     startAtSec: startAtSec
                 )
+            } else {
+                controller.applySettings(settings)
             }
         }
         .onAppear {
@@ -132,11 +133,9 @@ public struct AudioPlayerStage: View {
             controller.applySettings(newValue)
         }
         .onDisappear {
-            // Clear stage-owned closures so `AudioPlayerStage` is not retained;
-            // `PlaybackController` natively handles background chapter auto-next & remote track stepping.
-            controller.onPlaybackEnded = nil
-            controller.onRemoteNextTrack = nil
-            controller.onRemotePreviousTrack = nil
+            // Clear stage-owned closures ONLY if still active owner so `AudioPlayerStage` is not retained
+            // and never clobbers an incoming stage; `PlaybackController` natively handles background chapter auto-next.
+            controller.clearStageCallbacks(ownerID: stageOwnerID)
         }
         .sheet(item: $activeSheet) { sheet in
             sheetView(for: sheet)
@@ -146,7 +145,7 @@ public struct AudioPlayerStage: View {
     // MARK: - Warm Obsidian + Subtle Coral/Accent Radial Glow Backdrop (`PlayerScreens.kt` style)
 
     private var ambientBackdrop: some View {
-        let warmObsidian = settings.oledBlack ? DuoTheme.oledBackground : Color(hex: "#0A0706")
+        let warmObsidian = settings.oledBlack ? DuoTheme.oledBackground : DuoTheme.audioStageBackdrop
 
         return ZStack {
             warmObsidian
@@ -632,7 +631,7 @@ public struct AudioPlayerStage: View {
                     Image(systemName: "music.note.list")
                         .font(.title2)
                         .foregroundStyle(DuoTheme.textTertiary)
-                    Text(controller.isLoading ? "加载章节中..." : "暂无章节列表")
+                    Text(controller.isLoading ? "加载章节中…" : "暂无章节列表")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textSecondary)
                 }
@@ -718,7 +717,6 @@ public struct AudioPlayerStage: View {
                         items: controller.session?.qualities ?? [],
                         accent: accent,
                         style: .list,
-                        gridMinimumWidth: 92,
                         title: \.label,
                         isActive: \.active
                     ) { quality in
@@ -733,7 +731,6 @@ public struct AudioPlayerStage: View {
                         items: controller.session?.routes ?? [],
                         accent: accent,
                         style: .list,
-                        gridMinimumWidth: 96,
                         title: \.name,
                         isActive: \.active
                     ) { route in
@@ -923,13 +920,16 @@ public struct AudioPlayerStage: View {
     }
 
     private func wireCallbacks() {
-        controller.onPlaybackEnded = {
-            if controller.currentSettings.autoNext {
-                _ = controller.advanceBackgroundEpisode(delta: 1)
-            }
-        }
-        controller.onRemoteNextTrack = { _ = controller.advanceBackgroundEpisode(delta: 1) }
-        controller.onRemotePreviousTrack = { _ = controller.advanceBackgroundEpisode(delta: -1) }
+        controller.registerStageCallbacks(
+            ownerID: stageOwnerID,
+            onPlaybackEnded: {
+                if controller.currentSettings.autoNext {
+                    _ = controller.advanceBackgroundEpisode(delta: 1)
+                }
+            },
+            onRemoteNextTrack: { _ = controller.advanceBackgroundEpisode(delta: 1) },
+            onRemotePreviousTrack: { _ = controller.advanceBackgroundEpisode(delta: -1) }
+        )
     }
 }
 

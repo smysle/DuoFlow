@@ -158,6 +158,45 @@ public struct DuoErrorBanner: View {
     }
 }
 
+public struct DuoInlineErrorBanner: View {
+    public let message: String
+    public let onDismiss: (() -> Void)?
+
+    public init(message: String, onDismiss: (() -> Void)? = nil) {
+        self.message = message
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(DuoTheme.danger)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(DuoTheme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(DuoTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DuoTheme.danger.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(DuoTheme.danger.opacity(0.35), lineWidth: 1)
+        )
+    }
+}
+
 public struct DuoToastBanner: View {
     public let text: String
     public init(text: String) { self.text = text }
@@ -231,9 +270,9 @@ public struct DuoAdaptiveSidebarLayout<Sidebar: View, TopBar: View, Detail: View
                     sidebar()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(DuoTheme.surface)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .clipped()
+            .background(DuoTheme.surface)
             .opacity(isSideBySide ? 1 : 0)
             .allowsHitTesting(isSideBySide)
             .accessibilityHidden(!isSideBySide)
@@ -250,7 +289,8 @@ public struct DuoAdaptiveSidebarLayout<Sidebar: View, TopBar: View, Detail: View
                     topBar()
                 }
             }
-            .frame(maxWidth: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .clipped()
             .background(DuoTheme.surface)
             .opacity(isSideBySide ? 0 : 1)
             .allowsHitTesting(!isSideBySide)

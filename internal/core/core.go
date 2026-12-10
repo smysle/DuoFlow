@@ -141,7 +141,6 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 		return nil, err
 	}
 	settings := openSettings(filepath.Join(dataDir, "tv-settings.json"))
-	_ = media.SetProxy(strings.TrimSpace(settings.Get().ProxyURL))
 	reg := cfg.Plugins
 	ownsPlugins := false
 	if reg == nil {
@@ -402,7 +401,7 @@ func (c *Core) Resume() (Info, error) {
 		kept := c.sessions[:0]
 		var dropped []*PlayScope
 		for _, s := range c.sessions {
-			if s.isLive() {
+			if s.invalidated() {
 				dropped = append(dropped, s)
 			} else {
 				kept = append(kept, s)
@@ -633,7 +632,6 @@ func (c *Core) Stop() {
 	}
 	c.profileMu.Unlock()
 	unregisterEnvCore(c.env)
-	_ = media.SetProxy("")
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}

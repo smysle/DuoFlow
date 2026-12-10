@@ -18,6 +18,7 @@ import (
 
 	"douyin/internal/companion"
 	"douyin/internal/hub"
+	"douyin/internal/plugin"
 	"douyin/internal/tvbox"
 )
 
@@ -402,5 +403,122 @@ func TestCompanionSyncEmitsEventsAndTracksLastSyncAt(t *testing.T) {
 	}
 	if status.Paired || status.LastSyncAt != "" {
 		t.Fatalf("expected lastSyncAt cleared after unpair, got %+v", status)
+	}
+}
+
+type probeAuthAdapter struct {
+	base
+	onAuth func(context.Context) AuthState
+}
+
+func (a *probeAuthAdapter) Auth(ctx context.Context) AuthState {
+	if a.onAuth != nil {
+		return a.onAuth(ctx)
+	}
+	return AuthState{}
+}
+
+func TestEmitCompanionSyncedDoesNotHoldProfileMuOrLoadPlugins(t *testing.T) {
+	dir := t.TempDir()
+	profileDir := filepath.Join(dir, "Douyin")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	unloadedPluginMode := Mode("plug_unloaded")
+	loadedPluginMode := Mode("plug_loaded")
+	unloadedManifest := plugin.Manifest{ID: string(unloadedPluginMode), Name: "Unloaded", Label: "Unloaded"}
+	loadedManifest := plugin.Manifest{ID: string(loadedPluginMode), Name: "Loaded", Label: "Loaded"}
+
+	// Create session files on disk for both plugins and bili.
+	for _, name := range []string{
+		"bilibili-session.json",
+		unloadedManifest.SessionFileName(),
+		loadedManifest.SessionFileName(),
+	} {
+		if err := os.WriteFile(filepath.Join(profileDir, name), []byte(`{"SESSDATA":"abc"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		c                 *Core
+		unloadedConstruct bool
+		loadedAuthCalls   int
+		biliAuthCalls     int
+		heldProfileMu     bool
+	)
+
+	loadedAdapter := &probeAuthAdapter{
+		onAuth: func(context.Context) AuthState {
+			loadedAuthCalls++
+			if !c.profileMu.TryLock() {
+				heldProfileMu = true
+			} else {
+				c.profileMu.Unlock()
+			}
+			return AuthState{SignedIn: true, Account: "plugin-user"}
+		},
+	}
+	biliAdapter := &probeAuthAdapter{
+		onAuth: func(context.Context) AuthState {
+			biliAuthCalls++
+			if !c.profileMu.TryLock() {
+				heldProfileMu = true
+			} else {
+				c.profileMu.Unlock()
+			}
+			return AuthState{SignedIn: true, Account: "bili-user"}
+		},
+	}
+
+	c = &Core{
+		env: &env{
+			profileDir: profileDir,
+			events:     &events{},
+		},
+		modes: map[Mode]*lazyMode{
+			ModeBili: {
+				mode:  ModeBili,
+				newFn: func(*env) (adapter, error) { return biliAdapter, nil },
+			},
+			unloadedPluginMode: {
+				mode: unloadedPluginMode,
+				newFn: func(*env) (adapter, error) {
+					unloadedConstruct = true
+					return &probeAuthAdapter{}, nil
+				},
+			},
+			loadedPluginMode: {
+				mode: loadedPluginMode,
+				a:    loadedAdapter,
+			},
+		},
+		pluginModes: map[Mode]plugin.Manifest{
+			unloadedPluginMode: unloadedManifest,
+			loadedPluginMode:   loadedManifest,
+		},
+		modeList: []Mode{ModeBili, unloadedPluginMode, loadedPluginMode},
+		comp:     &companionState{client: &companion.Client{}},
+	}
+
+	files := []companion.File{
+		{Path: "Douyin/bilibili-session.json", Data: []byte(`{"SESSDATA":"abc"}`)},
+		{Path: "Douyin/" + unloadedManifest.SessionFileName(), Data: []byte(`[]`)},
+		{Path: "Douyin/" + loadedManifest.SessionFileName(), Data: []byte(`[]`)},
+	}
+	c.emitCompanionSynced(context.Background(), files)
+
+	if heldProfileMu {
+		t.Fatal("emitCompanionSynced held profileMu across adapter.Auth(ctx)")
+	}
+	if unloadedConstruct {
+		t.Fatal("emitCompanionSynced eagerly constructed an unloaded plugin adapter")
+	}
+	if biliAuthCalls != 1 {
+		t.Fatalf("bili Auth calls = %d, want 1", biliAuthCalls)
+	}
+	if loadedAuthCalls != 1 {
+		t.Fatalf("already-loaded plugin Auth calls = %d, want 1", loadedAuthCalls)
 	}
 }

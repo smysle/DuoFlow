@@ -70,7 +70,7 @@ public final class AppStore: ObservableObject {
     public let runtime = CoreRuntime()
     public private(set) var client: CoreClient?
     public private(set) var imageLoader: CoverImageLoader?
-    public private(set) var playbackController: PlaybackController?
+    public internal(set) var playbackController: PlaybackController?
     private var reverseBridge: NativeReverseBridge?
     private let proxyMonitor = SystemProxyMonitor()
 
@@ -83,6 +83,10 @@ public final class AppStore: ObservableObject {
     private var skipNextEventConnectRefresh = false
     private var toastTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private var postResumeTask: Task<Void, Never>?
+    private var pendingResumePortsChanged = false
+    private var pendingResumeSessionsInvalidated = false
     private var deferredSuspendTask: Task<Void, Never>?
     private var deferredSuspendBgTask: BackgroundTaskHandle?
     private var inlineSettingsTask: Task<Void, Never>?
@@ -436,9 +440,20 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    private func handleExitingPlayerDestination() {
+        guard isPlayerDestination(destination), let playbackController else { return }
+        if !playbackController.isAudioBackgroundActive && !playbackController.isPiPActive {
+            playbackController.stop()
+        } else if playbackController.isPiPActive {
+            suspendedPiPDestination = destination
+        }
+    }
+
     public func pushDestination(_ next: AppDestination) {
         if isPlayerDestination(next) {
             suspendedPiPDestination = nil
+        } else if isPlayerDestination(destination) {
+            handleExitingPlayerDestination()
         }
         if destination != .browse {
             // Replace player-to-player directly so Back returns cleanly to Detail or Browse.
@@ -463,13 +478,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func openSettingsTab() {
-        if isPlayerDestination(destination), let playbackController {
-            if !playbackController.isAudioBackgroundActive && !playbackController.isPiPActive {
-                playbackController.stop()
-            } else if playbackController.isPiPActive {
-                suspendedPiPDestination = destination
-            }
-        }
+        handleExitingPlayerDestination()
         destinationStack.removeAll()
         destinationTransitionID &+= 1
         destination = .browse
@@ -485,6 +494,16 @@ public final class AppStore: ObservableObject {
 
     public func consumeRequestedChannelKind() {
         requestedChannelKind = nil
+    }
+
+    private static func resolveQueueSelection(
+        for card: MediaCard,
+        in filtered: [MediaCard]
+    ) -> (cards: [MediaCard], startIndex: Int) {
+        if let found = filtered.firstIndex(where: { $0.id == card.id && $0.source == card.source }) {
+            return (filtered, found)
+        }
+        return ([card], 0)
     }
 
     /// Computes the routing target for tapping a card from Feed, Search, History, Detail related, or Disk.
@@ -523,12 +542,11 @@ public final class AppStore: ObservableObject {
             let filtered = queue.filter {
                 $0.source == card.source && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
             }
-            let list = filtered.isEmpty ? [card] : filtered
-            let idx = list.firstIndex(where: { $0.id == card.id && $0.source == card.source }) ?? 0
+            let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
                 ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 : nil
-            return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+            return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
         }
 
         // Hongguo dramas:
@@ -551,9 +569,8 @@ public final class AppStore: ObservableObject {
             let req = PlayRequest(source: .youtube, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
             if card.isVertical {
                 let shortsQueue = queue.filter { $0.source == .youtube && $0.isVertical && !$0.isLive }
-                let list = shortsQueue.isEmpty ? [card] : shortsQueue
-                let idx = list.firstIndex(where: { $0.id == card.id }) ?? 0
-                return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+                let selection = resolveQueueSelection(for: card, in: shortsQueue)
+                return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
             }
             let videoQueue = queue.filter { $0.source == .youtube && !$0.isFolder && !$0.isVertical }
             return .longPlayer(card: card, initialRequest: req, queue: videoQueue, startAtSec: startSec)
@@ -571,12 +588,11 @@ public final class AppStore: ObservableObject {
             let filtered = queue.filter {
                 $0.source == card.source && $0.isVertical && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
             }
-            let list = filtered.isEmpty ? [card] : filtered
-            let idx = list.firstIndex(where: { $0.id == card.id && $0.source == card.source }) ?? 0
+            let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
                 ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 : nil
-            return .shortFeed(cards: list, startIndex: idx, initialRequest: req, startAtSec: startSec)
+            return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
         }
 
         return .detail(card)
@@ -635,13 +651,6 @@ public final class AppStore: ObservableObject {
     }
 
     public func openDetailFromShortFeed(_ card: MediaCard) {
-        if let playbackController {
-            if !playbackController.isAudioBackgroundActive && !playbackController.isPiPActive {
-                playbackController.stop()
-            } else if playbackController.isPiPActive {
-                suspendedPiPDestination = destination
-            }
-        }
         pushDestination(.detail(card))
     }
 
@@ -679,14 +688,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func closeStage() {
-        if isPlayerDestination(destination), let playbackController {
-            let keepAlive = playbackController.isAudioBackgroundActive || playbackController.isPiPActive
-            if !keepAlive {
-                playbackController.stop()
-            } else if playbackController.isPiPActive {
-                suspendedPiPDestination = destination
-            }
-        }
+        handleExitingPlayerDestination()
         scheduleHistoryRefresh()
         popDestination()
     }
@@ -697,6 +699,47 @@ public final class AppStore: ObservableObject {
         guard let playbackController, !playbackController.isAudioBackgroundActive else { return }
         playbackController.stop()
         scheduleHistoryRefresh()
+    }
+
+    static func resolveRestoredShortFeed(
+        savedCards: [MediaCard],
+        savedStartIndex: Int,
+        savedRequest: PlayRequest?,
+        activeCard: MediaCard?,
+        lastRequest: PlayRequest?,
+        resumeSec: Double?
+    ) -> AppDestination {
+        let restoredCards: [MediaCard]
+        let resolvedIdx: Int
+
+        if let activeCard {
+            if let found = savedCards.firstIndex(where: { $0.id == activeCard.id && $0.source == activeCard.source }) {
+                restoredCards = savedCards
+                resolvedIdx = found
+            } else if savedCards.count > 1 {
+                restoredCards = savedCards + [activeCard]
+                resolvedIdx = restoredCards.count - 1
+            } else {
+                restoredCards = [activeCard]
+                resolvedIdx = 0
+            }
+        } else {
+            restoredCards = savedCards
+            resolvedIdx = savedCards.isEmpty ? 0 : min(max(0, savedStartIndex), savedCards.count - 1)
+        }
+
+        // Preserve `initialRequest == nil` on multi-card Discover feeds so `onLoadMoreCards`
+        // and `ShortFeedStage.shouldAllowFeedPagination` remain enabled after PiP restore.
+        let restoredReq: PlayRequest? = (savedRequest == nil && restoredCards.count > 1)
+            ? nil
+            : (lastRequest ?? savedRequest)
+
+        return .shortFeed(
+            cards: restoredCards,
+            startIndex: resolvedIdx,
+            initialRequest: restoredReq,
+            startAtSec: resumeSec
+        )
     }
 
     private func restorePiPPlayerStage() {
@@ -720,12 +763,15 @@ public final class AppStore: ObservableObject {
                 pushDestination(.longPlayer(card: card, initialRequest: req, queue: queue, startAtSec: resumeSec))
                 return
             case .shortFeed(let cards, let startIndex, let savedReq, _):
-                let activeCard = controller.currentCard
-                let idx = activeCard.flatMap { active in
-                    cards.firstIndex(where: { $0.id == active.id && $0.source == active.source })
-                } ?? startIndex
-                let req = controller.lastRequest ?? savedReq
-                pushDestination(.shortFeed(cards: cards, startIndex: idx, initialRequest: req, startAtSec: resumeSec))
+                let restored = Self.resolveRestoredShortFeed(
+                    savedCards: cards,
+                    savedStartIndex: startIndex,
+                    savedRequest: savedReq,
+                    activeCard: controller.currentCard,
+                    lastRequest: controller.lastRequest,
+                    resumeSec: resumeSec
+                )
+                pushDestination(restored)
                 return
             case .audioPlayer(let savedCard, let savedReq, _):
                 let card = controller.currentCard ?? savedCard
@@ -814,6 +860,8 @@ public final class AppStore: ObservableObject {
         }
         deferredSuspendTask?.cancel()
         deferredSuspendTask = nil
+        postResumeTask?.cancel()
+        postResumeTask = nil
 
         let ownedBgTaskHandle: BackgroundTaskHandle?
         if finishBgTaskAfterSuspend {
@@ -823,9 +871,7 @@ public final class AppStore: ObservableObject {
             } else {
                 let handle = BackgroundTaskHandle()
                 handle.id = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowCoreSuspend") {
-                    Task { @MainActor in
-                        handle.endIfNeeded()
-                    }
+                    handle.endIfNeeded()
                 }
                 ownedBgTaskHandle = handle
             }
@@ -838,6 +884,8 @@ public final class AppStore: ObservableObject {
         playbackController?.pauseForBackgroundSuspend()
 
         isCoreSuspended = true
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         eventLoopGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
@@ -845,12 +893,17 @@ public final class AppStore: ObservableObject {
 
         let previous = lifecycleTask
         let runtime = self.runtime
-        lifecycleTask = Task {
+        lifecycleTask = Task { [weak self] in
             await previous?.value
+            defer {
+                ownedBgTaskHandle?.endIfNeeded()
+            }
+            guard let self, self.lifecycleGeneration == generation, self.isCoreSuspended else {
+                return
+            }
             await Task.detached(priority: .utility) {
                 runtime.suspend()
             }.value
-            ownedBgTaskHandle?.endIfNeeded()
         }
     }
 
@@ -881,10 +934,8 @@ public final class AppStore: ObservableObject {
                 endDeferredSuspendBgTask()
                 let graceHandle = BackgroundTaskHandle()
                 graceHandle.id = UIApplication.shared.beginBackgroundTask(withName: "DuoFlowAutoPiPGrace") { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.suspendIfStillBackgrounded(fromExpirationHandler: true)
-                        graceHandle.endIfNeeded()
-                    }
+                    self?.suspendIfStillBackgrounded(fromExpirationHandler: true)
+                    graceHandle.endIfNeeded()
                 }
                 deferredSuspendBgTask = graceHandle
                 deferredSuspendTask = Task { @MainActor [weak self] in
@@ -912,28 +963,57 @@ public final class AppStore: ObservableObject {
             }
 
             isCoreSuspended = false
+            lifecycleGeneration &+= 1
+            let generation = lifecycleGeneration
+            postResumeTask?.cancel()
+            postResumeTask = nil
             let previous = lifecycleTask
             lifecycleTask = Task { [weak self] in
                 await previous?.value
-                guard let self, !self.isCoreSuspended else { return }
+                guard let self, self.lifecycleGeneration == generation, !self.isCoreSuspended else {
+                    return
+                }
                 let runtime = self.runtime
                 do {
                     let resumed = try await Task.detached(priority: .userInitiated) {
                         try runtime.resume()
                     }.value
-                    guard !self.isCoreSuspended else { return }
                     self.client?.updateEndpoint(resumed)
+                    if resumed.portsChanged {
+                        self.pendingResumePortsChanged = true
+                    }
+                    if resumed.sessionsInvalidated {
+                        self.pendingResumeSessionsInvalidated = true
+                    }
+                    guard self.lifecycleGeneration == generation, !self.isCoreSuspended else {
+                        return
+                    }
                     self.reverseBridge?.start()
                     self.startEventLoop(refreshOnFirstConnect: true)
-                    // Report system proxy AFTER Go core listener is back up.
-                    _ = await self.proxyMonitor.reportCurrentProxy(force: true)
-                    await self.playbackController?.handleCoreResumed(
-                        portsChanged: resumed.portsChanged,
-                        sessionsInvalidated: resumed.sessionsInvalidated,
-                        settings: self.settings
-                    )
+
+                    let portsChanged = self.pendingResumePortsChanged
+                    let sessionsInvalidated = self.pendingResumeSessionsInvalidated
+                    self.postResumeTask?.cancel()
+                    self.postResumeTask = Task { [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        // Report system proxy AFTER Go core listener is back up.
+                        _ = await self.proxyMonitor.reportCurrentProxy(force: true)
+                        guard !Task.isCancelled, !self.isCoreSuspended, self.lifecycleGeneration == generation else {
+                            return
+                        }
+                        await self.playbackController?.handleCoreResumed(
+                            portsChanged: portsChanged,
+                            sessionsInvalidated: sessionsInvalidated,
+                            settings: self.settings
+                        )
+                        guard !Task.isCancelled, !self.isCoreSuspended, self.lifecycleGeneration == generation else {
+                            return
+                        }
+                        self.pendingResumePortsChanged = false
+                        self.pendingResumeSessionsInvalidated = false
+                    }
                 } catch {
-                    if !self.isCoreSuspended {
+                    if self.lifecycleGeneration == generation && !self.isCoreSuspended {
                         self.isCoreSuspended = true
                         self.showToast("恢复内核失败：\(error.localizedDescription)")
                     }

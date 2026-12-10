@@ -124,18 +124,12 @@ public struct TVBoxSourcesView: View {
 
                 if !actionError.isEmpty {
                     Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(DuoTheme.danger)
-                            Text(actionError)
-                                .font(.footnote)
-                            Spacer()
-                            Button("关闭") { actionError = "" }
-                                .font(.caption)
-                                .buttonStyle(.borderless)
+                        DuoInlineErrorBanner(message: actionError) {
+                            actionError = ""
                         }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                     }
-                    .listRowBackground(DuoTheme.danger.opacity(0.16))
                 }
 
                 subscriptionsSection
@@ -603,8 +597,7 @@ public struct TVBoxSourcesView: View {
                 addDefaultKind = kind
                 showAddSheet = true
             }
-            .font(.caption.weight(.medium))
-            .buttonStyle(DuoPillButtonStyle(active: false))
+            .buttonStyle(DuoPillButtonStyle(active: false, compact: true))
         }
     }
 
