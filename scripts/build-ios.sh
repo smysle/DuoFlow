@@ -83,7 +83,9 @@ if [[ "$PACKAGE_IPA" -eq 1 ]]; then
 	rm -rf "$STAGE_DIR" "$IPA_PATH"
 	mkdir -p "$STAGE_DIR/Payload"
 	cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
-	(cd "$STAGE_DIR" && zip -qry "$IPA_PATH" Payload)
+	xattr -cr "$STAGE_DIR/Payload" 2>/dev/null || true
+	(cd "$STAGE_DIR" && zip -qryX "$IPA_PATH" Payload)
+	xattr -c "$IPA_PATH" 2>/dev/null || true
 	rm -rf "$STAGE_DIR"
 	echo "==> Packaged $IPA_PATH"
 	ls -lh "$IPA_PATH"
