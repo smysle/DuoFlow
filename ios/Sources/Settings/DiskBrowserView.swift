@@ -218,6 +218,7 @@ public struct DiskBrowserView: View {
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Capsule().fill(DuoTheme.surfaceElevated))
+                                                .fixedSize(horizontal: true, vertical: false)
                                         }
                                     }
                                     Text(disk.url)
@@ -325,26 +326,43 @@ public struct DiskBrowserView: View {
                 }
             }
             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor, compact: true))
+            .fixedSize(horizontal: true, vertical: false)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { index, node in
-                        if index > 0 {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(DuoTheme.textTertiary)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { index, node in
+                            if index > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(DuoTheme.textTertiary)
+                            }
+                            let isCurrent = index == breadcrumbs.count - 1
+                            Button {
+                                guard !isCurrent else { return }
+                                jumpToBreadcrumb(index: index, disk: disk)
+                            } label: {
+                                Text(node.title)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 160)
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: isCurrent, accent: accentColor, compact: true))
+                            .id(node.id)
                         }
-                        let isCurrent = index == breadcrumbs.count - 1
-                        Button {
-                            guard !isCurrent else { return }
-                            jumpToBreadcrumb(index: index, disk: disk)
-                        } label: {
-                            Text(node.title)
-                        }
-                        .buttonStyle(DuoPillButtonStyle(active: isCurrent, accent: accentColor, compact: true))
+                    }
+                    .padding(.vertical, 4)
+                }
+                .onAppear {
+                    if let lastID = breadcrumbs.last?.id {
+                        proxy.scrollTo(lastID, anchor: .trailing)
                     }
                 }
-                .padding(.vertical, 4)
+                .onChange(of: breadcrumbs.last?.id) { _, lastID in
+                    guard let lastID else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(lastID, anchor: .trailing)
+                    }
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -381,6 +399,7 @@ public struct DiskBrowserView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(DuoTheme.surfaceElevated))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
@@ -423,6 +442,7 @@ public struct DiskBrowserView: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 36, height: 36)
                 .background(DuoTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: 52, height: 36, alignment: .center)
         }
     }
 

@@ -3,10 +3,6 @@ import UIKit
 
 // MARK: - Root Coordinate Space Bridge
 
-enum DuoCoordinateSpace {
-    static let rootName = "DuoFlow.DuoHingeHost.Root"
-}
-
 private struct DuoHasRootCoordinateSpaceKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
@@ -16,11 +12,6 @@ extension EnvironmentValues {
         get { self[DuoHasRootCoordinateSpaceKey.self] }
         set { self[DuoHasRootCoordinateSpaceKey.self] = newValue }
     }
-}
-
-@MainActor
-private final class DuoRootSafeAreaState: ObservableObject {
-    @Published var insets: EdgeInsets = EdgeInsets()
 }
 
 @MainActor
@@ -78,6 +69,7 @@ private struct DuoChromePreferencesModifier: ViewModifier {
     func body(content: Content) -> some View {
         let prefs = chromeState.preferences
         let base = content
+            .preferredColorScheme(prefs.statusBarStyle == .darkContent ? .light : .dark)
             .statusBarHidden(prefs.prefersStatusBarHidden)
             .persistentSystemOverlays(prefs.prefersHomeIndicatorAutoHidden ? .hidden : .automatic)
             .defersSystemGestures(on: prefs.deferSystemGestures ? .all : [])
@@ -91,22 +83,15 @@ private struct DuoChromePreferencesModifier: ViewModifier {
 
 private struct DuoHingeRootContainer<Content: View>: View {
     let content: Content
-    @ObservedObject var safeAreaState: DuoRootSafeAreaState
     let onChromePreferencesChange: (DuoChromePreferences) -> Void
 
     var body: some View {
-        ZStack {
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaPadding(safeAreaState.insets)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .coordinateSpace(name: DuoCoordinateSpace.rootName)
-        .ignoresSafeArea(.container)
-        .environment(\.duoHasRootCoordinateSpace, true)
-        .onPreferenceChange(DuoChromePreferencesKey.self) { preferences in
-            onChromePreferencesChange(preferences)
-        }
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.duoHasRootCoordinateSpace, true)
+            .onPreferenceChange(DuoChromePreferencesKey.self) { preferences in
+                onChromePreferencesChange(preferences)
+            }
     }
 }
 
@@ -196,13 +181,13 @@ private struct DuoHingeHostRepresentable<Content: View>: UIViewControllerReprese
 /// `DuoChromePreferences` (status bar, home indicator, system gestures, vertical bar, orientation).
 public final class DuoHingeHostViewController<Content: View>: UIViewController {
     private var postureStore: DuoPostureStore
-    private let safeAreaState = DuoRootSafeAreaState()
     private var hostingController: UIHostingController<DuoHingeRootContainer<Content>>!
 
     private var chromePreferences: DuoChromePreferences = .default
     private var lastAppliedOrientation: DuoOrientationPreference = .automatic
     var onChromePreferencesChange: ((DuoChromePreferences) -> Void)?
 
+    private var hasHardwareHinge: Bool = false
     private var latestHingeStatus: DuoHingeStatus = .unknown
     private var latestHingeAngleRadians: CGFloat?
     private var hingeInteraction: (any UIInteraction)?
@@ -210,8 +195,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
     private var pendingMetrics: DuoLayoutMetrics?
     private var isPublishScheduled = false
-    private var pendingSafeAreaInsets: EdgeInsets?
-    private var isSafeAreaPublishScheduled = false
     private var isTornDown = false
 
     public init(postureStore: DuoPostureStore, rootView: Content) {
@@ -233,10 +216,9 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
         view.backgroundColor = .clear
 
-        // Keep container safe areas managed via `safeAreaState` inside the full-bounds
-        // `DuoCoordinateSpace.rootName` container so root `(0, 0)` matches `view.bounds` `(0, 0)`,
-        // while preserving native `.keyboard` safe area avoidance.
-        hostingController.safeAreaRegions = [.keyboard]
+        // Let UIKit manage both container and keyboard safe areas natively so keyboard
+        // presentation avoids double bottom safe-area gaps and launch/rotation never jumps.
+        hostingController.safeAreaRegions = .all
 
         addChild(hostingController)
         hostingController.view.translatesAutoresizingMaskIntoConstraints = false
@@ -250,7 +232,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         ])
         hostingController.didMove(toParent: self)
 
-        syncRootSafeAreaInsets()
         registerTraitObservers()
         attachHingeInteractionIfAvailable()
         applySystemChromeAppearance()
@@ -265,7 +246,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        syncRootSafeAreaInsets()
         applySystemChromeAppearance()
         if chromePreferences.orientation != lastAppliedOrientation {
             applyOrientationPreferenceIfNeeded()
@@ -275,13 +255,11 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        syncRootSafeAreaInsets()
         recomputeMetrics()
     }
 
     public override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        syncRootSafeAreaInsets()
         recomputeMetrics()
     }
 
@@ -291,17 +269,18 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     ) {
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            self?.syncRootSafeAreaInsets()
             self?.recomputeMetrics()
         }, completion: { [weak self] _ in
-            self?.syncRootSafeAreaInsets()
             self?.recomputeMetrics()
         })
     }
 
     // MARK: - System Chrome & iOS 27.1 Vertical Bar Overrides
 
-    public override var childForStatusBarStyle: UIViewController? { hostingController }
+    public override var childForStatusBarStyle: UIViewController? { nil }
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        chromePreferences.statusBarStyle == .darkContent ? .darkContent : .lightContent
+    }
     public override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
 
     public override var childForStatusBarHidden: UIViewController? { nil }
@@ -347,7 +326,8 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
         guard isViewLoaded else { return }
 
-        if previous.prefersStatusBarHidden != newPreferences.prefersStatusBarHidden {
+        if previous.prefersStatusBarHidden != newPreferences.prefersStatusBarHidden
+            || previous.statusBarStyle != newPreferences.statusBarStyle {
             setNeedsStatusBarAppearanceUpdate()
         }
         if previous.prefersHomeIndicatorAutoHidden != newPreferences.prefersHomeIndicatorAutoHidden {
@@ -389,8 +369,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         DuoOrientationLock.setPreference(.automatic)
         pendingMetrics = nil
         isPublishScheduled = false
-        pendingSafeAreaInsets = nil
-        isSafeAreaPublishScheduled = false
         onChromePreferencesChange = nil
 
         if let registration = traitChangeRegistration {
@@ -419,7 +397,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     private func makeRootContainer(content: Content) -> DuoHingeRootContainer<Content> {
         DuoHingeRootContainer(
             content: content,
-            safeAreaState: safeAreaState,
             onChromePreferencesChange: { [weak self] preferences in
                 self?.updateChromePreferences(preferences)
             }
@@ -469,7 +446,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
             traits.append(contentsOf: UITraitCollection.systemTraitsAffectingVerticalBarEdge)
         }
         traitChangeRegistration = registerForTraitChanges(traits) { (controller: Self, _) in
-            controller.syncRootSafeAreaInsets()
             controller.recomputeMetrics()
         }
     }
@@ -479,6 +455,7 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         if #available(iOS 27.1, *) {
             let interaction = UIHingeInteraction { [weak self] _, update in
                 guard let self, !self.isTornDown else { return }
+                self.hasHardwareHinge = (update.hinge != nil)
                 if let hinge = update.hinge {
                     self.latestHingeStatus = Self.mapHingeStatus(hinge.status)
                     self.latestHingeAngleRadians = DuoLayoutMetrics.quantizedHingeAngleRadians(hinge.angle)
@@ -506,34 +483,6 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         )
     }
 
-    private func syncRootSafeAreaInsets() {
-        guard !isTornDown, isViewLoaded else { return }
-        let insets = currentSafeAreaInsets()
-        let baseline = pendingSafeAreaInsets ?? safeAreaState.insets
-        guard insets != baseline else { return }
-
-        if insets == safeAreaState.insets {
-            pendingSafeAreaInsets = nil
-            return
-        }
-
-        pendingSafeAreaInsets = insets
-        guard !isSafeAreaPublishScheduled else { return }
-        isSafeAreaPublishScheduled = true
-
-        // Coalesce onto the next main runloop turn so layout/safe-area callbacks never mutate
-        // `@Published` synchronously inside an active SwiftUI view update or layout pass.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isTornDown, self.isViewLoaded else { return }
-            self.isSafeAreaPublishScheduled = false
-            guard let latest = self.pendingSafeAreaInsets else { return }
-            self.pendingSafeAreaInsets = nil
-            if self.safeAreaState.insets != latest {
-                self.safeAreaState.insets = latest
-            }
-        }
-    }
-
     private func recomputeMetrics() {
         guard !isTornDown, isViewLoaded else { return }
 
@@ -550,6 +499,7 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
 
         let safeAreaInsets = currentSafeAreaInsets()
         let resolved = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: hasHardwareHinge,
             hingeStatus: latestHingeStatus,
             hingeAngleRadians: latestHingeAngleRadians,
             containerSize: containerSize,
@@ -593,11 +543,13 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
     private func currentDivisionRegion(containerSize: CGSize) -> DuoCreaseRegion? {
         guard #available(iOS 27.1, *) else { return nil }
         // `UIView.ReservedRegion.frame` is in `view.bounds` coordinates and already includes
-        // interactive `margins`; downstream split dividers avoid painting opaque bars across it.
-        let rawRegions = view.reservedRegions(kind: .division).map {
-            (frame: $0.frame, isActive: $0.isActive)
+        // interactive `margins`; convert into window (`.global`) coordinates so downstream
+        // `GeometryProxy.frame(in: .global).origin` subtractions align pixel-for-pixel.
+        let rawRegions = view.reservedRegions(kind: .division).map { region -> (frame: CGRect, isActive: Bool) in
+            let globalFrame = view.window != nil ? view.convert(region.frame, to: nil) : region.frame
+            return (frame: globalFrame, isActive: region.isActive)
         }
-        return DuoCreaseRegion.resolvePrimary(from: rawRegions, in: containerSize)
+        return DuoCreaseRegion.resolvePrimary(from: rawRegions, in: view.window?.bounds.size ?? containerSize)
     }
 
     @available(iOS 27.1, *)

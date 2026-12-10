@@ -65,6 +65,8 @@ public struct DuoPillButtonStyle: PrimitiveButtonStyle {
         return Button(action: configuration.trigger) {
             configuration.label
                 .font(font)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
                 .foregroundStyle(foreground)
                 .padding(.horizontal, compact ? 11 : 14)
                 .padding(.vertical, compact ? 6 : 8)
@@ -94,6 +96,8 @@ public struct DuoSolidButtonStyle: PrimitiveButtonStyle {
         Button(action: configuration.trigger) {
             configuration.label
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
                 .foregroundStyle(onAccent)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -205,10 +209,21 @@ public struct DuoToastBanner: View {
         Text(text)
             .font(.footnote.weight(.medium))
             .foregroundStyle(DuoTheme.textPrimary)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(Capsule().fill(.ultraThinMaterial).overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1)))
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                    )
+            )
             .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+            .environment(\.colorScheme, .dark)
+            .padding(.horizontal, 16)
     }
 }
 
@@ -291,7 +306,7 @@ public struct DuoAdaptiveSidebarLayout<Sidebar: View, TopBar: View, Detail: View
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .clipped()
-            .background(DuoTheme.surface)
+            .background(DuoTheme.surface.ignoresSafeArea(edges: .horizontal))
             .opacity(isSideBySide ? 0 : 1)
             .allowsHitTesting(!isSideBySide)
             .accessibilityHidden(isSideBySide)
@@ -364,7 +379,11 @@ private struct DuoAdaptiveSidebarEngine: Layout {
             subviews[3].place(at: .zero, anchor: .topLeading, proposal: .zero)
         } else {
             let topBarMeasured = subviews[3].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            let topBarH = min(max(0, topBarMeasured.height), bounds.height * maxTopBarHeightRatio)
+            let effectiveRatio = bounds.height < 420 ? max(maxTopBarHeightRatio, 0.35) : maxTopBarHeightRatio
+            let maxTopBarH = bounds.height < 420
+                ? max(bounds.height * effectiveRatio, min(52, bounds.height * 0.45))
+                : bounds.height * effectiveRatio
+            let topBarH = min(max(0, topBarMeasured.height), maxTopBarH)
             let dividerH: CGFloat = topBarH > 0 ? min(1, max(0, bounds.height - topBarH)) : 0
             let detailH = max(0, bounds.height - topBarH - dividerH)
 

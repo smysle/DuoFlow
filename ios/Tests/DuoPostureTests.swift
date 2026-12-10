@@ -480,4 +480,172 @@ final class DuoPostureTests: XCTestCase {
         DuoOrientationLock.setPreference(.automatic)
         XCTAssertEqual(DuoOrientationLock.supportedInterfaceOrientations, .allButUpsideDown)
     }
+
+    @MainActor
+    func testStandardIPhonesAndIPadReportNonFoldableHardwareAndGridColumns() {
+        let sePortrait = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 375, height: 667),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 20, leading: 0, bottom: 0, trailing: 0)
+        )
+        XCTAssertEqual(sePortrait.posture, .folded)
+        XCTAssertFalse(sePortrait.isFoldableHardware)
+        XCTAssertEqual(sePortrait.gridColumns(forAspect: "16:9"), 2)
+        XCTAssertEqual(sePortrait.gridColumns(forAspect: "2:3"), 2)
+
+        let proPortrait = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 393, height: 852),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+        XCTAssertEqual(proPortrait.posture, .folded)
+        XCTAssertFalse(proPortrait.isFoldableHardware)
+        XCTAssertEqual(proPortrait.gridColumns(forAspect: "16:9"), 2)
+
+        let proMaxPortrait = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 430, height: 932),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+        XCTAssertFalse(proMaxPortrait.isFoldableHardware)
+        XCTAssertEqual(proMaxPortrait.gridColumns(forAspect: "16:9"), 2)
+
+        let proLandscape = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 852, height: 393),
+            isRegularWidth: false,
+            isRegularHeight: false,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 0, leading: 59, bottom: 21, trailing: 59)
+        )
+        XCTAssertEqual(proLandscape.posture, .folded)
+        XCTAssertFalse(proLandscape.isFoldableHardware)
+        XCTAssertEqual(proLandscape.gridColumns(forAspect: "16:9"), 3)
+
+        let proMaxLandscape = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 932, height: 430),
+            isRegularWidth: true,
+            isRegularHeight: false,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil,
+            safeAreaInsets: EdgeInsets(top: 0, leading: 59, bottom: 21, trailing: 59)
+        )
+        XCTAssertEqual(proMaxLandscape.posture, .folded)
+        XCTAssertFalse(proMaxLandscape.isFoldableHardware)
+        XCTAssertEqual(proMaxLandscape.gridColumns(forAspect: "16:9"), 3)
+
+        // Simulated tabletop injects a synthetic division region, yet hardware remains non-foldable.
+        let simStore = DuoPostureStore(initial: proPortrait)
+        simStore.simulatedPostureOverride = .tabletop
+        XCTAssertTrue(simStore.effectiveMetrics.isTabletop)
+        XCTAssertTrue(simStore.effectiveMetrics.isSimulatedPosture)
+        XCTAssertNotNil(simStore.effectiveMetrics.divisionRegion)
+        XCTAssertFalse(simStore.effectiveMetrics.isFoldableHardware)
+
+        // Standard iPad Portrait (768×1024) must NOT be misclassified as isUnfoldedPortrait.
+        let iPadPortrait = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 768, height: 1024),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(iPadPortrait.posture, .unfolded)
+        XCTAssertFalse(iPadPortrait.isFoldableHardware)
+        XCTAssertFalse(iPadPortrait.isUnfoldedPortrait)
+        XCTAssertTrue(iPadPortrait.supportsSideBySide)
+        XCTAssertTrue(iPadPortrait.supportsBookSpread)
+
+        // Explicit hasHardwareHinge flag marks foldable hardware even while hingeStatus == .unknown.
+        let hingeOnly = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 466, height: 678),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertTrue(hingeOnly.isFoldableHardware)
+    }
+
+    func testDuoChromePreferencesStatusBarStylePropagation() {
+        var reduced = DuoChromePreferencesKey.defaultValue
+        XCTAssertEqual(reduced.statusBarStyle, .lightContent)
+
+        let daytimeReader = DuoChromePreferences(
+            prefersHomeIndicatorAutoHidden: true,
+            statusBarStyle: .darkContent
+        )
+        DuoChromePreferencesKey.reduce(value: &reduced) { daytimeReader }
+        XCTAssertEqual(reduced.statusBarStyle, .darkContent)
+        XCTAssertTrue(reduced.prefersHomeIndicatorAutoHidden)
+
+        // Default preference does not clobber explicit child preference in reduce().
+        DuoChromePreferencesKey.reduce(value: &reduced) { .default }
+        XCTAssertEqual(reduced.statusBarStyle, .darkContent)
+    }
+
+    func testSplitAndSpreadGeometryAlignWithGlobalWindowOrigins() throws {
+        let crease = DuoCreaseRegion(frame: CGRect(x: 470, y: 0, width: 11, height: 669), isHorizontal: false, isActive: true)
+        let metrics = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: crease
+        )
+
+        // Container offset in window .global space by (89, 20) (e.g. beside navigation rail + top inset).
+        let origin = CGPoint(x: 89, y: 20)
+        let split = DuoSplitGeometry.resolve(
+            metrics: metrics,
+            containerSize: CGSize(width: 862, height: 649),
+            originInRoot: origin,
+            splitRatio: 0.52,
+            respectsCrease: true
+        )
+        XCTAssertTrue(split.usesPhysicalCrease)
+        XCTAssertLessThanOrEqual(origin.x + split.primaryFrame.maxX, crease.frame.minX + 1)
+        let secondary = try XCTUnwrap(split.secondaryFrame)
+        XCTAssertGreaterThanOrEqual(origin.x + secondary.minX, crease.frame.maxX - 1)
+
+        let spread = ReaderSpreadGeometry.resolve(
+            containerSize: CGSize(width: 892, height: 649),
+            originInRoot: CGPoint(x: 59, y: 20),
+            divisionRegion: crease,
+            preferences: ReaderPreferences()
+        )
+        XCTAssertEqual(
+            spread.leftPaneWidth + spread.creaseWidth + spread.rightPaneWidth,
+            892,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(59 + spread.leftPaneWidth + spread.creaseWidth * 0.5, crease.frame.midX, accuracy: 2.0)
+    }
 }

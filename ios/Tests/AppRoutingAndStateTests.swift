@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import SwiftUI
 import XCTest
 @testable import DuoFlow
@@ -1002,5 +1003,147 @@ final class AppRoutingAndStateTests: XCTestCase {
         } else {
             XCTFail("Expected .shortFeed, got \(singleDrama)")
         }
+    }
+
+    @MainActor
+    func testPlaybackControllerRemoteCommandsAndNowPlayingLifecycle() async {
+        final class RemoteStubClient: CoreClientProtocol, @unchecked Sendable {
+            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
+            var nextSession: PlaySession
+
+            init(session: PlaySession) {
+                self.nextSession = session
+            }
+
+            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
+            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
+            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
+            func modes() async throws -> [ModeInfo] { [] }
+            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
+            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
+            func detail(card: MediaCard) async throws -> Detail { Detail() }
+            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
+            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
+            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
+            func deleteRecent(query: String) async throws {}
+            func play(request: PlayRequest) async throws -> PlaySession { nextSession }
+            func reportProgress(_ report: ProgressReport) async throws {}
+            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
+            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
+            func subtitleText(url: String) async throws -> String { "" }
+            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
+            func history(limit: Int) async throws -> [MediaCard] { [] }
+            func deleteHistory(source: CoreMode, id: String) async throws {}
+            func clearAllHistory() async throws {}
+            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
+            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
+            func deleteTVBoxSource(id: String, kind: String) async throws {}
+            func activateTVBoxSource(id: String) async throws {}
+            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
+            func liveGroups() async throws -> [LiveGroup] { [] }
+            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
+            func saveReadProgress(_ progress: ReadProgress) async throws {}
+            func authStatus() async throws -> AuthStatus { AuthStatus() }
+            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
+            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
+            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
+            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
+            func logout(mode: CoreMode) async throws {}
+            func plugins() async throws -> [PluginInfo] { [] }
+            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
+            func deletePlugin(id: String) async throws {}
+            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
+            func settings() async throws -> CoreSettings { CoreSettings() }
+            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
+            func reportProxy(_ proxyURL: String) async throws {}
+            func discoverCompanions() async throws -> [CompanionPeer] { [] }
+            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
+            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
+            func companionSync() async throws {}
+            func unpair() async throws {}
+            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
+        }
+
+        let singleSession = PlaySession(
+            sessionId: "s-single",
+            source: .bili,
+            id: "BVsingle",
+            title: "单集视频",
+            streamUrl: "http://127.0.0.1:1/single.mp4",
+            streamType: "progressive"
+        )
+        let client = RemoteStubClient(session: singleSession)
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        let center = MPRemoteCommandCenter.shared()
+
+        // Freshly initialized controller must leave all 8 remote commands disabled (never hijack other apps).
+        XCTAssertFalse(center.playCommand.isEnabled)
+        XCTAssertFalse(center.pauseCommand.isEnabled)
+        XCTAssertFalse(center.togglePlayPauseCommand.isEnabled)
+        XCTAssertFalse(center.changePlaybackPositionCommand.isEnabled)
+        XCTAssertFalse(center.skipForwardCommand.isEnabled)
+        XCTAssertFalse(center.skipBackwardCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+        XCTAssertFalse(center.previousTrackCommand.isEnabled)
+
+        // Single-episode video enables transport/seek, but keeps next/previous disabled even when stage registers closures.
+        let singleCard = MediaCard(source: .bili, id: "BVsingle", title: "单集视频")
+        let ownerID = UUID()
+        controller.registerStageCallbacks(
+            ownerID: ownerID,
+            canAutoAdvanceNext: { false },
+            canAutoAdvancePrevious: { false },
+            onRemoteNextTrack: {},
+            onRemotePreviousTrack: {}
+        )
+        await controller.play(
+            card: singleCard,
+            request: PlayRequest(source: .bili, id: "BVsingle"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        XCTAssertTrue(center.playCommand.isEnabled)
+        XCTAssertTrue(center.pauseCommand.isEnabled)
+        XCTAssertTrue(center.changePlaybackPositionCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+        XCTAssertFalse(center.previousTrackCommand.isEnabled)
+
+        // Multi-episode video at currentEpisodeIndex 1/3 enables both previousTrack and nextTrack.
+        client.nextSession = PlaySession(
+            sessionId: "s-multi",
+            source: .bili,
+            id: "BVmulti",
+            title: "多集视频",
+            streamUrl: "http://127.0.0.1:1/ep2.mp4",
+            streamType: "progressive",
+            episodes: [
+                Episode(index: 0, id: "e1", title: "P1", url: "u1"),
+                Episode(index: 1, id: "e2", title: "P2", url: "u2"),
+                Episode(index: 2, id: "e3", title: "P3", url: "u3"),
+            ],
+            currentEpisodeIndex: 1
+        )
+        let multiCard = MediaCard(source: .bili, id: "BVmulti", title: "多集视频", totalEpisodes: 3)
+        await controller.play(
+            card: multiCard,
+            request: PlayRequest(source: .bili, id: "BVmulti", episodeIndex: 1),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        XCTAssertTrue(center.nextTrackCommand.isEnabled)
+        XCTAssertTrue(center.previousTrackCommand.isEnabled)
+
+        // stop() must disable all 8 commands, clear nowPlayingInfo, and set playbackState = .stopped.
+        controller.stop()
+        XCTAssertFalse(center.playCommand.isEnabled)
+        XCTAssertFalse(center.pauseCommand.isEnabled)
+        XCTAssertFalse(center.togglePlayPauseCommand.isEnabled)
+        XCTAssertFalse(center.changePlaybackPositionCommand.isEnabled)
+        XCTAssertFalse(center.skipForwardCommand.isEnabled)
+        XCTAssertFalse(center.skipBackwardCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+        XCTAssertFalse(center.previousTrackCommand.isEnabled)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
     }
 }

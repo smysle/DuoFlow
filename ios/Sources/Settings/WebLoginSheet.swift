@@ -32,6 +32,8 @@ public struct WebLoginSheet: View {
     private let activeProxyConfigured: Bool
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var sessionBox = WebLoginSessionBox()
 
     @State private var reloadTrigger: Int = 0
@@ -72,6 +74,19 @@ public struct WebLoginSheet: View {
 
     private var canvasBackground: Color {
         DuoTheme.canvasBackground(oledBlack: oledBlack)
+    }
+
+    private var navigationTitleText: String {
+        guard horizontalSizeClass == .compact else { return site.title }
+        let concise = site.title
+            .replacingOccurrences(of: "网页登录", with: "登录")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return concise.isEmpty ? site.title : concise
+    }
+
+    private var importButtonTitle: String {
+        if isImporting { return "导入中…" }
+        return horizontalSizeClass == .compact ? "完成并导入" : "完成登录并导入"
     }
 
     public var body: some View {
@@ -128,7 +143,7 @@ public struct WebLoginSheet: View {
                 bottomBar
             }
             .background(canvasBackground)
-            .navigationTitle(site.title)
+            .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -172,15 +187,16 @@ public struct WebLoginSheet: View {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 0) {
             Divider().overlay(DuoTheme.stroke)
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(currentHost.isEmpty ? (site.loginURL.host ?? site.title) : currentHost)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(DuoTheme.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                         if activeProxyConfigured {
                             Text("代理")
                                 .font(.caption2.weight(.semibold))
@@ -188,22 +204,24 @@ public struct WebLoginSheet: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(accentColor.opacity(0.18)))
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    if hasDetectedRequiredCookies {
-                        Text("已检测到登录凭据，点击右侧按钮完成导入。")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(DuoTheme.ok)
-                            .lineLimit(2)
-                    } else {
-                        Text("请在网页中完成登录与验证，然后点击右侧按钮导入。")
-                            .font(.caption2)
-                            .foregroundStyle(DuoTheme.textTertiary)
-                            .lineLimit(2)
+                    if verticalSizeClass != .compact {
+                        if hasDetectedRequiredCookies {
+                            Text("已检测到登录凭据，点击右侧按钮完成导入。")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DuoTheme.ok)
+                                .lineLimit(2)
+                        } else {
+                            Text("请在网页中完成登录与验证，然后点击右侧按钮导入。")
+                                .font(.caption2)
+                                .foregroundStyle(DuoTheme.textTertiary)
+                                .lineLimit(2)
+                        }
                     }
                 }
-
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
                     Task { await completeLoginAndImport() }
@@ -216,7 +234,7 @@ public struct WebLoginSheet: View {
                         } else {
                             Image(systemName: hasDetectedRequiredCookies ? "checkmark.seal.fill" : "checkmark.shield.fill")
                         }
-                        Text(isImporting ? "导入中…" : "完成登录并导入")
+                        Text(importButtonTitle)
                     }
                 }
                 .buttonStyle(
@@ -225,10 +243,11 @@ public struct WebLoginSheet: View {
                         onAccent: DuoTheme.onAccentColor(for: site.mode, modeInfos: modeInfos)
                     )
                 )
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(isImporting)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, verticalSizeClass == .compact ? 8 : 10)
         }
         .background(DuoTheme.surface)
     }
@@ -841,6 +860,12 @@ public struct CookieImportSheet: View {
                         onDismiss()
                         dismiss()
                     }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入") {
+                        Task { await submitImport() }
+                    }
+                    .disabled(!canSubmit)
                 }
             }
             .onChange(of: rawText) { _, _ in

@@ -90,7 +90,7 @@ public struct SearchView: View {
     public var body: some View {
         VStack(spacing: 0) {
             searchHeader
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
             searchBody
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
@@ -177,12 +177,15 @@ public struct SearchView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.subheadline)
                                 .foregroundStyle(DuoTheme.textTertiary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 4)
+                .frame(minHeight: 40)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(DuoTheme.surfaceElevated)
@@ -196,6 +199,25 @@ public struct SearchView: View {
                     submitSearch(query, allModes: searchAllModes)
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+                if fieldFocused {
+                    Button {
+                        fieldFocused = false
+                    } label: {
+                        Text("取消")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
             }
 
             HStack(spacing: 8) {
@@ -218,7 +240,7 @@ public struct SearchView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(DuoTheme.surface.opacity(0.88))
+        .background(DuoTheme.surface.opacity(0.88).ignoresSafeArea(edges: [.top, .horizontal]))
     }
 
     private func scopePill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -402,21 +424,21 @@ public struct SearchView: View {
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(DuoTheme.textTertiary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
-            let columns = [GridItem(.adaptive(minimum: 112), spacing: 8, alignment: .leading)]
+            let columns = [GridItem(.adaptive(minimum: 138), spacing: 8, alignment: .leading)]
             LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
                 ForEach(entries) { entry in
                     Button {
                         selectSuggestionAndSearch(entry.word)
                     } label: {
-                        HStack(spacing: 6) {
-                            Text(entry.word)
-                                .foregroundStyle(DuoTheme.textPrimary)
-                                .lineLimit(1)
-                            Spacer(minLength: 16)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(entry.word)
+                            .foregroundStyle(DuoTheme.textPrimary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.trailing, 24)
                     }
                     .buttonStyle(DuoPillButtonStyle(active: false, accent: accent, compact: true))
                     .overlay(alignment: .trailing) {
@@ -426,7 +448,8 @@ public struct SearchView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(DuoTheme.textTertiary)
-                                .padding(6)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .padding(.trailing, 4)

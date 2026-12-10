@@ -758,6 +758,12 @@ private struct PersistedReaderPreferences: Codable, Equatable {
 // MARK: - Fanqie Novel Reader View (iPhone Duo Book Spread Showcase)
 
 public struct ReaderView: View {
+    private enum EdgeSwipeLatch {
+        case undecided
+        case tracking
+        case ignored
+    }
+
     private static let prefsStorageKey = "duoflow.duo.readerPrefs.v1"
 
     private let book: MediaCard
@@ -816,6 +822,9 @@ public struct ReaderView: View {
     @State private var chapterTurnTask: Task<Void, Never>?
     @State private var scrollAppendTask: Task<Void, Never>?
     @State private var scrollAppendGeneration: Int = 0
+    @State private var edgeSwipeLatch: EdgeSwipeLatch = .undecided
+    @State private var edgeSwipeOffset: CGFloat = 0
+    @GestureState private var isEdgeSwipeActive: Bool = false
 
     public init(
         book: MediaCard,
@@ -864,6 +873,18 @@ public struct ReaderView: View {
 
     private var isContinuousScrollActive: Bool {
         useScrollModeInFolded
+    }
+
+    private var allowsEdgeSwipeBack: Bool {
+        useScrollModeInFolded
+            && !usesTabletopLayout
+            && !showMenu
+            && !(error != nil && chapter != nil)
+    }
+
+    private func singleColumnHorizontalInset(for viewportWidth: CGFloat) -> CGFloat {
+        let maxLineWidth: CGFloat = canUseSpreadMode ? 720 : 620
+        return max(preferences.horizontalPadding, floor((viewportWidth - maxLineWidth) * 0.5))
     }
 
     private var paperColor: Color {
@@ -931,65 +952,92 @@ public struct ReaderView: View {
     public var body: some View {
         GeometryReader { geo in
             let originInRoot: CGPoint = hasRootCoordinateSpace
-                ? geo.frame(in: .named(DuoCoordinateSpace.rootName)).origin
+                ? geo.frame(in: .global).origin
                 : .zero
             let geomSig = geometrySignature(size: geo.size, originInRoot: originInRoot)
 
             ZStack {
-                paperColor.ignoresSafeArea()
+                ZStack {
+                    paperColor.ignoresSafeArea()
 
-                if isLoading && chapter == nil {
-                    loadingCanvas
-                } else if let error, chapter == nil {
-                    errorCanvas(error)
-                } else if let chapter {
-                    if usesTabletopLayout {
-                        horizontalCreaseReadingCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
-                    } else if isSpreadMode {
-                        bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
-                    } else if useScrollModeInFolded {
-                        foldedScrollCanvas(chapter: chapter, viewportSize: geo.size)
-                    } else {
-                        foldedSinglePageCanvas(chapter: chapter, viewportSize: geo.size)
-                    }
-                }
-
-                // Non-blocking loading pill when turning chapters while an existing chapter is displayed.
-                if isLoading && chapter != nil {
-                    VStack {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(accentColor)
-                            Text("正在加载章节…")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(DuoTheme.textPrimary)
+                    if isLoading && chapter == nil {
+                        loadingCanvas
+                    } else if let error, chapter == nil {
+                        errorCanvas(error)
+                    } else if let chapter {
+                        if usesTabletopLayout {
+                            horizontalCreaseReadingCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
+                        } else if isSpreadMode {
+                            bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
+                        } else if useScrollModeInFolded {
+                            foldedScrollCanvas(chapter: chapter, viewportSize: geo.size)
+                        } else {
+                            foldedSinglePageCanvas(chapter: chapter, viewportSize: geo.size)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(
-                            Capsule()
-                                .fill(DuoTheme.surface.opacity(0.94))
-                                .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
-                        )
-                        .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-                        .padding(.top, 14)
-                        Spacer()
                     }
-                    .environment(\.colorScheme, .dark)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
 
-                // Floating error banner when chapter-turn fails while an existing chapter is visible.
-                if let error, chapter != nil {
-                    floatingChapterErrorOverlay(error)
+                    // Non-blocking loading pill when turning chapters while an existing chapter is displayed.
+                    if isLoading && chapter != nil {
+                        VStack {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(accentColor)
+                                Text("正在加载章节…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(DuoTheme.textPrimary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule()
+                                    .fill(DuoTheme.surface.opacity(0.94))
+                                    .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                            )
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                            .padding(.top, 14)
+                            Spacer()
+                        }
+                        .environment(\.colorScheme, .dark)
+                        .allowsHitTesting(false)
                         .transition(.opacity)
-                }
+                    }
 
-                if showMenu {
-                    readerMenuOverlay(viewportSize: geo.size)
-                        .transition(.opacity)
+                    // Floating error banner when chapter-turn fails while an existing chapter is visible.
+                    if let error, chapter != nil {
+                        floatingChapterErrorOverlay(error)
+                            .transition(.opacity)
+                    }
+
+                    if showMenu {
+                        readerMenuOverlay(viewportSize: geo.size)
+                            .transition(.opacity)
+                    }
+                }
+                .offset(x: edgeSwipeOffset)
+            }
+            .simultaneousGesture(
+                scrollEdgeSwipeBackGesture,
+                including: allowsEdgeSwipeBack ? .all : .subviews
+            )
+            .onChange(of: isEdgeSwipeActive) { _, active in
+                if !active {
+                    edgeSwipeLatch = .undecided
+                    if edgeSwipeOffset != 0 {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            edgeSwipeOffset = 0
+                        }
+                    }
+                }
+            }
+            .onChange(of: allowsEdgeSwipeBack) { _, allowed in
+                if !allowed {
+                    edgeSwipeLatch = .undecided
+                    if edgeSwipeOffset != 0 {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            edgeSwipeOffset = 0
+                        }
+                    }
                 }
             }
             .onChange(of: geomSig) { _, _ in
@@ -1028,7 +1076,15 @@ public struct ReaderView: View {
                 schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
             }
         }
-        .preferredColorScheme(preferences.darkPaper ? .dark : .light)
+        .environment(\.colorScheme, preferences.darkPaper ? .dark : .light)
+        .duoChromePreferences(
+            DuoChromePreferences(
+                prefersHomeIndicatorAutoHidden: !showMenu,
+                statusBarStyle: (!preferences.darkPaper && !showMenu && !(error != nil && chapter != nil))
+                    ? .darkContent
+                    : .lightContent
+            )
+        )
         .onChange(of: preferences) { _, newValue in
             Self.savePreferences(newValue, useScrollModeInFolded: useScrollModeInFolded)
         }
@@ -1407,6 +1463,7 @@ public struct ReaderView: View {
         let ready = pagesReadyForCurrentChapter
         let safeIdx = min(max(0, currentPageIndex), max(0, pages.count - 1))
         let slice: ReaderPageSlice? = (ready && safeIdx < pages.count) ? pages[safeIdx] : nil
+        let horizontalInset = singleColumnHorizontalInset(for: viewportSize.width)
 
         return VStack(alignment: .leading, spacing: 0) {
             spreadTopHeader(
@@ -1415,14 +1472,14 @@ public struct ReaderView: View {
                     .joined(separator: " · "),
                 alignment: .leading
             )
-            .padding(.horizontal, preferences.horizontalPadding)
+            .padding(.horizontal, horizontalInset)
 
             Group {
                 if !ready && !(chapter.locked && chapter.paragraphs.isEmpty) {
                     chapterPaginatingPlaceholder(chapter: chapter)
                 } else {
                     pageSliceContent(slice: slice, chapter: chapter, suppressChapterEnd: false)
-                        .padding(.horizontal, preferences.horizontalPadding)
+                        .padding(.horizontal, horizontalInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
@@ -1431,9 +1488,9 @@ public struct ReaderView: View {
 
             spreadFooter(
                 leadingText: "第 \(chapter.index + 1)/\(max(chapter.total, chapter.index + 1)) 章",
-                trailingText: ready ? "\(safeIdx + 1) / \(max(1, pages.count)) 页 · 点击中间打开菜单" : "排版中…"
+                trailingText: ready ? "\(safeIdx + 1) / \(max(1, pages.count)) 页 · 点中间开菜单" : "排版中…"
             )
-            .padding(.horizontal, preferences.horizontalPadding)
+            .padding(.horizontal, horizontalInset)
         }
         .contentShape(Rectangle())
         .gesture(
@@ -1448,7 +1505,7 @@ public struct ReaderView: View {
     private func foldedScrollCanvas(chapter: ReadChapter, viewportSize: CGSize) -> some View {
         let scrollViewportHeight = max(1, viewportSize.height - 58)
         let activeList = scrollChapters.isEmpty ? [chapter] : scrollChapters
-        let horizontalInset = canUseSpreadMode ? max(preferences.horizontalPadding, (viewportSize.width - 720) * 0.5) : preferences.horizontalPadding
+        let horizontalInset = singleColumnHorizontalInset(for: viewportSize.width)
 
         return VStack(alignment: .leading, spacing: 0) {
             spreadTopHeader(
@@ -1482,10 +1539,6 @@ public struct ReaderView: View {
                             .padding(.top, chOrder == 0 ? 6 : 2)
                             .padding(.bottom, 10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                toggleMenuOverlay()
-                            }
                             .id("header::\(ch.itemId)")
 
                             if ch.locked && ch.paragraphs.isEmpty {
@@ -1499,10 +1552,6 @@ public struct ReaderView: View {
                                             .foregroundStyle(inkColor)
                                             .lineSpacing(preferences.lineSpacing)
                                             .frame(maxWidth: .infinity, alignment: .leading)
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                toggleMenuOverlay()
-                                            }
                                             .background(
                                                 GeometryReader { rowGeo in
                                                     let frame = rowGeo.frame(in: .named("readerScroll"))
@@ -1584,6 +1633,11 @@ public struct ReaderView: View {
                     }
                     .padding(.horizontal, horizontalInset)
                     .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: scrollViewportHeight, alignment: .topLeading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        toggleMenuOverlay()
+                    }
                     .background(
                         GeometryReader { contentGeo in
                             let frame = contentGeo.frame(in: .named("readerScroll"))
@@ -1639,9 +1693,13 @@ public struct ReaderView: View {
 
             spreadFooter(
                 leadingText: "第 \(chapter.index + 1)/\(max(chapter.total, chapter.index + 1)) 章",
-                trailingText: "连续滚动 · 点击正文打开菜单"
+                trailingText: "连续滚动 · 点屏幕开菜单"
             )
             .padding(.horizontal, horizontalInset)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            toggleMenuOverlay()
         }
     }
 
@@ -1819,18 +1877,16 @@ public struct ReaderView: View {
 
             VStack(spacing: 0) {
                 // Top Bar
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button {
-                        Task {
-                            await flushSaveProgressImmediately()
-                            onClose()
-                        }
+                        closeReader()
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "chevron.backward")
                                 .font(.subheadline.weight(.semibold))
-                            Text("退出阅读")
+                            Text("返回")
                                 .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(DuoTheme.textPrimary)
                         .padding(.horizontal, 12)
@@ -1840,8 +1896,12 @@ public struct ReaderView: View {
                                 .fill(DuoTheme.surfaceElevated)
                                 .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
                         )
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(book.title.isEmpty ? (chapter?.bookTitle ?? "") : book.title)
@@ -1868,6 +1928,7 @@ public struct ReaderView: View {
                         } label: {
                             Label("目录", systemImage: "list.bullet")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                                 .foregroundStyle(DuoTheme.textPrimary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -1876,23 +1937,27 @@ public struct ReaderView: View {
                                         .fill(DuoTheme.surfaceElevated)
                                         .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
                                 )
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
 
                     DuoPostureBadge(postureStore: postureStore)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(DuoTheme.surface.opacity(0.96))
+                .padding(.vertical, 10)
+                .background(DuoTheme.surface.opacity(0.96).ignoresSafeArea(edges: [.top, .horizontal]))
                 .overlay(alignment: .bottom) {
-                    Divider().overlay(DuoTheme.stroke)
+                    Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
                 }
 
                 Spacer(minLength: 12)
 
                 // Bottom Settings Sheet (bounded & scrollable on short landscape viewports)
-                let controlsCard = VStack(alignment: .leading, spacing: isShortViewport ? 12 : 16) {
+                let controlsCard = VStack(alignment: .leading, spacing: isShortViewport ? 10 : 16) {
                     // Chapter Prev / Next
                     HStack(spacing: 12) {
                         Button {
@@ -1900,6 +1965,7 @@ public struct ReaderView: View {
                             turnChapter(-1, atEnd: false)
                         } label: {
                             Label("上一章", systemImage: "chevron.backward")
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
@@ -1919,8 +1985,10 @@ public struct ReaderView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text("下一章")
+                                    .lineLimit(1)
                                 Image(systemName: "chevron.right")
                             }
+                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
@@ -1929,7 +1997,7 @@ public struct ReaderView: View {
                     }
 
                     // Font Size Slider (14-32pt)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: isShortViewport ? 4 : 6) {
                         HStack {
                             Text("字号")
                                 .font(.caption.weight(.semibold))
@@ -1943,6 +2011,7 @@ public struct ReaderView: View {
                             Button("A−") {
                                 preferences.fontSize = max(14, preferences.fontSize - 1)
                             }
+                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
 
                             Slider(value: $preferences.fontSize, in: 14...32, step: 1)
@@ -1951,12 +2020,13 @@ public struct ReaderView: View {
                             Button("A+") {
                                 preferences.fontSize = min(32, preferences.fontSize + 1)
                             }
+                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
                         }
                     }
 
                     // Line Spacing Slider (4-20pt)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: isShortViewport ? 4 : 6) {
                         HStack {
                             Text("行距")
                                 .font(.caption.weight(.semibold))
@@ -1970,6 +2040,7 @@ public struct ReaderView: View {
                             Button("−") {
                                 preferences.lineSpacing = max(4, preferences.lineSpacing - 1)
                             }
+                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
 
                             Slider(value: $preferences.lineSpacing, in: 4...20, step: 1)
@@ -1978,6 +2049,7 @@ public struct ReaderView: View {
                             Button("+") {
                                 preferences.lineSpacing = min(20, preferences.lineSpacing + 1)
                             }
+                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
                         }
                     }
@@ -1987,6 +2059,7 @@ public struct ReaderView: View {
                         Text("页边距")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
                             .frame(width: 48, alignment: .leading)
 
                         ForEach([(0, "窄"), (1, "中"), (2, "宽")], id: \.0) { preset, title in
@@ -1994,6 +2067,7 @@ public struct ReaderView: View {
                                 preferences.marginPreset = preset
                             } label: {
                                 Text(title)
+                                    .lineLimit(1)
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DuoPillButtonStyle(active: preferences.marginPreset == preset, accent: accentColor))
@@ -2005,6 +2079,7 @@ public struct ReaderView: View {
                         Text("纸张")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
                             .frame(width: 48, alignment: .leading)
 
                         paperThemeButton(title: "夜间暖纸", dark: true)
@@ -2016,12 +2091,14 @@ public struct ReaderView: View {
                         Text("排版")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
                             .frame(width: 48, alignment: .leading)
 
                         Button {
                             useScrollModeInFolded = false
                         } label: {
                             Text(canUseSpreadMode ? "双页翻页" : "单页翻页")
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: !useScrollModeInFolded, accent: accentColor))
@@ -2030,16 +2107,17 @@ public struct ReaderView: View {
                             useScrollModeInFolded = true
                         } label: {
                             Text("连续滚动")
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: useScrollModeInFolded, accent: accentColor))
                     }
                 }
-                .padding(isShortViewport ? 14 : 18)
+                .padding(isShortViewport ? 12 : 18)
 
                 ViewThatFits(in: .vertical) {
                     controlsCard
-                    ScrollView(.vertical, showsIndicators: false) {
+                    ScrollView(.vertical, showsIndicators: true) {
                         controlsCard
                     }
                 }
@@ -2075,7 +2153,9 @@ public struct ReaderView: View {
                     .overlay(Circle().stroke(swatchInk.opacity(0.45), lineWidth: 1))
                     .frame(width: 16, height: 16)
                 Text(title)
+                    .lineLimit(1)
             }
+            .lineLimit(1)
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(DuoPillButtonStyle(active: selected, accent: accentColor, compact: true))
@@ -2089,6 +2169,43 @@ public struct ReaderView: View {
             Text("正在打开 \(book.title)…")
                 .font(.subheadline)
                 .foregroundStyle(secondaryInkColor)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            Button {
+                closeReader()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.backward")
+                        .font(.subheadline.weight(.semibold))
+                    Text("返回")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(inkColor)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(preferences.darkPaper ? DuoTheme.surfaceElevated : inkColor.opacity(0.08))
+                        .overlay(
+                            Capsule().stroke(
+                                preferences.darkPaper ? DuoTheme.stroke : inkColor.opacity(0.22),
+                                lineWidth: 1
+                            )
+                        )
+                )
+                .frame(minHeight: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.leading, 16)
+            .padding(.top, 12)
         }
     }
 
@@ -2154,6 +2271,68 @@ public struct ReaderView: View {
     }
 
     // MARK: - Navigation Gestures & Page Turns
+
+    private func closeReader() {
+        guard chapter != nil else {
+            saveTask?.cancel()
+            saveTask = nil
+            onClose()
+            return
+        }
+        Task {
+            await flushSaveProgressImmediately()
+            onClose()
+        }
+    }
+
+    private var scrollEdgeSwipeBackGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .updating($isEdgeSwipeActive) { value, state, _ in
+                if allowsEdgeSwipeBack && value.startLocation.x <= 22 {
+                    state = true
+                }
+            }
+            .onChanged { value in
+                guard allowsEdgeSwipeBack, value.startLocation.x <= 22 else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                switch edgeSwipeLatch {
+                case .undecided:
+                    if dx > 0 && dx > abs(dy) * 1.6 {
+                        edgeSwipeLatch = .tracking
+                        edgeSwipeOffset = max(0, dx)
+                    } else {
+                        edgeSwipeLatch = .ignored
+                    }
+                case .tracking:
+                    edgeSwipeOffset = max(0, dx)
+                case .ignored:
+                    break
+                }
+            }
+            .onEnded { value in
+                let wasTracking = (edgeSwipeLatch == .tracking)
+                edgeSwipeLatch = .undecided
+                guard wasTracking && allowsEdgeSwipeBack else {
+                    if edgeSwipeOffset != 0 {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            edgeSwipeOffset = 0
+                        }
+                    }
+                    return
+                }
+                let dx = value.translation.width
+                let predictedWidth = value.predictedEndTranslation.width
+                if dx > 76 || predictedWidth > 130 {
+                    edgeSwipeOffset = 0
+                    closeReader()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        edgeSwipeOffset = 0
+                    }
+                }
+            }
+    }
 
     private var horizontalPageTurnGesture: some Gesture {
         DragGesture(minimumDistance: 32)
@@ -2476,7 +2655,8 @@ public struct ReaderView: View {
             )
             columnWidth = spreadGeo.columnTextWidth
         } else {
-            columnWidth = max(120, viewportSize.width - preferences.horizontalPadding * 2)
+            let inset = singleColumnHorizontalInset(for: viewportSize.width)
+            columnWidth = max(120, viewportSize.width - inset * 2)
         }
 
         let colKey = "\(Int(columnWidth))x\(Int(availableHeight))|\(typographySignature)"

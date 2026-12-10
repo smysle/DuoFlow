@@ -12,10 +12,19 @@ public final class NativeReverseBridge: NSObject {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private static let blankDocumentHTML = "<!doctype html><html><head></head><body></body></html>"
+    private static let webViewHostContainerFrame = CGRect(x: 0, y: 0, width: 1, height: 1)
     private static let webViewFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
-    private static let idleTeardownNanoseconds: UInt64 = 90_000_000_000
+    private static let lowMemoryThresholdBytes: UInt64 = 4_500_000_000
+    private static let lowMemoryIdleTeardownNanoseconds: UInt64 = 45_000_000_000
+    private static let standardIdleTeardownNanoseconds: UInt64 = 90_000_000_000
     private static let defaultEvalTimeoutMs: Int64 = 20_000
     private static let defaultCookieLifetimeSeconds: TimeInterval = 180 * 24 * 60 * 60
+
+    private static var idleTeardownNanoseconds: UInt64 {
+        ProcessInfo.processInfo.physicalMemory <= lowMemoryThresholdBytes
+            ? lowMemoryIdleTeardownNanoseconds
+            : standardIdleTeardownNanoseconds
+    }
 
     private static let domesticDirectHostSuffixes: [String] = [
         "douyin.com", "iesdouyin.com", "bytedance.com", "snssdk.com", "zijieapi.com",
@@ -49,6 +58,7 @@ public final class NativeReverseBridge: NSObject {
     private let directSlot = WebViewSlot()
     /// Proxy-isolated pool (`proxyDataStore`) exclusively for overseas platforms when a custom proxy is active.
     private let proxySlot = WebViewSlot()
+    private var webViewHostContainer: UIView?
     private weak var activeEvalWebView: WKWebView?
 
     private var proxyDataStore: WKWebsiteDataStore?
@@ -380,8 +390,9 @@ public final class NativeReverseBridge: NSObject {
             idleTeardownTask = nil
             return
         }
+        let timeoutNanoseconds = Self.idleTeardownNanoseconds
         idleTeardownTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.idleTeardownNanoseconds)
+            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
             guard !Task.isCancelled, let self else { return }
             guard !self.isEvaluating, self.evalWaiters.isEmpty else { return }
             self.tearDownAllWebViews(reason: BridgeError.cancelled)
@@ -395,6 +406,8 @@ public final class NativeReverseBridge: NSObject {
         activeEvalWebView = nil
         tearDownSlot(directSlot, reason: reason)
         tearDownSlot(proxySlot, reason: reason)
+        webViewHostContainer?.removeFromSuperview()
+        webViewHostContainer = nil
     }
 
     private func tearDownSlot(_ slot: WebViewSlot, reason: Error) {
@@ -410,6 +423,13 @@ public final class NativeReverseBridge: NSObject {
         }
         slot.webView = nil
         slot.currentPageKey = nil
+        removeWebViewHostContainerIfUnused()
+    }
+
+    private func removeWebViewHostContainerIfUnused() {
+        guard directSlot.webView == nil && proxySlot.webView == nil else { return }
+        webViewHostContainer?.removeFromSuperview()
+        webViewHostContainer = nil
     }
 
     private func tearDownWebViewsMatching(domains: [String]) {
@@ -528,14 +548,16 @@ public final class NativeReverseBridge: NSObject {
         return view
     }
 
-    /// Attaches the hidden desktop `WKWebView` behind the root view of the active key `UIWindow` when available
-    /// so iOS WebKit keeps `document.visibilityState == "visible"` and computes real 1280x800 layout geometry.
+    /// Attaches the hidden desktop `WKWebView` inside a shared 1×1 clipped container behind the
+    /// root view of the active key `UIWindow` when available so iOS WebKit keeps
+    /// `document.visibilityState == "visible"` and computes real 1280×800 layout geometry
+    /// without rendering a full-screen surface behind translucent chrome.
     private func attachWebViewIfPossible(_ view: WKWebView) {
         view.autoresizingMask = []
         if view.frame != Self.webViewFrame {
             view.frame = Self.webViewFrame
         }
-        view.alpha = 0.01
+        view.alpha = 1.0
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = false
         view.accessibilityElementsHidden = true
@@ -544,14 +566,48 @@ public final class NativeReverseBridge: NSObject {
         view.scrollView.isScrollEnabled = false
 
         guard let window = Self.activeKeyWindow() else { return }
-        if view.superview !== window {
+        let container = ensureWebViewHostContainer(in: window)
+        if view.superview !== container {
             view.removeFromSuperview()
-            window.insertSubview(view, at: 0)
-        } else {
-            window.sendSubviewToBack(view)
+            container.addSubview(view)
         }
         view.setNeedsLayout()
         view.layoutIfNeeded()
+    }
+
+    private func ensureWebViewHostContainer(in window: UIWindow) -> UIView {
+        let container: UIView
+        if let existing = webViewHostContainer {
+            container = existing
+        } else {
+            let created = UIView(frame: Self.webViewHostContainerFrame)
+            created.clipsToBounds = true
+            created.alpha = 0.01
+            created.isUserInteractionEnabled = false
+            created.isAccessibilityElement = false
+            created.accessibilityElementsHidden = true
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.autoresizingMask = []
+            webViewHostContainer = created
+            container = created
+        }
+
+        if container.frame != Self.webViewHostContainerFrame {
+            container.frame = Self.webViewHostContainerFrame
+        }
+        container.clipsToBounds = true
+        container.alpha = 0.01
+        container.isUserInteractionEnabled = false
+        container.backgroundColor = .clear
+
+        if container.superview !== window {
+            container.removeFromSuperview()
+            window.insertSubview(container, at: 0)
+        } else {
+            window.sendSubviewToBack(container)
+        }
+        return container
     }
 
     private static func activeKeyWindow() -> UIWindow? {

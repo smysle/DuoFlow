@@ -56,6 +56,7 @@ internal enum PlayerTouchLock: Equatable {
 internal struct PlayerTouchLockOverlay: View {
     @Binding var lock: PlayerTouchLock
     let controlsVisible: Bool
+    var leadingSafeInset: CGFloat = 0
     var onUnlock: (() -> Void)? = nil
 
     @State private var tapNonce: Int = 0
@@ -111,7 +112,7 @@ internal struct PlayerTouchLockOverlay: View {
                             .transition(.opacity)
                     }
                 }
-                .padding(.leading, 14)
+                .padding(.leading, 14 + leadingSafeInset)
                 .transition(.opacity)
             }
         }
@@ -803,6 +804,7 @@ internal struct PlayerDanmakuSettingsContent: View {
                         addBlockKeyword()
                     }
                     .buttonStyle(DuoPillButtonStyle(active: !trimmedKeyword.isEmpty, accent: accent))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(trimmedKeyword.isEmpty)
                 }
                 if !settings.danmakuBlock.isEmpty {
@@ -1330,14 +1332,10 @@ internal struct PlayerSubtitleSettingsContent: View {
 internal final class PlayerHardwareAdjuster {
     static let shared = PlayerHardwareAdjuster()
 
-    private lazy var hiddenVolumeView: MPVolumeView = {
-        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
-        view.alpha = 0.01
-        view.isUserInteractionEnabled = false
-        view.isAccessibilityElement = false
-        view.accessibilityElementsHidden = true
-        return view
-    }()
+    private var hiddenVolumeView: MPVolumeView?
+    private var detachWorkItem: DispatchWorkItem?
+    private var isAdjustingVolume: Bool = false
+    private var pendingVolumeTarget: Float?
 
     private var activeWindowScene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -1348,12 +1346,36 @@ internal final class PlayerHardwareAdjuster {
         activeWindowScene?.screen
     }
 
-    private func ensureVolumeViewAttached() {
-        guard hiddenVolumeView.window == nil else { return }
+    private func makeOrGetVolumeView() -> MPVolumeView {
+        if let existing = hiddenVolumeView {
+            return existing
+        }
+        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        hiddenVolumeView = view
+        return view
+    }
+
+    @discardableResult
+    private func ensureVolumeViewAttached() -> Bool {
+        let view = makeOrGetVolumeView()
+        guard view.window == nil else { return false }
         guard let window = activeWindowScene?.windows.first(where: { $0.isKeyWindow }) ?? activeWindowScene?.windows.first else {
+            return false
+        }
+        window.insertSubview(view, at: 0)
+        return true
+    }
+
+    private func applyVolumeToSlider(_ target: Float) {
+        guard let slider = hiddenVolumeView?.subviews.first(where: { $0 is UISlider }) as? UISlider else {
             return
         }
-        window.insertSubview(hiddenVolumeView, at: 0)
+        slider.setValue(target, animated: false)
+        slider.sendActions(for: .valueChanged)
     }
 
     func currentBrightness() -> CGFloat {
@@ -1370,11 +1392,55 @@ internal final class PlayerHardwareAdjuster {
     }
 
     func setVolume(_ value: Float) {
-        ensureVolumeViewAttached()
+        detachWorkItem?.cancel()
+        detachWorkItem = nil
+
         let clamped = min(max(value, 0.0), 1.0)
-        if let slider = hiddenVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
-            slider.value = clamped
+        isAdjustingVolume = true
+        pendingVolumeTarget = clamped
+
+        let didAttachNow = ensureVolumeViewAttached()
+        if didAttachNow {
+            hiddenVolumeView?.layoutIfNeeded()
         }
+        applyVolumeToSlider(clamped)
+
+        if didAttachNow {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.hiddenVolumeView?.superview != nil,
+                          let target = self.pendingVolumeTarget
+                    else { return }
+                    self.hiddenVolumeView?.layoutIfNeeded()
+                    self.applyVolumeToSlider(target)
+                    if !self.isAdjustingVolume {
+                        self.pendingVolumeTarget = nil
+                    }
+                }
+            }
+        }
+    }
+
+    func endVolumeAdjustment() {
+        isAdjustingVolume = false
+        detachWorkItem?.cancel()
+        detachWorkItem = nil
+
+        guard hiddenVolumeView?.superview != nil else {
+            pendingVolumeTarget = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isAdjustingVolume else { return }
+                self.detachWorkItem = nil
+                self.pendingVolumeTarget = nil
+                self.hiddenVolumeView?.removeFromSuperview()
+            }
+        }
+        detachWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 }
 
@@ -1485,12 +1551,13 @@ internal struct PlayerGestureOverlayBadge: View {
 
 internal struct PlayerStageToastOverlay: View {
     @ObservedObject var controller: PlaybackController
+    var topPadding: CGFloat = 16
 
     var body: some View {
         if controller.onToast == nil, let message = controller.transientToast, !message.isEmpty {
             VStack {
                 DuoToastBanner(text: message)
-                    .padding(.top, 58)
+                    .padding(.top, topPadding)
                 Spacer()
             }
             .allowsHitTesting(false)

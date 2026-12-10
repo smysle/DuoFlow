@@ -367,7 +367,7 @@ public struct DuoSplitContainer<Primary: View, Secondary: View>: View {
     public var body: some View {
         GeometryReader { proxy in
             let originInRoot: CGPoint = hasRootCoordinateSpace
-                ? proxy.frame(in: .named(DuoCoordinateSpace.rootName)).origin
+                ? proxy.frame(in: .global).origin
                 : .zero
             let localDivision = nativeLocalDivisionRegion(proxy: proxy)
             let geometry = DuoSplitGeometry.resolve(

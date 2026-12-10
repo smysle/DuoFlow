@@ -65,8 +65,16 @@ public struct HistoryView: View {
         return items.filter { $0.source == selectedSource }
     }
 
+    private var effectiveWidth: CGFloat {
+        metrics.contentSize.width > 0 ? metrics.contentSize.width : metrics.containerSize.width
+    }
+
+    private var isSingleColumn: Bool {
+        !metrics.supportsSideBySide && effectiveWidth < 520
+    }
+
     private var gridColumnCount: Int {
-        metrics.gridColumns(forAspect: "16:9")
+        isSingleColumn ? 1 : max(2, metrics.gridColumns(forAspect: "16:9"))
     }
 
     public var body: some View {
@@ -75,7 +83,7 @@ public struct HistoryView: View {
             if availableSources.count > 1 {
                 sourceFilterBar
             }
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
             contentBody
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
@@ -126,18 +134,22 @@ public struct HistoryView: View {
                 Text("观看历史")
                     .font(.headline)
                     .foregroundStyle(DuoTheme.textPrimary)
+                    .lineLimit(1)
                 Text("长按卡片或点管理删除记录")
                     .font(.caption2)
                     .foregroundStyle(DuoTheme.textTertiary)
+                    .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 6)
 
             if !items.isEmpty {
                 Button("清空全部") {
                     showClearAllConfirmation = true
                 }
-                .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, destructive: true))
+                .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, compact: true, destructive: true))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(isClearingAll)
 
                 Button(isManaging ? "完成" : "管理") {
@@ -145,12 +157,14 @@ public struct HistoryView: View {
                         isManaging.toggle()
                     }
                 }
-                .buttonStyle(DuoPillButtonStyle(active: isManaging, accent: DuoTheme.accent))
+                .buttonStyle(DuoPillButtonStyle(active: isManaging, accent: DuoTheme.accent, compact: true))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(DuoTheme.surface.opacity(0.88))
+        .background(DuoTheme.surface.opacity(0.88).ignoresSafeArea(edges: [.top, .horizontal]))
     }
 
     private var sourceFilterBar: some View {
@@ -170,7 +184,7 @@ public struct HistoryView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-        .background(DuoTheme.surface.opacity(0.5))
+        .background(DuoTheme.surface.opacity(0.5).ignoresSafeArea(edges: .horizontal))
     }
 
     private func sourceChip(title: String, active: Bool, accent: Color, action: @escaping () -> Void) -> some View {
@@ -219,17 +233,17 @@ public struct HistoryView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let entries = stableCardEntries(filteredItems)
-            let isSingleColumn = gridColumnCount == 1
+            let singleColumn = isSingleColumn
             let columns = Array(
                 repeating: GridItem(.flexible(), spacing: 14, alignment: .top),
                 count: max(1, gridColumnCount)
             )
             // Unified ScrollView + LazyVGrid preserves scroll identity across folded/unfolded transitions.
             ScrollView(.vertical, showsIndicators: true) {
-                LazyVGrid(columns: columns, spacing: isSingleColumn ? 12 : 16) {
+                LazyVGrid(columns: columns, spacing: singleColumn ? 12 : 16) {
                     ForEach(entries) { entry in
                         Group {
-                            if isSingleColumn {
+                            if singleColumn {
                                 historyListRow(card: entry.card)
                             } else {
                                 historyGridCard(card: entry.card)
@@ -240,8 +254,8 @@ public struct HistoryView: View {
                         }
                     }
                 }
-                .padding(.horizontal, isSingleColumn ? 14 : 16)
-                .padding(.vertical, isSingleColumn ? 12 : 16)
+                .padding(.horizontal, singleColumn ? 14 : 16)
+                .padding(.vertical, singleColumn ? 12 : 16)
                 .padding(.bottom, 24)
             }
             .refreshable {
@@ -255,6 +269,7 @@ public struct HistoryView: View {
     private func historyListRow(card: MediaCard) -> some View {
         let accent = DuoTheme.accentColor(for: card.source, modeInfos: modeInfos)
         let isDeleting = deletingKeys.contains(card.uniqueKey)
+        let thumbnailWidth: CGFloat = effectiveWidth < 400 ? 120 : 142
 
         return HStack(spacing: 12) {
             Button {
@@ -274,7 +289,7 @@ public struct HistoryView: View {
                         showBottomLeadingBadge: false,
                         bottomTrailingBadge: resumeTimestampText(for: card)
                     )
-                    .frame(width: 142)
+                    .frame(width: thumbnailWidth)
 
                     VStack(alignment: .leading, spacing: 5) {
                         Text(card.title.isEmpty ? "未命名" : card.title)
@@ -310,6 +325,8 @@ public struct HistoryView: View {
                     Image(systemName: "trash.circle.fill")
                         .font(.title3)
                         .foregroundStyle(DuoTheme.danger)
+                        .frame(minWidth: 40, minHeight: 40)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isDeleting || isClearingAll)
@@ -338,6 +355,7 @@ public struct HistoryView: View {
                 showSourceBadge: true,
                 sourceLabel: modeLabel(for: card.source),
                 onAccentColor: DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos),
+                showTopTrailingBadge: !isManaging,
                 subtitleOverride: resumeSummaryText(for: card),
                 bottomTrailingBadgeOverride: resumeTimestampText(for: card)
             ) {

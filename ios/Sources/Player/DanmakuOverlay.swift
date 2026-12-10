@@ -1073,6 +1073,7 @@ public struct DanmakuOverlay: View {
     public let topInset: CGFloat
     public let videoAspectRatio: CGFloat?
     public let videoGravity: AVLayerVideoGravity
+    public var safeAreaInsets: EdgeInsets
     public let timeProvider: () -> Double
 
     public init(
@@ -1085,6 +1086,7 @@ public struct DanmakuOverlay: View {
         topInset: CGFloat = 12,
         videoAspectRatio: CGFloat? = nil,
         videoGravity: AVLayerVideoGravity = .resizeAspect,
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
         timeProvider: @escaping () -> Double
     ) {
         self.engine = engine
@@ -1096,6 +1098,7 @@ public struct DanmakuOverlay: View {
         self.topInset = topInset
         self.videoAspectRatio = videoAspectRatio
         self.videoGravity = videoGravity
+        self.safeAreaInsets = safeAreaInsets
         self.timeProvider = timeProvider
     }
 
@@ -1118,8 +1121,17 @@ public struct DanmakuOverlay: View {
                     )
                     guard videoRect.width > 0, videoRect.height > 0 else { return }
 
-                    let localTopInset = max(6.0, min(topInset, videoRect.height * 0.25))
-                    let bottomMargin: CGFloat = 10.0
+                    let baseTopInset = max(6.0, min(topInset, videoRect.height * 0.25))
+                    let baseBottomMargin: CGFloat = 10.0
+                    let verticalMargins = Self.effectiveVerticalMargins(
+                        topInset: baseTopInset,
+                        bottomMargin: baseBottomMargin,
+                        videoRect: videoRect,
+                        containerSize: size,
+                        safeAreaInsets: safeAreaInsets
+                    )
+                    let effectiveTop = verticalMargins.top
+                    let effectiveBottom = verticalMargins.bottom
 
                     let renderNow = engine.advanceRenderClock(wallTime: wallTime, isAdvancing: isAdvancing)
                     let mediaNow: Double = isLive
@@ -1135,8 +1147,8 @@ public struct DanmakuOverlay: View {
                     let bullets = engine.tick(
                         at: mediaNow,
                         canvasSize: videoRect.size,
-                        topInset: localTopInset,
-                        bottomMargin: bottomMargin,
+                        topInset: effectiveTop,
+                        bottomMargin: effectiveBottom,
                         playbackRate: playbackRate,
                         renderClockSec: renderNow
                     )
@@ -1170,9 +1182,9 @@ public struct DanmakuOverlay: View {
                         let y: CGFloat
                         switch bullet.kind {
                         case .scroll, .top:
-                            y = videoRect.minY + localTopInset + (CGFloat(bullet.lane) + 0.5) * rowHeight
+                            y = videoRect.minY + effectiveTop + (CGFloat(bullet.lane) + 0.5) * rowHeight
                         case .bottom:
-                            y = videoRect.maxY - bottomMargin - (CGFloat(bullet.lane) + 0.5) * rowHeight
+                            y = videoRect.maxY - effectiveBottom - (CGFloat(bullet.lane) + 0.5) * rowHeight
                         }
 
                         let font = engine.swiftUIFont(for: bullet.size)
@@ -1196,6 +1208,23 @@ public struct DanmakuOverlay: View {
             .clipped()
             .allowsHitTesting(false)
         }
+    }
+
+    /// Computes effective top/bottom vertical lane margins inside `videoRect`, offsetting lanes only
+    /// by the amount `videoRect` actually overlaps hardware top/bottom safe-area insets (e.g. Dynamic Island
+    /// and Home Indicator on full-bleed 9:16 clips) while leaving letterboxed 16:9 clips untouched.
+    public static func effectiveVerticalMargins(
+        topInset: CGFloat,
+        bottomMargin: CGFloat,
+        videoRect: CGRect,
+        containerSize: CGSize,
+        safeAreaInsets: EdgeInsets
+    ) -> (top: CGFloat, bottom: CGFloat) {
+        let topOverlap = max(0, safeAreaInsets.top - videoRect.minY)
+        let bottomOverlap = max(0, safeAreaInsets.bottom - max(0, containerSize.height - videoRect.maxY))
+        let effectiveTop = topOverlap > 0 ? max(topInset, topOverlap + 6) : topInset
+        let effectiveBottom = bottomOverlap > 0 ? max(bottomMargin, bottomOverlap + 6) : bottomMargin
+        return (effectiveTop, effectiveBottom)
     }
 
     /// Computes the active video rectangle inside `stageSize`, matching `AVPlayerLayer` geometry so

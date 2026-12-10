@@ -350,6 +350,7 @@ public struct SubtitleOverlay: View {
     public let isBilingualTrack: Bool
     public let fontScale: Double
     public var bottomPadding: CGFloat
+    public var horizontalPadding: CGFloat
     public var isPlaying: Bool
     public var progressState: PlaybackProgressState?
     public var timeProvider: (() -> Double)?
@@ -362,6 +363,7 @@ public struct SubtitleOverlay: View {
         isBilingualTrack: Bool = false,
         fontScale: Double = 1.0,
         bottomPadding: CGFloat = 18,
+        horizontalPadding: CGFloat = 20,
         isPlaying: Bool = false,
         progressState: PlaybackProgressState? = nil,
         timeProvider: (() -> Double)? = nil
@@ -373,6 +375,7 @@ public struct SubtitleOverlay: View {
         self.isBilingualTrack = isBilingualTrack
         self.fontScale = fontScale
         self.bottomPadding = bottomPadding
+        self.horizontalPadding = horizontalPadding
         self.isPlaying = isPlaying
         self.progressState = progressState
         self.timeProvider = timeProvider
@@ -427,7 +430,7 @@ public struct SubtitleOverlay: View {
                         )
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, horizontalPadding)
                 .padding(.bottom, bottomPadding)
                 .transition(.opacity)
             }

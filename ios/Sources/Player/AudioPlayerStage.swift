@@ -198,7 +198,16 @@ public struct AudioPlayerStage: View {
         ).showsSecondary
 
         return GeometryReader { geo in
-            let artSize = responsiveArtworkSize(for: geo.size, isTabletop: metrics.isTabletop)
+            let isCompactLandscape = !hasSplitSecondary
+                && !metrics.isTabletop
+                && geo.size.width > geo.size.height
+                && geo.size.height < 480
+            let isCompactPortrait = !hasSplitSecondary && !metrics.isTabletop && !isCompactLandscape && geo.size.height < 680
+            let artSize = responsiveArtworkSize(
+                for: geo.size,
+                isTabletop: metrics.isTabletop,
+                isCompactPortrait: isCompactPortrait
+            )
 
             if metrics.isTabletop {
                 VStack(spacing: 10) {
@@ -222,9 +231,60 @@ public struct AudioPlayerStage: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
                 .frame(width: geo.size.width, height: geo.size.height)
+            } else if isCompactLandscape {
+                let compactArtSize = max(84, min(156, geo.size.height - 130))
+                let leftColumnWidth = min(240, max(168, geo.size.width * 0.35))
+                let leftColumn = VStack(spacing: 8) {
+                    artworkCard(size: compactArtSize)
+                    titleBlock(centered: true, compact: true)
+                    backgroundPlaybackPill
+                }
+
+                VStack(spacing: 8) {
+                    topHeaderBar
+
+                    HStack(alignment: .center, spacing: 20) {
+                        ViewThatFits(in: .vertical) {
+                            leftColumn
+                            ScrollView(.vertical, showsIndicators: false) {
+                                leftColumn
+                            }
+                        }
+                        .frame(width: leftColumnWidth)
+
+                        VStack(spacing: 12) {
+                            if let errorMessage = controller.errorMessage {
+                                PlayerErrorOverlay(
+                                    message: errorMessage,
+                                    action: controller.errorAction,
+                                    accent: accent,
+                                    compact: true,
+                                    onRetry: { Task { await retryPlayback() } },
+                                    onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
+                                    onOpenSettings: onOpenSettings
+                                )
+                            }
+
+                            PlayerLiveScrubBar(
+                                progressState: controller.progressState,
+                                accent: accent,
+                                compact: false,
+                                onSeek: { controller.seek(to: $0) }
+                            )
+
+                            transportControls(compact: geo.size.width < 600)
+                            utilityControlsStrip(showChaptersButton: true)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .frame(width: geo.size.width, height: geo.size.height)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: hasSplitSecondary ? 11 : 16) {
+                    VStack(spacing: (hasSplitSecondary || isCompactPortrait) ? 11 : 16) {
                         topHeaderBar
 
                         if hasSplitSecondary {
@@ -253,7 +313,7 @@ public struct AudioPlayerStage: View {
                             onSeek: { controller.seek(to: $0) }
                         )
 
-                        transportControls
+                        transportControls()
                         utilityControlsStrip(showChaptersButton: !hasSplitSecondary)
 
                         if !hasSplitSecondary, let episodes = controller.session?.episodes, !episodes.isEmpty {
@@ -266,18 +326,19 @@ public struct AudioPlayerStage: View {
                     }
                     .frame(minHeight: max(0, geo.size.height - 24))
                     .padding(.horizontal, hasSplitSecondary ? 20 : 18)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, isCompactPortrait ? 10 : 12)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
             }
         }
     }
 
-    private func responsiveArtworkSize(for size: CGSize, isTabletop: Bool) -> CGFloat {
+    private func responsiveArtworkSize(for size: CGSize, isTabletop: Bool, isCompactPortrait: Bool) -> CGFloat {
         if isTabletop {
             return min(140, max(96, min(size.height * 0.46, size.width * 0.30)))
         }
-        let heightBound = min(240, max(120, size.height * 0.34))
+        let heightFactor: CGFloat = isCompactPortrait ? 0.27 : 0.34
+        let heightBound = min(240, max(120, size.height * heightFactor))
         let widthBound = max(120, size.width * 0.56)
         return min(heightBound, widthBound)
     }
@@ -326,7 +387,7 @@ public struct AudioPlayerStage: View {
                     compact: false,
                     onSeek: { controller.seek(to: $0) }
                 )
-                transportControls
+                transportControls()
                 utilityControlsStrip(showChaptersButton: true)
             }
             .padding(.horizontal, 20)
@@ -397,26 +458,27 @@ public struct AudioPlayerStage: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.78), value: controller.isPlaying)
     }
 
-    private func titleBlock(centered: Bool) -> some View {
-        VStack(alignment: centered ? .center : .leading, spacing: 4) {
+    private func titleBlock(centered: Bool, compact: Bool = false) -> some View {
+        VStack(alignment: centered ? .center : .leading, spacing: compact ? 3 : 4) {
             Text(displayTitle)
-                .font(.title3.weight(.bold))
+                .font((compact ? Font.headline : Font.title3).weight(.bold))
                 .foregroundStyle(DuoTheme.textPrimary)
                 .multilineTextAlignment(centered ? .center : .leading)
                 .lineLimit(2)
 
             if !displayEpisodeTitle.isEmpty && displayEpisodeTitle != displayTitle {
                 Text(displayEpisodeTitle)
-                    .font(.subheadline)
+                    .font(compact ? .caption : .subheadline)
                     .foregroundStyle(DuoTheme.textSecondary)
                     .multilineTextAlignment(centered ? .center : .leading)
-                    .lineLimit(2)
+                    .lineLimit(compact ? 1 : 2)
             }
 
             if !displayAuthor.isEmpty {
                 Text(displayAuthor)
-                    .font(.caption.weight(.medium))
+                    .font((compact ? Font.caption2 : Font.caption).weight(.medium))
                     .foregroundStyle(accent)
+                    .lineLimit(1)
             }
         }
     }
@@ -444,8 +506,8 @@ public struct AudioPlayerStage: View {
         )
     }
 
-    private var transportControls: some View {
-        HStack(spacing: 20) {
+    private func transportControls(compact: Bool = false) -> some View {
+        HStack(spacing: compact ? 14 : 20) {
             Button {
                 controller.seekBy(-15)
             } label: {
@@ -927,6 +989,8 @@ public struct AudioPlayerStage: View {
                     _ = controller.advanceBackgroundEpisode(delta: 1)
                 }
             },
+            canAutoAdvanceNext: { canStepEpisode(delta: 1) },
+            canAutoAdvancePrevious: { canStepEpisode(delta: -1) },
             onRemoteNextTrack: { _ = controller.advanceBackgroundEpisode(delta: 1) },
             onRemotePreviousTrack: { _ = controller.advanceBackgroundEpisode(delta: -1) }
         )

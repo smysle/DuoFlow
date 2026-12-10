@@ -17,7 +17,9 @@ private final class DuoFlowAppDelegate: NSObject, UIApplicationDelegate {
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
-        config.delegateClass = DuoFlowSceneDelegate.self
+        if #available(iOS 27.0, *), connectingSceneSession.role == .windowApplication {
+            config.delegateClass = DuoFlowSceneDelegate.self
+        }
         return config
     }
 
@@ -49,12 +51,11 @@ public struct DuoFlowApp: App {
             DuoHingeHost(postureStore: owner.store.postureStore) {
                 ZStack(alignment: .bottom) {
                     RootContentView(store: owner.store)
-                    ToastOverlayView(toastState: owner.store.toastState)
+                    ToastOverlayView(toastState: owner.store.toastState, store: owner.store)
                         .zIndex(100)
                 }
             }
             .ignoresSafeArea()
-            .preferredColorScheme(.dark)
             .onAppear {
                 owner.store.bootstrapIfNeeded()
             }
@@ -70,19 +71,69 @@ public struct DuoFlowApp: App {
 
 private struct ToastOverlayView: View {
     @ObservedObject var toastState: ToastHostState
+    let store: AppStore
 
     var body: some View {
         VStack {
             Spacer(minLength: 0)
             if let toast = toastState.message {
-                DuoToastBanner(text: toast)
-                    .padding(.bottom, 28)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                ToastPositionedBanner(
+                    text: toast,
+                    store: store,
+                    postureStore: store.postureStore
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.2), value: toastState.message)
+    }
+}
+
+private struct ToastPositionedBanner: View {
+    let text: String
+    @ObservedObject var store: AppStore
+    @ObservedObject var postureStore: DuoPostureStore
+
+    private var isBrowseReady: Bool {
+        store.bootState == .ready && store.destination == .browse
+    }
+
+    private var showsBottomTabBar: Bool {
+        isBrowseReady && !postureStore.effectiveMetrics.supportsSideBySide
+    }
+
+    var body: some View {
+        if let miniBar = store.playbackController?.miniBarState {
+            ToastMiniBarAwareBanner(
+                text: text,
+                isBrowseReady: isBrowseReady,
+                showsBottomTabBar: showsBottomTabBar,
+                miniBar: miniBar
+            )
+        } else {
+            DuoToastBanner(text: text)
+                .padding(.bottom, showsBottomTabBar ? 72 : 28)
+        }
+    }
+}
+
+private struct ToastMiniBarAwareBanner: View {
+    let text: String
+    let isBrowseReady: Bool
+    let showsBottomTabBar: Bool
+    @ObservedObject var miniBar: PlaybackMiniBarState
+
+    private var bottomPadding: CGFloat {
+        let base: CGFloat = showsBottomTabBar ? 72 : 28
+        let miniBarExtra: CGFloat = (isBrowseReady && miniBar.isAudioBackgroundActive) ? 60 : 0
+        return base + miniBarExtra
+    }
+
+    var body: some View {
+        DuoToastBanner(text: text)
+            .padding(.bottom, bottomPadding)
     }
 }
 
@@ -126,6 +177,7 @@ private struct RootContentView: View {
                 loginSheetView(for: req, client: client)
             }
         }
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder
@@ -527,42 +579,49 @@ private struct GlobalAudioMiniBar: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    controller.togglePlayPause()
-                } label: {
-                    Image(systemName: miniBar.showsPauseControl ? "pause.fill" : "play.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(DuoTheme.textPrimary)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(accent.opacity(0.24)))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(miniBar.showsPauseControl ? "暂停" : "播放")
-
-                if miniBar.hasEpisodeQueue {
+                HStack(spacing: 2) {
                     Button {
-                        controller.advanceBackgroundEpisode(delta: 1)
+                        controller.togglePlayPause()
                     } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                        Image(systemName: miniBar.showsPauseControl ? "pause.fill" : "play.fill")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(DuoTheme.textPrimary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(accent.opacity(0.24)))
+                            .frame(minWidth: 40, minHeight: 40)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("下一集")
-                }
+                    .accessibilityLabel(miniBar.showsPauseControl ? "暂停" : "播放")
 
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DuoTheme.textSecondary)
-                        .frame(width: 30, height: 30)
+                    if miniBar.hasEpisodeQueue {
+                        Button {
+                            controller.advanceBackgroundEpisode(delta: 1)
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(DuoTheme.textPrimary)
+                                .frame(minWidth: 40, minHeight: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("下一集")
+                    }
+
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .frame(minWidth: 40, minHeight: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭后台播放")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭后台播放")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(DuoTheme.surfaceElevated)

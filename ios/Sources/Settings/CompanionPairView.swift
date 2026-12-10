@@ -393,6 +393,8 @@ public struct CompanionPairView: View {
         self.onToast = onToast
     }
 
+    private static let pinEntryCardAnchorID = "companion_pin_entry_card"
+
     private var canvasBackground: Color {
         DuoTheme.canvasBackground(oledBlack: oledBlack)
     }
@@ -402,12 +404,20 @@ public struct CompanionPairView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            contentStack
-                .padding(16)
+        ScrollViewReader { proxy in
+            ScrollView {
+                contentStack
+                    .padding(16)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(canvasBackground)
+            .onChange(of: pinFieldFocused) { _, focused in
+                guard focused, pairingTarget != nil else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(Self.pinEntryCardAnchorID, anchor: .bottom)
+                }
+            }
         }
-        .scrollDismissesKeyboard(.interactively)
-        .background(canvasBackground)
         .onAppear {
             syncDiscoveryLifecycle()
         }
@@ -459,6 +469,7 @@ public struct CompanionPairView: View {
 
             if let target = pairingTarget {
                 pinEntryCard(for: target)
+                    .id(Self.pinEntryCardAnchorID)
             } else {
                 discoveryControls
                 if showManualEntry {
@@ -506,6 +517,7 @@ public struct CompanionPairView: View {
                             Capsule()
                                 .fill((status.online ? DuoTheme.ok : DuoTheme.warning).opacity(0.16))
                         )
+                        .fixedSize()
                 }
             }
 
@@ -599,19 +611,21 @@ public struct CompanionPairView: View {
                     } else {
                         Image(systemName: "dot.radiowaves.left.and.right")
                     }
-                    Text(isGoDiscovering ? "搜索中…" : "扫描局域网伴侣")
+                    Text(isGoDiscovering ? "搜索中…" : "扫描伴侣")
                 }
             }
-            .buttonStyle(DuoPillButtonStyle(active: !showManualEntry, accent: accent))
+            .buttonStyle(DuoPillButtonStyle(active: !showManualEntry, accent: accent, compact: true))
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(isGoDiscovering)
 
             Button {
                 manualError = ""
                 showManualEntry.toggle()
             } label: {
-                Label("手动输入地址", systemImage: "keyboard")
+                Label("手动输入", systemImage: "keyboard")
             }
-            .buttonStyle(DuoPillButtonStyle(active: showManualEntry, accent: accent))
+            .buttonStyle(DuoPillButtonStyle(active: showManualEntry, accent: accent, compact: true))
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -640,6 +654,7 @@ public struct CompanionPairView: View {
                     beginManualPairing()
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             if !manualError.isEmpty {
@@ -689,9 +704,12 @@ public struct CompanionPairView: View {
                                     Text(peer.name.isEmpty ? peer.host : peer.name)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(DuoTheme.textPrimary)
+                                        .lineLimit(1)
                                     Text(Self.formatHostPort(host: peer.host, port: peer.port) + (peer.version.isEmpty ? "" : " · \(peer.version)"))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(DuoTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
 
                                 Spacer(minLength: 0)
@@ -699,6 +717,7 @@ public struct CompanionPairView: View {
                                 Text("配对")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(accent)
+                                    .fixedSize()
                                 Image(systemName: "chevron.right")
                                     .font(.caption)
                                     .foregroundStyle(DuoTheme.textTertiary)
@@ -711,7 +730,7 @@ public struct CompanionPairView: View {
                     }
                 }
             } else if hasSearchedOnce && !isGoDiscovering {
-                Text("暂未发现局域网伴侣。请确认电脑/NAS 与 iPhone 在同一 Wi-Fi 并开启「客厅伴侣服务」，或点「手动输入地址」输入 IP:端口。")
+                Text("暂未发现局域网伴侣。请确认电脑/NAS 与 iPhone 在同一 Wi-Fi 并开启「客厅伴侣服务」，或点「手动输入」输入 IP:端口。")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textSecondary)
                     .padding(12)
@@ -818,6 +837,21 @@ public struct CompanionPairView: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
+        .toolbar {
+            if pinFieldFocused {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Button("完成") {
+                        pinFieldFocused = false
+                    }
+                    Spacer()
+                    Button("确认配对") {
+                        Task { await submitPairing(peer: peer) }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isPairing || pinCode.count != 6)
+                }
+            }
+        }
         .onAppear {
             pinFieldFocused = true
         }
@@ -909,7 +943,6 @@ public struct CompanionPairView: View {
         pinCode = ""
         pairingError = ""
         feedbackMessage = ""
-        pinFieldFocused = true
     }
 
     @MainActor

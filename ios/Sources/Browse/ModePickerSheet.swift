@@ -37,11 +37,19 @@ public struct ModePickerSheet: View {
         return visible.isEmpty ? ModeGroup.allCases : visible
     }
 
+    private var effectiveWidth: CGFloat {
+        metrics.contentSize.width > 0 ? metrics.contentSize.width : metrics.containerSize.width
+    }
+
+    private var isCompactWidth: Bool {
+        effectiveWidth < 410
+    }
+
     private var columnCount: Int {
-        if metrics.supportsSideBySide || metrics.containerSize.width >= 620 {
+        if metrics.supportsSideBySide || effectiveWidth >= 620 {
             return 3
         }
-        return metrics.containerSize.width < 320 ? 1 : 2
+        return effectiveWidth < 320 ? 1 : 2
     }
 
     private func info(for mode: CoreMode) -> ModeInfo {
@@ -104,17 +112,20 @@ public struct ModePickerSheet: View {
     private func modeTile(mode: CoreMode, info: ModeInfo) -> some View {
         let isActive = mode == currentMode
         let accent = DuoTheme.accentColor(for: mode, modeInfos: modeInfos)
+        let compact = isCompactWidth
+        let iconBoxSize: CGFloat = compact ? 32 : 38
+        let iconImageSize: CGFloat = compact ? 20 : 24
 
         return Button {
             onSelect(mode)
             dismiss()
         } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+                HStack(alignment: .top, spacing: compact ? 8 : 10) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
                             .fill(accent.opacity(isActive ? 0.28 : 0.16))
-                            .frame(width: 38, height: 38)
+                            .frame(width: iconBoxSize, height: iconBoxSize)
                         if !info.iconUrl.isEmpty, let imageLoader {
                             CoverAsyncImage(
                                 urlString: info.iconUrl,
@@ -122,25 +133,20 @@ public struct ModePickerSheet: View {
                                 loader: imageLoader,
                                 contentMode: .fit
                             )
-                            .frame(width: 24, height: 24)
+                            .frame(width: iconImageSize, height: iconImageSize)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         } else {
                             Image(systemName: ModeGroup.symbolName(for: mode))
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.system(size: compact ? 15 : 17, weight: .semibold))
                                 .foregroundStyle(accent)
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(accent)
-                                .frame(width: 7, height: 7)
-                            Text(info.label)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(DuoTheme.textPrimary)
-                                .lineLimit(1)
-                        }
+                        Text(info.label)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(DuoTheme.textPrimary)
+                            .lineLimit(1)
 
                         if !info.name.isEmpty && info.name != info.label {
                             Text(info.name)
@@ -155,35 +161,24 @@ public struct ModePickerSheet: View {
                         }
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
 
                     if isActive {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.subheadline)
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(accent)
+                            .fixedSize()
                     }
                 }
 
-                HStack(spacing: 6) {
-                    if info.signedIn {
-                        statusChip(title: "已登录", symbol: "checkmark.shield.fill", color: DuoTheme.ok)
-                    } else if info.needsLogin {
-                        statusChip(title: "需登录", symbol: "person.crop.circle.badge.exclamationmark", color: DuoTheme.warning)
-                    }
-
-                    if info.needsProxy {
-                        statusChip(title: "代理", symbol: "network", color: DuoTheme.infoCyan)
-                    }
-
-                    if info.isPlugin {
-                        statusChip(title: "插件", symbol: "puzzlepiece.extension.fill", color: DuoTheme.accentPurple)
-                    }
-
-                    Spacer(minLength: 0)
+                ViewThatFits(in: .horizontal) {
+                    statusChipRow(info: info, tight: false)
+                    statusChipRow(info: info, tight: true)
                 }
-                .frame(minHeight: 18)
+                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                .clipped()
             }
-            .padding(12)
+            .padding(compact ? 10 : 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -207,16 +202,39 @@ public struct ModePickerSheet: View {
         }
     }
 
-    private func statusChip(title: String, symbol: String, color: Color) -> some View {
-        HStack(spacing: 3) {
+    private func statusChipRow(info: ModeInfo, tight: Bool) -> some View {
+        HStack(spacing: tight ? 4 : 6) {
+            if info.signedIn {
+                statusChip(title: "已登录", symbol: "checkmark.shield.fill", color: DuoTheme.ok, tight: tight)
+            } else if info.needsLogin {
+                statusChip(title: "需登录", symbol: "person.crop.circle.badge.exclamationmark", color: DuoTheme.warning, tight: tight)
+            }
+
+            if info.needsProxy {
+                statusChip(title: "代理", symbol: "network", color: DuoTheme.infoCyan, tight: tight)
+            }
+
+            if info.isPlugin {
+                statusChip(title: "插件", symbol: "puzzlepiece.extension.fill", color: DuoTheme.accentPurple, tight: tight)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func statusChip(title: String, symbol: String, color: Color, tight: Bool = false) -> some View {
+        HStack(spacing: tight ? 2 : 3) {
             Image(systemName: symbol)
                 .font(.system(size: 9, weight: .semibold))
             Text(title)
                 .font(.caption2.weight(.medium))
+                .lineLimit(1)
         }
         .foregroundStyle(color)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, tight ? 5 : 6)
         .padding(.vertical, 2.5)
         .background(Capsule().fill(color.opacity(0.16)))
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }

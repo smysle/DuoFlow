@@ -216,6 +216,7 @@ public struct TVBoxSourcesView: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Capsule().fill(accentColor.opacity(0.18)))
+                                            .fixedSize()
                                     }
                                 }
                                 Text(sub.url)
@@ -283,6 +284,7 @@ public struct TVBoxSourcesView: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Capsule().fill(DuoTheme.surfaceElevated))
+                                            .fixedSize()
                                     }
                                 }
                                 Text(disk.url)
@@ -349,6 +351,7 @@ public struct TVBoxSourcesView: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Capsule().fill(accentColor.opacity(0.18)))
+                                            .fixedSize()
                                     }
                                 }
                                 Text(live.url)
@@ -407,6 +410,7 @@ public struct TVBoxSourcesView: View {
                     .background(
                         Capsule().fill(sources.filterAds ? DuoTheme.ok.opacity(0.16) : DuoTheme.surfaceElevated)
                     )
+                    .fixedSize()
             }
 
             if !sources.engineUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -425,6 +429,7 @@ public struct TVBoxSourcesView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(DuoTheme.ok.opacity(0.16)))
+                            .fixedSize()
                     }
                     Text(sources.engineUrl)
                         .font(.caption.monospaced())
@@ -446,51 +451,61 @@ public struct TVBoxSourcesView: View {
 
         return Section {
             ForEach(Array(displayed.enumerated()), id: \.offset) { _, site in
+                let hasSubtitleKey = !site.key.isEmpty && site.key != site.name
                 HStack(spacing: 10) {
                     Image(systemName: site.active ? "checkmark.circle.fill" : "globe")
                         .font(.callout)
                         .foregroundStyle(site.active ? accentColor : DuoTheme.textSecondary)
                         .frame(width: 22)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(site.name.isEmpty ? site.key : site.name)
-                            .font(.subheadline.weight(site.active ? .semibold : .regular))
-                            .foregroundStyle(DuoTheme.textPrimary)
-                            .lineLimit(1)
-                        if !site.key.isEmpty && site.key != site.name {
-                            Text(site.key)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(DuoTheme.textTertiary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(site.name.isEmpty ? site.key : site.name)
+                                .font(.subheadline.weight(site.active ? .semibold : .regular))
+                                .foregroundStyle(DuoTheme.textPrimary)
                                 .lineLimit(1)
-                        }
-                    }
 
-                    Spacer(minLength: 6)
+                            Spacer(minLength: 4)
 
-                    HStack(spacing: 5) {
-                        if site.active {
-                            Text("当前")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(accentColor.opacity(0.18)))
+                            if site.active {
+                                Text("当前")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(accentColor.opacity(0.18)))
+                                    .fixedSize()
+                            }
                         }
-                        if site.searchable {
-                            Text("可搜索")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(DuoTheme.ok)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(DuoTheme.ok.opacity(0.15)))
-                        }
-                        if !site.type.isEmpty {
-                            Text(site.type)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(DuoTheme.surfaceElevated))
+
+                        if hasSubtitleKey || site.searchable || !site.type.isEmpty {
+                            HStack(spacing: 6) {
+                                if hasSubtitleKey {
+                                    Text(site.key)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(DuoTheme.textTertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                if site.searchable {
+                                    Text("可搜索")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(DuoTheme.ok)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(DuoTheme.ok.opacity(0.15)))
+                                        .fixedSize()
+                                }
+                                if !site.type.isEmpty {
+                                    Text(site.type)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(DuoTheme.textSecondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(DuoTheme.surfaceElevated))
+                                        .fixedSize()
+                                }
+                            }
                         }
                     }
                 }
@@ -562,6 +577,7 @@ public struct TVBoxSourcesView: View {
                     }
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accentColor))
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(saveDisabled)
                 .opacity(saveDisabled ? 0.5 : 1.0)
             }
@@ -577,6 +593,7 @@ public struct TVBoxSourcesView: View {
                     }
                     .font(.caption)
                     .buttonStyle(.borderless)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isSavingTMDB)
                 }
             }
@@ -598,6 +615,7 @@ public struct TVBoxSourcesView: View {
                 showAddSheet = true
             }
             .buttonStyle(DuoPillButtonStyle(active: false, compact: true))
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -864,6 +882,12 @@ private struct AddTVBoxSourceSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("添加") {
+                        Task { await submit() }
+                    }
+                    .disabled(!canSubmit)
                 }
             }
         }

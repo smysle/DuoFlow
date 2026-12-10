@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
 /// Vertical short-video feed stage (Douyin / TikTok / Hongguo / vertical plugins) with iPhone Duo adaptive postures:
 /// - **Folded**: Full-bleed vertical swipe feed, long-press 2× boost, single-tap HUD toggle, double-tap play/pause & ±10s seek, auto-hiding screen lock, floating dock & sheets.
@@ -30,7 +31,7 @@ public struct ShortFeedStage: View {
         var id: String { rawValue }
     }
 
-    private enum ActiveSheet: Identifiable {
+    private enum ActiveSheet: Identifiable, Equatable {
         case comments
         case episodes
         case qualitySpeed
@@ -66,6 +67,10 @@ public struct ShortFeedStage: View {
     @State private var isScrubbing: Bool = false
     @State private var selectedSideTab: SideTab = .comments
     @State private var activeSheet: ActiveSheet?
+    @State private var pendingSheetAfterDismiss: ActiveSheet?
+    @State private var isForcedLandscape: Bool = false
+    @State private var wantsPortraitExit: Bool = false
+    @State private var isObservingDeviceOrientation: Bool = false
     @State private var suppressSwipeEnd: Bool = false
     @State private var isSwipingVertically: Bool = false
     @State private var dragOffsetY: CGFloat = 0
@@ -176,10 +181,20 @@ public struct ShortFeedStage: View {
             splitRatio: 0.56
         ).showsSecondary
         let isFolded = !baseSplitShowsSecondary && !metrics.isTabletop
+        let isMetricsFoldedLandscape = isFolded
+            && metrics.containerSize.width > metrics.containerSize.height
+            && metrics.containerSize.height > 0
+        let isHorizontalClip = activeVideoAspect > 1.1
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
         let effectiveShowHUD = hud.showHUD || controller.errorMessage != nil
         let isEdgeToEdge = isFolded || (canToggleFullCinema && isFullCinema)
         let hideSystemChrome = (canToggleFullCinema && isFullCinema) || (isFolded && !effectiveShowHUD)
+        let desiredOrientation: DuoOrientationPreference = {
+            guard isFolded else { return .automatic }
+            if isForcedLandscape { return .landscape }
+            if wantsPortraitExit { return .portrait }
+            return .automatic
+        }()
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -219,7 +234,7 @@ public struct ShortFeedStage: View {
                 prefersStatusBarHidden: hideSystemChrome,
                 prefersHomeIndicatorAutoHidden: hideSystemChrome,
                 deferSystemGestures: hideSystemChrome,
-                orientation: .automatic,
+                orientation: desiredOrientation,
                 disableVerticalBar: true
             )
         )
@@ -229,8 +244,41 @@ public struct ShortFeedStage: View {
             triggerPaginationIfNeeded()
         }
         .onAppear {
+            if !isObservingDeviceOrientation {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                isObservingDeviceOrientation = true
+            }
             wireControllerCallbacks()
             scheduleHUDAutoHide()
+        }
+        .onChange(of: isMetricsFoldedLandscape) { _, landscape in
+            if !landscape && wantsPortraitExit && UIDevice.current.orientation == .portrait {
+                wantsPortraitExit = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if !isMetricsFoldedLandscape && wantsPortraitExit && UIDevice.current.orientation == .portrait {
+                wantsPortraitExit = false
+            }
+        }
+        .onChange(of: isFolded) { _, folded in
+            if !folded {
+                if isForcedLandscape { isForcedLandscape = false }
+                if wantsPortraitExit { wantsPortraitExit = false }
+            }
+        }
+        .onChange(of: isHorizontalClip) { _, horizontal in
+            if !horizontal && isForcedLandscape {
+                isForcedLandscape = false
+                wantsPortraitExit = true
+            }
+        }
+        .onChange(of: currentIndex) { _, _ in
+            if !isHorizontalClip && isForcedLandscape {
+                isForcedLandscape = false
+                wantsPortraitExit = true
+            }
+            controller.refreshRemoteCommandStates()
         }
         .onChange(of: controller.errorMessage) { _, err in
             if err != nil {
@@ -313,6 +361,11 @@ public struct ShortFeedStage: View {
             }
         }
         .onDisappear {
+            if isObservingDeviceOrientation {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                isObservingDeviceOrientation = false
+            }
+            pendingSheetAfterDismiss = nil
             settingsActions.flush()
             paginationTask?.cancel()
             paginationTask = nil
@@ -322,7 +375,13 @@ public struct ShortFeedStage: View {
                 controller.setBoost2x(false)
             }
         }
-        .sheet(item: $activeSheet, onDismiss: { settingsActions.flush() }) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            settingsActions.flush()
+            if let next = pendingSheetAfterDismiss {
+                pendingSheetAfterDismiss = nil
+                activeSheet = next
+            }
+        }) { sheet in
             sheetView(for: sheet)
         }
     }
@@ -337,7 +396,6 @@ public struct ShortFeedStage: View {
         let isFolded = !canToggleFullCinema && !metrics.isTabletop
         let hasError = controller.errorMessage != nil
         let effectiveShowHUD = hud.showHUD || hasError
-        let showFloatingDock = isFolded && effectiveShowHUD && !lockState.isLocked && !hasError
         let showBottomControls = !metrics.isTabletop && effectiveShowHUD && !lockState.isLocked && !hasError
         let showTopChrome = !metrics.isTabletop && !lockState.isLocked && effectiveShowHUD
         let danmakuSupported = controller.session?.danmaku.supported ?? false
@@ -349,9 +407,16 @@ public struct ShortFeedStage: View {
         let topTrailingPad: CGFloat = isEdgeToEdge ? max(10, metrics.safeAreaInsets.trailing + 6) : 10
         let leadingSafePad: CGFloat = isEdgeToEdge ? max(14, metrics.safeAreaInsets.leading + 8) : 14
         let trailingSafePad: CGFloat = isEdgeToEdge ? max(14, metrics.safeAreaInsets.trailing + 8) : 14
+        let overlaySafeInsets = isEdgeToEdge ? metrics.safeAreaInsets : EdgeInsets()
+        let subtitleHorizontalPad: CGFloat = isEdgeToEdge
+            ? max(20, max(metrics.safeAreaInsets.leading, metrics.safeAreaInsets.trailing) + 10)
+            : 20
 
         return GeometryReader { geo in
+            let isFoldedLandscape = isFolded && geo.size.width > geo.size.height && geo.size.height > 0
+            let showFloatingDock = isFolded && !isFoldedLandscape && effectiveShowHUD && !lockState.isLocked && !hasError
             let isCompactTopBar = geo.size.width < 430
+            let isCompactDock = geo.size.height < 700
             let gravity = resolvedVideoGravity(for: geo.size, isTabletop: metrics.isTabletop)
 
             ZStack {
@@ -402,6 +467,7 @@ public struct ShortFeedStage: View {
                     topInset: 12,
                     videoAspectRatio: activeVideoAspect,
                     videoGravity: gravity,
+                    safeAreaInsets: overlaySafeInsets,
                     timeProvider: { controller.livePlaybackTimeSec() }
                 )
 
@@ -414,9 +480,11 @@ public struct ShortFeedStage: View {
                     fontScale: effectiveSettings.subtitleSize,
                     bottomPadding: subtitleBottomPadding(
                         isFolded: isFolded,
+                        isFoldedLandscape: isFoldedLandscape,
                         isTabletop: metrics.isTabletop,
                         effectiveShowHUD: effectiveShowHUD
                     ) + (isEdgeToEdge ? metrics.safeAreaInsets.bottom : 0),
+                    horizontalPadding: subtitleHorizontalPad,
                     isPlaying: controller.isActivelyAdvancing,
                     progressState: controller.progressState,
                     timeProvider: { controller.livePlaybackTimeSec() }
@@ -541,6 +609,38 @@ public struct ShortFeedStage: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                 }
+                            } else if isFolded && (isForcedLandscape || isFoldedLandscape || activeVideoAspect > 1.1) {
+                                let inLandscape = isForcedLandscape || isFoldedLandscape
+                                if isCompactTopBar {
+                                    PlayerCircleIconButton(
+                                        systemName: inLandscape
+                                            ? "arrow.down.right.and.arrow.up.left"
+                                            : "arrow.up.left.and.arrow.down.right",
+                                        accessibilityLabel: inLandscape ? "退出横屏" : "横屏播放"
+                                    ) {
+                                        toggleFoldedLandscape(isCurrentlyLandscape: isFoldedLandscape)
+                                        scheduleHUDAutoHide()
+                                    }
+                                } else {
+                                    Button {
+                                        toggleFoldedLandscape(isCurrentlyLandscape: isFoldedLandscape)
+                                        scheduleHUDAutoHide()
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: inLandscape
+                                                ? "arrow.down.right.and.arrow.up.left"
+                                                : "arrow.up.left.and.arrow.down.right")
+                                            Text(inLandscape ? "退出横屏" : "横屏")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(Color.black.opacity(0.52)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(inLandscape ? "退出横屏" : "横屏播放")
+                                }
                             }
                         }
                         .padding(.leading, topLeadingPad)
@@ -563,6 +663,7 @@ public struct ShortFeedStage: View {
                                         Text("@\(displayAuthor)")
                                             .font(.subheadline.weight(.bold))
                                             .foregroundStyle(.white)
+                                            .lineLimit(1)
                                             .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                                     }
                                     Text(displayTitle)
@@ -579,12 +680,15 @@ public struct ShortFeedStage: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                                floatingActionDock(maxHeight: max(180, geo.size.height * 0.50))
+                                floatingActionDock(
+                                    maxHeight: max(180, geo.size.height * (isCompactDock ? 0.58 : 0.54)),
+                                    compact: isCompactDock
+                                )
                             }
                             .padding(.leading, leadingSafePad)
                             .padding(.trailing, trailingSafePad)
                         } else {
-                            // Unfolded or Full-Cinema bottom bar (NO duplicate fullscreen button; full quick drawers in cinema).
+                            // Unfolded, Full-Cinema, or Folded Landscape bottom bar (full quick drawers when side panel hidden).
                             VStack(spacing: 8) {
                                 HStack(spacing: 8) {
                                     PlayerCircleIconButton(
@@ -613,7 +717,7 @@ public struct ShortFeedStage: View {
 
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack(spacing: 6) {
-                                            if isFullCinema {
+                                            if isFullCinema || isFoldedLandscape {
                                                 let actions = controller.session?.actions ?? PlayActions()
                                                 if actions.canLike {
                                                     cinemaPillButton(
@@ -632,6 +736,16 @@ public struct ShortFeedStage: View {
                                                         tint: actions.collected ? accent : .white
                                                     ) {
                                                         Task { await controller.toggleInteraction(.collect) }
+                                                        scheduleHUDAutoHide()
+                                                    }
+                                                }
+                                                if actions.canFollow {
+                                                    cinemaPillButton(
+                                                        icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
+                                                        label: actions.followed ? "已关" : "关注",
+                                                        tint: actions.followed ? accent : .white
+                                                    ) {
+                                                        Task { await controller.toggleInteraction(.follow) }
                                                         scheduleHUDAutoHide()
                                                     }
                                                 }
@@ -752,9 +866,9 @@ public struct ShortFeedStage: View {
                     PlayerTouchLockOverlay(
                         lock: $lockState,
                         controlsVisible: effectiveShowHUD && !hasError,
+                        leadingSafeInset: isEdgeToEdge ? metrics.safeAreaInsets.leading : 0,
                         onUnlock: { revealHUD() }
                     )
-                    .padding(.leading, isEdgeToEdge ? metrics.safeAreaInsets.leading : 0)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -840,11 +954,28 @@ public struct ShortFeedStage: View {
             .simultaneousGesture(boostGesture)
     }
 
-    private func subtitleBottomPadding(isFolded: Bool, isTabletop: Bool, effectiveShowHUD: Bool) -> CGFloat {
+    private func subtitleBottomPadding(
+        isFolded: Bool,
+        isFoldedLandscape: Bool,
+        isTabletop: Bool,
+        effectiveShowHUD: Bool
+    ) -> CGFloat {
         if isTabletop || !effectiveShowHUD || lockState.isLocked || controller.errorMessage != nil {
             return 16
         }
-        return isFolded ? 154 : 88
+        return (isFolded && !isFoldedLandscape) ? 154 : 88
+    }
+
+    private func toggleFoldedLandscape(isCurrentlyLandscape: Bool) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            if isForcedLandscape || isCurrentlyLandscape {
+                isForcedLandscape = false
+                wantsPortraitExit = isCurrentlyLandscape || UIDevice.current.orientation != .portrait
+            } else {
+                wantsPortraitExit = false
+                isForcedLandscape = true
+            }
+        }
     }
 
     // MARK: - Unfolded Side Panel
@@ -1075,8 +1206,8 @@ public struct ShortFeedStage: View {
 
     // MARK: - Floating Dock (Bounded height for 678pt cover screen; ViewThatFits avoids dead ScrollView strip)
 
-    private func floatingActionDock(maxHeight: CGFloat) -> some View {
-        let stack = floatingActionDockStack
+    private func floatingActionDock(maxHeight: CGFloat, compact: Bool) -> some View {
+        let stack = floatingActionDockStack(compact: compact)
         return ViewThatFits(in: .vertical) {
             stack
             ScrollView(.vertical, showsIndicators: false) {
@@ -1087,14 +1218,15 @@ public struct ShortFeedStage: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var floatingActionDockStack: some View {
+    private func floatingActionDockStack(compact: Bool) -> some View {
         let actions = controller.session?.actions ?? PlayActions()
-        return VStack(spacing: 10) {
+        return VStack(spacing: compact ? 10 : 12) {
             if actions.canLike {
                 dockButton(
                     icon: actions.liked ? "heart.fill" : "heart",
                     label: actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "赞",
-                    tint: actions.liked ? accent : .white
+                    tint: actions.liked ? accent : .white,
+                    compact: compact
                 ) {
                     Task { await controller.toggleInteraction(.like) }
                     scheduleHUDAutoHide()
@@ -1105,7 +1237,8 @@ public struct ShortFeedStage: View {
                 dockButton(
                     icon: actions.collected ? "star.fill" : "star",
                     label: actions.collected ? "已藏" : "收藏",
-                    tint: actions.collected ? accent : .white
+                    tint: actions.collected ? accent : .white,
+                    compact: compact
                 ) {
                     Task { await controller.toggleInteraction(.collect) }
                     scheduleHUDAutoHide()
@@ -1116,7 +1249,8 @@ public struct ShortFeedStage: View {
                 dockButton(
                     icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
                     label: actions.followed ? "已关" : "关注",
-                    tint: actions.followed ? accent : .white
+                    tint: actions.followed ? accent : .white,
+                    compact: compact
                 ) {
                     Task { await controller.toggleInteraction(.follow) }
                     scheduleHUDAutoHide()
@@ -1126,14 +1260,15 @@ public struct ShortFeedStage: View {
             dockButton(
                 icon: "bubble.right.fill",
                 label: actions.commentCount > 0 ? DuoFormatters.count(actions.commentCount) : "评论",
-                tint: .white
+                tint: .white,
+                compact: compact
             ) {
                 activeSheet = .comments
                 Task { await controller.loadComments(reset: controller.comments.isEmpty) }
             }
 
             if hasEpisodes {
-                dockButton(icon: "list.number", label: "选集", tint: .white) {
+                dockButton(icon: "list.number", label: "选集", tint: .white, compact: compact) {
                     activeSheet = .episodes
                 }
             }
@@ -1142,13 +1277,14 @@ public struct ShortFeedStage: View {
                 dockButton(
                     icon: effectiveSettings.subtitles ? "captions.bubble.fill" : "captions.bubble",
                     label: "字幕",
-                    tint: effectiveSettings.subtitles ? accent : .white
+                    tint: effectiveSettings.subtitles ? accent : .white,
+                    compact: compact
                 ) {
                     activeSheet = .subtitle
                 }
             }
 
-            dockButton(icon: "slider.horizontal.3", label: "更多", tint: .white) {
+            dockButton(icon: "slider.horizontal.3", label: "更多", tint: .white, compact: compact) {
                 activeSheet = .qualitySpeed
             }
         }
@@ -1156,11 +1292,17 @@ public struct ShortFeedStage: View {
         .frame(width: 48)
     }
 
-    private func dockButton(icon: String, label: String, tint: Color, action: @escaping () -> Void) -> some View {
+    private func dockButton(
+        icon: String,
+        label: String,
+        tint: Color,
+        compact: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: compact ? 2 : 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: compact ? 18 : 20, weight: .semibold))
                     .foregroundStyle(tint)
                     .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
                 Text(label)
@@ -1169,7 +1311,8 @@ public struct ShortFeedStage: View {
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
             }
-            .frame(width: 46, height: 40)
+            .frame(width: compact ? 44 : 46, height: compact ? 38 : 42)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1215,7 +1358,7 @@ public struct ShortFeedStage: View {
                     .padding(16)
                 }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         case .subtitle:
             PlayerSheetChrome(title: "字幕设置", onDismiss: { activeSheet = nil }) {
                 ScrollView {
@@ -1262,7 +1405,7 @@ public struct ShortFeedStage: View {
                     .padding(16)
                 }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -1276,6 +1419,7 @@ public struct ShortFeedStage: View {
                     Text("@\(displayAuthor)")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(accent)
+                        .lineLimit(1)
                 }
                 if let source = currentCard?.source {
                     Text(source.fallbackLabel)
@@ -1556,7 +1700,12 @@ public struct ShortFeedStage: View {
 
                     if controller.session?.danmaku.supported == true {
                         Button {
-                            activeSheet = .danmaku
+                            if activeSheet != nil {
+                                pendingSheetAfterDismiss = .danmaku
+                                activeSheet = nil
+                            } else {
+                                activeSheet = .danmaku
+                            }
                         } label: {
                             Label("弹幕设置", systemImage: "text.bubble")
                         }
@@ -1918,6 +2067,7 @@ public struct ShortFeedStage: View {
                 controller.replayFromStart()
             },
             canAutoAdvanceNext: { canStepNext },
+            canAutoAdvancePrevious: { canStepPrevious },
             onRemoteNextTrack: { stepCard(by: 1) },
             onRemotePreviousTrack: { stepCard(by: -1) }
         )

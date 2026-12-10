@@ -82,6 +82,7 @@ public struct DuoCreaseRegion: Equatable, Sendable {
 /// Pure, unit-testable snapshot of the active iPhone Duo / iOS layout geometry.
 public struct DuoLayoutMetrics: Equatable, Sendable {
     public var posture: DuoPosture
+    public var hasHardwareHinge: Bool
     public var hingeStatus: DuoHingeStatus
     public var hingeAngleRadians: CGFloat?
     public var containerSize: CGSize
@@ -95,6 +96,7 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
 
     public init(
         posture: DuoPosture = .folded,
+        hasHardwareHinge: Bool = false,
         hingeStatus: DuoHingeStatus = .unknown,
         hingeAngleRadians: CGFloat? = nil,
         containerSize: CGSize = CGSize(width: 466, height: 678),
@@ -106,6 +108,7 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
         safeAreaInsets: EdgeInsets = EdgeInsets()
     ) {
         self.posture = posture
+        self.hasHardwareHinge = hasHardwareHinge
         self.hingeStatus = hingeStatus
         self.hingeAngleRadians = hingeAngleRadians
         self.containerSize = containerSize
@@ -115,6 +118,17 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
         self.verticalBarEdge = verticalBarEdge
         self.divisionRegion = divisionRegion
         self.isSimulatedPosture = isSimulatedPosture
+    }
+
+    /// True only when running on genuine foldable hardware (physical hinge sensor, active hardware
+    /// crease region, or system vertical bar edge). Remains `false` on standard iPhones and iPads
+    /// even when a developer posture simulation (including synthetic tabletop crease) is active.
+    public var isFoldableHardware: Bool {
+        hasHardwareHinge
+            || hingeStatus != .unknown
+            || hingeAngleRadians != nil
+            || (!isSimulatedPosture && divisionRegion?.isActive == true)
+            || verticalBarEdge != .unspecified
     }
 
     /// Usable content size after subtracting horizontal and vertical safe-area insets.
@@ -140,10 +154,14 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
             && hingeStatus != .unknown
     }
 
-    /// True when unfolded in portrait orientation (e.g. iPhone Duo inner 669×951 pt with horizontal hinge),
-    /// where layouts should flow vertically instead of splitting left/right across a horizontal crease.
+    /// True when unfolded in portrait orientation on genuine foldable hardware
+    /// (e.g. iPhone Duo inner 669×951 pt with horizontal hinge), where layouts should flow
+    /// vertically instead of splitting left/right across a horizontal crease.
     public var isUnfoldedPortrait: Bool {
-        posture == .unfolded && !isSimulatedPosture && containerSize.height > containerSize.width
+        posture == .unfolded
+            && !isSimulatedPosture
+            && containerSize.height > containerSize.width
+            && isFoldableHardware
     }
 
     /// True when the screen has enough horizontal canvas for side-by-side Duo split panes
@@ -170,23 +188,25 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
         posture == .tabletop
     }
 
-    /// Adaptive grid column count tuned for iPhone Duo cover (466 pt) and unfolded (669–951 pt),
-    /// accounting for safe-area insets via `contentSize.width`.
+    /// Adaptive grid column count tuned for standard iPhones (375–430 pt), iPhone Duo cover (466 pt),
+    /// landscape phones (667–932 pt), and unfolded / iPad canvases, accounting for safe-area insets.
     public func gridColumns(forAspect aspect: String) -> Int {
         let w = contentSize.width > 0 ? contentSize.width : containerSize.width
         let isPortraitCard = (aspect == "2:3" || aspect == "3:4" || aspect == "9:16")
-        let targetWidth: CGFloat = isPortraitCard ? 156 : 240
+        let targetWidth: CGFloat = isPortraitCard ? 156 : 205
         let available = supportsSideBySide ? max(320, w - 92) : w
         let raw = Int((available - 24) / targetWidth)
         if isPortraitCard {
             return min(max(raw, 2), 6)
         }
-        return min(max(raw, supportsSideBySide ? 2 : 1), 4)
+        let minCols = (available >= 360 || supportsSideBySide) ? 2 : 1
+        return min(max(raw, minCols), 4)
     }
 
     /// Computes canonical `DuoLayoutMetrics` from live hinge state, window size, size classes,
     /// reserved division rect, and safe-area insets.
     public static func resolve(
+        hasHardwareHinge: Bool = false,
         hingeStatus: DuoHingeStatus,
         hingeAngleRadians: CGFloat?,
         containerSize: CGSize,
@@ -232,6 +252,7 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
 
         return DuoLayoutMetrics(
             posture: posture,
+            hasHardwareHinge: hasHardwareHinge || hingeStatus != .unknown || hingeAngleRadians != nil,
             hingeStatus: hingeStatus,
             hingeAngleRadians: hingeAngleRadians,
             containerSize: containerSize,
@@ -254,14 +275,23 @@ public enum DuoOrientationPreference: String, Equatable, Hashable, Sendable {
     case landscape
 }
 
+/// Desired status-bar foreground style for the active stage.
+public enum DuoStatusBarStyle: String, Equatable, Hashable, Sendable {
+    /// Light status-bar icons/text for dark surfaces (default).
+    case lightContent
+    /// Dark status-bar icons/text for light surfaces (e.g. daytime reader paper).
+    case darkContent
+}
+
 /// System chrome & orientation preferences declared by an active stage (e.g. `LongPlayerStage`,
-/// `ShortFeedStage`) and consumed by `DuoHingeHostViewController`.
+/// `ShortFeedStage`, `ReaderView`) and consumed by `DuoHingeHostViewController`.
 public struct DuoChromePreferences: Equatable, Sendable {
     public var prefersStatusBarHidden: Bool
     public var prefersHomeIndicatorAutoHidden: Bool
     public var deferSystemGestures: Bool
     public var orientation: DuoOrientationPreference
     public var disableVerticalBar: Bool
+    public var statusBarStyle: DuoStatusBarStyle
 
     public static let `default` = DuoChromePreferences()
 
@@ -270,13 +300,15 @@ public struct DuoChromePreferences: Equatable, Sendable {
         prefersHomeIndicatorAutoHidden: Bool = false,
         deferSystemGestures: Bool = false,
         orientation: DuoOrientationPreference = .automatic,
-        disableVerticalBar: Bool = true
+        disableVerticalBar: Bool = true,
+        statusBarStyle: DuoStatusBarStyle = .lightContent
     ) {
         self.prefersStatusBarHidden = prefersStatusBarHidden
         self.prefersHomeIndicatorAutoHidden = prefersHomeIndicatorAutoHidden
         self.deferSystemGestures = deferSystemGestures
         self.orientation = orientation
         self.disableVerticalBar = disableVerticalBar
+        self.statusBarStyle = statusBarStyle
     }
 }
 

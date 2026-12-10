@@ -56,6 +56,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     @State private var showModePicker: Bool = false
     @State private var pendingLoginMode: CoreMode?
     @State private var mountedTabs: Set<ShellTab>
+    @State private var isKeyboardVisible: Bool = false
 
     public init(
         client: any CoreClientProtocol,
@@ -142,6 +143,10 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         DuoTheme.canvasBackground(oledBlack: settings.oledBlack)
     }
 
+    private var isCompactLandscape: Bool {
+        !metrics.isRegularHeight && metrics.containerSize.width > metrics.containerSize.height
+    }
+
     public var body: some View {
         DuoAdaptiveNavigationContainer(metrics: metrics) {
             unfoldedSideRail
@@ -150,10 +155,12 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(canvasBackground)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    VStack(spacing: 0) {
-                        miniAudioBar()
-                        if !metrics.supportsSideBySide {
-                            foldedBottomTabBar
+                    if !isKeyboardVisible {
+                        VStack(spacing: 0) {
+                            miniAudioBar()
+                            if !metrics.supportsSideBySide {
+                                foldedBottomTabBar
+                            }
                         }
                     }
                 }
@@ -182,7 +189,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     pendingLoginMode = mode
                 }
             )
-            .presentationDetents(metrics.supportsSideBySide ? [.large] : [.medium, .large])
+            .presentationDetents(metrics.supportsSideBySide || !metrics.isRegularHeight ? [.large] : [.medium, .large])
             .presentationDragIndicator(.visible)
         }
         .onAppear {
@@ -200,6 +207,17 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             mountedTabs = [activeTab]
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+            let visible = keyboardOverlapHeight(from: notification) > 60
+            if isKeyboardVisible != visible {
+                isKeyboardVisible = visible
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if isKeyboardVisible {
+                isKeyboardVisible = false
+            }
         }
     }
 
@@ -322,31 +340,48 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 .buttonStyle(.plain)
             }
         }
-        .background(DuoTheme.surface.opacity(0.96).ignoresSafeArea(edges: .bottom))
+        .background(DuoTheme.surface.opacity(0.96).ignoresSafeArea(edges: [.bottom, .horizontal]))
         .overlay(alignment: .top) {
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
         }
     }
 
     private var foldedTopHeader: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                modeCapsuleButton
-                Spacer(minLength: 6)
-                loginPromptBadge
-                DuoPostureBadge(postureStore: postureStore)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
+        Group {
+            if isCompactLandscape {
+                HStack(spacing: 10) {
+                    modeCapsuleButton
+                    if siblingModes.count > 1 {
+                        siblingModeStrip
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                    loginPromptBadge
+                    DuoPostureBadge(postureStore: postureStore)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        modeCapsuleButton
+                        Spacer(minLength: 6)
+                        loginPromptBadge
+                        DuoPostureBadge(postureStore: postureStore)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
 
-            if siblingModes.count > 1 {
-                siblingModeStrip
+                    if siblingModes.count > 1 {
+                        siblingModeStrip
+                    }
+                }
+                .padding(.bottom, 6)
             }
         }
-        .padding(.bottom, 6)
-        .background(DuoTheme.surface.opacity(0.88))
+        .background(DuoTheme.surface.opacity(0.88).ignoresSafeArea(edges: [.top, .horizontal]))
         .overlay(alignment: .bottom) {
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
         }
     }
 
@@ -515,13 +550,17 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         .font(.caption)
                     Text("登录")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(DuoTheme.warning)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -575,11 +614,34 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     .buttonStyle(DuoPillButtonStyle(active: selected, accent: pillAccent, compact: true))
                 }
             }
-            .padding(.horizontal, metrics.supportsSideBySide ? 2 : 14)
+            .padding(.horizontal, (metrics.supportsSideBySide || isCompactLandscape) ? 2 : 14)
         }
     }
 
     // MARK: - Actions
+
+    @MainActor
+    private func keyboardOverlapHeight(from notification: Notification) -> CGFloat {
+        let rawEndFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey]
+        guard let endFrame = (rawEndFrame as? NSValue)?.cgRectValue ?? (rawEndFrame as? CGRect),
+              !endFrame.isNull,
+              !endFrame.isInfinite else {
+            return 0
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let activeScene,
+           let window = activeScene.windows.first(where: { $0.isKeyWindow }) ?? activeScene.windows.first {
+            let localEndFrame = window.convert(endFrame, from: activeScene.screen.coordinateSpace)
+            let intersection = window.bounds.intersection(localEndFrame)
+            guard !intersection.isNull, !intersection.isEmpty else { return 0 }
+            guard intersection.maxY >= window.bounds.maxY - 4 else { return 0 }
+            return intersection.height
+        }
+        let screenHeight = activeScene?.screen.bounds.height ?? metrics.containerSize.height
+        guard screenHeight > 0, endFrame.maxY >= screenHeight - 4 else { return 0 }
+        return max(0, screenHeight - endFrame.minY)
+    }
 
     private func chooseMode(_ mode: CoreMode) {
         if activeTab != .discover {
@@ -645,9 +707,9 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                 }
-                .background(DuoTheme.surface.opacity(0.45))
+                .background(DuoTheme.surface.opacity(0.45).ignoresSafeArea(edges: .horizontal))
                 .overlay(alignment: .bottom) {
-                    Divider().overlay(DuoTheme.stroke)
+                    Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
                 }
             }
 

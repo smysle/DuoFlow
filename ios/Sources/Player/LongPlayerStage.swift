@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
 /// Long-form video & live stream player stage (Bilibili / YouTube / TVBox / Renren / Dongpian / Live / Plugins)
 /// combining `AVPlayerSurface`, 60fps `DanmakuOverlay`, 10Hz bilingual `SubtitleOverlay`, real edge-to-edge
@@ -82,6 +83,7 @@ public struct LongPlayerStage: View {
     @State private var isFullCinema: Bool = false
     @State private var isFoldedFullscreen: Bool = false
     @State private var foldedWantsPortraitExit: Bool = false
+    @State private var isObservingDeviceOrientation: Bool = false
     @State private var useAspectFill: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var selectedSideTab: SideTab = .episodes
@@ -228,13 +230,15 @@ public struct LongPlayerStage: View {
                         showOverlayControls: !metrics.isTabletop,
                         canToggleFullCinema: canToggleFullCinema,
                         isFullscreenActive: isFullscreenActive,
-                        isFoldedLandscape: isFoldedLandscape
+                        isFoldedLandscape: isFoldedLandscape,
+                        isCompactFolded: isCompactFolded
                     )
                     .frame(
                         maxWidth: .infinity,
                         minHeight: isCompactFolded ? compactVideoHeight : 0,
                         maxHeight: isCompactFolded ? compactVideoHeight : .infinity
                     )
+                    .clipped()
                     .animation(.easeInOut(duration: 0.2), value: isBlockKeywordFocused)
 
                     if isCompactFolded {
@@ -264,9 +268,25 @@ public struct LongPlayerStage: View {
             )
         )
         .onChange(of: isFoldedLandscape) { _, landscape in
-            if !landscape && foldedWantsPortraitExit {
+            if !landscape && foldedWantsPortraitExit && UIDevice.current.orientation == .portrait {
                 foldedWantsPortraitExit = false
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if !isFoldedLandscape && foldedWantsPortraitExit && UIDevice.current.orientation == .portrait {
+                foldedWantsPortraitExit = false
+            }
+        }
+        .onChange(of: isCompactFolded) { _, compact in
+            if compact && lockState != .open {
+                lockState = .open
+            }
+            if !compact && isBlockKeywordFocused {
+                isBlockKeywordFocused = false
+            }
+        }
+        .onChange(of: activeCard) { _, _ in
+            controller.refreshRemoteCommandStates()
         }
         .onChange(of: baseSplitShowsSecondary) { _, showsSecondary in
             if showsSecondary {
@@ -284,6 +304,10 @@ public struct LongPlayerStage: View {
             await startPlayback()
         }
         .onAppear {
+            if !isObservingDeviceOrientation {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                isObservingDeviceOrientation = true
+            }
             wireCallbacks()
             scheduleHUDAutoHide()
         }
@@ -342,6 +366,11 @@ public struct LongPlayerStage: View {
             }
         }
         .onDisappear {
+            if isObservingDeviceOrientation {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                isObservingDeviceOrientation = false
+            }
+            PlayerHardwareAdjuster.shared.endVolumeAdjustment()
             settingsActions.flush()
             hud.cancelAll()
             controller.danmakuEngine.setRecentPanelVisible(false)
@@ -361,19 +390,28 @@ public struct LongPlayerStage: View {
         showOverlayControls: Bool,
         canToggleFullCinema: Bool,
         isFullscreenActive: Bool,
-        isFoldedLandscape: Bool
+        isFoldedLandscape: Bool,
+        isCompactFolded: Bool
     ) -> some View {
         let canSwipeLiveChannels = (activeCard.isLive || isLive) && queue.count > 1
         let hasError = controller.errorMessage != nil
         let effectiveShowHUD = hud.showHUD
             || hasError
             || (!controller.showsPauseControl && !controller.isLoading && !controller.isBuffering)
+        let isHUDVisibleOverVideo = showOverlayControls && effectiveShowHUD && !lockState.isLocked && !isBlockKeywordFocused
         let topPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.top) : 10
         let bottomPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.bottom) : 10
         let leadingPad: CGFloat = isFullscreenActive ? max(14, metrics.safeAreaInsets.leading + 8) : 12
         let trailingPad: CGFloat = isFullscreenActive ? max(14, metrics.safeAreaInsets.trailing + 8) : 12
+        let overlaySafeInsets = isFullscreenActive ? metrics.safeAreaInsets : EdgeInsets()
+        let subtitleHorizontalPad: CGFloat = isFullscreenActive
+            ? max(20, max(metrics.safeAreaInsets.leading, metrics.safeAreaInsets.trailing) + 10)
+            : 20
+        let hudSubtitleBottomOffset: CGFloat = isLive ? 72 : 120
 
         return GeometryReader { geo in
+            let hideCompactLockOverlay = (isCompactFolded || geo.size.height < 260) && !lockState.isLocked
+
             ZStack {
                 Color.black
 
@@ -420,6 +458,7 @@ public struct LongPlayerStage: View {
                     topInset: 10,
                     videoAspectRatio: activeVideoAspect,
                     videoGravity: videoGravity,
+                    safeAreaInsets: overlaySafeInsets,
                     timeProvider: { controller.livePlaybackTimeSec() }
                 )
 
@@ -431,9 +470,10 @@ public struct LongPlayerStage: View {
                     bilingual: effectiveSettings.subtitleBilingual,
                     isBilingualTrack: controller.selectedSubtitleTrack?.bilingual ?? false,
                     fontScale: effectiveSettings.subtitleSize,
-                    bottomPadding: (showOverlayControls && effectiveShowHUD && !lockState.isLocked && !hasError)
-                        ? (88 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0))
+                    bottomPadding: (isHUDVisibleOverVideo && !hasError)
+                        ? (hudSubtitleBottomOffset + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0))
                         : (16 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0)),
+                    horizontalPadding: subtitleHorizontalPad,
                     isPlaying: controller.isActivelyAdvancing,
                     progressState: controller.progressState,
                     timeProvider: { controller.livePlaybackTimeSec() }
@@ -467,7 +507,7 @@ public struct LongPlayerStage: View {
 
                 // Overlay HUD controls (auto-shown on error or pause so Back is never unreachable;
                 // bottom transport/scrub bar hides on error so `PlayerErrorOverlay` buttons are never covered).
-                if showOverlayControls && effectiveShowHUD && !lockState.isLocked {
+                if isHUDVisibleOverVideo {
                     hudOverlay(
                         metrics: metrics,
                         canToggleFullCinema: canToggleFullCinema,
@@ -495,16 +535,17 @@ public struct LongPlayerStage: View {
                 }
 
                 // Auto-hiding touch screen lock overlay (`TouchPlayback.kt` parity).
-                if showOverlayControls {
+                if showOverlayControls && !hideCompactLockOverlay {
                     PlayerTouchLockOverlay(
                         lock: $lockState,
-                        controlsVisible: effectiveShowHUD && !hasError,
+                        controlsVisible: effectiveShowHUD && !hasError && !isBlockKeywordFocused,
+                        leadingSafeInset: isFullscreenActive ? metrics.safeAreaInsets.leading : 0,
                         onUnlock: { revealHUD() }
                     )
-                    .padding(.leading, isFullscreenActive ? metrics.safeAreaInsets.leading : 0)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
     }
 
@@ -566,6 +607,15 @@ public struct LongPlayerStage: View {
         let dy = value.translation.height
 
         if dragMode == .none {
+            let edgeMargin: CGFloat = 24
+            if value.startLocation.y < edgeMargin
+                || value.startLocation.y > stageSize.height - edgeMargin
+                || value.startLocation.x < edgeMargin
+                || value.startLocation.x > stageSize.width - edgeMargin
+            {
+                dragMode = .ignored
+                return
+            }
             if abs(dx) >= abs(dy) {
                 guard !isLive && controller.durationSec > 1 else {
                     dragMode = .ignored
@@ -636,7 +686,11 @@ public struct LongPlayerStage: View {
                 scheduleHUDAutoHide()
             }
 
-        case .brightness, .volume:
+        case .brightness:
+            hud.scheduleGestureBadgeHide()
+
+        case .volume:
+            PlayerHardwareAdjuster.shared.endVolumeAdjustment()
             hud.scheduleGestureBadgeHide()
 
         case .liveChannel:
@@ -660,6 +714,9 @@ public struct LongPlayerStage: View {
     private func cancelActiveVideoDrag() {
         let previousMode = dragMode
         dragMode = .none
+        if previousMode == .volume {
+            PlayerHardwareAdjuster.shared.endVolumeAdjustment()
+        }
         if previousMode == .scrub || isScrubbing {
             isScrubbing = false
             if hud.showHUD {
@@ -848,84 +905,11 @@ public struct LongPlayerStage: View {
 
                         Spacer(minLength: 4)
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                if controller.session?.danmaku.supported == true {
-                                    Button {
-                                        settingsActions.immediate { $0.danmaku.toggle() }
-                                        scheduleHUDAutoHide()
-                                    } label: {
-                                        Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
-                                            .font(.subheadline)
-                                            .foregroundStyle(effectiveSettings.danmaku ? accent : .white.opacity(0.75))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
-
-                                    if isFullscreenActive {
-                                        Button("弹幕设置") {
-                                            activeSheet = .danmaku
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-
-                                if let subs = controller.session?.subtitles, !subs.isEmpty {
-                                    Button("字幕") {
-                                        activeSheet = .subtitle
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(effectiveSettings.subtitles ? accent : .white)
-                                    .buttonStyle(.plain)
-                                }
-
-                                if !isLive {
-                                    Button(String(format: "%.2g×", controller.playbackRate)) {
-                                        activeSheet = .speed
-                                    }
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(.white)
-                                    .buttonStyle(.plain)
-                                }
-
-                                if let qualities = controller.session?.qualities, !qualities.isEmpty {
-                                    Button(activeQualityLabel) {
-                                        activeSheet = .quality
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .buttonStyle(.plain)
-                                }
-
-                                if isFullscreenActive {
-                                    if let routes = controller.session?.routes, routes.count > 1 {
-                                        Button("线路") {
-                                            activeSheet = .route
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .buttonStyle(.plain)
-                                    }
-
-                                    if hasEpisodesOrQueue {
-                                        Button(isLive ? "频道" : "选集") {
-                                            activeSheet = .episodes
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .buttonStyle(.plain)
-                                    }
-
-                                    Button("评论") {
-                                        activeSheet = .comments
-                                        Task { await controller.loadComments(reset: controller.comments.isEmpty) }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .buttonStyle(.plain)
-                                }
+                        let trailingControls = bottomHUDTrailingControls(isFullscreenActive: isFullscreenActive)
+                        ViewThatFits(in: .horizontal) {
+                            trailingControls
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                trailingControls
                             }
                         }
                     }
@@ -941,139 +925,223 @@ public struct LongPlayerStage: View {
         }
     }
 
+    private func bottomHUDTrailingControls(isFullscreenActive: Bool) -> some View {
+        HStack(spacing: 4) {
+            if controller.session?.danmaku.supported == true {
+                Button {
+                    settingsActions.immediate { $0.danmaku.toggle() }
+                    scheduleHUDAutoHide()
+                } label: {
+                    Image(systemName: effectiveSettings.danmaku ? "text.bubble.fill" : "text.bubble")
+                        .font(.subheadline)
+                        .foregroundStyle(effectiveSettings.danmaku ? accent : .white.opacity(0.75))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(effectiveSettings.danmaku ? "关闭弹幕" : "开启弹幕")
+
+                if isFullscreenActive {
+                    bottomHUDTextButton("弹幕设置") {
+                        activeSheet = .danmaku
+                    }
+                }
+            }
+
+            if let subs = controller.session?.subtitles, !subs.isEmpty {
+                bottomHUDTextButton("字幕", foreground: effectiveSettings.subtitles ? accent : .white) {
+                    activeSheet = .subtitle
+                }
+            }
+
+            if !isLive {
+                bottomHUDTextButton(String(format: "%.2g×", controller.playbackRate), monospaced: true) {
+                    activeSheet = .speed
+                }
+            }
+
+            if let qualities = controller.session?.qualities, !qualities.isEmpty {
+                bottomHUDTextButton(activeQualityLabel) {
+                    activeSheet = .quality
+                }
+            }
+
+            if isFullscreenActive {
+                if let routes = controller.session?.routes, routes.count > 1 {
+                    bottomHUDTextButton("线路") {
+                        activeSheet = .route
+                    }
+                }
+
+                if hasEpisodesOrQueue {
+                    bottomHUDTextButton(isLive ? "频道" : "选集") {
+                        activeSheet = .episodes
+                    }
+                }
+
+                bottomHUDTextButton("评论") {
+                    activeSheet = .comments
+                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
+                }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func bottomHUDTextButton(
+        _ title: String,
+        foreground: Color = .white,
+        monospaced: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(monospaced ? .caption.weight(.semibold).monospacedDigit() : .caption.weight(.semibold))
+                .foregroundStyle(foreground)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Folded Below-Video Panel
 
     private var foldedBelowVideoPanel: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(displayTitle)
-                            .font(.headline)
-                            .foregroundStyle(DuoTheme.textPrimary)
-                            .lineLimit(2)
-                        HStack(spacing: 8) {
-                            if !displayAuthor.isEmpty {
-                                Text(displayAuthor)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(accent)
-                            }
-                            Text(activeCard.source.fallbackLabel)
-                                .font(.caption2)
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(DuoTheme.surfaceElevated))
-                            if isLive {
-                                Text("直播")
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
+            if !isBlockKeywordFocused {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(displayTitle)
+                                .font(.headline)
+                                .foregroundStyle(DuoTheme.textPrimary)
+                                .lineLimit(2)
+                            HStack(spacing: 8) {
+                                if !displayAuthor.isEmpty {
+                                    Text(displayAuthor)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(accent)
+                                }
+                                Text(activeCard.source.fallbackLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(DuoTheme.textSecondary)
+                                    .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill(DuoTheme.danger))
+                                    .background(Capsule().fill(DuoTheme.surfaceElevated))
+                                if isLive {
+                                    Text("直播")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(DuoTheme.danger))
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            interactionButtonsRow
+
+                            if !isLive {
+                                Button {
+                                    settingsActions.immediate { $0.skipIntroOutro.toggle() }
+                                } label: {
+                                    Label(effectiveSettings.skipIntroOutro ? "跳过片头尾" : "片头片尾关", systemImage: "forward.frame")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.skipIntroOutro, accent: accent))
+
+                                Button {
+                                    activeSheet = .speed
+                                } label: {
+                                    Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(accent: accent))
+                            }
+
+                            if let qualities = controller.session?.qualities, !qualities.isEmpty {
+                                Button {
+                                    activeSheet = .quality
+                                } label: {
+                                    Label(activeQualityLabel, systemImage: "sparkles.tv")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(accent: accent))
+                            }
+
+                            if let routes = controller.session?.routes, routes.count > 1 {
+                                Button {
+                                    activeSheet = .route
+                                } label: {
+                                    Label("线路", systemImage: "point.3.connected.trianglepath.dotted")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(accent: accent))
+                            }
+
+                            if controller.session?.danmaku.supported == true {
+                                Button {
+                                    activeSheet = .danmaku
+                                } label: {
+                                    Label(effectiveSettings.danmaku ? "弹幕开" : "弹幕关", systemImage: "text.bubble")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.danmaku, accent: accent))
+                            }
+
+                            if let subs = controller.session?.subtitles, !subs.isEmpty {
+                                Button {
+                                    activeSheet = .subtitle
+                                } label: {
+                                    Label("字幕", systemImage: "captions.bubble")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.subtitles, accent: accent))
+                            }
+
+                            Button {
+                                useAspectFill.toggle()
+                            } label: {
+                                Label(useAspectFill ? "铺满画面" : "适应画面", systemImage: "aspectratio")
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: useAspectFill, accent: accent))
+
+                            if controller.isPiPSupported {
+                                Button {
+                                    controller.togglePiP()
+                                } label: {
+                                    Label(controller.isPiPActive ? "退出画中画" : "画中画", systemImage: controller.isPiPActive ? "pip.exit" : "pip.enter")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: controller.isPiPActive, accent: accent))
+                            }
+
+                            if controller.needsExternalPlayer || !(controller.session?.streamUrl.isEmpty ?? true) {
+                                Button {
+                                    activeSheet = .externalPlayer
+                                } label: {
+                                    Label("外部播放器", systemImage: "arrow.up.forward.app")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: DuoTheme.warning))
                             }
                         }
                     }
-                    Spacer()
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(DuoTheme.surface)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        interactionButtonsRow
+                Divider().overlay(DuoTheme.stroke)
 
-                        if !isLive {
-                            Button {
-                                settingsActions.immediate { $0.skipIntroOutro.toggle() }
-                            } label: {
-                                Label(effectiveSettings.skipIntroOutro ? "跳过片头尾" : "片头片尾关", systemImage: "forward.frame")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.skipIntroOutro, accent: accent))
-
-                            Button {
-                                activeSheet = .speed
-                            } label: {
-                                Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(accent: accent))
-                        }
-
-                        if let qualities = controller.session?.qualities, !qualities.isEmpty {
-                            Button {
-                                activeSheet = .quality
-                            } label: {
-                                Label(activeQualityLabel, systemImage: "sparkles.tv")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(accent: accent))
-                        }
-
-                        if let routes = controller.session?.routes, routes.count > 1 {
-                            Button {
-                                activeSheet = .route
-                            } label: {
-                                Label("线路", systemImage: "point.3.connected.trianglepath.dotted")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(accent: accent))
-                        }
-
-                        if controller.session?.danmaku.supported == true {
-                            Button {
-                                activeSheet = .danmaku
-                            } label: {
-                                Label(effectiveSettings.danmaku ? "弹幕开" : "弹幕关", systemImage: "text.bubble")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.danmaku, accent: accent))
-                        }
-
-                        if let subs = controller.session?.subtitles, !subs.isEmpty {
-                            Button {
-                                activeSheet = .subtitle
-                            } label: {
-                                Label("字幕", systemImage: "captions.bubble")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.subtitles, accent: accent))
-                        }
-
-                        Button {
-                            useAspectFill.toggle()
-                        } label: {
-                            Label(useAspectFill ? "铺满画面" : "适应画面", systemImage: "aspectratio")
-                        }
-                        .buttonStyle(DuoPillButtonStyle(active: useAspectFill, accent: accent))
-
-                        if controller.isPiPSupported {
-                            Button {
-                                controller.togglePiP()
-                            } label: {
-                                Label(controller.isPiPActive ? "退出画中画" : "画中画", systemImage: controller.isPiPActive ? "pip.exit" : "pip.enter")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: controller.isPiPActive, accent: accent))
-                        }
-
-                        if controller.needsExternalPlayer || !(controller.session?.streamUrl.isEmpty ?? true) {
-                            Button {
-                                activeSheet = .externalPlayer
-                            } label: {
-                                Label("外部播放器", systemImage: "arrow.up.forward.app")
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: controller.needsExternalPlayer, accent: DuoTheme.warning))
-                        }
-                    }
-                }
+                PlayerPanelTabs(
+                    tabs: FoldedTab.allCases,
+                    selection: $selectedFoldedTab,
+                    accent: accent,
+                    title: \.rawValue
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(DuoTheme.surface)
-
-            Divider().overlay(DuoTheme.stroke)
-
-            PlayerPanelTabs(
-                tabs: FoldedTab.allCases,
-                selection: $selectedFoldedTab,
-                accent: accent,
-                title: \.rawValue
-            )
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
 
             switch selectedFoldedTab {
             case .episodes:
@@ -1086,7 +1154,7 @@ public struct LongPlayerStage: View {
                     accent: accent
                 )
             case .danmaku:
-                danmakuLiveAndSettingsPanel
+                danmakuLiveAndSettingsPanel(trackInlineFocus: true)
             }
         }
         .background(DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack))
@@ -1188,7 +1256,7 @@ public struct LongPlayerStage: View {
 
             switch selectedSideTab {
             case .danmaku:
-                danmakuLiveAndSettingsPanel
+                danmakuLiveAndSettingsPanel(trackInlineFocus: false)
             case .episodes:
                 episodesAndQueueScrollView
             case .routes:
@@ -1566,10 +1634,10 @@ public struct LongPlayerStage: View {
         }
     }
 
-    private var danmakuLiveAndSettingsPanel: some View {
+    private func danmakuLiveAndSettingsPanel(trackInlineFocus: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                danmakuControlsContent
+                danmakuControlsContent(trackInlineFocus: trackInlineFocus)
 
                 Divider().overlay(DuoTheme.stroke)
 
@@ -1590,7 +1658,7 @@ public struct LongPlayerStage: View {
         }
     }
 
-    private var danmakuControlsContent: some View {
+    private func danmakuControlsContent(trackInlineFocus: Bool) -> some View {
         PlayerDanmakuSettingsContent(
             settings: effectiveSettings,
             accent: accent,
@@ -1600,9 +1668,9 @@ public struct LongPlayerStage: View {
             onDebouncedSliderChange: { mutate in
                 settingsActions.debounced(mutate)
             },
-            onBlockFieldFocusChanged: { focused in
+            onBlockFieldFocusChanged: trackInlineFocus ? { focused in
                 isBlockKeywordFocused = focused
-            }
+            } : nil
         )
     }
 
@@ -1730,7 +1798,7 @@ public struct LongPlayerStage: View {
                         case .episodes:
                             episodesAndQueueContent
                         case .danmaku:
-                            danmakuControlsContent
+                            danmakuControlsContent(trackInlineFocus: false)
                         case .subtitle:
                             subtitleSettingsContent(tracks: controller.session?.subtitles ?? [])
                         case .more:
@@ -1922,6 +1990,7 @@ public struct LongPlayerStage: View {
                 }
             },
             canAutoAdvanceNext: { canPlayNext },
+            canAutoAdvancePrevious: { canPlayPrevious },
             onRemoteNextTrack: { playNextItem() },
             onRemotePreviousTrack: { playPreviousItem() }
         )

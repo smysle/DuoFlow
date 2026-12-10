@@ -295,7 +295,7 @@ public final class CoreRuntime: @unchecked Sendable {
            !shortVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return shortVersion
         }
-        return "0.3.2"
+        return "0.3.3"
     }
 
     // MARK: - Crash Log & Stderr Helpers

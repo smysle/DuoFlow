@@ -227,6 +227,21 @@ public struct SettingsView: View {
         !hiddenSet.contains(.tiktok)
     }
 
+    private var showFoldableDiagnostics: Bool {
+        postureStore.metrics.isFoldableHardware || postureStore.simulatedPostureOverride != nil
+    }
+
+    private var standardDeviceLabel: String {
+        UIDevice.current.userInterfaceIdiom == .pad ? "标准 iPad" : "标准 iPhone"
+    }
+
+    private func categorySymbolName(_ category: SettingsCategory) -> String {
+        if category == .diagnostics && !showFoldableDiagnostics {
+            return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        }
+        return category.symbolName
+    }
+
     private var canvasBackground: Color {
         DuoTheme.canvasBackground(oledBlack: settings.oledBlack)
     }
@@ -450,7 +465,7 @@ public struct SettingsView: View {
                             selectedCategory = category
                         } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: category.symbolName)
+                                Image(systemName: categorySymbolName(category))
                                     .foregroundStyle(active ? activeAccent : DuoTheme.textSecondary)
                                 Text(category.shortTitle)
                                 if category == .diagnostics && crashReport != nil {
@@ -485,7 +500,7 @@ public struct SettingsView: View {
             selectedCategory = category
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: category.symbolName)
+                Image(systemName: categorySymbolName(category))
                     .font(.callout)
                     .foregroundStyle(active ? activeAccent : DuoTheme.textSecondary)
                     .frame(width: 26, height: 26)
@@ -526,10 +541,12 @@ public struct SettingsView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.warning)
-            } else {
+                    .fixedSize()
+            } else if showFoldableDiagnostics {
                 Text(postureLabel(metrics.posture))
                     .font(.caption2)
                     .foregroundStyle(active ? DuoTheme.textPrimary : DuoTheme.textTertiary)
+                    .fixedSize()
             }
         case .plugins:
             if !installedPlugins.isEmpty {
@@ -587,7 +604,7 @@ public struct SettingsView: View {
 
             if showShortVideoSkipLive {
                 Picker(
-                    "抖音/TikTok 偏好清晰度",
+                    "短视频偏好清晰度",
                     selection: Binding(
                         get: { normalizedPreferredQuality(settings.preferredQuality) },
                         set: { quality in
@@ -655,7 +672,7 @@ public struct SettingsView: View {
                     .foregroundStyle(DuoTheme.textPrimary)
 
                 HStack(spacing: 8) {
-                    TextField("留空跟随系统，如 http://127.0.0.1:7890", text: $proxyDraft)
+                    TextField("http://127.0.0.1:7890（留空跟随系统）", text: $proxyDraft)
                         .font(.system(.footnote, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
@@ -679,6 +696,7 @@ public struct SettingsView: View {
                         }
                     }
                     .buttonStyle(DuoPillButtonStyle(active: true, accent: activeAccent))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isSavingProxy)
                 }
 
@@ -696,6 +714,7 @@ public struct SettingsView: View {
                         }
                         .font(.caption)
                         .buttonStyle(.borderless)
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(isSavingProxy)
                     }
                 }
@@ -885,6 +904,7 @@ public struct SettingsView: View {
                     addDanmakuBlockKeyword()
                 }
                 .buttonStyle(DuoPillButtonStyle(active: !trimmedDraft.isEmpty, accent: activeAccent))
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(trimmedDraft.isEmpty)
             }
 
@@ -1152,6 +1172,7 @@ public struct SettingsView: View {
                             .background(
                                 Capsule().fill(plugin.builtin ? DuoTheme.surfaceElevated : pluginAccent.opacity(0.18))
                             )
+                            .fixedSize()
                         if plugin.isVertical {
                             Text("竖屏")
                                 .font(.caption2.weight(.medium))
@@ -1159,6 +1180,7 @@ public struct SettingsView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(DuoTheme.surfaceElevated))
+                                .fixedSize()
                         }
                     }
 
@@ -1170,6 +1192,7 @@ public struct SettingsView: View {
                             Text("v\(plugin.version)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(DuoTheme.textSecondary)
+                                .fixedSize()
                         }
                         if !plugin.group.isEmpty {
                             Text("· \(ModeGroup.fromGroupId(plugin.group).title)")
@@ -1177,6 +1200,7 @@ public struct SettingsView: View {
                                 .foregroundStyle(DuoTheme.textTertiary)
                         }
                     }
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
@@ -1423,18 +1447,22 @@ public struct SettingsView: View {
                     Text(label(for: mode))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textPrimary)
+                        .lineLimit(1)
                     if signedIn {
                         Text(accountName.isEmpty ? "已登录" : accountName)
                             .font(.caption)
                             .foregroundStyle(DuoTheme.ok)
+                            .lineLimit(1)
                     } else if needsLogin {
                         Text("需要登录以加载内容")
                             .font(.caption)
                             .foregroundStyle(DuoTheme.warning)
+                            .lineLimit(1)
                     } else {
                         Text(mode == .live ? "未导入虎牙 / 斗鱼 Cookie" : "未登录")
                             .font(.caption)
                             .foregroundStyle(DuoTheme.textTertiary)
+                            .lineLimit(1)
                     }
                 }
 
@@ -1447,6 +1475,7 @@ public struct SettingsView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(DuoTheme.ok.opacity(0.16)))
+                        .fixedSize()
                 } else if needsLogin {
                     Text("需登录")
                         .font(.caption2.weight(.semibold))
@@ -1454,60 +1483,59 @@ public struct SettingsView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
+                        .fixedSize()
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if webSite != nil {
-                        Button {
-                            onOpenWebLogin(mode)
-                        } label: {
-                            Label(signedIn ? "重新网页登录" : "网页登录", systemImage: "globe")
-                        }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn, accent: accent, compact: true))
+            DanmakuChipFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                if webSite != nil {
+                    Button {
+                        onOpenWebLogin(mode)
+                    } label: {
+                        Label(signedIn ? "重新网页登录" : "网页登录", systemImage: "globe")
                     }
+                    .buttonStyle(DuoPillButtonStyle(active: !signedIn, accent: accent, compact: true))
+                }
 
-                    if canQr {
-                        Button {
-                            onOpenQRLogin(mode)
-                        } label: {
-                            Label(
-                                mode == .youtube ? "设备码登录" : "扫码登录",
-                                systemImage: mode == .youtube ? "key.viewfinder" : "qrcode"
-                            )
-                        }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil, accent: accent, compact: true))
+                if canQr {
+                    Button {
+                        onOpenQRLogin(mode)
+                    } label: {
+                        Label(
+                            mode == .youtube ? "设备码登录" : "扫码登录",
+                            systemImage: mode == .youtube ? "key.viewfinder" : "qrcode"
+                        )
                     }
+                    .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil, accent: accent, compact: true))
+                }
 
-                    if canImport {
-                        Button {
-                            cookieImportTarget = mode
-                        } label: {
-                            Label(
-                                mode == .renren ? "导入 Token" : "导入 Cookie",
-                                systemImage: mode == .renren ? "key.fill" : "doc.on.clipboard"
-                            )
-                        }
-                        .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil && !canQr, accent: accent, compact: true))
+                if canImport {
+                    Button {
+                        cookieImportTarget = mode
+                    } label: {
+                        Label(
+                            mode == .renren ? "导入 Token" : "导入 Cookie",
+                            systemImage: mode == .renren ? "key.fill" : "doc.on.clipboard"
+                        )
                     }
+                    .buttonStyle(DuoPillButtonStyle(active: !signedIn && webSite == nil && !canQr, accent: accent, compact: true))
+                }
 
-                    if signedIn {
-                        Button {
-                            Task { await logout(mode: mode) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if loggingOutMode == mode {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "rectangle.portrait.and.arrow.right")
-                                }
-                                Text("退出登录")
+                if signedIn {
+                    Button {
+                        Task { await logout(mode: mode) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if loggingOutMode == mode {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
                             }
+                            Text("退出登录")
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: false, compact: true))
-                        .disabled(loggingOutMode == mode)
                     }
+                    .buttonStyle(DuoPillButtonStyle(active: false, compact: true))
+                    .disabled(loggingOutMode == mode)
                 }
             }
         }
@@ -1516,70 +1544,92 @@ public struct SettingsView: View {
 
     // MARK: - Section 6: iPhone Duo Posture, Diagnostics & About
 
+    private var posturePreviewPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("形态预览切换")
+                .font(.subheadline)
+                .foregroundStyle(DuoTheme.textPrimary)
+
+            Picker(
+                "形态预览",
+                selection: Binding(
+                    get: { PosturePreviewOption.from(postureStore.simulatedPostureOverride) },
+                    set: { postureStore.simulatedPostureOverride = $0.overrideValue }
+                )
+            ) {
+                ForEach(PosturePreviewOption.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(.vertical, 4)
+    }
+
     private var diagnosticsSection: some View {
         Section {
-            LabeledContent("当前形态") {
-                HStack(spacing: 6) {
-                    Text(postureLabel(metrics.posture))
+            if showFoldableDiagnostics {
+                LabeledContent("当前形态") {
+                    HStack(spacing: 6) {
+                        Text(postureLabel(metrics.posture))
+                            .foregroundStyle(activeAccent)
+                            .fontWeight(.semibold)
+                        if postureStore.simulatedPostureOverride != nil {
+                            Text("模拟")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(DuoTheme.warning)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(DuoTheme.warning.opacity(0.18)))
+                                .fixedSize()
+                        }
+                    }
+                }
+
+                LabeledContent("铰链状态", value: hingeStatusLabel(metrics.hingeStatus))
+
+                LabeledContent("铰链角度") {
+                    if let rad = metrics.hingeAngleRadians {
+                        Text(String(format: "%.1f°", rad * 180.0 / .pi))
+                            .monospacedDigit()
+                    } else {
+                        Text("—")
+                            .foregroundStyle(DuoTheme.textTertiary)
+                    }
+                }
+
+                LabeledContent("窗口尺寸") {
+                    Text("\(Int(metrics.containerSize.width.rounded())) × \(Int(metrics.containerSize.height.rounded())) pt")
+                        .monospacedDigit()
+                }
+
+                LabeledContent("侧边栏停靠边", value: verticalBarEdgeLabel(metrics.verticalBarEdge))
+
+                if let crease = metrics.divisionRegion {
+                    LabeledContent("折痕区域") {
+                        Text("\(crease.isHorizontal ? "水平" : "垂直") · \(Int(crease.frame.width))×\(Int(crease.frame.height)) pt")
+                            .monospacedDigit()
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    }
+                }
+
+                posturePreviewPicker
+            } else {
+                LabeledContent("当前设备") {
+                    Text(standardDeviceLabel)
                         .foregroundStyle(activeAccent)
                         .fontWeight(.semibold)
-                    if postureStore.simulatedPostureOverride != nil {
-                        Text("模拟")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(DuoTheme.warning)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(DuoTheme.warning.opacity(0.18)))
-                    }
                 }
-            }
 
-            LabeledContent("铰链状态", value: hingeStatusLabel(metrics.hingeStatus))
-
-            LabeledContent("铰链角度") {
-                if let rad = metrics.hingeAngleRadians {
-                    Text(String(format: "%.1f°", rad * 180.0 / .pi))
+                LabeledContent("屏幕尺寸") {
+                    Text("\(Int(metrics.containerSize.width.rounded())) × \(Int(metrics.containerSize.height.rounded())) pt")
                         .monospacedDigit()
-                } else {
-                    Text("—")
-                        .foregroundStyle(DuoTheme.textTertiary)
+                }
+
+                DisclosureGroup("折叠布局调试预览") {
+                    posturePreviewPicker
                 }
             }
-
-            LabeledContent("窗口尺寸") {
-                Text("\(Int(metrics.containerSize.width.rounded())) × \(Int(metrics.containerSize.height.rounded())) pt")
-                    .monospacedDigit()
-            }
-
-            LabeledContent("侧边栏停靠边", value: verticalBarEdgeLabel(metrics.verticalBarEdge))
-
-            if let crease = metrics.divisionRegion {
-                LabeledContent("折痕区域") {
-                    Text("\(crease.isHorizontal ? "水平" : "垂直") · \(Int(crease.frame.width))×\(Int(crease.frame.height)) pt")
-                        .monospacedDigit()
-                        .foregroundStyle(DuoTheme.textSecondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("形态预览切换")
-                    .font(.subheadline)
-                    .foregroundStyle(DuoTheme.textPrimary)
-
-                Picker(
-                    "形态预览",
-                    selection: Binding(
-                        get: { PosturePreviewOption.from(postureStore.simulatedPostureOverride) },
-                        set: { postureStore.simulatedPostureOverride = $0.overrideValue }
-                    )
-                ) {
-                    ForEach(PosturePreviewOption.allCases) { option in
-                        Text(option.rawValue).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-            .padding(.vertical, 4)
 
             if let report = crashReport {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1613,9 +1663,13 @@ public struct SettingsView: View {
                 .padding(.vertical, 4)
             }
         } header: {
-            Text("iPhone Duo 形态与诊断")
+            Text(showFoldableDiagnostics ? "iPhone Duo 形态与诊断" : "设备与诊断")
         } footer: {
-            Text("支持实时监听 iPhone Duo 铰链姿态；在非折叠设备上可使用「形态预览切换」体验外屏、内屏展开与悬停支架布局。")
+            if showFoldableDiagnostics {
+                Text("支持实时监听 iPhone Duo 铰链姿态；在非折叠设备上可使用「形态预览切换」体验外屏、内屏展开与悬停支架布局。")
+            } else {
+                Text("当前运行在\(standardDeviceLabel)上；如需预览 iPhone Duo 折叠形态，可展开「折叠布局调试预览」。")
+            }
         }
     }
 
@@ -1861,13 +1915,16 @@ private struct DanmakuChipFlowLayout: Layout {
         cache: inout ()
     ) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
+        let subviewProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var measuredMaxWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let rawSize = subview.sizeThatFits(subviewProposal)
+            let clampedWidth = maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width
+            let size = CGSize(width: clampedWidth, height: rawSize.height)
             if currentX > 0 && currentX + size.width > maxWidth {
                 currentX = 0
                 currentY += rowHeight + verticalSpacing
@@ -1890,12 +1947,16 @@ private struct DanmakuChipFlowLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) {
+        let maxWidth = bounds.width
+        let subviewProposal = ProposedViewSize(width: maxWidth, height: nil)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let rawSize = subview.sizeThatFits(subviewProposal)
+            let clampedWidth = min(rawSize.width, bounds.width)
+            let size = CGSize(width: clampedWidth, height: rawSize.height)
             if currentX > bounds.minX && currentX + size.width > bounds.maxX {
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
@@ -1904,7 +1965,7 @@ private struct DanmakuChipFlowLayout: Layout {
             subview.place(
                 at: CGPoint(x: currentX, y: currentY),
                 anchor: .topLeading,
-                proposal: ProposedViewSize(size)
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
             )
             currentX += size.width + horizontalSpacing
             rowHeight = max(rowHeight, size.height)
@@ -2039,6 +2100,12 @@ private struct InstallPluginSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("安装") {
+                        Task { await submitInstall() }
+                    }
+                    .disabled(isInstalling || !isValidJSON)
+                }
             }
             .onChange(of: bundleText) { _, newValue in
                 isValidJSON = Self.validatePluginJSON(newValue)
@@ -2108,21 +2175,29 @@ private struct CrashReportDetailSheet: View {
                     .padding(16)
             }
             .background(DuoTheme.canvasBackground(oledBlack: oledBlack))
-            .navigationTitle("Core 崩溃诊断日志")
+            .navigationTitle("崩溃日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button(copied ? "已复制" : "复制") {
+                    Button {
                         UIPasteboard.general.string = combinedLog
                         copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     }
-                    Button("清除报告", role: .destructive) {
+                    .accessibilityLabel(copied ? "已复制崩溃日志" : "复制崩溃日志")
+
+                    Button(role: .destructive) {
                         onDismissReport()
                         dismiss()
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(DuoTheme.danger)
                     }
+                    .accessibilityLabel("清除崩溃报告")
                 }
             }
         }

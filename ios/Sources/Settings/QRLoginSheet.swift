@@ -141,6 +141,7 @@ public struct QRLoginSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var sceneGate = QRSceneActiveGate()
 
     @State private var session: QRStart?
@@ -188,21 +189,60 @@ public struct QRLoginSheet: View {
         expiresAt != nil && (phase == .waiting || phase == .scanned)
     }
 
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var hasDeviceCodeCard: Bool {
+        guard let session else { return false }
+        return !session.userCode.isEmpty || !session.verificationUrl.isEmpty
+    }
+
+    private var qrCardSize: CGFloat {
+        if isCompactHeight {
+            return 168
+        }
+        return hasDeviceCodeCard ? 196 : 232
+    }
+
+    private var qrImageSize: CGFloat {
+        qrCardSize - (isCompactHeight ? 20 : 28)
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    headerBadge
-                    qrContentCard
-                    if let session, !session.userCode.isEmpty || !session.verificationUrl.isEmpty {
-                        deviceCodeCard(session)
+                if isCompactHeight {
+                    HStack(alignment: .center, spacing: 20) {
+                        qrContentCard
+                        VStack(alignment: .leading, spacing: 12) {
+                            headerBadge
+                            if let session, hasDeviceCodeCard {
+                                deviceCodeCard(session)
+                            }
+                            statusSection
+                            actionButtons
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    statusSection
-                    actionButtons
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: 680)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    VStack(spacing: hasDeviceCodeCard ? 14 : 20) {
+                        headerBadge
+                        qrContentCard
+                        if let session, hasDeviceCodeCard {
+                            deviceCodeCard(session)
+                        }
+                        statusSection
+                        actionButtons
+                    }
+                    .padding(hasDeviceCodeCard ? 16 : 20)
+                    .frame(maxWidth: 460)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(20)
-                .frame(maxWidth: 460)
-                .frame(maxWidth: .infinity)
             }
             .background(canvasBackground)
             .navigationTitle("\(modeLabel) 登录")
@@ -266,32 +306,32 @@ public struct QRLoginSheet: View {
                         .font(.caption)
                         .foregroundStyle(DuoTheme.textSecondary)
                 } else {
-                    Text("请使用对应 App 扫描下方二维码完成授权")
+                    Text(isCompactHeight ? "请使用对应 App 扫描左侧二维码完成授权" : "请使用对应 App 扫描下方二维码完成授权")
                         .font(.caption)
                         .foregroundStyle(DuoTheme.textSecondary)
                 }
             }
             Spacer(minLength: 0)
         }
-        .padding(14)
+        .padding(isCompactHeight ? 10 : 14)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
     @ViewBuilder
     private var qrContentCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: isCompactHeight ? 8 : 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(Color.white)
-                    .frame(width: 232, height: 232)
+                    .frame(width: qrCardSize, height: qrCardSize)
 
                 if let qrImage {
                     Image(uiImage: qrImage)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 204, height: 204)
+                        .frame(width: qrImageSize, height: qrImageSize)
                         .opacity(isTerminalFailure ? 0.25 : 1.0)
                 } else if case .starting = phase {
                     ProgressView()
@@ -306,7 +346,7 @@ public struct QRLoginSheet: View {
                     }
                 } else {
                     Image(systemName: "qrcode")
-                        .font(.system(size: 54))
+                        .font(.system(size: isCompactHeight ? 42 : 54))
                         .foregroundStyle(DuoTheme.qrPlaceholderInk)
                 }
 
@@ -327,25 +367,25 @@ public struct QRLoginSheet: View {
                     .foregroundStyle(DuoTheme.textTertiary)
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, (isCompactHeight || hasDeviceCodeCard) ? 2 : 8)
     }
 
     private func overlayMask(icon: String, color: Color, text: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 38))
+                .font(.system(size: isCompactHeight ? 30 : 38))
                 .foregroundStyle(color)
             Text(text)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(DuoTheme.textPrimary)
                 .multilineTextAlignment(.center)
         }
-        .frame(width: 232, height: 232)
+        .frame(width: qrCardSize, height: qrCardSize)
         .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private func deviceCodeCard(_ start: QRStart) -> some View {
-        VStack(spacing: 14) {
+        VStack(spacing: isCompactHeight ? 10 : 14) {
             if !start.userCode.isEmpty {
                 VStack(spacing: 6) {
                     Text("设备验证码")
@@ -365,15 +405,18 @@ public struct QRLoginSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Text(start.userCode)
-                                .font(.system(size: 30, weight: .bold, design: .monospaced))
-                                .tracking(3)
+                                .font(.system(size: isCompactHeight ? 24 : 30, weight: .bold, design: .monospaced))
+                                .tracking(isCompactHeight ? 2 : 3)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
                                 .foregroundStyle(DuoTheme.textPrimary)
                             Image(systemName: copiedCode ? "checkmark.circle.fill" : "doc.on.doc")
                                 .font(.callout)
                                 .foregroundStyle(copiedCode ? DuoTheme.ok : accentColor)
+                                .fixedSize()
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, isCompactHeight ? 14 : 18)
+                        .padding(.vertical, isCompactHeight ? 8 : 12)
                         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surfaceElevated))
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                     }
@@ -408,7 +451,7 @@ public struct QRLoginSheet: View {
                 }
             }
         }
-        .padding(16)
+        .padding(isCompactHeight ? 12 : 16)
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))

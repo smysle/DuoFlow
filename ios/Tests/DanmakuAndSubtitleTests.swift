@@ -1,4 +1,5 @@
 import AVFoundation
+import SwiftUI
 import XCTest
 @testable import DuoFlow
 
@@ -351,5 +352,55 @@ final class DanmakuAndSubtitleTests: XCTestCase {
         XCTAssertFalse(monoCues[0].isBilingual)
         XCTAssertEqual(monoCues[0].primary, "第一行中文字幕\n第二行延续中文字幕")
         XCTAssertTrue(monoCues[0].secondary.isEmpty)
+    }
+
+    func testDanmakuEffectiveVerticalMarginsClearsDynamicIslandAndHomeIndicator() {
+        // 1. Full-bleed 9:16 video on iPhone Pro (393×852) -> clears 59pt Dynamic Island & 34pt Home Indicator.
+        let proStage = CGSize(width: 393, height: 852)
+        let proInsets = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        let fullBleedRect = CGRect(origin: .zero, size: proStage)
+        let fullBleed = DanmakuOverlay.effectiveVerticalMargins(
+            topInset: 12,
+            bottomMargin: 10,
+            videoRect: fullBleedRect,
+            containerSize: proStage,
+            safeAreaInsets: proInsets
+        )
+        XCTAssertEqual(fullBleed.top, 65, accuracy: 0.5)
+        XCTAssertEqual(fullBleed.bottom, 40, accuracy: 0.5)
+
+        // 2. Letterboxed 16:9 clip centered inside 393×852 portrait -> zero overlap with top/bottom insets.
+        let letterboxRect = DanmakuOverlay.fittedVideoRect(
+            in: proStage,
+            videoAspectRatio: 16.0 / 9.0,
+            videoGravity: .resizeAspect
+        )
+        let letterbox = DanmakuOverlay.effectiveVerticalMargins(
+            topInset: 12,
+            bottomMargin: 10,
+            videoRect: letterboxRect,
+            containerSize: proStage,
+            safeAreaInsets: proInsets
+        )
+        XCTAssertEqual(letterbox.top, 12, accuracy: 0.5)
+        XCTAssertEqual(letterbox.bottom, 10, accuracy: 0.5)
+
+        // 3. Fullscreen 16:9 landscape on iPhone Pro (852×393, bottom 21pt) -> clears 21pt home bar.
+        let landStage = CGSize(width: 852, height: 393)
+        let landInsets = EdgeInsets(top: 0, leading: 59, bottom: 21, trailing: 59)
+        let landRect = DanmakuOverlay.fittedVideoRect(
+            in: landStage,
+            videoAspectRatio: 16.0 / 9.0,
+            videoGravity: .resizeAspect
+        )
+        let landscape = DanmakuOverlay.effectiveVerticalMargins(
+            topInset: 10,
+            bottomMargin: 10,
+            videoRect: landRect,
+            containerSize: landStage,
+            safeAreaInsets: landInsets
+        )
+        XCTAssertEqual(landscape.top, 10, accuracy: 0.5)
+        XCTAssertEqual(landscape.bottom, 27, accuracy: 0.5)
     }
 }

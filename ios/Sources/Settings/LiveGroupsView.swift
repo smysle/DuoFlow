@@ -123,7 +123,13 @@ public struct LiveGroupsView: View {
     }
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 164), spacing: 10)]
+        [GridItem(.adaptive(minimum: 172), spacing: 10)]
+    }
+
+    private var selectedStableGroupID: String? {
+        let items = stableGroups
+        guard clampedGroupIndex >= 0, clampedGroupIndex < items.count else { return nil }
+        return items[clampedGroupIndex].id
     }
 
     private func stableChannelItems(from channels: [LiveChannel]) -> [StableChannelItem] {
@@ -289,21 +295,35 @@ public struct LiveGroupsView: View {
     }
 
     private var foldedGroupPillsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(stableGroups) { item in
-                    let selected = item.index == clampedGroupIndex && trimmedSearchQuery.isEmpty
-                    Button {
-                        searchQuery = ""
-                        selectedGroupIndex = item.index
-                    } label: {
-                        Text("\(item.group.name.isEmpty ? "默认" : item.group.name) \(item.group.channels.count)")
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(stableGroups) { item in
+                        let selected = item.index == clampedGroupIndex && trimmedSearchQuery.isEmpty
+                        Button {
+                            searchQuery = ""
+                            selectedGroupIndex = item.index
+                        } label: {
+                            Text("\(item.group.name.isEmpty ? "默认" : item.group.name) \(item.group.channels.count)")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: selected, accent: accentColor, compact: true))
+                        .id(item.id)
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: selected, accent: accentColor))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .onAppear {
+                if let targetID = selectedStableGroupID {
+                    proxy.scrollTo(targetID, anchor: .center)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .onChange(of: selectedStableGroupID) { _, targetID in
+                guard let targetID else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+            }
         }
     }
 
@@ -370,24 +390,25 @@ public struct LiveGroupsView: View {
         return Button {
             onPlayChannel(channel, queue)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let imageLoader, !card.cover.isEmpty {
                     CoverAsyncImage(urlString: card.cover, source: card.source, loader: imageLoader, contentMode: .fit)
-                        .frame(width: 48, height: 34)
+                        .frame(width: 40, height: 28)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 } else {
                     Image(systemName: "tv.fill")
-                        .font(.callout)
+                        .font(.footnote)
                         .foregroundStyle(accentColor)
-                        .frame(width: 38, height: 34)
-                        .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(width: 40, height: 28)
+                        .background(accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(card.title)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(DuoTheme.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                     if channel.urls.count > 1 {
                         Text("\(channel.urls.count) 条线路")
                             .font(.caption2)
@@ -402,7 +423,7 @@ public struct LiveGroupsView: View {
 
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))

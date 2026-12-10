@@ -54,73 +54,79 @@ public struct DuoPostureBadge: View {
     }
 
     public var body: some View {
-        Menu {
-            Section {
-                Text(menuSubtitle)
-            }
-
-            Button {
-                postureStore.simulatedPostureOverride = nil
-            } label: {
-                menuOptionLabel(title: "Auto", selected: postureStore.simulatedPostureOverride == nil)
-            }
-
-            Button {
-                postureStore.simulatedPostureOverride = .folded
-            } label: {
-                menuOptionLabel(title: "模拟外屏", selected: postureStore.simulatedPostureOverride == .folded)
-            }
-
-            Button {
-                postureStore.simulatedPostureOverride = .unfolded
-            } label: {
-                menuOptionLabel(title: "模拟展开", selected: postureStore.simulatedPostureOverride == .unfolded)
-            }
-
-            Button {
-                postureStore.simulatedPostureOverride = .tabletop
-            } label: {
-                menuOptionLabel(title: "模拟悬停", selected: postureStore.simulatedPostureOverride == .tabletop)
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: postureSymbol)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(isSimulated ? DuoTheme.accent : DuoTheme.textSecondary)
-
-                Text(postureLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(DuoTheme.textPrimary)
-
-                if let angleLabel {
-                    Text(angleLabel)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(DuoTheme.textSecondary)
+        let metrics = postureStore.effectiveMetrics
+        let shouldShow = postureStore.metrics.isFoldableHardware || metrics.isSimulatedPosture
+        if shouldShow {
+            Menu {
+                Section {
+                    Text(menuSubtitle)
                 }
 
-                if isSimulated {
-                    Circle()
-                        .fill(DuoTheme.accent)
-                        .frame(width: 5, height: 5)
+                Button {
+                    postureStore.simulatedPostureOverride = nil
+                } label: {
+                    menuOptionLabel(title: "Auto", selected: postureStore.simulatedPostureOverride == nil)
                 }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .folded
+                } label: {
+                    menuOptionLabel(title: "模拟外屏", selected: postureStore.simulatedPostureOverride == .folded)
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .unfolded
+                } label: {
+                    menuOptionLabel(title: "模拟展开", selected: postureStore.simulatedPostureOverride == .unfolded)
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .tabletop
+                } label: {
+                    menuOptionLabel(title: "模拟悬停", selected: postureStore.simulatedPostureOverride == .tabletop)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: postureSymbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isSimulated ? DuoTheme.accent : DuoTheme.textSecondary)
+
+                    Text(postureLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+
+                    if let angleLabel {
+                        Text(angleLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    }
+
+                    if isSimulated {
+                        Circle()
+                            .fill(DuoTheme.accent)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(DuoTheme.surfaceElevated)
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isSimulated ? DuoTheme.accent.opacity(0.65) : DuoTheme.stroke,
+                                    lineWidth: 1
+                                )
+                        )
+                )
+                .contentShape(Capsule())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule()
-                    .fill(DuoTheme.surfaceElevated)
-                    .overlay(
-                        Capsule()
-                            .stroke(
-                                isSimulated ? DuoTheme.accent.opacity(0.65) : DuoTheme.stroke,
-                                lineWidth: 1
-                            )
-                    )
-            )
-            .contentShape(Capsule())
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityText)
+        } else {
+            EmptyView()
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityText)
     }
 
     private var menuSubtitle: String {

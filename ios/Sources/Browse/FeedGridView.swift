@@ -919,6 +919,7 @@ public struct MediaCardTile: View {
     public var showSourceBadge: Bool
     public var sourceLabel: String?
     public var onAccentColor: Color?
+    public var showTopTrailingBadge: Bool
     public var subtitleOverride: String?
     public var bottomTrailingBadgeOverride: String?
     public var onTap: () -> Void
@@ -932,6 +933,7 @@ public struct MediaCardTile: View {
         showSourceBadge: Bool = false,
         sourceLabel: String? = nil,
         onAccentColor: Color? = nil,
+        showTopTrailingBadge: Bool = true,
         subtitleOverride: String? = nil,
         bottomTrailingBadgeOverride: String? = nil,
         onTap: @escaping () -> Void
@@ -944,6 +946,7 @@ public struct MediaCardTile: View {
         self.showSourceBadge = showSourceBadge
         self.sourceLabel = sourceLabel
         self.onAccentColor = onAccentColor
+        self.showTopTrailingBadge = showTopTrailingBadge
         self.subtitleOverride = subtitleOverride
         self.bottomTrailingBadgeOverride = bottomTrailingBadgeOverride
         self.onTap = onTap
@@ -984,6 +987,7 @@ public struct MediaCardTile: View {
                     showSourceBadge: showSourceBadge,
                     sourceLabel: sourceLabel,
                     onAccentColor: onAccentColor,
+                    showTopTrailingBadge: showTopTrailingBadge,
                     bottomTrailingBadge: bottomTrailingBadge
                 )
                 VStack(alignment: .leading, spacing: 2) {
@@ -1144,7 +1148,7 @@ public struct FeedGridView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(DuoTheme.surface.opacity(0.75))
+        .background(DuoTheme.surface.opacity(0.75).ignoresSafeArea(edges: .horizontal))
     }
 
     private func handleCardTap(_ card: MediaCard, context: [MediaCard]) {
@@ -1359,11 +1363,12 @@ public struct FeedGridView: View {
                     Text("沉浸短视频流")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textPrimary)
+                        .lineLimit(1)
                 }
-                Text("已就绪 \(items.count) 条内容，支持上下滑切与全屏播放")
+                Text("已就绪 \(items.count) 条 · 上下滑切全屏播放")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
             Spacer(minLength: 8)
             Button {
@@ -1375,8 +1380,10 @@ public struct FeedGridView: View {
                 }
             } label: {
                 Label("沉浸刷", systemImage: "flame.fill")
+                    .lineLimit(1)
             }
             .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -1391,12 +1398,21 @@ public struct FeedGridView: View {
     }
 
     private func heroCardBanner(hero: MediaCard, contextList: [MediaCard]) -> some View {
-        Button {
+        let isCompactLandscape = !metrics.isRegularHeight && metrics.containerSize.width > metrics.containerSize.height
+        let heroHeight: CGFloat = {
+            if isCompactLandscape {
+                let baseHeight = metrics.contentSize.height > 0 ? metrics.contentSize.height : metrics.containerSize.height
+                return min(185, max(120, baseHeight * 0.42))
+            }
+            return metrics.supportsSideBySide ? 220 : 185
+        }()
+
+        return Button {
             handleCardTap(hero, context: contextList)
         } label: {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
-                    .frame(height: metrics.supportsSideBySide ? 220 : 185)
+                    .frame(height: heroHeight)
                     .overlay {
                         CoverAsyncImage(urlString: hero.cover, source: hero.source, loader: imageLoader, contentMode: .fill)
                     }
@@ -1453,6 +1469,7 @@ public struct FeedGridView: View {
                         Text(group.label)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
                             .frame(minWidth: 42, alignment: .leading)
 
                         ScrollView(.horizontal, showsIndicators: false) {

@@ -222,12 +222,28 @@ public final class PlaybackController: ObservableObject {
 
     // Background audio chapter queue & stage callbacks (wired by active stage or handled natively in background).
     public var backgroundEpisodeQueue: [Episode] = [] {
-        didSet { syncMiniBarMetadata() }
+        didSet {
+            syncMiniBarMetadata()
+            refreshRemoteCommandStates()
+        }
     }
     public var onPlaybackEnded: (() -> Void)?
     public var canAutoAdvanceNext: (() -> Bool)?
+    public var canAutoAdvancePrevious: (() -> Bool)?
     public var onRemoteNextTrack: (() -> Void)?
     public var onRemotePreviousTrack: (() -> Void)?
+
+    /// True when a real next episode, chapter, `nextCard`, or stage queue item is available for remote Next Track.
+    public var canRemoteNextTrack: Bool {
+        guard let currentSession = session, !needsExternalPlayer else { return false }
+        return hasNextBuiltInItem(for: currentSession) || (canAutoAdvanceNext?() ?? false)
+    }
+
+    /// True when a real previous episode, chapter, or stage queue item is available for remote Previous Track.
+    public var canRemotePreviousTrack: Bool {
+        guard let currentSession = session, !needsExternalPlayer else { return false }
+        return hasPreviousBuiltInItem(for: currentSession) || (canAutoAdvancePrevious?() ?? false)
+    }
     public var onToast: ((String) -> Void)?
     /// Invoked when PiP stops or fails to start so `AppStore` can suspend the Go core if the app is still backgrounded.
     public var onPiPStateEndedOrFailedInBackground: (() -> Void)?
@@ -266,6 +282,8 @@ public final class PlaybackController: ObservableObject {
     private var activeSurfaceOwnerID: UUID?
     private var subtitleAutoSelectAttemptedSessionId: String?
     private var lastAudioSessionMode: AVAudioSession.Mode?
+    private var hasActivatedAudioSession: Bool = false
+    private let audioSessionTokenBox = AudioSessionTokenBox()
     @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
     private var isRestoringFromPiP: Bool = false
 
@@ -307,7 +325,6 @@ public final class PlaybackController: ObservableObject {
         player.preventsDisplaySleepDuringVideoPlayback = true
 
         refreshExternalPlayerInstallCache()
-        configureAudioSession(isAudioMode: false)
         setupPlayerObservers()
         setupAudioSessionNotifications()
         setupForegroundNotifications()
@@ -415,14 +432,17 @@ public final class PlaybackController: ObservableObject {
         ownerID: UUID,
         onPlaybackEnded: (() -> Void)? = nil,
         canAutoAdvanceNext: (() -> Bool)? = nil,
+        canAutoAdvancePrevious: (() -> Bool)? = nil,
         onRemoteNextTrack: (() -> Void)? = nil,
         onRemotePreviousTrack: (() -> Void)? = nil
     ) {
         stageCallbacksOwnerID = ownerID
         self.onPlaybackEnded = onPlaybackEnded
         self.canAutoAdvanceNext = canAutoAdvanceNext
+        self.canAutoAdvancePrevious = canAutoAdvancePrevious
         self.onRemoteNextTrack = onRemoteNextTrack
         self.onRemotePreviousTrack = onRemotePreviousTrack
+        refreshRemoteCommandStates()
     }
 
     /// Clears stage-owned callbacks ONLY if `ownerID` is still the active stage owner.
@@ -432,8 +452,10 @@ public final class PlaybackController: ObservableObject {
         stageCallbacksOwnerID = nil
         onPlaybackEnded = nil
         canAutoAdvanceNext = nil
+        canAutoAdvancePrevious = nil
         onRemoteNextTrack = nil
         onRemotePreviousTrack = nil
+        refreshRemoteCommandStates()
         return true
     }
 
@@ -619,6 +641,7 @@ public final class PlaybackController: ObservableObject {
                 errorMessage = error.localizedDescription
                 errorAction = .retry
             }
+            refreshRemoteCommandStates()
         }
     }
 
@@ -679,6 +702,9 @@ public final class PlaybackController: ObservableObject {
             )
         } else {
             if shouldAutoPlay && player.timeControlStatus == .paused {
+                if lastAudioSessionMode == nil {
+                    configureAudioSession(isAudioMode: isAudioBackgroundActive)
+                }
                 applyEffectiveRate(startPlaying: true)
                 syncAudioPlayerPlayState()
                 updateNowPlayingInfo()
@@ -754,8 +780,11 @@ public final class PlaybackController: ObservableObject {
             cleanupDetachedPiPController(pip)
         }
 
-        updateRemoteCommandStates(isLive: false)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        deactivateAudioSession()
+        refreshRemoteCommandStates()
+        let nowPlayingCenter = MPNowPlayingInfoCenter.default()
+        nowPlayingCenter.nowPlayingInfo = nil
+        nowPlayingCenter.playbackState = .stopped
     }
 
     // MARK: - Transport & Controls
@@ -778,6 +807,9 @@ public final class PlaybackController: ObservableObject {
             updateNowPlayingInfo()
         } else {
             guard let item = player.currentItem else { return }
+            if lastAudioSessionMode == nil {
+                configureAudioSession(isAudioMode: isAudioBackgroundActive)
+            }
             shouldAutoPlayWhenReady = true
             if item.status != .readyToPlay && pendingSeekSec != nil {
                 // Seek will apply automatically on `.readyToPlay` and resume playback.
@@ -803,6 +835,9 @@ public final class PlaybackController: ObservableObject {
     /// Explicitly restarts the current VOD stream from 0:00 and begins playback without racing `isPlaying`.
     public func replayFromStart() {
         guard let currentSession = session, !currentSession.isLive else { return }
+        if lastAudioSessionMode == nil {
+            configureAudioSession(isAudioMode: isAudioBackgroundActive)
+        }
         endedFired = false
         shouldAutoPlayWhenReady = true
         seekRequestID &+= 1
@@ -1451,9 +1486,7 @@ public final class PlaybackController: ObservableObject {
         durationSec = Double(max(0, resolved.durationSec))
 
         let isAudioMode = card.source.isAudioMode || resolved.source.isAudioMode || card.isAudioFile
-        configureAudioSession(isAudioMode: isAudioMode)
         player.preventsDisplaySleepDuringVideoPlayback = !isAudioMode
-        updateRemoteCommandStates(isLive: resolved.isLive)
 
         if isAudioMode {
             if !resolved.episodes.isEmpty {
@@ -1476,6 +1509,11 @@ public final class PlaybackController: ObservableObject {
             shouldAutoPlayWhenReady = false
             errorMessage = "未获取到有效的播放地址"
             errorAction = .retry
+            deactivateAudioSession()
+            refreshRemoteCommandStates()
+            let nowPlayingCenter = MPNowPlayingInfoCenter.default()
+            nowPlayingCenter.nowPlayingInfo = nil
+            nowPlayingCenter.playbackState = .stopped
             return
         }
 
@@ -1487,9 +1525,15 @@ public final class PlaybackController: ObservableObject {
             needsExternalPlayer = true
             errorMessage = "当前流格式暂不支持内置播放器，请点击使用 Infuse / VLC 等外部播放器打开"
             errorAction = .none
-            updateNowPlayingInfo()
+            deactivateAudioSession()
+            refreshRemoteCommandStates()
+            let nowPlayingCenter = MPNowPlayingInfoCenter.default()
+            nowPlayingCenter.nowPlayingInfo = nil
+            nowPlayingCenter.playbackState = .stopped
             return
         }
+
+        configureAudioSession(isAudioMode: isAudioMode)
 
         var startSec: Double = 0
         if !resolved.isLive {
@@ -1507,6 +1551,7 @@ public final class PlaybackController: ObservableObject {
             autoPlay: autoPlay,
             generation: generation
         )
+        refreshRemoteCommandStates()
 
         isLoading = false
         lastProgressReportClock = ProcessInfo.processInfo.systemUptime
@@ -1795,6 +1840,25 @@ public final class PlaybackController: ObservableObject {
 
     // MARK: - Audio Session, Foreground & Remote Command Center
 
+    private final class AudioSessionTokenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: UInt64 = 0
+
+        @discardableResult
+        func advance() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            token &+= 1
+            return token
+        }
+
+        func isCurrent(_ candidate: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return token == candidate
+        }
+    }
+
     private static let audioSessionQueue = DispatchQueue(label: "com.smysle.duoflow.audioSession", qos: .userInitiated)
 
     private func configureAudioSession(
@@ -1803,24 +1867,47 @@ public final class PlaybackController: ObservableObject {
         completion: (@MainActor @Sendable () -> Void)? = nil
     ) {
         let mode: AVAudioSession.Mode = isAudioMode ? .spokenAudio : .moviePlayback
-        if !force && lastAudioSessionMode == mode {
+        if !force && lastAudioSessionMode == mode && hasActivatedAudioSession {
             completion?()
             return
         }
         lastAudioSessionMode = mode
-        Self.audioSessionQueue.async {
+        let tokenBox = audioSessionTokenBox
+        let token = tokenBox.advance()
+        Self.audioSessionQueue.async { [weak self] in
+            guard tokenBox.isCurrent(token) else { return }
             let audioSession = AVAudioSession.sharedInstance()
+            let succeeded: Bool
             do {
                 try audioSession.setCategory(.playback, mode: mode)
                 try audioSession.setActive(true)
+                succeeded = true
             } catch {
                 // Best-effort configuration (Simulator or background restrictions may fail silently).
+                succeeded = false
             }
-            if let completion {
-                Task { @MainActor in
-                    completion()
+            Task { @MainActor [weak self] in
+                guard let self, tokenBox.isCurrent(token) else { return }
+                if succeeded {
+                    self.lastAudioSessionMode = mode
+                    self.hasActivatedAudioSession = true
+                } else {
+                    self.lastAudioSessionMode = nil
                 }
+                completion?()
             }
+        }
+    }
+
+    private func deactivateAudioSession() {
+        guard hasActivatedAudioSession || lastAudioSessionMode != nil else { return }
+        lastAudioSessionMode = nil
+        hasActivatedAudioSession = false
+        let tokenBox = audioSessionTokenBox
+        let token = tokenBox.advance()
+        Self.audioSessionQueue.async {
+            guard tokenBox.isCurrent(token) else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
@@ -1917,7 +2004,7 @@ public final class PlaybackController: ObservableObject {
     private func setupRemoteCommandCenter() {
         let center = MPRemoteCommandCenter.shared()
 
-        center.playCommand.isEnabled = true
+        center.playCommand.isEnabled = false
         observerBag.addRemoteCommand(center.playCommand, target: center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.showsPauseControl else { return }
@@ -1926,7 +2013,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.pauseCommand.isEnabled = true
+        center.pauseCommand.isEnabled = false
         observerBag.addRemoteCommand(center.pauseCommand, target: center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.showsPauseControl else { return }
@@ -1935,7 +2022,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = false
         observerBag.addRemoteCommand(center.togglePlayPauseCommand, target: center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.togglePlayPause()
@@ -1943,7 +2030,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = false
         observerBag.addRemoteCommand(center.nextTrackCommand, target: center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemoteNextTrack()
@@ -1951,7 +2038,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = false
         observerBag.addRemoteCommand(center.previousTrackCommand, target: center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemotePreviousTrack()
@@ -1959,7 +2046,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = false
         observerBag.addRemoteCommand(center.changePlaybackPositionCommand, target: center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let target = posEvent.positionTime
@@ -1969,7 +2056,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.isEnabled = false
         center.skipForwardCommand.preferredIntervals = [15]
         observerBag.addRemoteCommand(center.skipForwardCommand, target: center.skipForwardCommand.addTarget { [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
@@ -1979,7 +2066,7 @@ public final class PlaybackController: ObservableObject {
             return .success
         })
 
-        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.isEnabled = false
         center.skipBackwardCommand.preferredIntervals = [15]
         observerBag.addRemoteCommand(center.skipBackwardCommand, target: center.skipBackwardCommand.addTarget { [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
@@ -1990,14 +2077,32 @@ public final class PlaybackController: ObservableObject {
         })
     }
 
-    private func updateRemoteCommandStates(isLive: Bool) {
+    public func refreshRemoteCommandStates() {
         let center = MPRemoteCommandCenter.shared()
+        guard let currentSession = session, !needsExternalPlayer, errorMessage == nil else {
+            center.playCommand.isEnabled = false
+            center.pauseCommand.isEnabled = false
+            center.togglePlayPauseCommand.isEnabled = false
+            center.changePlaybackPositionCommand.isEnabled = false
+            center.skipForwardCommand.isEnabled = false
+            center.skipBackwardCommand.isEnabled = false
+            center.nextTrackCommand.isEnabled = false
+            center.previousTrackCommand.isEnabled = false
+            return
+        }
+        let isLive = currentSession.isLive
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
         center.changePlaybackPositionCommand.isEnabled = !isLive
         center.skipForwardCommand.isEnabled = !isLive
         center.skipBackwardCommand.isEnabled = !isLive
+        center.nextTrackCommand.isEnabled = canRemoteNextTrack
+        center.previousTrackCommand.isEnabled = canRemotePreviousTrack
     }
 
     private func handleRemoteNextTrack() {
+        guard canRemoteNextTrack else { return }
         if let onRemoteNextTrack {
             onRemoteNextTrack()
             return
@@ -2006,6 +2111,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func handleRemotePreviousTrack() {
+        guard canRemotePreviousTrack else { return }
         if let onRemotePreviousTrack {
             onRemotePreviousTrack()
             return
@@ -2032,7 +2138,9 @@ public final class PlaybackController: ObservableObject {
         if let cachedArtwork {
             info[MPMediaItemPropertyArtwork] = cachedArtwork
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        let nowPlayingCenter = MPNowPlayingInfoCenter.default()
+        nowPlayingCenter.nowPlayingInfo = info
+        nowPlayingCenter.playbackState = isPlaying ? .playing : .paused
     }
 
     private func fetchNowPlayingArtwork(coverURL: String, source: CoreMode, generation: UInt64) {
@@ -2042,6 +2150,7 @@ public final class PlaybackController: ObservableObject {
 
         artworkTask = Task { @MainActor [weak self] in
             guard let uiImage = await loader.loadImage(rawURL: coverURL, source: source),
+                  uiImage.size.width > 0 && uiImage.size.height > 0,
                   !Task.isCancelled,
                   let self,
                   self.playGeneration == generation
@@ -2393,7 +2502,10 @@ public final class PlaybackController: ObservableObject {
         needsExternalPlayer = true
         errorMessage = error?.localizedDescription ?? fallbackMessage
         errorAction = .retry
-        updateNowPlayingInfo()
+        deactivateAudioSession()
+        refreshRemoteCommandStates()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
     }
 
     private func startPeriodicObserver() {
@@ -2511,6 +2623,16 @@ public final class PlaybackController: ObservableObject {
         let episodes = currentSession.episodes.isEmpty ? backgroundEpisodeQueue : currentSession.episodes
         if let idx = episodes.firstIndex(where: { $0.index == currentSession.currentEpisodeIndex }),
            idx + 1 < episodes.count
+        {
+            return true
+        }
+        return false
+    }
+
+    private func hasPreviousBuiltInItem(for currentSession: PlaySession) -> Bool {
+        let episodes = currentSession.episodes.isEmpty ? backgroundEpisodeQueue : currentSession.episodes
+        if let idx = episodes.firstIndex(where: { $0.index == currentSession.currentEpisodeIndex }),
+           idx > 0
         {
             return true
         }

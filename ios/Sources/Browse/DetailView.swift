@@ -1,6 +1,12 @@
 import SwiftUI
 
 public struct DetailView: View {
+    private enum EdgeSwipeLatch {
+        case undecided
+        case tracking
+        case ignored
+    }
+
     private static let episodesPerChunk = 30
 
     private let card: MediaCard
@@ -26,6 +32,9 @@ public struct DetailView: View {
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
     @State private var loadGeneration: Int = 0
+    @State private var edgeSwipeLatch: EdgeSwipeLatch = .undecided
+    @State private var edgeSwipeOffset: CGFloat = 0
+    @GestureState private var isEdgeSwipeActive: Bool = false
 
     public init(
         card: MediaCard,
@@ -119,22 +128,36 @@ public struct DetailView: View {
 
     public var body: some View {
         ZStack(alignment: .top) {
-            canvasBackground.ignoresSafeArea()
+            ZStack(alignment: .top) {
+                canvasBackground.ignoresSafeArea()
 
-            cinematicBackdrop
+                cinematicBackdrop
 
-            VStack(spacing: 0) {
-                topNavigationBar
+                VStack(spacing: 0) {
+                    topNavigationBar
 
-                if isLoading && detail == nil {
-                    loadingState
-                } else if let error, detail == nil {
-                    errorState(error)
-                } else if let detail {
-                    DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
-                        primaryDetailPane(detail: detail)
-                    } secondary: {
-                        secondaryDetailPane(detail: detail)
+                    if isLoading && detail == nil {
+                        loadingState
+                    } else if let error, detail == nil {
+                        errorState(error)
+                    } else if let detail {
+                        DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
+                            primaryDetailPane(detail: detail)
+                        } secondary: {
+                            secondaryDetailPane(detail: detail)
+                        }
+                    }
+                }
+            }
+            .offset(x: edgeSwipeOffset)
+        }
+        .simultaneousGesture(edgeSwipeBackGesture)
+        .onChange(of: isEdgeSwipeActive) { _, active in
+            if !active {
+                edgeSwipeLatch = .undecided
+                if edgeSwipeOffset != 0 {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        edgeSwipeOffset = 0
                     }
                 }
             }
@@ -143,6 +166,55 @@ public struct DetailView: View {
         .task(id: card.uniqueKey) {
             await loadDetail(for: card)
         }
+    }
+
+    private var edgeSwipeBackGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .updating($isEdgeSwipeActive) { value, state, _ in
+                if value.startLocation.x <= 22 {
+                    state = true
+                }
+            }
+            .onChanged { value in
+                guard value.startLocation.x <= 22 else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                switch edgeSwipeLatch {
+                case .undecided:
+                    if dx > 0 && dx > abs(dy) * 1.6 {
+                        edgeSwipeLatch = .tracking
+                        edgeSwipeOffset = max(0, dx)
+                    } else {
+                        edgeSwipeLatch = .ignored
+                    }
+                case .tracking:
+                    edgeSwipeOffset = max(0, dx)
+                case .ignored:
+                    break
+                }
+            }
+            .onEnded { value in
+                let wasTracking = (edgeSwipeLatch == .tracking)
+                edgeSwipeLatch = .undecided
+                guard wasTracking else {
+                    if edgeSwipeOffset != 0 {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            edgeSwipeOffset = 0
+                        }
+                    }
+                    return
+                }
+                let dx = value.translation.width
+                let predictedWidth = value.predictedEndTranslation.width
+                if dx > 76 || predictedWidth > 130 {
+                    edgeSwipeOffset = 0
+                    onClose()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        edgeSwipeOffset = 0
+                    }
+                }
+            }
     }
 
     // MARK: - Cinematic Top Backdrop & Gradient Scrim
@@ -190,7 +262,7 @@ public struct DetailView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .ignoresSafeArea(edges: .top)
+        .ignoresSafeArea(edges: [.top, .horizontal])
         .allowsHitTesting(false)
     }
 
@@ -204,6 +276,7 @@ public struct DetailView: View {
                         .font(.subheadline.weight(.semibold))
                     Text("返回")
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(DuoTheme.textPrimary)
                 .padding(.horizontal, 12)
@@ -213,8 +286,12 @@ public struct DetailView: View {
                         .fill(DuoTheme.surfaceElevated.opacity(0.86))
                         .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
                 )
+                .frame(minHeight: 38)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
 
             Text(displayCard.title)
                 .font(.subheadline.weight(.semibold))
@@ -227,9 +304,9 @@ public struct DetailView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(canvasBackground.opacity(0.68))
+        .background(canvasBackground.opacity(0.68).ignoresSafeArea(edges: [.top, .horizontal]))
         .overlay(alignment: .bottom) {
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
         }
     }
 
@@ -315,6 +392,8 @@ public struct DetailView: View {
                 Text(modeLabel(for: displayCard.source))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(DuoTheme.onAccentColor(for: displayCard.source, modeInfos: modeInfos))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(accent))
@@ -323,6 +402,8 @@ public struct DetailView: View {
                     Text("预约中")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(DuoTheme.background)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(DuoTheme.warning))
@@ -330,6 +411,7 @@ public struct DetailView: View {
                     Text(displayCard.badge)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(DuoTheme.textSecondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(DuoTheme.surfaceElevated))
