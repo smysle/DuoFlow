@@ -38,6 +38,7 @@ sealed interface UpdateUi {
         val path: String,
         val needsPermission: Boolean = false,
         val installing: Boolean = false,
+        val permissionAttempted: Boolean = false,
     ) : UpdateUi
     /** With [update], retrying downloads it again; without, it checks again. */
     data class Failed(val message: String, val update: TvUpdate? = null) : UpdateUi
@@ -265,20 +266,26 @@ object ApkInstall {
         }
     }
 
-    /** The system page that lets this app install packages; false when the box has none. */
-    fun openPermissionSettings(context: Context): Boolean {
-        val pkgUri = Uri.parse("package:${context.packageName}")
-        val intents = listOf(
+    internal fun permissionSettingsIntents(packageName: String): List<Intent> {
+        val pkgUri = Uri.parse("package:$packageName")
+        return listOf(
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri),
             // Android 8 Leanback TvSettings often omits <data android:scheme="package"/> on its filter.
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
-            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            // Xiaomi MIUI TV and domestic TV ROMs often omit MANAGE_UNKNOWN_APP_SOURCES and place the
+            // install toggle under app details, global security settings, app list, or root settings.
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
         )
-        return intents.any { intent ->
+    }
+
+    /** The system page that lets this app install packages; false when the box has none. */
+    fun openPermissionSettings(context: Context): Boolean =
+        permissionSettingsIntents(context.packageName).any { intent ->
             runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
         }
-    }
 }
 
 /** Receives [PackageInstaller.Session.commit] results and opens the system confirmation UI. */

@@ -203,6 +203,10 @@ func pluginSubtitle(m plugin.Manifest) string {
 	if strings.TrimSpace(m.ID) == "dongpian" {
 		return "懂片帝 · AI 找片 · 影视 · 短剧"
 	}
+	catalogLbl := "影视库"
+	if m.EffectiveGroup() == plugin.GroupReadListen || strings.TrimSpace(m.ID) == "radio" {
+		catalogLbl = "电台库"
+	}
 	parts := []string{pluginDisplayLabel(m)}
 	for _, entry := range []struct {
 		capName string
@@ -210,7 +214,7 @@ func pluginSubtitle(m plugin.Manifest) string {
 	}{
 		{plugin.CapAISearch, "AI 找片"},
 		{plugin.CapHome, "推荐"},
-		{plugin.CapCatalog, "影视库"},
+		{plugin.CapCatalog, catalogLbl},
 		{plugin.CapShortDrama, "短剧"},
 		{plugin.CapCalendar, "追剧周表"},
 	} {
@@ -222,7 +226,7 @@ func pluginSubtitle(m plugin.Manifest) string {
 		}
 	}
 	if len(parts) == 1 {
-		parts = append(parts, "影视库")
+		parts = append(parts, catalogLbl)
 	}
 	return strings.Join(parts, " · ")
 }
@@ -793,6 +797,22 @@ func (p *pluginApp) initImages(a *app) {
 			req.Header.Del("Referer")
 		}
 		resp, err := hc.Do(req)
+		if (err != nil || (resp != nil && resp.StatusCode != http.StatusOK)) && !direct && !isLoopbackURLHost(u.Hostname()) {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer dcancel()
+			if dreq, derr := http.NewRequestWithContext(dctx, http.MethodGet, u.String(), nil); derr == nil {
+				dreq.Header.Set("User-Agent", pluginWebUserAgent)
+				if referer != "" {
+					dreq.Header.Set("Referer", referer)
+				}
+				if dresp, derr := pluginDirectMediaClient().Do(dreq); derr == nil {
+					resp, err = dresp, nil
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1637,6 +1657,8 @@ func pluginKindLabel(kind string) string {
 		return "综艺"
 	case "short_drama":
 		return "短剧"
+	case "radio":
+		return "电台"
 	default:
 		return ""
 	}

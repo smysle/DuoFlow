@@ -325,6 +325,153 @@ func (st *settingsStore) writeLocked(s settingsState) error {
 	return writeAtomic0600(st.path, raw)
 }
 
+var machineLocalSettingsKeys = []string{
+	"adminToken",
+	"adminAddr",
+	"companionPort",
+	"companionBind",
+	"bindAddr",
+	"proxyUrl",
+	"companion",
+	"mode",
+	"downloadDir",
+	"extPlayerPath",
+	"fqSidecarUrl",
+	"fqSidecarAllowRemote",
+	"fqSidecarChapterPath",
+	"hgSignerToken",
+	"hgSourceReader",
+}
+
+// ExportBackupSettings serializes settings.json while stripping machine-local
+// network/token/path keys so backups stay portable across hosts.
+func (st *settingsStore) ExportBackupSettings() (json.RawMessage, error) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+
+	doc := make(map[string]any, len(st.extra)+6)
+	for k, v := range st.extra {
+		doc[k] = v
+	}
+	blocks := st.cur.DanmakuBlock
+	if blocks == nil {
+		blocks = []string{}
+	}
+	doc["serverName"] = st.cur.ServerName
+	doc["tiktokRegion"] = st.cur.TikTokRegion
+	doc["danmakuBlock"] = blocks
+	// Strip TTS API key in portable settings backups to match desktop keepLocal.
+	safeTTS := st.cur.TTS
+	safeTTS.APIKey = ""
+	doc["tts"] = safeTTS
+	if safeTTS.APIURL != "" || safeTTS.Model != "" || safeTTS.Voice != "" {
+		doc["fqTTS"] = persistedFQTTSMirror{
+			Provider:      safeTTS.Provider,
+			OpenAIBaseURL: safeTTS.APIURL,
+			OpenAIModel:   safeTTS.Model,
+			OpenAIVoice:   safeTTS.Voice,
+		}
+	}
+	for _, k := range machineLocalSettingsKeys {
+		delete(doc, k)
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
+}
+
+// MergeBackupSettings safely merges incoming backup settings while preserving
+// machine-local bind addresses, admin tokens, proxyUrl, and existing secrets.
+func (st *settingsStore) MergeBackupSettings(raw json.RawMessage) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return st.ProxyURL(), nil
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return "", errBadInput("备份中的 settings 格式无效：" + err.Error())
+	}
+	for _, k := range machineLocalSettingsKeys {
+		delete(all, k)
+	}
+
+	var incoming struct {
+		ServerName   string                `json:"serverName"`
+		TikTokRegion string                `json:"tiktokRegion"`
+		DanmakuBlock []string              `json:"danmakuBlock"`
+		TTS          *persistedTTS         `json:"tts"`
+		FQTTS        *persistedFQTTSMirror `json:"fqTTS"`
+	}
+	_ = json.Unmarshal(raw, &incoming)
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	next := st.cur
+	next.DanmakuBlock = cleanStringList(append(append([]string{}, st.cur.DanmakuBlock...), incoming.DanmakuBlock...))
+	if v := strings.TrimSpace(incoming.ServerName); v != "" {
+		next.ServerName = v
+	}
+	if v := strings.ToUpper(strings.TrimSpace(incoming.TikTokRegion)); v != "" {
+		next.TikTokRegion = v
+	}
+	if incoming.TTS != nil {
+		if p := strings.ToLower(strings.TrimSpace(incoming.TTS.Provider)); p != "" {
+			next.TTS.Provider = p
+		}
+		if u := strings.TrimSpace(incoming.TTS.APIURL); u != "" {
+			next.TTS.APIURL = u
+		}
+		if m := strings.TrimSpace(incoming.TTS.Model); m != "" {
+			next.TTS.Model = m
+		}
+		if v := strings.TrimSpace(incoming.TTS.Voice); v != "" {
+			next.TTS.Voice = v
+		}
+		if k := strings.TrimSpace(incoming.TTS.APIKey); k != "" && k != clearSecretSentinel {
+			next.TTS.APIKey = k
+		}
+	} else if incoming.FQTTS != nil {
+		if p := strings.ToLower(strings.TrimSpace(incoming.FQTTS.Provider)); p != "" {
+			next.TTS.Provider = p
+		}
+		if u := strings.TrimSpace(incoming.FQTTS.OpenAIBaseURL); u != "" {
+			next.TTS.APIURL = u
+		}
+		if m := strings.TrimSpace(incoming.FQTTS.OpenAIModel); m != "" {
+			next.TTS.Model = m
+		}
+		if v := strings.TrimSpace(incoming.FQTTS.OpenAIVoice); v != "" {
+			next.TTS.Voice = v
+		}
+	}
+	next.TTS = normalizePersistedTTS(next.TTS)
+
+	delete(all, "serverName")
+	delete(all, "tiktokRegion")
+	delete(all, "danmakuBlock")
+	delete(all, "tts")
+	delete(all, "fqTTS")
+
+	nextExtra := make(map[string]json.RawMessage, len(st.extra)+len(all))
+	for k, v := range st.extra {
+		nextExtra[k] = v
+	}
+	for k, v := range all {
+		nextExtra[k] = v
+	}
+	prevExtra := st.extra
+	st.extra = nextExtra
+	if err := st.writeLocked(next); err != nil {
+		st.extra = prevExtra
+		return "", err
+	}
+	st.cur = next
+	return next.ProxyURL, nil
+}
+
 func writeAtomic0600(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

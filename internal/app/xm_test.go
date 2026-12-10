@@ -867,6 +867,28 @@ func TestMyXimalayaBrowseDetailPlaybackPageAdvanceAndDrawers(t *testing.T) {
 	}
 }
 
+func TestMyXimalayaRefreshEmptyRankBoards(t *testing.T) {
+	svc := newFakeXMService()
+	svc.boards = nil
+	a, tt, _, _ := newXMTestApp(t, svc)
+	a.switchMode(modeXimalaya)
+	a.xmSelectRoot(xmRootRank)
+	waitXM(t, a, tt, "empty rank response", func() bool { return a.xm.boardsLoaded })
+
+	svc.mu.Lock()
+	for i := 1; i <= 100; i++ {
+		svc.boards = append(svc.boards, xm.RankBoard{TypeID: 14, ClusterID: i, Title: fmt.Sprintf("新品榜 · 分类%d", i)})
+	}
+	svc.mu.Unlock()
+	if err := tt.Click("刷新榜单"); err != nil {
+		t.Fatal(err)
+	}
+	waitXM(t, a, tt, "rank albums after refresh", func() bool { return len(a.xm.rankAlbums) > 0 })
+	if !tt.HasText("#1") {
+		t.Fatal("rank filters pushed the first album out of view")
+	}
+}
+
 func TestMyXimalayaSubscriptionAuthAndHubResume(t *testing.T) {
 	a, tt, svc, tracker := newXMTestApp(t, nil)
 	a.switchMode(modeXimalaya)
@@ -1363,4 +1385,193 @@ func TestMyXimalayaMineAndHistoryDockNavigation(t *testing.T) {
 	if got := tracker.last().Position(); got != 185*time.Second {
 		t.Fatalf("resumed position = %v, want 185s", got)
 	}
+}
+
+func TestMyXimalayaCrossModeBackgroundPlayback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	t.Run("keeps playing, checkpoints, updates tray and auto-advances while reading in modeFanqie", func(t *testing.T) {
+		svc := newFakeXMService()
+		svc.mu.Lock()
+		src200 := svc.playSources["90200"]
+		src200.RequiresQuota = true
+		svc.playSources["90200"] = src200
+		svc.mu.Unlock()
+
+		a, tt, _, tracker := newXMTestApp(t, svc)
+		t.Cleanup(func() { a.fqClose() })
+
+		a.switchMode(modeXimalaya)
+		waitXM(t, a, tt, "recommend feed", func() bool { return a.xm != nil && a.xm.feedLoaded })
+		a.xmOpenAlbum(svc.albums["1001"])
+		waitXM(t, a, tt, "album detail & tracks", func() bool {
+			top := a.xm.top()
+			return top != nil && top.detail != nil && top.detail.detailLoaded && top.detail.tracksLoaded
+		})
+
+		a.xmPlayFromDetail(a.xm.top().detail, 199, 0)
+		waitXM(t, a, tt, "track 90200 playing", func() bool {
+			return a.xm.player.audio != nil && !a.xm.player.loading && a.xm.player.track.ID == "90200"
+		})
+		aud200 := tracker.last()
+		if aud200 == nil || !aud200.Playing() {
+			t.Fatal("track 90200 did not start playing")
+		}
+
+		// Switch to MyFanqie to read a novel while listening.
+		a.switchMode(modeFanqie)
+		if a.mode != modeFanqie {
+			t.Fatalf("mode = %v, want modeFanqie", a.mode)
+		}
+		if !a.xmActivelyPlaying() || !aud200.Playing() {
+			t.Fatal("switching to modeFanqie stopped background Ximalaya playback")
+		}
+		if a.xm.player.bgStop == nil {
+			t.Fatal("background Ximalaya tick loop did not start after leaving modeXimalaya")
+		}
+		if info, showing := mygo.NowPlaying.Info(); !showing || info.State != mygo.PlaybackPlaying || info.Title != "第200集 宇宙闪烁" {
+			t.Fatalf("NowPlaying lost after switching to modeFanqie: showing=%v info=%+v", showing, info)
+		}
+		if a.playToggle() == nil {
+			t.Fatal("playToggle() returned nil while Ximalaya is actively playing in background")
+		}
+		var labels []string
+		for _, item := range a.trayMenuItems() {
+			if item.Label != "" {
+				labels = append(labels, item.Label)
+			}
+		}
+		for _, want := range []string{"第200集 宇宙闪烁", tl("暂停"), tl("上一集"), tl("下一集"), tl("停止")} {
+			if !slices.Contains(labels, want) {
+				t.Fatalf("trayMenuItems() = %v, missing %q", labels, want)
+			}
+		}
+
+		// Checkpoint progress and accrue quota while still in modeFanqie.
+		aud200.mu.Lock()
+		aud200.position = 75 * time.Second
+		aud200.mu.Unlock()
+		a.xm.player.lastReportAt = time.Now().Add(-xmCheckpointEvery - time.Second)
+		a.xm.player.listenLastTick = time.Now().Add(-xmListenMaxTickDt)
+		a.xmBgTick()
+		waitXM(t, a, tt, "background progress checkpoint", func() bool {
+			svc.mu.Lock()
+			defer svc.mu.Unlock()
+			for _, r := range svc.reported {
+				if r.TrackID == "90200" && r.PositionSec == 75 {
+					return true
+				}
+			}
+			return false
+		})
+		if a.xm.player.listenAcc <= 0 {
+			t.Fatal("background listen quota did not accrue while in modeFanqie")
+		}
+
+		// Auto-advance across the 200-track page boundary while remaining in modeFanqie.
+		aud200.setEnded(true)
+		a.xmBgTick()
+		waitXM(t, a, tt, "background auto-advance to track 90201", func() bool {
+			return a.xm.player.track.ID == "90201" && a.xm.player.audio != nil && !a.xm.player.loading
+		})
+		if a.mode != modeFanqie {
+			t.Fatalf("mode changed to %v during background auto-advance, want modeFanqie", a.mode)
+		}
+		if a.xm.player.queuePage != 2 || !tracker.last().Playing() {
+			t.Fatalf("background auto-advance state: page=%d playing=%v", a.xm.player.queuePage, tracker.last().Playing())
+		}
+		if info, showing := mygo.NowPlaying.Info(); !showing || info.Title != "第201集 黑暗森林法则" {
+			t.Fatalf("NowPlaying after background auto-advance: showing=%v info=%+v", showing, info)
+		}
+
+		// Returning to modeXimalaya stops the background loop without interrupting playback.
+		a.switchMode(modeXimalaya)
+		if a.xm.player.bgStop != nil {
+			t.Fatal("background tick loop stayed running after returning to modeXimalaya")
+		}
+		if !tracker.last().Playing() {
+			t.Fatal("returning to modeXimalaya interrupted active audio")
+		}
+	})
+
+	t.Run("pauses cleanly on auto-playing modeDouyin, video conflict, stealth hide, and tray pause", func(t *testing.T) {
+		a, tt, svc, tracker := newXMTestApp(t, nil)
+		t.Cleanup(func() {
+			a.fqClose()
+			a.biliClose()
+		})
+
+		aud := startXMQuotaPlayback(t, a, tt, svc, tracker, "90001")
+		if !aud.Playing() {
+			t.Fatal("track 90001 did not start playing")
+		}
+
+		// Browse-first modeFanqie keeps audio playing; switching into auto-playing modeDouyin pauses it.
+		a.switchMode(modeFanqie)
+		if !a.xmActivelyPlaying() {
+			t.Fatal("modeFanqie should keep Ximalaya playing")
+		}
+		a.switchMode(modeDouyin)
+		if !a.xm.player.paused || aud.Playing() {
+			t.Fatal("switching to auto-playing modeDouyin did not pause background Ximalaya")
+		}
+		if a.xm.player.bgStop != nil {
+			t.Fatal("background tick loop stayed running after pausing for modeDouyin")
+		}
+
+		// Resume in browse-first modeBili, then start a Bili video player -> Ximalaya pauses automatically.
+		a.switchMode(modeXimalaya)
+		a.xmSetPaused(false)
+		if !a.xmActivelyPlaying() {
+			t.Fatal("failed to resume Ximalaya")
+		}
+		a.switchMode(modeBili)
+		if !a.xmActivelyPlaying() {
+			t.Fatal("browsing modeBili grid should keep Ximalaya playing until a video starts")
+		}
+		a.bili.stack = []*biliPage{{kind: biliPagePlayer}}
+		a.bili.player = &biliPlayer{paused: false, finished: false}
+		a.xmBgTick()
+		if !a.xm.player.paused || aud.Playing() {
+			t.Fatal("starting Bili video playback did not pause background Ximalaya")
+		}
+		a.bili.stack = nil
+		a.bili.player = nil
+
+		// Stealth mode pauses & restores background Ximalaya while reading in modeFanqie.
+		a.switchMode(modeFanqie)
+		a.xmSetPaused(false)
+		if !a.xmActivelyPlaying() {
+			t.Fatal("failed to resume background Ximalaya in modeFanqie")
+		}
+		a.stealthPausePlayback(nil)
+		if !a.xm.player.paused || aud.Playing() || a.stealth.resume == nil {
+			t.Fatalf("stealthPausePlayback did not pause background Ximalaya: paused=%v playing=%v resume=%v", a.xm.player.paused, aud.Playing(), a.stealth.resume != nil)
+		}
+		a.stealthRestorePlayback(false)
+		if a.xm.player.paused || !aud.Playing() {
+			t.Fatal("stealthRestorePlayback did not resume background Ximalaya")
+		}
+
+		// Tray hide respects trayKeepsPlaying while in modeFanqie.
+		a.trayKeepsPlaying = true
+		a.pauseForTray()
+		if !a.xmActivelyPlaying() {
+			t.Fatal("pauseForTray paused Ximalaya when trayKeepsPlaying=true")
+		}
+		a.trayKeepsPlaying = false
+		a.pauseForTray()
+		if !a.xm.player.paused || aud.Playing() {
+			t.Fatal("pauseForTray did not pause background Ximalaya when trayKeepsPlaying=false")
+		}
+		var pausedLabels []string
+		for _, item := range a.trayMenuItems() {
+			if item.Label != "" {
+				pausedLabels = append(pausedLabels, item.Label)
+			}
+		}
+		if !slices.Contains(pausedLabels, tl("播放")) {
+			t.Fatalf("trayMenuItems() after pause = %v, want %q", pausedLabels, tl("播放"))
+		}
+	})
 }

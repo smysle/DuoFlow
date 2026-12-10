@@ -222,4 +222,213 @@ if PATH="$fake_bin:$PATH" MYDOUYIN_REPO="$repo" MOCK_PUB_LOG="$pub_log" \
   exit 1
 fi
 
+# 8. R2 SigV4 pruning across release, companion, tvbox, and plugins scopes preserves
+#    sibling root alma-go-* objects, active manifests, and deletes superseded versions.
+cat >"$tmp/prune_check.go" <<'GO'
+//go:build ignore
+
+package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+func main() {
+	pruneBin := os.Args[1]
+	workDir := os.Args[2]
+
+	var mu sync.Mutex
+	store := map[string][]byte{
+		"alma-go-0.12.190-darwin-arm64.tar.gz":                []byte("root-almago"),
+		"mydouyin/hg-playback.json":                           []byte("{}"),
+		"mydouyin/install.sh":                                 []byte("sh"),
+		"mydouyin/install.ps1":                                []byte("ps1"),
+		"mydouyin/install-companion.sh":                       []byte("comp-sh"),
+		"mydouyin/mydouyin-0.3.1-to-0.3.2-darwin-arm64.delta": []byte("old-delta"),
+		"mydouyin/mydouyin-0.3.2-darwin-arm64.tar.gz":         []byte("old-tar"),
+		"mydouyin/mydouyin-setup-0.3.2-amd64.exe":             []byte("old-setup"),
+		"mydouyin/mydouyin-tv-0.3.2-universal.apk":            []byte("old-apk"),
+		"mydouyin/mydouyin_0.3.2_amd64.deb":                   []byte("old-deb"),
+		"mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta": []byte("cur-delta"),
+		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz":         []byte("cur-tar"),
+		"mydouyin/mydouyin-setup-0.3.3-amd64.exe":             []byte("cur-setup"),
+		"mydouyin/mydouyin-tv-0.3.3-universal.apk":            []byte("cur-apk"),
+		"mydouyin/mydouyin-tv-api22-0.3.3-arm64-v8a.apk":      []byte("cur-apk22"),
+		"mydouyin/mydouyin_0.3.3_amd64.deb":                   []byte("cur-deb"),
+		"mydouyin/mydouyin-0.3.3-1.x86_64.rpm":                []byte("cur-rpm"),
+		"mydouyin/update-darwin-arm64.json": []byte(`{
+  "version": "0.3.3",
+  "url": "https://dl.example.invalid/mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
+  "deltas": [{"from": "0.3.2", "url": "https://dl.example.invalid/mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta"}]
+}`),
+		"mydouyin/SHA256SUMS": []byte(strings.Join([]string{
+			strings.Repeat("1", 64) + "  install.sh",
+			strings.Repeat("2", 64) + "  mydouyin-0.3.2-darwin-arm64.tar.gz",
+			strings.Repeat("3", 64) + "  mydouyin-0.3.3-darwin-arm64.tar.gz",
+		}, "\n") + "\n"),
+		"mydouyin/mydouyin-companion-0.3.2-linux-amd64.tar.gz": []byte("old-comp"),
+		"mydouyin/mydouyin-companion-0.3.3-linux-amd64.tar.gz": []byte("cur-comp"),
+		"mydouyin/companion-latest.json": []byte(`{
+  "version": "0.3.3",
+  "packages": {"linux-amd64": {"url": "https://dl.example.invalid/mydouyin/mydouyin-companion-0.3.3-linux-amd64.tar.gz"}}
+}`),
+		"mydouyin/tvbox-engine-1.3.2-jvm.zip":       []byte("old-tvbox"),
+		"mydouyin/tvbox-engine-1.3.2-source.tar.gz": []byte("old-tvbox-src"),
+		"mydouyin/tvbox-engine-1.3.3-jvm.zip":       []byte("cur-tvbox"),
+		"mydouyin/tvbox-engine-1.3.3-source.tar.gz": []byte("cur-tvbox-src"),
+		"mydouyin/tvbox-engine.json": []byte(`{
+  "version": "1.3.3",
+  "packages": {"jvm": {"url": "https://dl.example.invalid/mydouyin/tvbox-engine-1.3.3-jvm.zip"}}
+}`),
+		"mydouyin/plugins/dist/radio-0.1.0.mdp":    []byte("old-radio"),
+		"mydouyin/plugins/dist/radio-0.1.1.mdp":    []byte("cur-radio"),
+		"mydouyin/plugins/dist/dongpian-0.1.3.mdp": []byte("cur-dongpian"),
+		"mydouyin/plugins/plugins/radio/icon.png":  []byte("icon"),
+		"mydouyin/plugins/index.json": []byte(`{
+  "plugins": [
+    {"id": "dongpian", "version": "0.1.3", "downloadUrl": "https://dl.example.invalid/mydouyin/plugins/dist/dongpian-0.1.3.mdp"},
+    {"id": "radio", "version": "0.1.1", "downloadUrl": "https://dl.example.invalid/mydouyin/plugins/dist/radio-0.1.1.mdp"}
+  ]
+}`),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=test-ak/") {
+			http.Error(w, "missing auth", http.StatusForbidden)
+			return
+		}
+		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/almago-releases"), "/")
+		mu.Lock()
+		defer mu.Unlock()
+		if key == "" && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			pfx := r.URL.Query().Get("prefix")
+			delim := r.URL.Query().Get("delimiter")
+			var keys []string
+			for k := range store {
+				if !strings.HasPrefix(k, pfx) {
+					continue
+				}
+				rest := strings.TrimPrefix(k, pfx)
+				if delim == "/" && strings.Contains(rest, "/") {
+					continue
+				}
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			var buf bytes.Buffer
+			buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>`)
+			for _, k := range keys {
+				var esc bytes.Buffer
+				_ = xml.EscapeText(&esc, []byte(k))
+				fmt.Fprintf(&buf, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", esc.String(), len(store[k]))
+			}
+			buf.WriteString(`</ListBucketResult>`)
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			b, ok := store[key]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodDelete:
+			delete(store, key)
+			w.WriteHeader(http.StatusNoContent)
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			store[key] = b
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "bad method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(workDir, "prune-mygo.json")
+	cfg := fmt.Sprintf(`{"name":"MyDouyin","version":"0.3.3","updates":{"url":"https://dl.example.invalid/mydouyin","deltas":1,"s3":{"bucket":"almago-releases","prefix":"mydouyin","endpoint":%q}}}`, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		panic(err)
+	}
+
+	run := func(args ...string) {
+		cmd := exec.Command(pruneBin, append([]string{"-config", cfgPath}, args...)...)
+		cmd.Env = append(os.Environ(), "AWS_ACCESS_KEY_ID=test-ak", "AWS_SECRET_ACCESS_KEY=test-sk", "ALMAGO_R2_ENV="+filepath.Join(workDir, "no.env"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "prune %v failed: %v\n%s\n", args, err, out)
+			os.Exit(1)
+		}
+	}
+
+	before := len(store)
+	run("-scope", "all", "-dry-run")
+	if len(store) != before {
+		fmt.Fprintf(os.Stderr, "dry-run mutated store: %d -> %d\n", before, len(store))
+		os.Exit(1)
+	}
+
+	run("-scope", "all")
+
+	for _, gone := range []string{
+		"mydouyin/mydouyin-0.3.1-to-0.3.2-darwin-arm64.delta",
+		"mydouyin/mydouyin-0.3.2-darwin-arm64.tar.gz",
+		"mydouyin/mydouyin-setup-0.3.2-amd64.exe",
+		"mydouyin/mydouyin-tv-0.3.2-universal.apk",
+		"mydouyin/mydouyin_0.3.2_amd64.deb",
+		"mydouyin/mydouyin-companion-0.3.2-linux-amd64.tar.gz",
+		"mydouyin/tvbox-engine-1.3.2-jvm.zip",
+		"mydouyin/tvbox-engine-1.3.2-source.tar.gz",
+		"mydouyin/plugins/dist/radio-0.1.0.mdp",
+	} {
+		if _, ok := store[gone]; ok {
+			fmt.Fprintf(os.Stderr, "expected %s to be deleted\n", gone)
+			os.Exit(1)
+		}
+	}
+	for _, kept := range []string{
+		"alma-go-0.12.190-darwin-arm64.tar.gz",
+		"mydouyin/hg-playback.json",
+		"mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta",
+		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
+		"mydouyin/mydouyin-setup-0.3.3-amd64.exe",
+		"mydouyin/mydouyin-tv-0.3.3-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.3.3-arm64-v8a.apk",
+		"mydouyin/mydouyin_0.3.3_amd64.deb",
+		"mydouyin/mydouyin-0.3.3-1.x86_64.rpm",
+		"mydouyin/mydouyin-companion-0.3.3-linux-amd64.tar.gz",
+		"mydouyin/tvbox-engine-1.3.3-jvm.zip",
+		"mydouyin/tvbox-engine-1.3.3-source.tar.gz",
+		"mydouyin/plugins/dist/radio-0.1.1.mdp",
+		"mydouyin/plugins/dist/dongpian-0.1.3.mdp",
+		"mydouyin/plugins/plugins/radio/icon.png",
+	} {
+		if _, ok := store[kept]; !ok {
+			fmt.Fprintf(os.Stderr, "protected key deleted: %s (have=%v)\n", kept, slices.Sorted(maps.Keys(store)))
+			os.Exit(1)
+		}
+	}
+	if strings.Contains(string(store["mydouyin/SHA256SUMS"]), "0.3.2-darwin-arm64.tar.gz") {
+		fmt.Fprintf(os.Stderr, "stale line remained in SHA256SUMS: %s\n", store["mydouyin/SHA256SUMS"])
+		os.Exit(1)
+	}
+}
+GO
+go build -o "$tmp/prune-r2" "$script_dir/prune-r2.go"
+go run "$tmp/prune_check.go" "$tmp/prune-r2" "$tmp"
+
 echo "PASS: test-build-release.sh"

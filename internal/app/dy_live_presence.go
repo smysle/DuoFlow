@@ -1,0 +1,402 @@
+package app
+
+import (
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/dy"
+	"douyin/internal/hub"
+)
+
+const (
+	dyFilterAll   = ""
+	dyFilterLive  = "live"
+	dyFilterVideo = "video"
+)
+
+func dyLiveIDOf(v dy.Video) string {
+	if v.Live == nil {
+		return ""
+	}
+	rid := strings.TrimSpace(v.Live.WebRID)
+	if rid == "" {
+		rid = strings.TrimSpace(v.Live.RoomID)
+	}
+	if rid == "" {
+		rid = strings.TrimPrefix(strings.TrimSpace(v.ID), "live:")
+	}
+	if rid == "" {
+		return ""
+	}
+	return "live:" + rid
+}
+
+func dyLiveKey(v dy.Video) string {
+	if v.Live == nil {
+		return v.ID
+	}
+	if v.Live.WebRID != "" {
+		return "web:" + v.Live.WebRID
+	}
+	if v.Live.RoomID != "" {
+		return "room:" + v.Live.RoomID
+	}
+	if v.AuthorID != "" {
+		return "author:" + v.AuthorID
+	}
+	return v.ID
+}
+
+func normalizeLiveCardVideo(v dy.Video) dy.Video {
+	if v.Live == nil {
+		return v
+	}
+	if id := dyLiveIDOf(v); id != "" {
+		v.ID = id
+	}
+	if strings.TrimSpace(v.Desc) == "" && v.Author != "" {
+		v.Desc = v.Author + "的直播"
+	}
+	if v.Cover == "" {
+		v.Cover = v.Poster
+	}
+	if v.Cover == "" {
+		v.Cover = v.Avatar
+	}
+	if v.Poster == "" {
+		v.Poster = v.Cover
+	}
+	return v
+}
+
+// recordDouyinLiveWatch records a Douyin live room in the local watch timeline
+// with Live=true and a canonical "live:<web_rid>" ID so history preserves live
+// rooms separately from VOD videos and can reopen them cleanly.
+func (a *app) recordDouyinLiveWatch(v dy.Video) {
+	if a.isTikTok() || v.Live == nil {
+		return
+	}
+	id := dyLiveIDOf(v)
+	if id == "" {
+		return
+	}
+	title := strings.TrimSpace(v.Desc)
+	if title == "" && v.Author != "" {
+		title = v.Author + "的直播"
+	}
+	cover := v.Cover
+	if cover == "" {
+		cover = v.Poster
+	}
+	if cover == "" {
+		cover = v.Avatar
+	}
+	a.recordItem(hub.Item{
+		Source: hub.Douyin,
+		ID:     id,
+		Title:  title,
+		Author: v.Author,
+		UID:    v.AuthorID,
+		Cover:  cover,
+		Live:   true,
+	})
+}
+
+// douyinLiveHistoryVideos returns locally recorded Douyin live rooms from the
+// watch timeline, newest first, as preview dy.Video items that refresh on play.
+func (a *app) douyinLiveHistoryVideos() []dy.Video {
+	if a.hub == nil {
+		return nil
+	}
+	recent := a.hub.Recent(0)
+	var out []dy.Video
+	seen := map[string]bool{}
+	for _, it := range recent {
+		if it.Source != hub.Douyin || (!it.Live && !strings.HasPrefix(it.ID, "live:")) {
+			continue
+		}
+		rid := strings.TrimPrefix(strings.TrimSpace(it.ID), "live:")
+		if rid == "" {
+			continue
+		}
+		id := "live:" + rid
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			if it.Author != "" {
+				title = it.Author + "的直播"
+			} else {
+				title = "直播间"
+			}
+		}
+		out = append(out, dy.Video{
+			ID:       id,
+			Desc:     title,
+			Author:   it.Author,
+			AuthorID: it.UID,
+			Cover:    it.Cover,
+			Poster:   it.Cover,
+			Created:  it.WatchedAt,
+			Live:     &dy.Live{WebRID: rid, RoomID: rid},
+		})
+	}
+	return out
+}
+
+// douyinHistoryPager merges locally recorded Douyin live rooms with Douyin's
+// server VOD watch history according to a.historyFilter ("", "live", "video").
+func (a *app) douyinHistoryPager() dy.Pager[dy.Video] {
+	filter := a.historyFilter
+	var remote dy.Pager[dy.Video]
+	if a.c != nil {
+		remote = a.c.History()
+	}
+	return a.douyinHistoryPagerFrom(filter, remote)
+}
+
+func (a *app) douyinHistoryPagerFrom(filter string, remote dy.Pager[dy.Video]) dy.Pager[dy.Video] {
+	first := true
+	seen := map[string]bool{}
+	return func() ([]dy.Video, error) {
+		if filter == dyFilterLive {
+			if !first {
+				return nil, nil
+			}
+			first = false
+			return a.douyinLiveHistoryVideos(), nil
+		}
+		var out []dy.Video
+		if first && filter != dyFilterVideo {
+			for _, lv := range a.douyinLiveHistoryVideos() {
+				if !seen[lv.ID] {
+					seen[lv.ID] = true
+					out = append(out, lv)
+				}
+			}
+		}
+		wasFirst := first
+		first = false
+		if remote == nil {
+			return out, nil
+		}
+		for {
+			vs, err := remote()
+			if err != nil {
+				if wasFirst && len(out) > 0 {
+					return out, nil
+				}
+				return nil, err
+			}
+			if len(vs) == 0 {
+				return out, nil
+			}
+			for _, v := range vs {
+				if filter == dyFilterVideo && v.Live != nil {
+					continue
+				}
+				if v.ID != "" {
+					if seen[v.ID] {
+						continue
+					}
+					seen[v.ID] = true
+				}
+				out = append(out, v)
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+}
+
+func (a *app) setHistoryFilter(mode string) {
+	if a.historyFilter == mode {
+		return
+	}
+	a.historyFilter = mode
+	if h := a.mine["观看历史"]; h != nil && h.restart != nil {
+		a.refresh(h)
+	}
+}
+
+func (a *app) historyFilterSelect(c *ui.Context) {
+	cur := "全部"
+	switch a.historyFilter {
+	case dyFilterLive:
+		cur = "直播"
+	case dyFilterVideo:
+		cur = "视频"
+	}
+	if trSelect(c.Key("history-filter"), &cur, []string{"全部", "直播", "视频"}).Width(88).Label(tl("历史筛选")).Changed() {
+		switch cur {
+		case "直播":
+			a.setHistoryFilter(dyFilterLive)
+		case "视频":
+			a.setHistoryFilter(dyFilterVideo)
+		default:
+			a.setHistoryFilter(dyFilterAll)
+		}
+	}
+}
+
+func (a *app) setFollowFilter(mode string) {
+	if a.followFilter == mode {
+		return
+	}
+	a.followFilter = mode
+	if a.follow != nil && a.follow.restart != nil {
+		a.refresh(a.follow)
+	}
+}
+
+func (a *app) followFilterSelect(c *ui.Context) {
+	cur := "全部"
+	switch a.followFilter {
+	case dyFilterLive:
+		cur = "直播中"
+	case dyFilterVideo:
+		cur = "视频"
+	}
+	if trSelect(c.Key("follow-filter"), &cur, []string{"全部", "直播中", "视频"}).Width(96).Label(tl("关注筛选")).Changed() {
+		switch cur {
+		case "直播中":
+			a.setFollowFilter(dyFilterLive)
+		case "视频":
+			a.setFollowFilter(dyFilterVideo)
+		default:
+			a.setFollowFilter(dyFilterAll)
+		}
+	}
+}
+
+func (a *app) followLivePager() dy.Pager[dy.Video] {
+	done := false
+	return func() ([]dy.Video, error) {
+		if done {
+			return nil, nil
+		}
+		done = true
+		var rooms []dy.Video
+		if a.c != nil {
+			var err error
+			rooms, err = a.c.FollowLive()
+			if err != nil {
+				if len(a.followLive) > 0 {
+					rooms = a.followLive
+				} else {
+					return nil, err
+				}
+			}
+		} else {
+			rooms = a.followLive
+		}
+		out := make([]dy.Video, 0, len(rooms))
+		for _, r := range rooms {
+			out = append(out, normalizeLiveCardVideo(r))
+		}
+		return out, nil
+	}
+}
+
+func filterNonLivePager(next dy.Pager[dy.Video]) dy.Pager[dy.Video] {
+	return func() ([]dy.Video, error) {
+		for {
+			vs, err := next()
+			if err != nil || len(vs) == 0 {
+				return nil, err
+			}
+			var out []dy.Video
+			for _, v := range vs {
+				if v.Live == nil {
+					out = append(out, v)
+				}
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+}
+
+// searchLiveRooms collects live rooms for a search page's header strip from
+// both matched live accounts (p.users[i].Live) and SearchLive results.
+func (a *app) searchLiveRooms(p *page) []dy.Video {
+	if a.isTikTok() || p == nil {
+		return nil
+	}
+	var out []dy.Video
+	seen := map[string]bool{}
+	add := func(v dy.Video) {
+		if v.Live == nil {
+			return
+		}
+		v = normalizeLiveCardVideo(v)
+		if v.Live.WebRID == "" && v.Live.RoomID == "" {
+			return
+		}
+		key := dyLiveKey(v)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+	for _, u := range p.users {
+		if u.Live != nil {
+			add(*u.Live)
+		}
+	}
+	for _, v := range p.searchLive {
+		add(v)
+	}
+	return out
+}
+
+func (a *app) searchTabLabel(p *page) string {
+	if p != nil && (p.searchTab == "live" || p.isLiveOnly()) {
+		return "直播"
+	}
+	return onOff(a.searchVideos, "视频", "综合")
+}
+
+// setSearchTab switches a Douyin search page between 综合, 视频, and 直播.
+// Picking 综合 or 视频 keeps the persisted a.searchVideos preference (#358);
+// picking 直播 switches this search page to live rooms without altering the
+// default video/general preference.
+func (a *app) setSearchTab(p *page, label string) {
+	if p == nil || p.query == "" {
+		return
+	}
+	switch label {
+	case "直播":
+		if p.searchTab == "live" && p.liveOnly {
+			return
+		}
+		p.searchTab = "live"
+		p.liveOnly = true
+		p.covers = liveCovers
+		a.refresh(p)
+	case "视频":
+		changed := p.searchTab == "live" || p.liveOnly || !a.searchVideos
+		p.searchTab = ""
+		p.liveOnly = false
+		p.covers = 0
+		a.searchVideos = true
+		if changed {
+			a.refresh(p)
+		}
+	default:
+		changed := p.searchTab == "live" || p.liveOnly || a.searchVideos
+		p.searchTab = ""
+		p.liveOnly = false
+		p.covers = 0
+		a.searchVideos = false
+		if changed {
+			a.refresh(p)
+		}
+	}
+}

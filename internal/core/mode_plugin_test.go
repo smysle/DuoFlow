@@ -458,7 +458,7 @@ func TestModePluginDongpianVerticalSliceAndEndpoints(t *testing.T) {
 	if shortBody != "FAKE-VIDEO:/ok/short-1.mp4" {
 		t.Fatalf("short stream body = %q", shortBody)
 	}
-	if !shortSess.IsVertical || shortSess.StreamType != "progressive" || !shortSess.Danmaku.Supported {
+	if !shortSess.IsVertical || shortSess.StreamType != "mp4" || !shortSess.Danmaku.Supported {
 		t.Fatalf("short session = %+v", shortSess)
 	}
 	fake.mu.Lock()
@@ -490,7 +490,7 @@ func TestModePluginDongpianVerticalSliceAndEndpoints(t *testing.T) {
 		EpisodeIndex: 0,
 		EpisodeID:    det.Routes[0].Episodes[0].ID,
 	})
-	if mp4Body != "FAKE-VIDEO:/ok/camouflaged-av_tok_101.jpg" || mp4Sess.StreamType != "progressive" || len(mp4Sess.Qualities) != 3 {
+	if mp4Body != "FAKE-VIDEO:/ok/camouflaged-av_tok_101.jpg" || mp4Sess.StreamType != "mp4" || len(mp4Sess.Qualities) != 3 {
 		t.Fatalf("camouflaged mp4 session = %+v body=%q", mp4Sess, mp4Body)
 	}
 
@@ -921,5 +921,169 @@ export async function resolvePlayable(token: string, _preferredProviderId: strin
 	}
 	if slices.Contains(hub.Sources(), hub.Source("novavod")) {
 		t.Fatalf("hub still contains novavod after uninstall: %v", hub.Sources())
+	}
+}
+
+func TestPluginModeLiveRadioStreamSessionAndNonRangeRelay(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	// 1. Verify pluginStreamType classifies live audio, progressive codecs, and live HLS for ExoPlayer.
+	cases := []struct {
+		kind, rawURL, want string
+	}{
+		{"live_hls", "https://cdn.example/radio/stream.m3u8", "hls"},
+		{"live_audio", "https://cdn.example/live/64k.mp3", "mp3"},
+		{"live_audio", "https://cdn.example/live/hifi.aac", "aac"},
+		{"live_audio", "https://cdn.example/aac-320", "progressive"},
+		{"audio", "https://cdn.example/track.m4a", "m4a"},
+		{"mp3", "https://cdn.example/stream", "mp3"},
+		{"flv", "https://cdn.example/stream", "flv"},
+		{"live", "https://cdn.example/live/ch.m3u8", "hls"},
+		{"live", "https://cdn.example/stream", ""},
+	}
+	for _, tc := range cases {
+		if got := pluginStreamType(tc.kind, tc.rawURL); got != tc.want {
+			t.Errorf("pluginStreamType(%q, %q) = %q, want %q", tc.kind, tc.rawURL, got, tc.want)
+		}
+	}
+
+	// 2. Icecast server that rejects Range probes with 400 and streams continuous live audio.
+	var sawRange bool
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/aac-320":
+			if r.Header.Get("Range") != "" {
+				sawRange = true
+				http.Error(w, "range not supported on live icecast", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "audio/aac")
+			_, _ = w.Write([]byte("LIVE-ICECAST-AAC-STREAM"))
+		case "/live/news.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdn.Close()
+
+	t.Cleanup(func() { hub.UnregisterSource("radio_test") })
+	c := startCore(t, Config{})
+	mraw := []byte(`{
+		"id": "radio_test",
+		"version": "0.1.0",
+		"name": "MyRadioTest",
+		"label": "测试电台",
+		"group": "read_listen",
+		"accentColor": "#0EA5E9",
+		"entry": "plugin.ts",
+		"capabilities": ["home", "catalog", "detail", "search"],
+		"channels": [{"id": "home", "title": "推荐", "kind": "shelves"}],
+		"network": {"baseUrl": "https://radio.example", "proxyPolicy": "direct", "allowedHosts": ["*"]}
+	}`)
+	radioTS := []byte(fmt.Sprintf(`
+export async function homeFeed() {
+  return {
+    sections: [{
+      id: "cn_hot",
+      title: "华语热门电台",
+      cards: [{ id: "st_aac", title: "爵士直播台", content_kind: "radio", remarks: "AAC · 320k" }],
+    }],
+  };
+}
+export async function browseCatalog() { return { cards: [], page: 1, has_more: false }; }
+export async function detail(id: string) {
+  return {
+    card: { id, title: id === "st_hls" ? "新闻广播 HLS" : "爵士直播台", content_kind: "radio", remarks: "AAC · 320k" },
+    episode_progress_text: "正在直播",
+  };
+}
+export async function allEpisodes(id: string) {
+  return [{ id, number: 1, title: "正在直播", token: id }];
+}
+export async function resolvePlayable(token: string) {
+  if (token === "st_hls") {
+    return {
+      stream_url: %q + "/live/news.m3u8",
+      url_kind: "live_hls",
+      is_live: true,
+      provider_id: "primary",
+      label: "主线路 · HLS",
+      episode_id: token,
+      episode_token: token,
+      display_name: "正在直播",
+    };
+  }
+  return {
+    stream_url: %q + "/live/aac-320",
+    url_kind: "live_audio",
+    is_live: true,
+    provider_id: "primary",
+    label: "主线路 · AAC 320kbps",
+    episode_id: token,
+    episode_token: token,
+    display_name: "正在直播",
+  };
+}
+`, cdn.URL, cdn.URL))
+
+	if st := call(t, c, "POST", "/api/v1/plugins", plugin.Bundle{
+		ID:           "radio_test",
+		ManifestJSON: mraw,
+		Files:        map[string][]byte{"plugin.ts": radioTS},
+	}, nil); st != http.StatusOK {
+		t.Fatalf("POST /api/v1/plugins radio_test status = %d", st)
+	}
+
+	// Home feed shelves and cards for radio use square 1:1 aspect.
+	var radioFeed FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/radio_test/feed?channel=home", nil, &radioFeed); st != http.StatusOK {
+		t.Fatalf("GET /api/v1/modes/radio_test/feed status = %d", st)
+	}
+	if len(radioFeed.Shelves) != 1 || radioFeed.Shelves[0].Aspect != Aspect1x1 || len(radioFeed.Shelves[0].Items) != 1 || radioFeed.Shelves[0].Items[0].Aspect != Aspect1x1 {
+		t.Fatalf("unexpected radio home feed aspects: %+v", radioFeed.Shelves)
+	}
+
+	// Play extensionless Icecast live_audio: must NOT send Range probe, must mark IsLive=true, StreamType=progressive.
+	sess, body := playAndFetch(t, c, PlayRequest{
+		Source: Mode("radio_test"),
+		ID:     "st_aac",
+	})
+	if sawRange {
+		t.Fatal("live radio stream unexpectedly sent a Range header to upstream Icecast server")
+	}
+	if !sess.IsLive || sess.ResumePositionSec != 0 || sess.StreamType != "progressive" {
+		t.Fatalf("unexpected live_audio PlaySession: isLive=%v resume=%d type=%q", sess.IsLive, sess.ResumePositionSec, sess.StreamType)
+	}
+	if body != "LIVE-ICECAST-AAC-STREAM" {
+		t.Fatalf("live_audio body = %q", body)
+	}
+
+	// Report progress on a live radio session: recorded in history with 0s offset (no fake VOD resume).
+	if st := call(t, c, "POST", "/api/v1/play/progress", ProgressReport{
+		Source:      Mode("radio_test"),
+		ID:          "st_aac",
+		PositionSec: 45,
+		DurationSec: 3600,
+		Card:        MediaCard{ID: "st_aac", Title: "爵士直播台"},
+	}, nil); st != http.StatusOK {
+		t.Fatalf("POST /api/v1/play/progress status = %d", st)
+	}
+	sess2, _ := playAndFetch(t, c, PlayRequest{
+		Source: Mode("radio_test"),
+		ID:     "st_aac",
+	})
+	if sess2.ResumePositionSec != 0 {
+		t.Fatalf("expected live radio ResumePositionSec == 0 after progress report, got %d", sess2.ResumePositionSec)
+	}
+
+	// Play live_hls radio station: IsLive=true, StreamType=hls.
+	hlsSess, hlsBody := playAndFetch(t, c, PlayRequest{
+		Source: Mode("radio_test"),
+		ID:     "st_hls",
+	})
+	if !hlsSess.IsLive || hlsSess.StreamType != "hls" || !strings.Contains(hlsBody, "#EXTM3U") {
+		t.Fatalf("unexpected live_hls PlaySession: isLive=%v type=%q body=%q", hlsSess.IsLive, hlsSess.StreamType, hlsBody)
 	}
 }

@@ -496,13 +496,18 @@ func (a *app) fqProgressJumpToCloud(auto bool) {
 	})
 
 	if targetItem == rd.itemID && rd.chapter != nil {
-		paged := a.fqPageModeValue() == "paged"
+		paged := a.fqIsPagedMode()
 		if rate > 0 {
 			rd.pendingRestoreRatio = rate
 			rd.pendingPara = -1
 			rd.pendingJumpCenter = false
 			rd.pendingMeasureTries = 0
-			if rd.scroll.MaxY > 0.5 {
+			if a.fqPageModeValue() == fqPageModeDouble && rd.bookLayout != nil {
+				rd.pageIdx = rd.bookLayout.spreadStartForRatio(rate, rd.dualEffectiveCols())
+				rd.dualAnchorPara = rd.bookLayout.paraAtPage(rd.pageIdx)
+				rd.lastObservedPage = rd.pageIdx
+				rd.pendingRestoreRatio = -1
+			} else if a.fqPageModeValue() != fqPageModeDouble && rd.scroll.MaxY > 0.5 {
 				targetY := float32(rate) * rd.scroll.MaxY
 				if paged && rd.pageStep > 0 {
 					rd.pageIdx = max(0, min(max(1, rd.totalPages)-1, int(targetY/rd.pageStep)))

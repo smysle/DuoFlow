@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -239,6 +241,10 @@ type fakeCoreXMService struct {
 	listenReports []int
 	cdnBase       string
 	cloudHist     map[string]xm.HistoryEntry
+	rankBoards    []xm.RankBoard
+	rankBoardsErr error
+	rankBoardHits int
+	rankAlbumReq  [][2]int
 }
 
 func (f *fakeCoreXMService) HomeChannels(context.Context) ([]xm.HomeChannel, error) {
@@ -251,9 +257,23 @@ func (f *fakeCoreXMService) Categories(context.Context) ([]xm.Category, error) {
 func (f *fakeCoreXMService) CategoryAlbums(context.Context, int, int, int, int) (xm.AlbumPage, error) {
 	return xm.AlbumPage{}, nil
 }
-func (f *fakeCoreXMService) RankBoards(context.Context) ([]xm.RankBoard, error) { return nil, nil }
-func (f *fakeCoreXMService) RankAlbums(context.Context, int, int) ([]xm.Album, error) {
-	return nil, nil
+func (f *fakeCoreXMService) RankBoards(context.Context) ([]xm.RankBoard, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rankBoardHits++
+	if f.rankBoardsErr != nil {
+		return nil, f.rankBoardsErr
+	}
+	if f.rankBoards == nil {
+		return nil, nil
+	}
+	return slices.Clone(f.rankBoards), nil
+}
+func (f *fakeCoreXMService) RankAlbums(_ context.Context, typeID, clusterID int) ([]xm.Album, error) {
+	f.mu.Lock()
+	f.rankAlbumReq = append(f.rankAlbumReq, [2]int{typeID, clusterID})
+	f.mu.Unlock()
+	return []xm.Album{{ID: fmt.Sprintf("%d-%d", typeID, clusterID), Title: "榜单专辑"}}, nil
 }
 func (f *fakeCoreXMService) HotWords(context.Context) ([]string, error) { return nil, nil }
 func (f *fakeCoreXMService) SearchAlbums(context.Context, string, int, int) (xm.AlbumPage, error) {
@@ -522,5 +542,73 @@ func TestModeXimalayaCrossDeviceResumePosition(t *testing.T) {
 	fake.mu.Unlock()
 	if sess := play(); sess.ResumePositionSec != 480 {
 		t.Fatalf("stale-cloud resume = %d, want the fresher local 480s", sess.ResumePositionSec)
+	}
+}
+
+func TestModeXimalayaRankBoardsRecoveryAndCaching(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fake := &fakeCoreXMService{
+		quotaTracks:   map[string]bool{},
+		rankBoardsErr: errors.New("upstream unavailable"),
+	}
+	swap(t, &newXMService, func(xm.Config) xm.Service { return fake })
+	c := startCore(t, Config{})
+
+	// A transient error must surface once without double-calling RankBoards.
+	if st := call(t, c, "GET", "/api/v1/modes/ximalaya/feed?channel=rank", nil, nil); st == http.StatusOK {
+		t.Fatalf("transient RankBoards error returned HTTP 200")
+	}
+	fake.mu.Lock()
+	hitsAfterErr := fake.rankBoardHits
+	fake.rankBoardsErr = nil
+	fake.rankBoards = []xm.RankBoard{} // non-nil empty slice
+	fake.mu.Unlock()
+	if hitsAfterErr != 1 {
+		t.Fatalf("RankBoards calls on error = %d, want 1", hitsAfterErr)
+	}
+
+	// A non-nil empty slice must not be cached permanently.
+	var emptyPage FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/ximalaya/feed?channel=rank", nil, &emptyPage); st != http.StatusOK || len(emptyPage.Items) != 0 {
+		t.Fatalf("empty rank feed = status %d, page %+v", st, emptyPage)
+	}
+	fake.mu.Lock()
+	hitsAfterEmpty := fake.rankBoardHits
+	boards := make([]xm.RankBoard, 0, 100)
+	for i := 1; i <= 100; i++ {
+		boards = append(boards, xm.RankBoard{
+			ID:        fmt.Sprintf("14:%d", i),
+			TypeID:    14,
+			ClusterID: i,
+			Title:     fmt.Sprintf("新品榜 · 分类%d", i),
+		})
+	}
+	fake.rankBoards = boards
+	fake.mu.Unlock()
+	if hitsAfterEmpty != 2 {
+		t.Fatalf("RankBoards calls after empty response = %d, want 2", hitsAfterEmpty)
+	}
+
+	// Once populated, RankBoards succeeds, exposes all 100 boards, and caches them across board switches.
+	var page1 FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/ximalaya/feed?channel=rank", nil, &page1); st != http.StatusOK {
+		t.Fatalf("recovered rank feed status = %d", st)
+	}
+	if len(page1.Filters) != 1 || len(page1.Filters[0].Options) != 100 || len(page1.Items) != 1 || page1.Items[0].ID != "14-1" {
+		t.Fatalf("recovered rank feed = filters:%d opts:%d items:%+v", len(page1.Filters), len(page1.Filters[0].Options), page1.Items)
+	}
+
+	var page2 FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/ximalaya/feed?channel=rank&filter=board%3D14%3A55", nil, &page2); st != http.StatusOK {
+		t.Fatalf("filtered rank feed status = %d", st)
+	}
+	if len(page2.Items) != 1 || page2.Items[0].ID != "14-55" {
+		t.Fatalf("filtered rank items = %+v, want ID 14-55", page2.Items)
+	}
+	fake.mu.Lock()
+	finalHits := fake.rankBoardHits
+	fake.mu.Unlock()
+	if finalHits != 3 {
+		t.Fatalf("RankBoards calls after cached switch = %d, want 3", finalHits)
 	}
 }

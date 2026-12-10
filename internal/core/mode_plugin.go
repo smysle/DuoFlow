@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -22,10 +24,123 @@ import (
 )
 
 const (
-	pluginPageSize        = 24
-	pluginShortPageSize   = 12
-	pluginAISearchTimeout = 6 * time.Second
+	pluginPageSize            = 24
+	pluginShortPageSize       = 12
+	pluginAISearchTimeout     = 6 * time.Second
+	pluginCoreLiveOpenTimeout = 12 * time.Second
+
+	// Aspect1x1 is the square card shape used by audio / radio stations.
+	Aspect1x1 = "1:1"
 )
+
+var (
+	pluginCoreDirectOnce sync.Once
+	pluginCoreDirectInst atomic.Pointer[http.Client]
+)
+
+func pluginCoreDirectClient() *http.Client {
+	pluginCoreDirectOnce.Do(func() {
+		pluginCoreDirectInst.Store(&http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout:   2500 * time.Millisecond,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ResponseHeaderTimeout: 5 * time.Second,
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       60 * time.Second,
+			},
+		})
+	})
+	return pluginCoreDirectInst.Load()
+}
+
+func closePluginCoreDirectIdleConnections() {
+	if cl := pluginCoreDirectInst.Load(); cl != nil {
+		cl.CloseIdleConnections()
+	}
+}
+
+func isDomesticPluginMediaHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	if host == "cn" || strings.HasSuffix(host, ".cn") {
+		return true
+	}
+	for _, suf := range []string{
+		"qingting.fm",
+		"myalicdn.com",
+		"hndt.com",
+		"xmcdn.com",
+		"ximalaya.com",
+		"fm891.net",
+		"alicdn.com",
+	} {
+		if host == suf || strings.HasSuffix(host, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackPluginMediaURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func openPluginCoreStream(ctx context.Context, scope *PlayScope, rawURL string, headers map[string]string, base *http.Client, seekable bool) (string, error) {
+	if seekable || isLoopbackPluginMediaURL(rawURL) {
+		return scope.Stream(ctx, rawURL, media.StreamOptions{Headers: headers, Client: base}, seekable)
+	}
+	direct := pluginCoreDirectClient()
+	var clients []*http.Client
+	if isDomesticPluginMediaHost(rawURL) {
+		clients = []*http.Client{direct}
+		if base != nil && base != direct {
+			clients = append(clients, base)
+		}
+	} else {
+		clients = []*http.Client{base}
+		if base != direct {
+			clients = append(clients, direct)
+		}
+	}
+	var lastErr error
+	for _, cl := range clients {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, pluginCoreLiveOpenTimeout)
+		su, err := scope.Stream(attemptCtx, rawURL, media.StreamOptions{Headers: headers, Client: cl}, false)
+		cancel()
+		if err == nil {
+			return su, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
 
 // PluginInfo summarizes an installed or built-in plugin on GET /api/v1/plugins.
 type PluginInfo struct {
@@ -87,6 +202,7 @@ type pluginPlayMeta struct {
 	episodeNum   int
 	episodeTitle string
 	providerID   string
+	isLive       bool
 }
 
 type pluginMode struct {
@@ -248,20 +364,32 @@ func (p *pluginMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	}
 }
 
+func (p *pluginMode) isAudioPlugin() bool {
+	return p.manifest().EffectiveGroup() == plugin.GroupReadListen || string(p.mode) == "radio"
+}
+
+func (p *pluginMode) cardAspect(contentKind string) string {
+	kind := strings.ToLower(strings.TrimSpace(contentKind))
+	if kind == "short_drama" || p.manifest().IsVertical {
+		return Aspect9x16
+	}
+	if kind == "radio" || p.isAudioPlugin() {
+		return Aspect1x1
+	}
+	return Aspect2x3
+}
+
 func (p *pluginMode) homeFeed(ctx context.Context, cursor string) (FeedPage, error) {
 	hf, err := p.inst.HomeFeed(ctx, cursor)
 	if err != nil {
 		return FeedPage{}, err
-	}
-	shelfAspect := Aspect2x3
-	if p.manifest().IsVertical {
-		shelfAspect = Aspect9x16
 	}
 	var out FeedPage
 	for _, sec := range hf.Sections {
 		if len(sec.Cards) == 0 {
 			continue
 		}
+		shelfAspect := p.cardAspect(sec.Cards[0].ContentKind)
 		out.Shelves = append(out.Shelves, Shelf{
 			ID:     adaptFirst(sec.ID, sec.Title),
 			Title:  adaptFirst(sec.Title, sec.ID),
@@ -498,10 +626,7 @@ func pluginCardMeta(c plugin.CatalogCard) string {
 
 func (p *pluginMode) catalogCard(c plugin.CatalogCard) MediaCard {
 	isVert := c.ContentKind == "short_drama" || p.manifest().IsVertical
-	aspect := Aspect2x3
-	if isVert {
-		aspect = Aspect9x16
-	}
+	aspect := p.cardAspect(c.ContentKind)
 	author := strings.Join(c.Directors, " / ")
 	if author == "" && len(c.Actors) > 0 {
 		author = strings.Join(c.Actors[:min(3, len(c.Actors))], " / ")
@@ -690,10 +815,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 		year = strconv.Itoa(det.Card.Year)
 	}
 
-	relAspect := Aspect2x3
-	if p.manifest().IsVertical {
-		relAspect = Aspect9x16
-	}
+	relAspect := p.cardAspect(det.Card.ContentKind)
 	related := make([]MediaCard, 0, len(det.Variants))
 	for _, v := range det.Variants {
 		if v.ID == "" || v.ID == det.Card.ID {
@@ -759,18 +881,72 @@ func pluginExtraString(extra map[string]any, key string) string {
 	return ""
 }
 
+func pluginURLStreamType(streamURL string) string {
+	u, err := url.Parse(strings.TrimSpace(streamURL))
+	if err != nil {
+		return ""
+	}
+	lp := strings.ToLower(u.Path)
+	switch {
+	case strings.HasSuffix(lp, ".m3u8"):
+		return "hls"
+	case strings.HasSuffix(lp, ".mpd"):
+		return "dash"
+	case strings.HasSuffix(lp, ".mp3"):
+		return "mp3"
+	case strings.HasSuffix(lp, ".aac"):
+		return "aac"
+	case strings.HasSuffix(lp, ".m4a"):
+		return "m4a"
+	case strings.HasSuffix(lp, ".flv"):
+		return "flv"
+	default:
+		return ""
+	}
+}
+
 func pluginStreamType(urlKind, streamURL string) string {
 	if st := adaptStreamType(streamURL); st != "progressive" {
 		return st
 	}
 	switch strings.ToLower(strings.TrimSpace(urlKind)) {
-	case "m3u8", "hls":
+	case "m3u8", "hls", "live_hls":
 		return "hls"
 	case "dash", "mpd":
 		return "dash"
-	default:
+	case "mp3":
+		return "mp3"
+	case "aac":
+		return "aac"
+	case "m4a":
+		return "m4a"
+	case "flv":
+		return "flv"
+	case "mp4":
+		return "mp4"
+	case "live_audio", "audio_live", "audio", "ogg", "flac":
+		if t := pluginURLStreamType(streamURL); t != "" {
+			return t
+		}
 		return "progressive"
+	case "live":
+		if t := pluginURLStreamType(streamURL); t != "" {
+			return t
+		}
+		return ""
+	default:
+		if t := pluginURLStreamType(streamURL); t != "" {
+			return t
+		}
+		return adaptStreamType(streamURL)
 	}
+}
+
+func resolvePluginSessionStreamType(urlKind, proxiedURL, rawURL string) string {
+	if st := adaptStreamType(proxiedURL); st != "progressive" {
+		return st
+	}
+	return pluginStreamType(urlKind, rawURL)
 }
 
 func pluginQualities(res plugin.ResolvedStream) []Quality {
@@ -872,7 +1048,8 @@ func (p *pluginMode) resolveAndOpenStream(ctx context.Context, scope *PlayScope,
 		return plugin.ResolvedStream{}, "", err
 	}
 	mc := p.inst.MediaClient()
-	streamURL, err := scope.Stream(ctx, res.StreamURL, media.StreamOptions{Headers: res.Headers, Client: mc}, true)
+	seekable := !res.IsLiveStream()
+	streamURL, err := openPluginCoreStream(ctx, scope, res.StreamURL, res.Headers, mc, seekable)
 	if err == nil || preferredProvider != "" || ctx.Err() != nil {
 		return res, streamURL, err
 	}
@@ -880,9 +1057,13 @@ func (p *pluginMode) resolveAndOpenStream(ctx context.Context, scope *PlayScope,
 	triedURL := strings.TrimSpace(res.StreamURL)
 	triedProvider := strings.TrimSpace(res.ProviderID)
 	triedLabel := strings.TrimSpace(res.Label)
+	maxAttempts := 3
+	if !seekable {
+		maxAttempts = 5
+	}
 	attempts := 0
 	for _, ln := range res.Lines {
-		if ctx.Err() != nil || attempts >= 3 {
+		if ctx.Err() != nil || attempts >= maxAttempts {
 			break
 		}
 		if triedProvider != "" && strings.EqualFold(strings.TrimSpace(ln.ProviderID), triedProvider) && ln.ResolveRequired {
@@ -914,11 +1095,15 @@ func (p *pluginMode) resolveAndOpenStream(ctx context.Context, scope *PlayScope,
 			}
 			attempts++
 		}
-		su, serr := scope.Stream(ctx, cand.URL, media.StreamOptions{Headers: res.Headers, Client: mc}, true)
+		candSeekable := seekable && !cand.IsLiveStream()
+		su, serr := openPluginCoreStream(ctx, scope, cand.URL, res.Headers, mc, candSeekable)
 		if serr == nil {
 			res.StreamURL = cand.URL
 			if cand.URLKind != "" {
 				res.URLKind = cand.URLKind
+			}
+			if cand.IsLiveStream() {
+				res.IsLive = true
 			}
 			if cand.ProviderID != "" {
 				res.ProviderID = cand.ProviderID
@@ -1012,6 +1197,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		epTitle := adaptFirst(res.DisplayName, pluginExtraString(req.Extra, "episodeTitle"), "第1集")
 		rawCoverURL := pluginExtraString(req.Extra, "cover")
 
+		isLive := res.IsLiveStream()
 		p.rememberPlay(variantID, pluginPlayMeta{
 			title:        title,
 			posterURL:    rawCoverURL,
@@ -1021,18 +1207,24 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 			episodeNum:   1,
 			episodeTitle: epTitle,
 			providerID:   res.ProviderID,
+			isLive:       isLive,
 		})
 
+		resumePos := 0
+		if !isLive {
+			resumePos = p.resumePosition(variantID, realEpID, tokFromExtra, 0)
+		}
 		sess := PlaySession{
 			ID:                variantID,
 			Title:             title,
 			Subtitle:          epTitle,
 			Cover:             p.e.ImageURL(p.mode, rawCoverURL),
+			IsLive:            isLive,
 			IsVertical:        true,
 			AspectRatio:       9.0 / 16.0,
 			StreamURL:         streamURL,
-			StreamType:        pluginStreamType(res.URLKind, streamURL),
-			ResumePositionSec: p.resumePosition(variantID, realEpID, tokFromExtra, 0),
+			StreamType:        resolvePluginSessionStreamType(res.URLKind, streamURL, res.StreamURL),
+			ResumePositionSec: resumePos,
 			Qualities:         pluginQualities(res),
 			Routes:            p.routeRefs(routeSpec.ID),
 			Episodes:          []Episode{},
@@ -1103,6 +1295,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		author = strings.Join(card.Actors[:min(3, len(card.Actors))], " / ")
 	}
 
+	isLive := res.IsLiveStream()
 	p.rememberPlay(variantID, pluginPlayMeta{
 		title:        title,
 		posterURL:    rawCoverURL,
@@ -1113,19 +1306,25 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		episodeNum:   idx + 1,
 		episodeTitle: subtitle,
 		providerID:   res.ProviderID,
+		isLive:       isLive,
 	})
 
+	resumePos := 0
+	if !isLive {
+		resumePos = p.resumePosition(variantID, realEpID, token, idx)
+	}
 	sess := PlaySession{
 		ID:                  variantID,
 		Title:               title,
 		Subtitle:            subtitle,
 		Author:              author,
 		Cover:               p.e.ImageURL(p.mode, rawCoverURL),
+		IsLive:              isLive,
 		IsVertical:          isVert,
 		AspectRatio:         aspectRatio,
 		StreamURL:           streamURL,
-		StreamType:          pluginStreamType(res.URLKind, streamURL),
-		ResumePositionSec:   p.resumePosition(variantID, realEpID, token, idx),
+		StreamType:          resolvePluginSessionStreamType(res.URLKind, streamURL, res.StreamURL),
+		ResumePositionSec:   resumePos,
 		Qualities:           pluginQualities(res),
 		Routes:              p.routeRefs(routeSpec.ID),
 		Episodes:            eps,
@@ -1363,6 +1562,12 @@ func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
 	}
 	providerID = adaptFirst(providerID, meta.providerID, prev.ProviderID)
 
+	posSec := float64(r.PositionSec)
+	durSec := float64(r.DurationSec)
+	if meta.isLive || r.Card.IsLive {
+		posSec = 0
+		durSec = 0
+	}
 	hStore.Put(plugin.HistoryEntry{
 		VariantID:    variantID,
 		Title:        adaptFirst(r.Card.Title, meta.title, prev.Title, variantID),
@@ -1374,8 +1579,8 @@ func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
 		EpisodeNum:   epNum,
 		EpisodeTitle: epTitle,
 		ProviderID:   providerID,
-		PositionSec:  float64(r.PositionSec),
-		DurationSec:  float64(r.DurationSec),
+		PositionSec:  posSec,
+		DurationSec:  durSec,
 		UpdatedAt:    time.Now().UTC(),
 	})
 	return hStore.Flush()

@@ -13,9 +13,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"douyin/internal/netproxy"
 	"douyin/internal/tvbox"
 )
 
@@ -505,5 +508,259 @@ func TestTVBoxSourcesLazilyLoadsActiveSubAfterActivate(t *testing.T) {
 	}
 	if len(sources.SkippedType3) != 1 || sources.SkippedType3[0] != "三类爬虫" {
 		t.Fatalf("skippedType3 = %+v, want [三类爬虫]", sources.SkippedType3)
+	}
+}
+
+func TestTVBoxLiveCustomUserAgent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var mu sync.Mutex
+	wantUA := "AptvPlayer/1.4.10"
+	playlistHits := 0
+	streamHits := 0
+	var lastPlaylistUA, lastStreamUA string
+
+	mux := http.NewServeMux()
+	var base string
+	mux.HandleFunc("/live.m3u", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		playlistHits++
+		lastPlaylistUA = r.Header.Get("User-Agent")
+		expect := wantUA
+		mu.Unlock()
+		if r.Header.Get("User-Agent") != expect {
+			http.Error(w, "bad playlist ua: "+r.Header.Get("User-Agent"), http.StatusForbidden)
+			return
+		}
+		fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV-1\n%s/stream/1.m3u8\n", base)
+	})
+	mux.HandleFunc("/stream/1.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		streamHits++
+		lastStreamUA = r.Header.Get("User-Agent")
+		expect := wantUA
+		mu.Unlock()
+		if r.Header.Get("User-Agent") != expect {
+			http.Error(w, "bad stream ua: "+r.Header.Get("User-Agent"), http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:4,\n"+base+"/stream/seg.ts\n")
+	})
+	mux.HandleFunc("/stream/seg.ts", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "tsdata")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	base = srv.URL
+
+	c, err := Start(t.TempDir(), t.TempDir(), Config{EnableRemoteWeb: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	api := apiClient{t: t, base: c.Info().APIBaseURL, tok: c.Info().Token}
+
+	// Phone remote HTML includes the optional User-Agent input.
+	remoteResp, err := http.Get(c.Info().RemoteWebURL)
+	if err != nil {
+		t.Fatalf("GET remote web: %v", err)
+	}
+	remoteBody, _ := io.ReadAll(remoteResp.Body)
+	remoteResp.Body.Close()
+	if !strings.Contains(string(remoteBody), `id="sua"`) || !strings.Contains(string(remoteBody), `userAgent`) {
+		t.Fatalf("remote.html missing custom User-Agent input")
+	}
+
+	// Add live source with custom UA via API.
+	var added TVSourceAdded
+	api.do("POST", "/api/v1/tvbox/sources", TVSourceInput{
+		Kind:      "live",
+		Name:      "定制UA直播",
+		URL:       base + "/live.m3u",
+		UserAgent: "AptvPlayer/1.4.10",
+	}, &added)
+	if added.Kind != "live" || added.Name != "定制UA直播" {
+		t.Fatalf("added = %+v", added)
+	}
+
+	// Sources API exposes userAgent.
+	var sources struct {
+		Lives []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			URL       string `json:"url"`
+			UserAgent string `json:"userAgent"`
+		} `json:"lives"`
+	}
+	api.do("GET", "/api/v1/tvbox/sources", nil, &sources)
+	if len(sources.Lives) != 1 || sources.Lives[0].UserAgent != "AptvPlayer/1.4.10" {
+		t.Fatalf("sources.Lives = %+v", sources.Lives)
+	}
+
+	// LiveGroups returns channel; Play forwards custom UA to upstream stream.
+	var groups struct {
+		Groups []struct {
+			Name     string `json:"name"`
+			Channels []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"channels"`
+		} `json:"groups"`
+	}
+	api.do("GET", "/api/v1/tvbox/live/groups", nil, &groups)
+	if len(groups.Groups) != 1 || len(groups.Groups[0].Channels) != 1 {
+		t.Fatalf("groups = %+v", groups)
+	}
+	chID := groups.Groups[0].Channels[0].ID
+
+	var sess PlaySession
+	api.do("POST", "/api/v1/play", PlayRequest{Source: ModeTVBox, ID: chID}, &sess)
+	streamResp, err := http.Get(sess.StreamURL)
+	if err != nil {
+		t.Fatalf("GET proxied live stream: %v", err)
+	}
+	streamBody, _ := io.ReadAll(streamResp.Body)
+	streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusOK || !strings.Contains(string(streamBody), "#EXTM3U") {
+		t.Fatalf("stream response = %d %q", streamResp.StatusCode, string(streamBody))
+	}
+
+	mu.Lock()
+	gotPlUA, gotStUA, hits1 := lastPlaylistUA, lastStreamUA, playlistHits
+	mu.Unlock()
+	if gotPlUA != "AptvPlayer/1.4.10" || gotStUA != "AptvPlayer/1.4.10" || streamHits == 0 {
+		t.Fatalf("upstream UAs playlist=%q stream=%q streamHits=%d", gotPlUA, gotStUA, streamHits)
+	}
+
+	// Updating the live source UA invalidates cache and sends the new UA.
+	mu.Lock()
+	wantUA = "UpdatedLiveUA/2.0"
+	mu.Unlock()
+	api.do("POST", "/api/v1/tvbox/sources", TVSourceInput{
+		Kind:      "live",
+		Name:      "定制UA直播",
+		URL:       base + "/live.m3u",
+		UserAgent: "UpdatedLiveUA/2.0",
+	}, &added)
+	mu.Lock()
+	gotPlUA2, hits2 := lastPlaylistUA, playlistHits
+	mu.Unlock()
+	if gotPlUA2 != "UpdatedLiveUA/2.0" || hits2 <= hits1 {
+		t.Fatalf("cache did not invalidate on UA change: lastPlaylistUA=%q hits=%d->%d", gotPlUA2, hits1, hits2)
+	}
+}
+
+// MyTV defaults to direct connections even when the global YouTube/TikTok proxy
+// or Android's runtime system proxy is active, and opts in live when
+// tvboxUseProxy is toggled via /api/v1/settings (#494).
+func TestTVBoxProxyDefaultsDirectAndOptInUpdatesLive(t *testing.T) {
+	var proxy1Hits, proxy2Hits atomic.Int32
+	proxy1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy1Hits.Add(1)
+		io.WriteString(w, `{"sites":[{"key":"p1","name":"代理1站点","type":1,"api":"http://203.0.113.1/api"}]}`)
+	}))
+	defer proxy1.Close()
+
+	proxy2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy2Hits.Add(1)
+		io.WriteString(w, `{"sites":[{"key":"p2","name":"代理2站点","type":1,"api":"http://203.0.113.1/api"}]}`)
+	}))
+	defer proxy2.Close()
+
+	t.Setenv("HTTP_PROXY", proxy1.URL)
+	t.Setenv("HTTPS_PROXY", proxy1.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Cleanup(func() { _ = netproxy.SetRuntimeSystemProxy("") })
+
+	c := startCore(t, Config{SystemProxy: proxy1.URL})
+
+	// Default settings keep tvboxUseProxy=false.
+	var s Settings
+	if st := call(t, c, "GET", "/api/v1/settings", nil, &s); st != http.StatusOK || s.TVBoxUseProxy {
+		t.Fatalf("initial settings: status=%d tvboxUseProxy=%v, want false", st, s.TVBoxUseProxy)
+	}
+
+	// Setting the global overseas proxy (for YouTube/TikTok) must NOT route MyTV through it.
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"proxyUrl": proxy1.URL}, &s); st != http.StatusOK || s.ProxyURL != proxy1.URL || s.TVBoxUseProxy {
+		t.Fatalf("set global proxy: status=%d s=%+v", st, s)
+	}
+
+	a, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv := a.(*tvboxMode)
+
+	// External address (not in isDirectHost) with short timeout must NOT touch proxy1 while tvboxUseProxy=false.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_, addErr := tv.AddSource(ctx, TVSourceInput{Kind: "sub", Name: "外网源", URL: "http://203.0.113.1/config.json"})
+	cancel()
+	if addErr == nil {
+		t.Fatalf("expected direct request to unroutable test IP to fail without proxy, proxy1Hits=%d", proxy1Hits.Load())
+	}
+	if proxy1Hits.Load() != 0 {
+		t.Fatalf("MyTV hit proxy1 (%d times) while tvboxUseProxy=false", proxy1Hits.Load())
+	}
+
+	// Changing proxyUrl while tvboxUseProxy=false still keeps MyTV direct.
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"proxyUrl": proxy2.URL}, &s); st != http.StatusOK {
+		t.Fatalf("update global proxy: status=%d", st)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_, _ = tv.AddSource(ctx, TVSourceInput{Kind: "sub", Name: "外网源", URL: "http://203.0.113.1/config.json"})
+	cancel()
+	if proxy1Hits.Load() != 0 || proxy2Hits.Load() != 0 {
+		t.Fatalf("MyTV hit proxy while tvboxUseProxy=false: p1=%d p2=%d", proxy1Hits.Load(), proxy2Hits.Load())
+	}
+
+	// Enabling tvboxUseProxy routes MyTV through the active proxyUrl (proxy2) live.
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"tvboxUseProxy": true}, &s); st != http.StatusOK || !s.TVBoxUseProxy {
+		t.Fatalf("enable tvboxUseProxy: status=%d s=%+v", st, s)
+	}
+	var added TVSourceAdded
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", Name: "代理源", URL: "http://203.0.113.1/config.json"}, &added); st != http.StatusOK {
+		t.Fatalf("add source with tvboxUseProxy=true: status=%d", st)
+	}
+	if proxy2Hits.Load() != 1 || proxy1Hits.Load() != 0 {
+		t.Fatalf("after enabling tvboxUseProxy, hits p1=%d p2=%d, want p1=0 p2=1", proxy1Hits.Load(), proxy2Hits.Load())
+	}
+
+	// Updating proxyUrl while tvboxUseProxy=true switches MyTV to proxy1 live.
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"proxyUrl": proxy1.URL}, &s); st != http.StatusOK {
+		t.Fatalf("switch proxyUrl: status=%d", st)
+	}
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", Name: "代理源1", URL: "http://203.0.113.1/config.json"}, &added); st != http.StatusOK {
+		t.Fatalf("add source after proxy switch: status=%d", st)
+	}
+	if proxy1Hits.Load() != 1 || proxy2Hits.Load() != 1 {
+		t.Fatalf("after switching proxyUrl, hits p1=%d p2=%d, want p1=1 p2=1", proxy1Hits.Load(), proxy2Hits.Load())
+	}
+
+	// Clearing proxyUrl while tvboxUseProxy=true falls back to Android's runtime system proxy.
+	if st := call(t, c, "POST", "/api/v1/native/proxy", map[string]string{"proxyUrl": proxy2.URL}, nil); st != http.StatusOK {
+		t.Fatalf("native/proxy: status=%d", st)
+	}
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"proxyUrl": ""}, &s); st != http.StatusOK || s.ProxyURL != "" || !s.TVBoxUseProxy {
+		t.Fatalf("clear proxyUrl: status=%d s=%+v", st, s)
+	}
+	if st := call(t, c, "POST", "/api/v1/tvbox/sources", TVSourceInput{Kind: "sub", Name: "系统代理源", URL: "http://203.0.113.1/config.json"}, &added); st != http.StatusOK {
+		t.Fatalf("add source via runtime system proxy: status=%d", st)
+	}
+	if proxy2Hits.Load() != 2 {
+		t.Fatalf("runtime system proxy fallback proxy2Hits=%d, want 2", proxy2Hits.Load())
+	}
+
+	// Disabling tvboxUseProxy reverts MyTV back to direct even while runtime system proxy stays set.
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]any{"tvboxUseProxy": false}, &s); st != http.StatusOK || s.TVBoxUseProxy {
+		t.Fatalf("disable tvboxUseProxy: status=%d s=%+v", st, s)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_, addErr = tv.AddSource(ctx, TVSourceInput{Kind: "sub", Name: "直连验证", URL: "http://203.0.113.1/config.json"})
+	cancel()
+	if addErr == nil {
+		t.Fatalf("expected direct request after disabling tvboxUseProxy to bypass runtime proxy")
+	}
+	if proxy1Hits.Load() != 1 || proxy2Hits.Load() != 2 {
+		t.Fatalf("after disabling tvboxUseProxy, hits p1=%d p2=%d, want unchanged 1/2", proxy1Hits.Load(), proxy2Hits.Load())
 	}
 }

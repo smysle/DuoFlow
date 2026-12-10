@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/elf"
 	"debug/macho"
 	"debug/pe"
 	"encoding/hex"
@@ -693,6 +694,9 @@ func (c *Client) launch(ctx context.Context, dir, jar, javaPath string, readyTim
 // then HTTP(S)_PROXY environment variables. Non-HTTP proxies (e.g. socks5) are
 // skipped because FallbackProxySelector constructs an HTTP Proxy.
 func (c *Client) fallbackProxyURL() *url.URL {
+	if c.proxyModeValue() == ProxyDirect {
+		return nil
+	}
 	isHTTPProxy := func(u *url.URL) bool {
 		if u == nil || u.Host == "" {
 			return false
@@ -710,7 +714,7 @@ func (c *Client) fallbackProxyURL() *url.URL {
 		return u
 	}
 	if req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil); err == nil {
-		if u, _ := http.ProxyFromEnvironment(req); isHTTPProxy(u) {
+		if u, _ := envProxyFor(req); isHTTPProxy(u) {
 			return u
 		}
 	}
@@ -789,7 +793,7 @@ func (c *Client) companionPost(ctx context.Context, target string, body []byte) 
 		return nil, fmt.Errorf("tvbox: T3 引擎响应超过 %d 字节", maxAPIBytes)
 	}
 	if resp.StatusCode >= 400 && !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		return nil, &statusError{Code: resp.StatusCode, Host: req.URL.Host}
+		return nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
 	}
 	return data, nil
 }
@@ -935,6 +939,12 @@ func parseEnginePackage(data []byte, platform string) (enginePackage, error) {
 		// windows-arm64 engine archive is published yet.
 		p, ok = m.Packages["windows-amd64"]
 	}
+	if !ok && strings.HasPrefix(platform, "linux-") {
+		// Linux hosts (including the container image with Eclipse Temurin JRE 21)
+		// run the platform-independent JRE-less JVM package when no arch-specific
+		// Linux archive is listed.
+		p, ok = m.Packages["jvm"]
+	}
 	if !ok {
 		return enginePackage{}, fmt.Errorf("tvbox: 暂时没有适用于 %s 的安卓源引擎安装包", platform)
 	}
@@ -1077,7 +1087,7 @@ func (c *Client) downloadTo(ctx context.Context, src string, w io.Writer, onProg
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("tvbox: 下载 T3 引擎失败：%w", &statusError{Code: resp.StatusCode, Host: req.URL.Host})
+		return fmt.Errorf("tvbox: 下载 T3 引擎失败：%w", &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)})
 	}
 	total := resp.ContentLength
 	if total > maxCompanionZipBytes {
@@ -1256,6 +1266,23 @@ func engineJavaMatches(bin, name, goos, goarch string) bool {
 		defer f.Close()
 		return (goarch == "amd64" && f.Machine == pe.IMAGE_FILE_MACHINE_AMD64) ||
 			(goarch == "arm64" && (f.Machine == pe.IMAGE_FILE_MACHINE_ARM64 || f.Machine == pe.IMAGE_FILE_MACHINE_AMD64))
+	case "linux":
+		if name != "java" {
+			return false
+		}
+		f, err := elf.Open(bin)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		switch goarch {
+		case "amd64":
+			return f.Machine == elf.EM_X86_64
+		case "arm64":
+			return f.Machine == elf.EM_AARCH64
+		default:
+			return true
+		}
 	default:
 		return name == "java"
 	}
@@ -1350,22 +1377,180 @@ type CompanionUIButton struct {
 }
 
 type CompanionUIList struct {
-	Mode    string   `json:"mode"`
-	Items   []string `json:"items"`
-	Checked int      `json:"checked"`
+	Mode         string   `json:"mode"`
+	Items        []string `json:"items"`
+	Checked      int      `json:"checked"`
+	CheckedMulti []bool   `json:"-"`
+}
+
+func (l *CompanionUIList) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Mode    string          `json:"mode"`
+		Items   []string        `json:"items"`
+		Checked json.RawMessage `json:"checked"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	l.Mode = raw.Mode
+	l.Items = raw.Items
+	l.Checked = 0
+	l.CheckedMulti = nil
+	if len(raw.Checked) > 0 {
+		var idx int
+		if json.Unmarshal(raw.Checked, &idx) == nil {
+			l.Checked = idx
+		} else {
+			var multi []bool
+			if json.Unmarshal(raw.Checked, &multi) == nil {
+				l.CheckedMulti = multi
+			}
+		}
+	}
+	return nil
 }
 
 type CompanionUINode struct {
-	ID        int                `json:"id"`
-	Kind      string             `json:"kind"` // "group", "text", "button", "image", "input", "check", "select"
-	Axis      string             `json:"axis"` // "h" or "v"
-	Text      string             `json:"text"`
-	Hint      string             `json:"hint"`
-	PNG       string             `json:"png"`
-	Enabled   bool               `json:"enabled"`
-	Clickable bool               `json:"clickable"`
-	Checked   bool               `json:"checked"`
-	Children  []*CompanionUINode `json:"children"`
+	ID            int                `json:"id"`
+	Kind          string             `json:"kind"` // "group", "grid", "text", "button", "image", "input", "check", "radio", "switch", "select", "progress"
+	Axis          string             `json:"axis"` // "h" or "v"
+	Scroll        bool               `json:"scroll"`
+	Text          string             `json:"text"`
+	Hint          string             `json:"hint"`
+	Bold          bool               `json:"bold"`
+	Password      bool               `json:"password"`
+	Multiline     bool               `json:"multiline"`
+	PNG           string             `json:"png"`
+	Width         int                `json:"width"`
+	Height        int                `json:"height"`
+	Enabled       bool               `json:"enabled"`
+	Clickable     bool               `json:"clickable"`
+	Checked       bool               `json:"checked"`
+	Options       []string           `json:"options"`
+	Selected      int                `json:"selected"`
+	Columns       int                `json:"columns"`
+	Indeterminate bool               `json:"indeterminate"`
+	Max           int                `json:"max"`
+	Value         int                `json:"value"`
+	Children      []*CompanionUINode `json:"children"`
+}
+
+// SpiderActionOption is one selectable menu entry inside a FongMi / OK
+// Spider.action() JSON response.
+type SpiderActionOption struct {
+	Name   string `json:"name"`
+	Action string `json:"action"`
+}
+
+// SpiderActionInput is one input field inside a FongMi / OK multiInput
+// Spider.action() JSON response.
+type SpiderActionInput struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	Tip   string `json:"tip"`
+}
+
+// SpiderActionPayload is the structured JSON payload returned by FongMi / OK /
+// CatVod spiders from Spider.action() when they do not use Android UiBridge
+// dialogs directly.
+type SpiderActionPayload struct {
+	ActionID string               `json:"actionId"`
+	ID       string               `json:"id"`
+	Type     string               `json:"type"` // "input", "edit", "msg", "menu", "multiInput", "help"
+	Title    string               `json:"title"`
+	Msg      string               `json:"msg"`
+	Tip      string               `json:"tip"`
+	Value    string               `json:"value"`
+	ImageURL string               `json:"imageUrl"`
+	QRCode   string               `json:"qrcode"`
+	Option   []SpiderActionOption `json:"option"`
+	Items    []SpiderActionInput  `json:"item"`
+}
+
+// Interactive reports whether the payload requires a dialog instead of a toast.
+func (p *SpiderActionPayload) Interactive() bool {
+	if p == nil {
+		return false
+	}
+	t := strings.ToLower(strings.TrimSpace(p.Type))
+	return len(p.Option) > 0 || len(p.Items) > 0 ||
+		t == "input" || t == "edit" || t == "multiinput" || t == "menu" ||
+		strings.TrimSpace(p.ImageURL) != "" || strings.TrimSpace(p.QRCode) != ""
+}
+
+// ParseSpiderActionPayload decodes a FongMi / OK Spider.action() JSON object.
+// It returns (nil, false) for plain text or empty JSON objects.
+func ParseSpiderActionPayload(raw string) (*SpiderActionPayload, bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '{' {
+		return nil, false
+	}
+	var p SpiderActionPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return nil, false
+	}
+	if p.ActionID == "" && p.ID == "" && p.Type == "" && p.Title == "" &&
+		p.Msg == "" && p.Tip == "" && p.ImageURL == "" && p.QRCode == "" &&
+		len(p.Option) == 0 && len(p.Items) == 0 {
+		return nil, false
+	}
+	return &p, true
+}
+
+func (c *Client) companionPanProxyBases() []string {
+	if base := strings.TrimRight(strings.TrimSpace(c.panProxyBase), "/"); base != "" {
+		return []string{base}
+	}
+	m := c.companion()
+	m.mu.Lock()
+	ext := m.externalURL
+	m.mu.Unlock()
+	if ext == "" {
+		return []string{"http://127.0.0.1:9978"}
+	}
+	u, err := url.Parse(ext)
+	if err != nil || u.Hostname() == "" || isLoopbackHost(u.Hostname()) {
+		return []string{"http://127.0.0.1:9978"}
+	}
+	var bases []string
+	if u9978, err := url.Parse("http://127.0.0.1:9978"); err == nil {
+		if rel := m.relayURL(u9978); rel != nil {
+			bases = append(bases, strings.TrimRight(rel.String(), "/"))
+		}
+	}
+	scheme := u.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	direct := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(u.Hostname(), "9978"))
+	if len(bases) == 0 || bases[0] != direct {
+		bases = append(bases, direct)
+	}
+	return bases
+}
+
+// CompanionPanConfigURL returns the active companion's port-9978 web config
+// center URL, resolving external LAN/paired companion hosts instead of blindly
+// using 127.0.0.1.
+func (c *Client) CompanionPanConfigURL() string {
+	bases := c.companionPanProxyBases()
+	if len(bases) == 0 {
+		return "http://127.0.0.1:9978/proxy?do=pan&action=config"
+	}
+	// When an external companion has a sub-path (paired desktop relay), prefer
+	// its _loopback/9978 relay URL; for a bare LAN/Docker host URL (no path),
+	// prefer direct host:9978 so embedded WebViews and browsers reach it directly.
+	if len(bases) > 1 {
+		m := c.companion()
+		m.mu.Lock()
+		ext := m.externalURL
+		m.mu.Unlock()
+		if u, err := url.Parse(ext); err == nil && (u.Path == "" || u.Path == "/") {
+			return bases[1] + "/proxy?do=pan&action=config"
+		}
+	}
+	return bases[0] + "/proxy?do=pan&action=config"
 }
 
 func (m *companion) runningBase() string {
@@ -1412,7 +1597,7 @@ func (c *Client) CompanionUIEvents(ctx context.Context, after int64, waitMs int)
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, &statusError{Code: resp.StatusCode, Host: req.URL.Host}
+		return nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
 	}
 	var out CompanionUIEventsResp
 	if err := json.Unmarshal(data, &out); err != nil {

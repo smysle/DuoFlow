@@ -96,6 +96,7 @@ func (s *Store) load() error {
 			continue
 		}
 		it.SourceID = normalizeSourceID(it.SourceID)
+		it.Score = NormalizeBookScore(it.Score)
 		s.items[shelfBookKey(it.SourceID, it.BookID)] = cloneShelfItem(it)
 	}
 	for _, bm := range st.Bookmarks {
@@ -183,6 +184,7 @@ func (s *Store) AddToShelf(item ShelfItem) (ShelfItem, error) {
 		return ShelfItem{}, ErrInvalidID
 	}
 	item.SourceID = normalizeSourceID(item.SourceID)
+	item.Score = NormalizeBookScore(item.Score)
 	key := shelfBookKey(item.SourceID, item.BookID)
 
 	s.mu.Lock()
@@ -253,6 +255,7 @@ func (s *Store) MergeCloudShelf(cloud []ShelfItem) (added, removed, kept int, er
 			continue
 		}
 		it.SourceID = BuiltinSourceID
+		it.Score = NormalizeBookScore(it.Score)
 		key := shelfBookKey(BuiltinSourceID, it.BookID)
 		if prev, dup := cloudMap[key]; dup {
 			cloudMap[key] = mergeShelfMetadata(prev, it)
@@ -320,6 +323,9 @@ func (s *Store) MergeCloudShelf(cloud []ShelfItem) (added, removed, kept int, er
 		}
 		if incoming.Category != "" {
 			next.Category = incoming.Category
+		}
+		if incoming.Score != "" {
+			next.Score = incoming.Score
 		}
 		if incoming.ChapterTotal > 0 {
 			next.ChapterTotal = incoming.ChapterTotal
@@ -419,6 +425,7 @@ func shelfItemEqual(a, b ShelfItem) bool {
 		a.Author == b.Author &&
 		a.CoverURL == b.CoverURL &&
 		a.Category == b.Category &&
+		a.Score == b.Score &&
 		a.ChapterTotal == b.ChapterTotal &&
 		a.LastItemID == b.LastItemID &&
 		a.LastTitle == b.LastTitle &&
@@ -721,6 +728,7 @@ func (s *Store) SetProgress(item ShelfItem) (ShelfItem, error) {
 		return ShelfItem{}, ErrInvalidID
 	}
 	item.SourceID = normalizeSourceID(item.SourceID)
+	item.Score = NormalizeBookScore(item.Score)
 	key := shelfBookKey(item.SourceID, item.BookID)
 
 	s.mu.Lock()
@@ -788,6 +796,9 @@ func mergeShelfMetadata(base, patch ShelfItem) ShelfItem {
 	if patch.Category != "" {
 		out.Category = patch.Category
 	}
+	if patch.Score != "" {
+		out.Score = patch.Score
+	}
 	if patch.ChapterTotal > 0 {
 		out.ChapterTotal = patch.ChapterTotal
 	}
@@ -824,6 +835,61 @@ func (s *Store) GetShelfItem(sourceID, bookID string) (ShelfItem, bool) {
 		return ShelfItem{}, false
 	}
 	return cloneShelfItem(it), true
+}
+
+// UpdateBookScore updates the stored Score for an existing shelf/recent entry
+// without changing reading or shelf ordering timestamps.
+func (s *Store) UpdateBookScore(sourceID, bookID, rawScore string) bool {
+	bookID = strings.TrimSpace(bookID)
+	score := NormalizeBookScore(rawScore)
+	if bookID == "" || score == "" {
+		return false
+	}
+	return s.UpdateBookScores(sourceID, map[string]string{bookID: score}) > 0
+}
+
+// UpdateBookScores batch-updates Score on existing shelf/recent entries with a
+// single disk write, without altering UpdatedAt or LastReadAt timestamps.
+func (s *Store) UpdateBookScores(sourceID string, scores map[string]string) int {
+	if len(scores) == 0 {
+		return 0
+	}
+	src := normalizeSourceID(sourceID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var prev map[string]ShelfItem
+	updated := 0
+	for rawID, rawScore := range scores {
+		id := strings.TrimSpace(rawID)
+		score := NormalizeBookScore(rawScore)
+		if id == "" || score == "" {
+			continue
+		}
+		key := shelfBookKey(src, id)
+		existing, ok := s.items[key]
+		if !ok || existing.Score == score {
+			continue
+		}
+		if prev == nil {
+			prev = make(map[string]ShelfItem, len(scores))
+		}
+		prev[key] = existing
+		next := cloneShelfItem(existing)
+		next.Score = score
+		s.items[key] = next
+		updated++
+	}
+	if updated == 0 {
+		return 0
+	}
+	if err := s.saveLocked(); err != nil {
+		for key, old := range prev {
+			s.items[key] = old
+		}
+		return 0
+	}
+	return updated
 }
 
 // ListShelf returns all books currently on the bookshelf, newest updated first.
@@ -985,6 +1051,7 @@ func (s *Store) ImportJSON(data []byte) (importedItems, importedBookmarks int, e
 			return 0, 0, fmt.Errorf("%w: shelf item %d missing book_id", ErrInvalidID, i)
 		}
 		exp.Items[i].SourceID = normalizeSourceID(exp.Items[i].SourceID)
+		exp.Items[i].Score = NormalizeBookScore(exp.Items[i].Score)
 	}
 	for i := range exp.Bookmarks {
 		exp.Bookmarks[i].BookID = strings.TrimSpace(exp.Bookmarks[i].BookID)
@@ -1032,6 +1099,9 @@ func (s *Store) ImportJSON(data []byte) (importedItems, importedBookmarks int, e
 			}
 			if merged.CoverURL == "" {
 				merged.CoverURL = cur.CoverURL
+			}
+			if merged.Score == "" {
+				merged.Score = cur.Score
 			}
 			s.items[key] = merged
 			importedItems++

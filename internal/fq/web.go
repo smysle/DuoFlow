@@ -260,7 +260,7 @@ func (w *webClient) Search(ctx context.Context, query string, offset, count int)
 			CreationStatus: r.CreationStatus.String(),
 			Genre:          r.Genre.String(),
 			CoverURL:       strings.TrimSpace(r.ThumbURL),
-			Score:          r.Score.String(),
+			Score:          NormalizeBookScore(r.Score.String()),
 			ShelfCount:     r.AddBookshelfCount.String(),
 			PageURL:        strings.TrimSpace(r.PageURL),
 			WordCount:      r.WordNumber.Int64(),
@@ -376,6 +376,7 @@ func (w *webClient) BookDetail(ctx context.Context, bookID string) (*BookDetail,
 			Status                flexString              `json:"status"`
 			WordNumber            flexInt64               `json:"wordNumber"`
 			ReadCount             flexString              `json:"readCount"`
+			Score                 flexString              `json:"score"`
 			ChapterTotal          flexInt                 `json:"chapterTotal"`
 			LastChapterItemID     flexString              `json:"lastChapterItemId"`
 			LastChapterTitle      string                  `json:"lastChapterTitle"`
@@ -427,6 +428,7 @@ func (w *webClient) BookDetail(ctx context.Context, bookID string) (*BookDetail,
 			Category:       cat,
 			CreationStatus: p.CreationStatus.String(),
 			CoverURL:       strings.TrimSpace(p.ThumbURI),
+			Score:          NormalizeBookScore(p.Score.String()),
 			WordCount:      p.WordNumber.Int64(),
 			ReadCount:      p.ReadCount.String(),
 			ChapterCount:   p.ChapterTotal.Int(),
@@ -618,7 +620,7 @@ func mapRankBooks(rows []rawRankBook, fontID, fontURL string) ([]BookSummary, bo
 			Category:       cat,
 			CreationStatus: firstNonEmpty(r.CreationStatus.String(), r.CreationStatusCam.String()),
 			CoverURL:       firstNonEmpty(r.ThumbURL, r.ThumbURICam, r.CoverURL),
-			Score:          firstNonEmpty(r.Score.String(), r.RankScore.String()),
+			Score:          firstNonEmpty(NormalizeBookScore(r.Score.String()), NormalizeBookScore(r.RankScore.String())),
 			WordCount:      words,
 			ReadCount:      firstNonEmpty(r.ReadCount.String(), r.ReadCountCam.String()),
 			FontUnmapped:   rowUnmapped,

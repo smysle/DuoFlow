@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -38,8 +40,8 @@ type companionState struct {
 	lastSyncAt string
 	syncTime   *time.Timer // a pending history sync
 
-	// syncMu runs one desktop sync at a time, export through import, so a
-	// sync that exported an older snapshot cannot land after a newer one.
+	// syncMu runs one desktop sync or snapshot switch at a time, export through
+	// import, so an older snapshot cannot land after a newer one.
 	syncMu sync.Mutex
 }
 
@@ -120,6 +122,13 @@ func (s *companionState) suspend() { s.stopLoop(false) }
 func (s *companionState) resume()  { s.startLoop() }
 func (s *companionState) close()   { s.stopLoop(true) }
 
+func (s *companionState) loopContext() context.Context {
+	s.mu.Lock()
+	ctx := s.runCtx
+	s.mu.Unlock()
+	return ctx
+}
+
 // built points MyTV at the desktop's engine as it is built.
 func (s *companionState) built(m Mode, a adapter) {
 	if e, ok := a.(externalEngine); ok {
@@ -144,19 +153,21 @@ func (s *companionState) onStatus(online bool) {
 		return
 	}
 	s.updateEngine()
-	s.mu.Lock()
-	parent := s.runCtx
-	s.mu.Unlock()
+	parent := s.loopContext()
 	if parent == nil {
 		return
 	}
+	targetID := peer.ID
 	go func() {
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
 		if p, err := s.client.Ping(ctx); err == nil {
-			s.mu.Lock()
-			s.caps = p.Capabilities
-			s.mu.Unlock()
+			if cur, ok := s.client.Paired(); ok && cur.ID == targetID {
+				s.mu.Lock()
+				s.caps = append([]string(nil), p.Capabilities...)
+				s.mu.Unlock()
+				s.c.updateCompanionSnapshotCaps(targetID, p.Capabilities)
+			}
 		}
 		_, _ = s.syncHistory(ctx)
 	}()
@@ -243,12 +254,8 @@ func (c *Core) compDiscover(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, ErrUpstream(err)
 	}
-	if p, ok := c.comp.client.Paired(); ok {
-		for _, f := range peers {
-			if f.ID == p.ID {
-				c.comp.client.Rehost(f) // the desktop's address changed
-			}
-		}
+	for _, f := range peers {
+		c.comp.client.Rehost(f) // update DHCP IP/port for any matching saved companion
 	}
 	if peers == nil {
 		peers = []companion.Peer{}
@@ -293,15 +300,25 @@ func (c *Core) compPair(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, &Error{Status: http.StatusForbidden, Code: "pair_failed", Message: err.Error(), Action: ActionRetry}
 	}
-	go func() { // bring the desktop's setup over at once
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if res, err := c.syncCompanion(ctx); err != nil {
-			c.env.events.Emit(EvToast, map[string]string{"message": "同步电脑配置失败：" + err.Error(), "level": "warn"})
-		} else {
-			c.env.events.Emit(EvToast, map[string]string{"message": res.summary(), "level": "info"})
-		}
-	}()
+	c.comp.mu.Lock()
+	c.comp.caps = nil
+	c.comp.lastSyncAt = ""
+	c.comp.mu.Unlock()
+	c.comp.updateEngine()
+	if parent := c.comp.loopContext(); parent != nil {
+		go func() { // bring the desktop's setup over at once
+			ctx, cancel := context.WithTimeout(parent, time.Minute)
+			defer cancel()
+			if res, err := c.syncCompanion(ctx); err != nil {
+				if parent.Err() != nil {
+					return
+				}
+				c.env.events.Emit(EvToast, map[string]string{"message": "同步电脑配置失败：" + err.Error(), "level": "warn"})
+			} else {
+				c.env.events.Emit(EvToast, map[string]string{"message": res.summary(), "level": "info"})
+			}
+		}()
+	}
 	return map[string]any{"paired": true, "peerId": peer.ID, "peerName": peer.Name}, nil
 }
 
@@ -352,25 +369,204 @@ func (s *companionState) setLastSyncAt(ts string) {
 }
 
 func (c *Core) compUnpair(*http.Request) (any, error) {
-	if err := c.comp.client.Unpair(); err != nil {
+	if err := c.comp.client.Disconnect(); err != nil {
 		return nil, err
 	}
-	c.comp.setLastSyncAt("")
+	c.comp.mu.Lock()
+	c.comp.caps = nil
+	c.comp.lastSyncAt = ""
+	c.comp.mu.Unlock()
 	c.env.events.Emit(EvCompanionStatus, map[string]any{"paired": false, "online": false, "peerName": ""})
 	c.comp.updateEngine()
 	return map[string]bool{"ok": true}, nil
 }
 
+type savedCompanionView struct {
+	PeerID        string   `json:"peerId"`
+	PeerName      string   `json:"peerName"`
+	Host          string   `json:"host"`
+	Port          int      `json:"port"`
+	Version       string   `json:"version"`
+	Active        bool     `json:"active"`
+	Online        bool     `json:"online"`
+	Capabilities  []string `json:"capabilities"`
+	LastSyncAt    string   `json:"lastSyncAt"`
+	HasSnapshot   bool     `json:"hasSnapshot"`
+	SnapshotFiles int      `json:"snapshotFiles"`
+}
+
 func (c *Core) compStatus(*http.Request) (any, error) {
 	peer, paired := c.comp.client.Paired()
+	online := c.comp.client.Online()
 	c.comp.mu.Lock()
-	caps := append([]string{}, c.comp.caps...)
+	liveCaps := append([]string{}, c.comp.caps...)
 	lastSyncAt := c.comp.lastSyncAt
 	c.comp.mu.Unlock()
+
+	savedPeers := c.comp.client.Saved()
+	saved := make([]savedCompanionView, 0, len(savedPeers))
+	activeLastSync := ""
+	activeCaps := liveCaps
+	for _, sp := range savedPeers {
+		snap, hasSnap := c.loadCompanionSnapshot(sp.Peer.ID)
+		lastSync := ""
+		var itemCaps []string
+		snapFiles := 0
+		if hasSnap {
+			if !snap.SyncedAt.IsZero() {
+				lastSync = snap.SyncedAt.UTC().Format(time.RFC3339)
+			}
+			snapFiles = len(snap.Files)
+			itemCaps = append([]string{}, snap.Capabilities...)
+		}
+		itemOnline := sp.Active && online
+		if sp.Active {
+			if len(liveCaps) > 0 {
+				itemCaps = append([]string{}, liveCaps...)
+			}
+			if len(activeCaps) == 0 && len(itemCaps) > 0 {
+				activeCaps = append([]string{}, itemCaps...)
+			}
+			activeLastSync = lastSync
+		}
+		if itemCaps == nil {
+			itemCaps = []string{}
+		}
+		saved = append(saved, savedCompanionView{
+			PeerID:        sp.Peer.ID,
+			PeerName:      sp.Peer.Name,
+			Host:          sp.Peer.Host,
+			Port:          sp.Peer.Port,
+			Version:       sp.Peer.Version,
+			Active:        sp.Active,
+			Online:        itemOnline,
+			Capabilities:  itemCaps,
+			LastSyncAt:    lastSync,
+			HasSnapshot:   hasSnap,
+			SnapshotFiles: snapFiles,
+		})
+	}
+	if !paired {
+		activeCaps = []string{}
+		activeLastSync = ""
+	} else {
+		if activeCaps == nil {
+			activeCaps = []string{}
+		}
+		if activeLastSync == "" && lastSyncAt != "" {
+			activeLastSync = lastSyncAt
+		}
+	}
 	return map[string]any{
-		"paired": paired, "online": c.comp.client.Online(), "peerId": peer.ID, "peerName": peer.Name,
-		"host": peer.Host, "port": peer.Port, "capabilities": caps, "lastSyncAt": lastSyncAt,
+		"paired":       paired,
+		"online":       online,
+		"peerId":       peer.ID,
+		"peerName":     peer.Name,
+		"host":         peer.Host,
+		"port":         peer.Port,
+		"capabilities": activeCaps,
+		"lastSyncAt":   activeLastSync,
+		"saved":        saved,
 	}, nil
+}
+
+type activateCompanionResult struct {
+	OK              bool   `json:"ok"`
+	PeerID          string `json:"peerId"`
+	PeerName        string `json:"peerName"`
+	Online          bool   `json:"online"`
+	AppliedSnapshot bool   `json:"appliedSnapshot"`
+	LastSyncAt      string `json:"lastSyncAt"`
+}
+
+func (c *Core) compActivate(r *http.Request) (any, error) {
+	var body struct {
+		PeerID string `json:"peerId"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		return nil, err
+	}
+	body.PeerID = strings.TrimSpace(body.PeerID)
+	if body.PeerID == "" {
+		return nil, errBadRequest("缺少 peerId")
+	}
+	peer, err := c.comp.client.Activate(body.PeerID)
+	if err != nil {
+		if errors.Is(err, companion.ErrPeerNotFound) {
+			return nil, errNotFound("未找到对应的客厅伴侣记录")
+		}
+		return nil, err
+	}
+	appliedSnapshot := false
+	lastSyncAt := ""
+	var seedCaps []string
+	if snap, ok := c.loadCompanionSnapshot(peer.ID); ok {
+		if err := c.applyCompanionSnapshot(snap); err != nil {
+			return nil, err
+		}
+		appliedSnapshot = true
+		if !snap.SyncedAt.IsZero() {
+			lastSyncAt = snap.SyncedAt.UTC().Format(time.RFC3339)
+		}
+		seedCaps = append([]string(nil), snap.Capabilities...)
+	}
+	c.comp.mu.Lock()
+	c.comp.caps = seedCaps
+	c.comp.lastSyncAt = lastSyncAt
+	c.comp.mu.Unlock()
+	c.env.events.Emit(EvCompanionStatus, map[string]any{"paired": true, "online": c.comp.client.Online(), "peerName": peer.Name})
+	c.comp.updateEngine()
+
+	targetID := peer.ID
+	if parent := c.comp.loopContext(); parent != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+			defer cancel()
+			p, err := c.comp.client.Ping(ctx)
+			if err != nil {
+				return // offline: cached snapshot is already active, do not emit error toast
+			}
+			if cur, ok := c.comp.client.Paired(); !ok || cur.ID != targetID {
+				return
+			}
+			c.comp.mu.Lock()
+			c.comp.caps = append([]string(nil), p.Capabilities...)
+			c.comp.mu.Unlock()
+			_, _ = c.syncCompanion(ctx)
+		}()
+	}
+
+	return activateCompanionResult{
+		OK:              true,
+		PeerID:          peer.ID,
+		PeerName:        peer.Name,
+		Online:          c.comp.client.Online(),
+		AppliedSnapshot: appliedSnapshot,
+		LastSyncAt:      lastSyncAt,
+	}, nil
+}
+
+func (c *Core) compRemoveSaved(r *http.Request) (any, error) {
+	peerID := strings.TrimSpace(r.PathValue("id"))
+	if peerID == "" {
+		return nil, errBadRequest("缺少 peerId")
+	}
+	wasActive, err := c.comp.client.RemoveSaved(peerID)
+	if err != nil {
+		return nil, err
+	}
+	c.comp.syncMu.Lock()
+	_ = c.removeCompanionSnapshot(peerID)
+	c.comp.syncMu.Unlock()
+	if wasActive {
+		c.comp.mu.Lock()
+		c.comp.caps = nil
+		c.comp.lastSyncAt = ""
+		c.comp.mu.Unlock()
+		c.env.events.Emit(EvCompanionStatus, map[string]any{"paired": false, "online": false, "peerName": ""})
+		c.comp.updateEngine()
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) compSync(r *http.Request) (any, error) {
@@ -393,6 +589,206 @@ func (r syncResult) summary() string {
 	return "已从电脑同步 " + strconv.Itoa(r.Files) + " 项配置与登录、" + strconv.Itoa(r.History) + " 条观看记录"
 }
 
+type companionDesktopSettings struct {
+	HasSettings  bool            `json:"hasSettings,omitempty"`
+	ProxyURL     string          `json:"proxyUrl"`
+	TikTokRegion string          `json:"tiktokRegion,omitempty"`
+	DanmakuBlock []string        `json:"danmakuBlock,omitempty"`
+	TTS          json.RawMessage `json:"tts,omitempty"`
+	FQTTS        json.RawMessage `json:"fqTTS,omitempty"`
+}
+
+type companionSnapshot struct {
+	PeerID       string                   `json:"peerId"`
+	PeerName     string                   `json:"peerName"`
+	SyncedAt     time.Time                `json:"syncedAt"`
+	Capabilities []string                 `json:"capabilities,omitempty"`
+	Files        []companion.File         `json:"files,omitempty"`
+	Settings     companionDesktopSettings `json:"settings"`
+}
+
+type appliedCompanionManifest struct {
+	PeerID       string   `json:"peerId,omitempty"`
+	ManagedFiles []string `json:"managedFiles,omitempty"`
+	ManagedProxy bool     `json:"managedProxy,omitempty"`
+	ManagedTTS   bool     `json:"managedTTS,omitempty"`
+}
+
+func safeSnapshotName(peerID string) string {
+	if isCleanSnapshotID(peerID) {
+		return peerID
+	}
+	sum := sha256.Sum256([]byte(peerID))
+	suffix := hex.EncodeToString(sum[:6])
+	var b strings.Builder
+	for _, r := range peerID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	prefix := strings.TrimLeft(b.String(), "_")
+	if prefix == "" {
+		return "p_" + suffix
+	}
+	return prefix + "_" + suffix
+}
+
+func isCleanSnapshotID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		alnum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if i == 0 && !alnum {
+			return false
+		}
+		if !alnum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Core) snapshotDir() string {
+	if c.env == nil || c.env.dataDir == "" {
+		return ""
+	}
+	return filepath.Join(c.env.dataDir, "companion-snapshots")
+}
+
+func (c *Core) companionSnapshotPath(peerID string) string {
+	dir := c.snapshotDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, safeSnapshotName(peerID)+".json")
+}
+
+func (c *Core) appliedManifestPath() string {
+	dir := c.snapshotDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "_applied.json")
+}
+
+func (c *Core) loadAppliedManifest() appliedCompanionManifest {
+	p := c.appliedManifestPath()
+	if p == "" {
+		return appliedCompanionManifest{}
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return appliedCompanionManifest{}
+	}
+	var m appliedCompanionManifest
+	if json.Unmarshal(raw, &m) != nil {
+		return appliedCompanionManifest{}
+	}
+	return m
+}
+
+func (c *Core) saveAppliedManifest(m appliedCompanionManifest) error {
+	p := c.appliedManifestPath()
+	if p == "" {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(p, raw)
+}
+
+func (c *Core) loadCompanionSnapshot(peerID string) (companionSnapshot, bool) {
+	p := c.companionSnapshotPath(peerID)
+	if p == "" {
+		return companionSnapshot{}, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return companionSnapshot{}, false
+	}
+	var snap companionSnapshot
+	if json.Unmarshal(raw, &snap) != nil || snap.PeerID == "" {
+		return companionSnapshot{}, false
+	}
+	return snap, true
+}
+
+func (c *Core) saveCompanionSnapshot(snap companionSnapshot) error {
+	p := c.companionSnapshotPath(snap.PeerID)
+	if p == "" {
+		return nil
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(p, raw)
+}
+
+func (c *Core) removeCompanionSnapshot(peerID string) error {
+	p := c.companionSnapshotPath(peerID)
+	if p == "" {
+		return nil
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (c *Core) updateCompanionSnapshotCaps(peerID string, caps []string) {
+	if peerID == "" || len(caps) == 0 || c.comp == nil {
+		return
+	}
+	c.comp.syncMu.Lock()
+	defer c.comp.syncMu.Unlock()
+	if !slices.ContainsFunc(c.comp.client.Saved(), func(sp companion.SavedPeer) bool { return sp.Peer.ID == peerID }) {
+		return
+	}
+	snap, ok := c.loadCompanionSnapshot(peerID)
+	if !ok {
+		return
+	}
+	if slices.Equal(snap.Capabilities, caps) {
+		return
+	}
+	snap.Capabilities = append([]string(nil), caps...)
+	_ = c.saveCompanionSnapshot(snap)
+}
+
+func isAdditiveOrSettingsPath(rel string) bool {
+	return rel == "Douyin/settings.json" || rel == "Douyin/live-follows.json" || rel == "Douyin/fanqie/fanqie-shelf.json"
+}
+
+func extractCompanionSnapshotData(files []companion.File) ([]companion.File, companionDesktopSettings, error) {
+	valid := make([]companion.File, 0, len(files))
+	var ds companionDesktopSettings
+	for _, f := range files {
+		rel, ok := importPath(f.Path)
+		if !ok {
+			continue
+		}
+		if rel == "Douyin/settings.json" {
+			parsed, err := parseDesktopSettings(f.Data)
+			if err != nil {
+				return nil, companionDesktopSettings{}, err
+			}
+			ds = parsed
+		}
+		valid = append(valid, companion.File{Path: rel, Data: append([]byte(nil), f.Data...)})
+	}
+	return valid, ds, nil
+}
+
 // syncCompanion brings the desktop's config, sessions and history over:
 // its files land under the TV's config dir as on the desktop, the modes
 // using them are rebuilt, and its proxy, TikTok region and blocked words
@@ -400,16 +796,50 @@ func (r syncResult) summary() string {
 func (c *Core) syncCompanion(ctx context.Context) (syncResult, error) {
 	c.comp.syncMu.Lock()
 	defer c.comp.syncMu.Unlock()
+	peer, paired := c.comp.client.Paired()
+	if !paired {
+		return syncResult{}, companion.ErrNotPaired
+	}
 	exp, err := c.comp.client.Export(ctx, companion.PartConfig, companion.PartSessions)
 	if err != nil {
 		return syncResult{}, err
 	}
-	n, err := c.importFiles(exp.Files)
+	if cur, ok := c.comp.client.Paired(); !ok || cur.ID != peer.ID {
+		return syncResult{}, companion.ErrNotPaired
+	}
+	validFiles, ds, err := extractCompanionSnapshotData(exp.Files)
 	if err != nil {
 		return syncResult{}, err
 	}
+	n, err := c.applyCompanionFilesLocked(peer.ID, validFiles, ds)
+	if err != nil {
+		return syncResult{}, err
+	}
+	c.comp.mu.Lock()
+	caps := append([]string(nil), c.comp.caps...)
+	c.comp.mu.Unlock()
+	if len(caps) == 0 {
+		if prev, ok := c.loadCompanionSnapshot(peer.ID); ok && len(prev.Capabilities) > 0 {
+			caps = prev.Capabilities
+		}
+	}
+	if cur, ok := c.comp.client.Paired(); !ok || cur.ID != peer.ID {
+		return syncResult{}, companion.ErrNotPaired
+	}
+	syncedAt := time.Now().UTC()
+	_ = c.saveCompanionSnapshot(companionSnapshot{
+		PeerID:       peer.ID,
+		PeerName:     peer.Name,
+		SyncedAt:     syncedAt,
+		Capabilities: caps,
+		Files:        validFiles,
+		Settings:     ds,
+	})
 	h, _ := c.comp.syncHistory(ctx)
-	c.comp.setLastSyncAt(time.Now().UTC().Format(time.RFC3339))
+	if cur, ok := c.comp.client.Paired(); !ok || cur.ID != peer.ID {
+		return syncResult{}, companion.ErrNotPaired
+	}
+	c.comp.setLastSyncAt(syncedAt.Format(time.RFC3339))
 	c.emitCompanionSynced(ctx, exp.Files)
 	return syncResult{Files: n, History: h}, nil
 }
@@ -498,55 +928,135 @@ func (c *Core) syncedAuthModes(files []companion.File) []Mode {
 	return out
 }
 
-func (c *Core) importFiles(files []companion.File) (int, error) {
-	root := filepath.Dir(c.env.profileDir) // the TV's os.UserConfigDir()
-	n := 0
+// applyCompanionSnapshot restores a saved companion's last-synced files and
+// settings locally so switching works cleanly even while that companion is offline.
+func (c *Core) applyCompanionSnapshot(snap companionSnapshot) error {
+	c.comp.syncMu.Lock()
+	defer c.comp.syncMu.Unlock()
+	_, err := c.applyCompanionFilesLocked(snap.PeerID, snap.Files, snap.Settings)
+	return err
+}
+
+func (c *Core) applyCompanionFilesLocked(peerID string, files []companion.File, ds companionDesktopSettings) (int, error) {
+	prev := c.loadAppliedManifest()
+	incoming := make(map[string]bool, len(files))
 	for _, f := range files {
-		rel, ok := importPath(f.Path)
-		if !ok {
+		if rel, ok := importPath(f.Path); ok && !isAdditiveOrSettingsPath(rel) {
+			incoming[rel] = true
+		}
+	}
+	var stale []string
+	for _, oldRel := range prev.ManagedFiles {
+		if rel, ok := importPath(oldRel); ok && !isAdditiveOrSettingsPath(rel) && !incoming[rel] {
+			stale = append(stale, rel)
+		}
+	}
+	n, managed, setProxy, setTTS, err := c.importFilesWithCleanup(files, ds, stale, prev.ManagedProxy, prev.ManagedTTS)
+	if err != nil {
+		return n, err
+	}
+	_ = c.saveAppliedManifest(appliedCompanionManifest{
+		PeerID:       peerID,
+		ManagedFiles: managed,
+		ManagedProxy: setProxy,
+		ManagedTTS:   setTTS,
+	})
+	return n, nil
+}
+
+func (c *Core) importFiles(files []companion.File) (int, error) {
+	n, _, _, _, err := c.importFilesWithCleanup(files, companionDesktopSettings{}, nil, false, false)
+	return n, err
+}
+
+func (c *Core) importFilesWithCleanup(files []companion.File, ds companionDesktopSettings, staleManaged []string, clearManagedProxy, clearManagedTTS bool) (int, []string, bool, bool, error) {
+	root := filepath.Dir(c.env.profileDir) // the TV's os.UserConfigDir()
+	valid := make([]companion.File, 0, len(files))
+	for _, f := range files {
+		if rel, ok := importPath(f.Path); ok {
+			valid = append(valid, companion.File{Path: rel, Data: f.Data})
+		}
+	}
+	if len(valid) == 0 && len(staleManaged) == 0 && !ds.HasSettings && !clearManagedProxy && !clearManagedTTS {
+		return 0, nil, false, false, nil
+	}
+
+	// Close may flush local state. Do it before mutating any profile file.
+	c.profileMu.Lock()
+	if c.stopped.Load() {
+		c.profileMu.Unlock()
+		return 0, nil, false, false, context.Canceled
+	}
+	defer func() {
+		if c.plugins != nil {
+			_ = c.plugins.Close()
+			_ = c.plugins.Reload()
+			c.syncPluginModes()
+			c.env.settings.updateAllModes(c.allModes())
+		}
+		c.profileMu.Unlock()
+	}()
+	c.resetModes()
+
+	for _, rel := range staleManaged {
+		clean, ok := importPath(rel)
+		if !ok || isAdditiveOrSettingsPath(clean) {
 			continue
 		}
-		if n == 0 {
-			// Close may flush local state. Do it before the first importable file.
-			c.profileMu.Lock()
-			defer func() {
-				if c.plugins != nil {
-					_ = c.plugins.Close()
-					_ = c.plugins.Reload()
-					c.syncPluginModes()
-					c.env.settings.updateAllModes(c.allModes())
-				}
-				c.profileMu.Unlock()
-			}()
-			c.resetModes()
-		}
+		_ = os.Remove(filepath.Join(root, filepath.FromSlash(clean)))
+	}
+
+	n := 0
+	var managed []string
+	sawSettings := false
+	setProxy := false
+	setTTS := false
+	for _, f := range valid {
+		rel := f.Path
 		if rel == "Douyin/settings.json" {
-			if err := c.importDesktopSettings(f.Data); err != nil {
-				return n, err
+			parsed, err := parseDesktopSettings(f.Data)
+			if err != nil {
+				return n, managed, setProxy, setTTS, err
 			}
+			sp, st, err := c.applyDesktopSettings(parsed, clearManagedProxy, clearManagedTTS)
+			if err != nil {
+				return n, managed, setProxy, setTTS, err
+			}
+			setProxy = sp
+			setTTS = st
+			sawSettings = true
 			n++
 			continue
 		}
 		if rel == "Douyin/live-follows.json" {
 			if err := c.importLiveFollows(filepath.Join(root, filepath.FromSlash(rel)), f.Data); err != nil {
-				return n, err
+				return n, managed, setProxy, setTTS, err
 			}
 			n++
 			continue
 		}
 		if rel == "Douyin/fanqie/fanqie-shelf.json" {
 			if err := c.importFanqieShelf(filepath.Join(root, filepath.FromSlash(rel)), f.Data); err != nil {
-				return n, err
+				return n, managed, setProxy, setTTS, err
 			}
 			n++
 			continue
 		}
 		if err := writeFileAtomic(filepath.Join(root, filepath.FromSlash(rel)), f.Data); err != nil {
-			return n, err
+			return n, managed, setProxy, setTTS, err
 		}
+		managed = append(managed, rel)
 		n++
 	}
-	return n, nil
+	if !sawSettings && (ds.HasSettings || clearManagedProxy || clearManagedTTS) {
+		sp, st, err := c.applyDesktopSettings(ds, clearManagedProxy, clearManagedTTS)
+		if err != nil {
+			return n, managed, setProxy, setTTS, err
+		}
+		setProxy = sp
+		setTTS = st
+	}
+	return n, managed, setProxy, setTTS, nil
 }
 
 // importPath allows only the desktop's own data: a clean relative path in
@@ -562,37 +1072,110 @@ func importPath(p string) (string, bool) {
 	return clean, true
 }
 
-// importDesktopSettings takes from the desktop's settings what the TV
-// shares with it.
-func (c *Core) importDesktopSettings(raw []byte) error {
-	var d struct {
-		ProxyURL     string   `json:"proxyUrl"`
-		TikTokRegion string   `json:"tiktokRegion"`
-		DanmakuBlock []string `json:"danmakuBlock"`
-	}
-	if err := json.Unmarshal(raw, &d); err != nil {
-		return errors.New("电脑设置读不出来")
-	}
-	patch := map[string]any{}
-	if d.ProxyURL != "" {
-		patch["proxyUrl"] = d.ProxyURL
-	}
-	if d.TikTokRegion != "" {
-		patch["tiktokRegion"] = d.TikTokRegion
-	}
-	if len(d.DanmakuBlock) > 0 {
-		patch["danmakuBlock"] = d.DanmakuBlock
-	}
-	if len(patch) == 0 {
+func nonNullRawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
 		return nil
 	}
-	oldProxy := c.env.settings.Get().ProxyURL
-	b, _ := json.Marshal(patch)
-	cur, err := c.applySettings(b)
-	if err == nil && cur.ProxyURL != oldProxy {
-		c.env.events.Emit(EvRemoteProxy, map[string]any{"proxyUrl": cur.ProxyURL})
+	return append(json.RawMessage(nil), []byte(trimmed)...)
+}
+
+func parseDesktopSettings(raw []byte) (companionDesktopSettings, error) {
+	var d struct {
+		ProxyURL     string          `json:"proxyUrl"`
+		TikTokRegion string          `json:"tiktokRegion"`
+		DanmakuBlock []string        `json:"danmakuBlock"`
+		TTS          json.RawMessage `json:"tts"`
+		FQTTS        json.RawMessage `json:"fqTTS"`
 	}
-	return err
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return companionDesktopSettings{}, errors.New("电脑设置读不出来")
+	}
+	return companionDesktopSettings{
+		HasSettings:  true,
+		ProxyURL:     d.ProxyURL,
+		TikTokRegion: d.TikTokRegion,
+		DanmakuBlock: d.DanmakuBlock,
+		TTS:          nonNullRawJSON(d.TTS),
+		FQTTS:        nonNullRawJSON(d.FQTTS),
+	}, nil
+}
+
+// applyDesktopSettings takes from the desktop's settings what the TV shares
+// with it, clearing a previously companion-managed proxy or TTS config when
+// switching to a companion without one.
+func (c *Core) applyDesktopSettings(ds companionDesktopSettings, clearManagedProxy, clearManagedTTS bool) (bool, bool, error) {
+	patch := map[string]any{}
+	setProxy := false
+	if ds.HasSettings {
+		if ds.ProxyURL != "" {
+			patch["proxyUrl"] = ds.ProxyURL
+			setProxy = true
+		} else if clearManagedProxy {
+			patch["proxyUrl"] = ""
+		}
+		if ds.TikTokRegion != "" {
+			patch["tiktokRegion"] = ds.TikTokRegion
+		}
+		if len(ds.DanmakuBlock) > 0 {
+			patch["danmakuBlock"] = ds.DanmakuBlock
+		} else if clearManagedProxy && ds.DanmakuBlock != nil {
+			patch["danmakuBlock"] = ds.DanmakuBlock
+		}
+	} else if clearManagedProxy {
+		patch["proxyUrl"] = ""
+	}
+	if len(patch) > 0 {
+		oldProxy := c.env.settings.Get().ProxyURL
+		b, _ := json.Marshal(patch)
+		cur, err := c.applySettings(b)
+		if err != nil {
+			return setProxy, false, err
+		}
+		if cur.ProxyURL != oldProxy {
+			c.env.events.Emit(EvRemoteProxy, map[string]any{"proxyUrl": cur.ProxyURL})
+		}
+	}
+	setTTS, err := c.applyDesktopTTSSettings(ds, clearManagedTTS)
+	return setProxy, setTTS, err
+}
+
+// applyDesktopTTSSettings persists companion-provided tts/fqTTS sections into
+// <profileDir>/settings.json so core readers (e.g. Fanqie TTS) see them on disk
+// while keeping any unrelated keys intact.
+func (c *Core) applyDesktopTTSSettings(ds companionDesktopSettings, clearManagedTTS bool) (bool, error) {
+	ttsRaw := nonNullRawJSON(ds.TTS)
+	fqTTSRaw := nonNullRawJSON(ds.FQTTS)
+	hasTTS := len(ttsRaw) > 0 || len(fqTTSRaw) > 0
+	if !hasTTS && !clearManagedTTS {
+		return false, nil
+	}
+	if c.env == nil || c.env.profileDir == "" {
+		return hasTTS, nil
+	}
+	settingsPath := filepath.Join(c.env.profileDir, "settings.json")
+	doc := map[string]json.RawMessage{}
+	if existing, err := os.ReadFile(settingsPath); err == nil {
+		_ = json.Unmarshal(existing, &doc)
+	}
+	if len(ttsRaw) > 0 {
+		doc["tts"] = ttsRaw
+	} else if clearManagedTTS {
+		delete(doc, "tts")
+	}
+	if len(fqTTSRaw) > 0 {
+		doc["fqTTS"] = fqTTSRaw
+	} else if clearManagedTTS {
+		delete(doc, "fqTTS")
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return hasTTS, err
+	}
+	if err := writeFileAtomic(settingsPath, raw); err != nil {
+		return hasTTS, err
+	}
+	return hasTTS, nil
 }
 
 // importFanqieShelf merges desktop Fanqie shelf and reading progress into the

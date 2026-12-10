@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -520,5 +522,463 @@ func TestEmitCompanionSyncedDoesNotHoldProfileMuOrLoadPlugins(t *testing.T) {
 	}
 	if loadedAuthCalls != 1 {
 		t.Fatalf("already-loaded plugin Auth calls = %d, want 1", loadedAuthCalls)
+	}
+}
+
+func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	srvA := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "书房电脑"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/settings.json", Data: []byte(`{"proxyUrl":"http://127.0.0.1:7891","tiktokRegion":"US"}`)},
+				{Path: "Douyin/bilibili-session.json", Data: []byte(`{"SESSDATA":"sess-A"}`)},
+				{Path: "Douyin/tvbox/tvbox-state.json", Data: []byte(`{"activeSubId":"sub-a","subscriptions":[{"id":"sub-a","name":"源A","url":"https://a.example/sub.json"}]}`)},
+			}}, nil
+		},
+	})
+	if err := srvA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvA.Close()
+
+	srvB := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "MyDouyin NAS"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/settings.json", Data: []byte(`{"proxyUrl":"http://127.0.0.1:7892","tiktokRegion":"JP"}`)},
+				{Path: "Douyin/youtube-session.json", Data: []byte(`{"yt":"sess-B"}`)},
+				{Path: "Douyin/tvbox/tvbox-state.json", Data: []byte(`{"activeSubId":"sub-b","subscriptions":[{"id":"sub-b","name":"源B","url":"https://b.example/sub.json"}]}`)},
+			}}, nil
+		},
+	})
+	if err := srvB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Close()
+
+	srvC := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "无代理设备"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/settings.json", Data: []byte(`{"proxyUrl":"","tiktokRegion":"SG"}`)},
+				{Path: "Douyin/tvbox/tvbox-state.json", Data: []byte(`{"activeSubId":"sub-c","subscriptions":[{"id":"sub-c","name":"源C","url":"https://c.example/sub.json"}]}`)},
+			}}, nil
+		},
+	})
+	if err := srvC.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvC.Close()
+
+	c := startCore(t, Config{DeviceID: "tv-history", DeviceName: "客厅电视"})
+	events := dialWS(t, c, "/api/v1/events")
+
+	// Seed local additive stores (hub history + live follows) to ensure switching never deletes them.
+	c.env.hub.Record(hub.Item{Source: hub.Bili, ID: "BVLOCAL", Title: "本地记录", WatchedAt: time.Now()})
+	localFollowsPath := filepath.Join(c.env.profileDir, "live-follows.json")
+	if err := writeFileAtomic(localFollowsPath, []byte(`{"follows":[{"platform":"huya","roomId":"100","name":"本地主播"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pair and sync Companion A.
+	codeA, _ := srvA.NewCode()
+	var pairA struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvA.Port(), "code": codeA}, &pairA); st != http.StatusOK {
+		t.Fatalf("pair A: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+
+	// 2. Pair and sync Companion C (empty proxyUrl) then Companion B (proxyUrl B + youtube session).
+	codeC, _ := srvC.NewCode()
+	var pairC struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvC.Port(), "code": codeC}, &pairC); st != http.StatusOK {
+		t.Fatalf("pair C: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+	if got := c.env.settings.Get().ProxyURL; got != "" {
+		t.Fatalf("proxy after syncing no-proxy peer C = %q, want empty", got)
+	}
+
+	codeB, _ := srvB.NewCode()
+	var pairB struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvB.Port(), "code": codeB}, &pairB); st != http.StatusOK {
+		t.Fatalf("pair B: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+
+	if s := c.env.settings.Get(); s.ProxyURL != "http://127.0.0.1:7892" || s.TikTokRegion != "JP" {
+		t.Fatalf("settings after B = %+v", s)
+	}
+	if _, err := os.Stat(filepath.Join(c.env.profileDir, "bilibili-session.json")); !os.IsNotExist(err) {
+		t.Fatalf("stale bilibili-session.json from A was not cleaned when syncing B: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(c.env.profileDir, "youtube-session.json")); err != nil || string(got) != `{"yt":"sess-B"}` {
+		t.Fatalf("youtube-session.json after B = %s, %v", got, err)
+	}
+
+	// Verify GET /api/v1/companion/status returns all 3 saved peers with snapshot counts.
+	var status struct {
+		Paired     bool                 `json:"paired"`
+		PeerID     string               `json:"peerId"`
+		LastSyncAt string               `json:"lastSyncAt"`
+		Saved      []savedCompanionView `json:"saved"`
+	}
+	if st := call(t, c, "GET", "/api/v1/companion/status", nil, &status); st != http.StatusOK {
+		t.Fatalf("status: %d", st)
+	}
+	if !status.Paired || status.PeerID != pairB.PeerID || status.LastSyncAt == "" || len(status.Saved) != 3 {
+		t.Fatalf("status = %+v", status)
+	}
+
+	// 3. Stop Companion A and C completely (OFFLINE!), then activate Companion A.
+	srvA.Close()
+	srvC.Close()
+
+	var actA activateCompanionResult
+	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairA.PeerID}, &actA); st != http.StatusOK {
+		t.Fatalf("activate A: %d", st)
+	}
+	if !actA.OK || actA.PeerID != pairA.PeerID || actA.PeerName != "书房电脑" || actA.Online || !actA.AppliedSnapshot || actA.LastSyncAt == "" {
+		t.Fatalf("activate A result = %+v", actA)
+	}
+
+	// Companion A's cached settings, session, and TVBox subscription must be restored while A is offline.
+	if s := c.env.settings.Get(); s.ProxyURL != "http://127.0.0.1:7891" || s.TikTokRegion != "US" {
+		t.Fatalf("settings after offline switch to A = %+v", s)
+	}
+	if got, err := os.ReadFile(filepath.Join(c.env.profileDir, "bilibili-session.json")); err != nil || string(got) != `{"SESSDATA":"sess-A"}` {
+		t.Fatalf("bilibili-session.json after offline switch to A = %s, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(c.env.profileDir, "youtube-session.json")); !os.IsNotExist(err) {
+		t.Fatalf("stale youtube-session.json from B remained after switching to A: %v", err)
+	}
+	aMode, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tvSt := aMode.(*tvboxMode).store.LoadState(); tvSt.ActiveSubID != "sub-a" {
+		t.Fatalf("TVBox activeSubId after offline switch to A = %q, want sub-a", tvSt.ActiveSubID)
+	}
+
+	// Additive user stores (hub history & live-follows.json) must remain untouched.
+	if _, err := os.Stat(localFollowsPath); err != nil {
+		t.Fatalf("local live-follows.json was deleted on switch: %v", err)
+	}
+	if len(c.env.hub.Recent(0)) == 0 {
+		t.Fatal("local hub watch history was cleared on switch")
+	}
+
+	// 4. Switch offline to Companion C (no proxy) and verify proxyUrl clears back to "".
+	var actC activateCompanionResult
+	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairC.PeerID}, &actC); st != http.StatusOK {
+		t.Fatalf("activate C: %d", st)
+	}
+	if !actC.AppliedSnapshot || c.env.settings.Get().ProxyURL != "" || c.env.settings.Get().TikTokRegion != "SG" {
+		t.Fatalf("offline switch to no-proxy C failed: res=%+v settings=%+v", actC, c.env.settings.Get())
+	}
+
+	// 5. Disconnect active companion (DELETE /api/v1/companion/pair) keeps saved history intact.
+	if st := call(t, c, "DELETE", "/api/v1/companion/pair", nil, nil); st != http.StatusOK {
+		t.Fatalf("disconnect: %d", st)
+	}
+	status = struct {
+		Paired     bool                 `json:"paired"`
+		PeerID     string               `json:"peerId"`
+		LastSyncAt string               `json:"lastSyncAt"`
+		Saved      []savedCompanionView `json:"saved"`
+	}{}
+	if st := call(t, c, "GET", "/api/v1/companion/status", nil, &status); st != http.StatusOK {
+		t.Fatalf("status after disconnect: %d", st)
+	}
+	if status.Paired || len(status.Saved) != 3 {
+		t.Fatalf("status after disconnect = %+v, want paired=false and 3 saved entries", status)
+	}
+
+	// 6. Permanently delete Companion A (DELETE /api/v1/companion/saved/{id}) removes record & snapshot file.
+	snapAPath := c.companionSnapshotPath(pairA.PeerID)
+	if _, err := os.Stat(snapAPath); err != nil {
+		t.Fatalf("expected snapshot A at %s: %v", snapAPath, err)
+	}
+	if st := call(t, c, "DELETE", "/api/v1/companion/saved/"+pairA.PeerID, nil, nil); st != http.StatusOK {
+		t.Fatalf("delete saved A: %d", st)
+	}
+	if _, err := os.Stat(snapAPath); !os.IsNotExist(err) {
+		t.Fatalf("snapshot A file still exists after DELETE /saved: %v", err)
+	}
+	if st := call(t, c, "GET", "/api/v1/companion/status", nil, &status); st != http.StatusOK {
+		t.Fatalf("status after remove A: %d", st)
+	}
+	if len(status.Saved) != 2 {
+		t.Fatalf("saved count after remove A = %d, want 2", len(status.Saved))
+	}
+}
+
+func TestCompanionSyncPreservesTTSConfigOnDisk(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	srvTTS := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "NAS-TTS"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{
+					Path: "Douyin/settings.json",
+					Data: []byte(`{
+						"tiktokRegion": "JP",
+						"tts": {"provider":"openai","apiUrl":"https://tts.nas.local/v1","apiKey":"sk-nas-tts","model":"tts-1","voice":"nova"},
+						"fqTTS": {"provider":"openai","openAIBaseURL":"https://tts.nas.local/v1","openAIModel":"tts-1","openAIVoice":"nova"}
+					}`),
+				},
+			}}, nil
+		},
+	})
+	if err := srvTTS.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvTTS.Close()
+
+	srvNoTTS := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "PC-NoTTS"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/settings.json", Data: []byte(`{"tiktokRegion":"US"}`)},
+			}}, nil
+		},
+	})
+	if err := srvNoTTS.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvNoTTS.Close()
+
+	c := startCore(t, Config{DeviceID: "tv-tts", DeviceName: "客厅电视"})
+	events := dialWS(t, c, "/api/v1/events")
+
+	// Seed an unrelated key in <profileDir>/settings.json to prove companion sync preserves it.
+	settingsPath := filepath.Join(c.env.profileDir, "settings.json")
+	if err := writeFileAtomic(settingsPath, []byte(`{"customLocal":"keep-me"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	codeA, _ := srvTTS.NewCode()
+	var pairA struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvTTS.Port(), "code": codeA}, &pairA); st != http.StatusOK {
+		t.Fatalf("pair A: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+
+	readSettingsDoc := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", settingsPath, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s: %v (%s)", settingsPath, err, raw)
+		}
+		return doc
+	}
+
+	doc := readSettingsDoc()
+	if doc["customLocal"] != "keep-me" {
+		t.Fatalf("unrelated key lost: %+v", doc)
+	}
+	ttsObj, _ := doc["tts"].(map[string]any)
+	fqTTSObj, _ := doc["fqTTS"].(map[string]any)
+	if ttsObj["apiUrl"] != "https://tts.nas.local/v1" || ttsObj["apiKey"] != "sk-nas-tts" || ttsObj["voice"] != "nova" {
+		t.Fatalf("synced tts = %+v", ttsObj)
+	}
+	if fqTTSObj["openAIBaseURL"] != "https://tts.nas.local/v1" || fqTTSObj["openAIModel"] != "tts-1" || fqTTSObj["openAIVoice"] != "nova" {
+		t.Fatalf("synced fqTTS = %+v", fqTTSObj)
+	}
+
+	// Switch to companion without TTS -> clears companion-managed tts/fqTTS while keeping customLocal.
+	codeB, _ := srvNoTTS.NewCode()
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvNoTTS.Port(), "code": codeB}, nil); st != http.StatusOK {
+		t.Fatalf("pair B: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+
+	doc = readSettingsDoc()
+	if doc["customLocal"] != "keep-me" {
+		t.Fatalf("unrelated key lost after switch to B: %+v", doc)
+	}
+	if _, hasTTS := doc["tts"]; hasTTS {
+		t.Fatalf("stale tts remained after switching to no-TTS companion: %+v", doc)
+	}
+	if _, hasFQTTS := doc["fqTTS"]; hasFQTTS {
+		t.Fatalf("stale fqTTS remained after switching to no-TTS companion: %+v", doc)
+	}
+
+	// Shut down srvTTS and switch back offline via cached snapshot -> TTS restored!
+	srvTTS.Close()
+	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairA.PeerID}, nil); st != http.StatusOK {
+		t.Fatalf("offline activate A: %d", st)
+	}
+	doc = readSettingsDoc()
+	ttsObj, _ = doc["tts"].(map[string]any)
+	if ttsObj["apiUrl"] != "https://tts.nas.local/v1" || ttsObj["voice"] != "nova" {
+		t.Fatalf("tts not restored on offline snapshot switch: %+v", doc)
+	}
+}
+
+func TestCompanionLastSyncAtIsolationAndRemoveRace(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	srvA := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "PeerA"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/settings.json", Data: []byte(`{"tiktokRegion":"US"}`)},
+			}}, nil
+		},
+	})
+	if err := srvA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvA.Close()
+
+	srvB := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "PeerB"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			return companion.Export{}, errors.New("export failed")
+		},
+	})
+	if err := srvB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Close()
+
+	c := startCore(t, Config{DeviceID: "tv-sync-iso", DeviceName: "客厅电视"})
+	events := dialWS(t, c, "/api/v1/events")
+
+	type compStatusResp struct {
+		Paired     bool   `json:"paired"`
+		PeerID     string `json:"peerId"`
+		LastSyncAt string `json:"lastSyncAt"`
+	}
+	getStatus := func() compStatusResp {
+		t.Helper()
+		var st compStatusResp
+		if code := call(t, c, "GET", "/api/v1/companion/status", nil, &st); code != http.StatusOK {
+			t.Fatalf("GET companion/status: HTTP %d", code)
+		}
+		return st
+	}
+
+	// 1. Pair and sync Peer A so Peer A has a snapshot + lastSyncAt.
+	codeA, _ := srvA.NewCode()
+	var pairA struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvA.Port(), "code": codeA}, &pairA); st != http.StatusOK {
+		t.Fatalf("pair A: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+	stA := getStatus()
+	if !stA.Paired || stA.PeerID != pairA.PeerID || stA.LastSyncAt == "" {
+		t.Fatalf("status after pairing A = %+v, want non-empty lastSyncAt", stA)
+	}
+
+	// 2. Pair Peer B whose export fails (no snapshot): lastSyncAt must NOT leak Peer A's timestamp.
+	codeB, _ := srvB.NewCode()
+	var pairB struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvB.Port(), "code": codeB}, &pairB); st != http.StatusOK {
+		t.Fatalf("pair B: %d", st)
+	}
+	_ = readEvent(t, events, EvToast)
+	stB := getStatus()
+	if !stB.Paired || stB.PeerID != pairB.PeerID || stB.LastSyncAt != "" {
+		t.Fatalf("status after pairing B without snapshot = %+v, want empty lastSyncAt", stB)
+	}
+
+	// 3. Activate Peer A (offline with snapshot) -> restores Peer A's lastSyncAt.
+	srvA.Close()
+	srvB.Close()
+	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairA.PeerID}, nil); st != http.StatusOK {
+		t.Fatalf("activate A: %d", st)
+	}
+	if got := getStatus(); got.PeerID != pairA.PeerID || got.LastSyncAt != stA.LastSyncAt {
+		t.Fatalf("status after activating A = %+v, want lastSyncAt=%q", got, stA.LastSyncAt)
+	}
+
+	// 4. Activate Peer B (offline without snapshot) -> clears lastSyncAt instead of leaking A's.
+	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairB.PeerID}, nil); st != http.StatusOK {
+		t.Fatalf("activate B: %d", st)
+	}
+	if got := getStatus(); got.PeerID != pairB.PeerID || got.LastSyncAt != "" {
+		t.Fatalf("status after activating B without snapshot = %+v, want empty lastSyncAt", got)
+	}
+
+	// 5. Remove Peer A and ensure updateCompanionSnapshotCaps cannot resurrect its snapshot.
+	if st := call(t, c, "DELETE", "/api/v1/companion/saved/"+pairA.PeerID, nil, nil); st != http.StatusOK {
+		t.Fatalf("delete saved A: %d", st)
+	}
+	c.updateCompanionSnapshotCaps(pairA.PeerID, []string{"web_eval"})
+	if _, err := os.Stat(c.companionSnapshotPath(pairA.PeerID)); !os.IsNotExist(err) {
+		t.Fatalf("removed peer A snapshot resurrected: %v", err)
+	}
+
+	// 6. Race DELETE /companion/saved/{id} against an in-flight syncCompanion: must not resurrect snapshot or lastSyncAt.
+	exportEntered := make(chan struct{})
+	releaseExport := make(chan struct{})
+	var exportOnce sync.Once
+	srvC := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "PeerC"}, companion.Handlers{
+		Export: func(context.Context, []string) (companion.Export, error) {
+			exportOnce.Do(func() { close(exportEntered) })
+			<-releaseExport
+			return companion.Export{Files: []companion.File{
+				{Path: "Douyin/bilibili-session.json", Data: []byte(`{"SESSDATA":"race-C"}`)},
+			}}, nil
+		},
+	})
+	if err := srvC.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvC.Close()
+
+	codeC, _ := srvC.NewCode()
+	var pairC struct {
+		PeerID string `json:"peerId"`
+	}
+	if st := call(t, c, "POST", "/api/v1/companion/pair", map[string]any{"host": "127.0.0.1", "port": srvC.Port(), "code": codeC}, &pairC); st != http.StatusOK {
+		t.Fatalf("pair C: %d", st)
+	}
+	<-exportEntered
+
+	removeDone := make(chan int, 1)
+	go func() {
+		removeDone <- call(t, c, "DELETE", "/api/v1/companion/saved/"+pairC.PeerID, nil, nil)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, paired := c.comp.client.Paired(); !paired {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseExport)
+	if st := <-removeDone; st != http.StatusOK {
+		t.Fatalf("delete saved C during sync: HTTP %d", st)
+	}
+	if _, err := os.Stat(c.companionSnapshotPath(pairC.PeerID)); !os.IsNotExist(err) {
+		t.Fatalf("snapshot C resurrected after concurrent DELETE: %v", err)
+	}
+	if got := getStatus(); got.Paired || got.LastSyncAt != "" {
+		t.Fatalf("status after racing delete C = %+v, want unpaired with empty lastSyncAt", got)
+	}
+
+	// 7. importFilesWithCleanup must bail cleanly after Core.Stop().
+	stoppedCore := newTVBoxImportCore(t)
+	stoppedCore.stopped.Store(true)
+	if _, err := stoppedCore.importFiles(tvboxImportFiles("after-stop")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("importFiles after stopped err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(filepath.Join(stoppedCore.env.profileDir, "tvbox", "tvbox-state.json")); !os.IsNotExist(err) {
+		t.Fatalf("importFiles wrote file after Core.Stop(): %v", err)
 	}
 }

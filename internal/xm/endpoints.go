@@ -54,6 +54,7 @@ type rawAlbum struct {
 	CoverPath        string          `json:"coverPath"`
 	CoverPathSnake   string          `json:"cover_path"`
 	CoverURL         string          `json:"coverUrl"`
+	Cover            string          `json:"cover"`
 	Pic              string          `json:"pic"`
 	Intro            string          `json:"intro"`
 	RichIntro        string          `json:"richIntro"`
@@ -113,7 +114,7 @@ func (r rawAlbum) toAlbum() Album {
 	authorUID := firstNonEmpty(src.AnchorID.String(), src.UID.String(), src.AnchorUID.String())
 	cover := NormalizeImageURL(firstNonEmpty(
 		src.AlbumCoverPath, src.CoverOrigin, src.CoverLarge, src.CoverMiddle,
-		src.CoverPath, src.CoverPathSnake, src.CoverURL, src.Pic, src.CoverSmall,
+		src.CoverPath, src.CoverPathSnake, src.CoverURL, src.Pic, src.CoverSmall, src.Cover,
 	))
 	intro := cleanHTMLText(stripHighlight(firstNonEmpty(
 		src.Intro, src.RichIntro, src.ShortIntro, src.CustomTitle, src.CustomTitleSnake, src.Subtitle,
@@ -192,6 +193,9 @@ func mergeRawAlbum(base, over rawAlbum) rawAlbum {
 	}
 	if base.CoverPath == "" {
 		base.CoverPath = over.CoverPath
+	}
+	if base.Cover == "" {
+		base.Cover = over.Cover
 	}
 	if base.CoverURL == "" {
 		base.CoverURL = over.CoverURL
@@ -787,18 +791,23 @@ func (c *Client) RankBoards(ctx context.Context) ([]RankBoard, error) {
 		ID              flexInt64      `json:"id"`
 		TypeID          flexInt64      `json:"typeId"`
 		ClusterID       flexInt64      `json:"clusterId"`
+		RankType        flexInt64      `json:"rankType"`
 		RankClusterType flexInt64      `json:"rankClusterTypeId"`
 		RankClusterID   flexInt64      `json:"rankClusterId"`
+		TypeTitle       string         `json:"rankClusterTypeTitle"`
+		ClusterTitle    string         `json:"rankClusterTitle"`
 		Title           string         `json:"title"`
 		Name            string         `json:"name"`
 		DisplayName     string         `json:"displayName"`
 		Clusters        []rawBoardNode `json:"clusters"`
 		Elements        []rawBoardNode `json:"elements"`
 		SubClusters     []rawBoardNode `json:"subClusters"`
+		Categories      []rawBoardNode `json:"rankClusterCategories"`
 		RankClusterList []rawBoardNode `json:"rankClusterList"`
 		Boards          []rawBoardNode `json:"boards"`
 	}
 	var payload struct {
+		ClusterType []rawBoardNode `json:"clusterType"`
 		Clusters    []rawBoardNode `json:"clusters"`
 		ClusterList []rawBoardNode `json:"clusterList"`
 		List        []rawBoardNode `json:"list"`
@@ -806,7 +815,7 @@ func (c *Client) RankBoards(ctx context.Context) ([]RankBoard, error) {
 	if err := unmarshalDataOrRoot(env, &payload); err != nil {
 		return nil, err
 	}
-	roots := firstSlice(payload.Clusters, payload.ClusterList, payload.List)
+	roots := firstSlice(payload.Clusters, payload.ClusterList, payload.List, payload.ClusterType)
 	var out []RankBoard
 	seen := map[string]bool{}
 	addBoard := func(typeID, clusterID int, prefix, title string) {
@@ -833,9 +842,12 @@ func (c *Client) RankBoards(ctx context.Context) ([]RankBoard, error) {
 		})
 	}
 	for _, root := range roots {
-		rTitle := firstNonEmpty(root.Title, root.DisplayName, root.Name)
+		if root.RankType == 3 { // Anchor rankings return anchors instead of albums.
+			continue
+		}
+		rTitle := firstNonEmpty(root.Title, root.DisplayName, root.Name, root.TypeTitle)
 		rType := int(firstPositive(root.TypeID, root.RankClusterType, root.ID))
-		children := firstSlice(root.Clusters, root.Elements, root.SubClusters, root.RankClusterList, root.Boards)
+		children := firstSlice(root.Clusters, root.Elements, root.SubClusters, root.RankClusterList, root.Boards, root.Categories)
 		if len(children) == 0 {
 			rCluster := int(firstPositive(root.ClusterID, root.RankClusterID, root.ID))
 			addBoard(rType, rCluster, "", rTitle)
@@ -847,7 +859,7 @@ func (c *Client) RankBoards(ctx context.Context) ([]RankBoard, error) {
 				cType = rType
 			}
 			cCluster := int(firstPositive(ch.ClusterID, ch.RankClusterID, ch.ID))
-			cTitle := firstNonEmpty(ch.Title, ch.DisplayName, ch.Name)
+			cTitle := firstNonEmpty(ch.Title, ch.DisplayName, ch.Name, ch.ClusterTitle)
 			addBoard(cType, cCluster, rTitle, cTitle)
 		}
 	}

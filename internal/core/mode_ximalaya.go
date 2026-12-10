@@ -151,23 +151,25 @@ func (x *ximalayaMode) loadCategories(ctx context.Context) []xm.Category {
 	return cats
 }
 
-func (x *ximalayaMode) loadRankBoards(ctx context.Context) []xm.RankBoard {
+func (x *ximalayaMode) loadRankBoards(ctx context.Context) ([]xm.RankBoard, error) {
 	x.mu.Lock()
 	boards := x.rankBoards
 	x.mu.Unlock()
-	if boards != nil {
-		return boards
+	if len(boards) > 0 {
+		return boards, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	boards, err := x.svc.RankBoards(cctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	x.mu.Lock()
-	x.rankBoards = boards
-	x.mu.Unlock()
-	return boards
+	if len(boards) > 0 {
+		x.mu.Lock()
+		x.rankBoards = boards
+		x.mu.Unlock()
+	}
+	return boards, nil
 }
 
 func (x *ximalayaMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
@@ -266,12 +268,9 @@ func (x *ximalayaMode) filterFeed(ctx context.Context, q FeedQuery) (FeedPage, e
 }
 
 func (x *ximalayaMode) rankFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
-	boards := x.loadRankBoards(ctx)
-	if len(boards) == 0 {
-		var err error
-		if boards, err = x.svc.RankBoards(ctx); err != nil {
-			return FeedPage{}, xmError(err)
-		}
+	boards, err := x.loadRankBoards(ctx)
+	if err != nil {
+		return FeedPage{}, xmError(err)
 	}
 	if len(boards) == 0 {
 		return FeedPage{Items: []MediaCard{}}, nil

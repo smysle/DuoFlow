@@ -3157,3 +3157,68 @@ func TestTVManualExternalPlayerFailureKeepsPlaying(t *testing.T) {
 		t.Fatalf("manual handoff failure paused playback: paused=%v playing=%v", a.tv.player.paused, fp.Playing())
 	}
 }
+
+func TestTVSubscriptionCustomUserAgentAndLivePlayback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var mu sync.Mutex
+	wantUA := "DesktopCustomUA/1.0"
+	var seenPlaylistUAs []string
+
+	var base string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live.m3u" {
+			mu.Lock()
+			seenPlaylistUAs = append(seenPlaylistUAs, r.Header.Get("User-Agent"))
+			expect := wantUA
+			mu.Unlock()
+			if r.Header.Get("User-Agent") != expect {
+				http.Error(w, "forbidden ua", http.StatusForbidden)
+				return
+			}
+			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV-1\n%s/live/cctv1.m3u8\n", base)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	svc := tvbox.New(tvbox.Config{ProfileDir: t.TempDir()})
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+
+	a.tvAddSubscriptionWithUA("自定义UA直播", base+"/live.m3u", "DesktopCustomUA/1.0")
+	waitTV(t, a, tt, "config loaded with custom UA", func() bool {
+		return a.tv.loaded != nil && len(a.tv.loaded.Lives) == 1 && len(a.tv.state.Subscriptions) == 1
+	})
+	sub := a.tv.state.Subscriptions[0]
+	if sub.UserAgent != "DesktopCustomUA/1.0" {
+		t.Fatalf("persisted subscription UA = %q", sub.UserAgent)
+	}
+
+	// Open live channel and verify media.StreamOptions carries the custom User-Agent.
+	a.tvLoadLive(0)
+	waitTV(t, a, tt, "live groups loaded", func() bool { return a.tv.liveLoaded && len(a.tv.liveGroups) == 1 })
+	a.tvOpenLive(a.tv.liveGroups[0].Channels[0])
+	waitTV(t, a, tt, "live stream opened", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
+	_, _, gotHdrs, _ := opened.last()
+	if got := gotHdrs["User-Agent"]; got != "DesktopCustomUA/1.0" {
+		t.Fatalf("live StreamOptions.Headers[User-Agent] = %q, want DesktopCustomUA/1.0", got)
+	}
+
+	// Update UA on existing subscription and confirm reload uses the new UA.
+	mu.Lock()
+	wantUA = "DesktopUpdatedUA/2.0"
+	mu.Unlock()
+	a.tvUpdateSubscriptionUA(sub.ID, "DesktopUpdatedUA/2.0")
+	waitTV(t, a, tt, "config reloaded with updated UA", func() bool {
+		return a.tv.loaded != nil && !a.tv.configLoading && a.tv.activeSub.UserAgent == "DesktopUpdatedUA/2.0"
+	})
+
+	mu.Lock()
+	uas := append([]string(nil), seenPlaylistUAs...)
+	mu.Unlock()
+	if len(uas) < 2 || uas[0] != "DesktopCustomUA/1.0" || uas[len(uas)-1] != "DesktopUpdatedUA/2.0" {
+		t.Fatalf("seenPlaylistUAs = %v", uas)
+	}
+}

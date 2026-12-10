@@ -73,10 +73,23 @@ func signAppParams(params map[string]string, appKey, appSec string) string {
 	return q + "&sign=" + hex.EncodeToString(sum[:])
 }
 
+func isAppTokenInvalidCode(code int) bool {
+	switch code {
+	case -101, -2, -658, -663:
+		return true
+	default:
+		return false
+	}
+}
+
 // AppRecommend fetches Bilibili's mobile App personalized homepage recommendation
-// feed (GET /x/v2/feed/index), attaching active account & device cookies when present.
+// feed (GET /x/v2/feed/index), attaching active access_key (when authorized) and
+// account/device cookies. If an attached access_key is rejected as expired or
+// invalid, only the App token is cleared (Web cookies remain intact) and the
+// request retries once without access_key so feed/fallback stays unbroken.
 func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video, error) {
 	cookie := c.cookieHeader(ctx)
+	accessKey := c.appAccessKey()
 	nowSec := c.now().Unix()
 	idxVal := int64(idx)
 	if idxVal <= 0 {
@@ -92,28 +105,37 @@ func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video,
 	if pull {
 		pullStr = "true"
 	}
-	params := map[string]string{
-		"appkey":   appFeedKey,
-		"build":    "8000300",
-		"c_locale": "zh_CN",
-		"column":   "2",
-		"flush":    flush,
-		"fnval":    "464",
-		"fnver":    "0",
-		"fourk":    "1",
-		"guidance": "0",
-		"idx":      strconv.FormatInt(idxVal, 10),
-		"mobi_app": "android",
-		"network":  "wifi",
-		"platform": "android",
-		"pull":     pullStr,
-		"qn":       "32",
-		"s_locale": "zh_CN",
-		"ts":       strconv.FormatInt(nowSec, 10),
+	buildEndpoint := func(ak string) string {
+		params := map[string]string{
+			"appkey":   appFeedKey,
+			"build":    "8000300",
+			"c_locale": "zh_CN",
+			"column":   "2",
+			"flush":    flush,
+			"fnval":    "464",
+			"fnver":    "0",
+			"fourk":    "1",
+			"guidance": "0",
+			"idx":      strconv.FormatInt(idxVal, 10),
+			"mobi_app": "android",
+			"network":  "wifi",
+			"platform": "android",
+			"pull":     pullStr,
+			"qn":       "32",
+			"s_locale": "zh_CN",
+			"ts":       strconv.FormatInt(nowSec, 10),
+		}
+		if ak != "" {
+			params["access_key"] = ak
+		}
+		return c.appBaseURL + "/x/v2/feed/index?" + signAppParams(params, appFeedKey, appFeedSec)
 	}
-	endpoint := c.appBaseURL + "/x/v2/feed/index?" + signAppParams(params, appFeedKey, appFeedSec)
+	endpoint := buildEndpoint(accessKey)
 
-	var data json.RawMessage
+	var (
+		data         json.RawMessage
+		tokenRetried bool
+	)
 	for attempt := 0; attempt <= 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
@@ -158,6 +180,14 @@ func (c *Client) AppRecommend(ctx context.Context, idx int, pull bool) ([]Video,
 			if serr := c.sleepBackoff(ctx, attempt+1); serr != nil {
 				return nil, serr
 			}
+			continue
+		}
+		if env.Code != 0 && accessKey != "" && !tokenRetried && isAppTokenInvalidCode(env.Code) {
+			c.clearAppToken(accessKey)
+			accessKey = ""
+			tokenRetried = true
+			endpoint = buildEndpoint("")
+			attempt--
 			continue
 		}
 		if env.Code != 0 {

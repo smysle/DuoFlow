@@ -57,9 +57,11 @@ type Service struct {
 	app           *appClient
 	commentApp    *appClient
 	commentOrigin string
-	store         *Store
-	cache         *DiskCache
-	auth          *AuthManager
+	store          *Store
+	cache          *DiskCache
+	scoreCache     *bookScoreCache
+	appScoreEnrich bool
+	auth           *AuthManager
 	sourceStore   *SourceStore
 	sourceClient  *SourceClient
 	now           func() time.Time
@@ -161,21 +163,29 @@ func NewService(cfg Config) (*Service, error) {
 		}
 	}
 
+	appScoreEnrich := app != nil && (strings.TrimSpace(cfg.AppAPIOrigin) != "" ||
+		(strings.TrimSpace(cfg.WebBaseURL) == "" &&
+			strings.TrimSpace(cfg.SearchBaseURL) == "" &&
+			cfg.OHGTransport == nil &&
+			strings.TrimSpace(cfg.OHGAPIOrigin) == ""))
+
 	return &Service{
-		httpClient:    hc,
-		limiter:       limiter,
-		web:           newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
-		ohg:           ohg,
-		app:           app,
-		commentApp:    commentApp,
-		commentOrigin: commentOrigin,
-		store:         store,
-		cache:         cache,
-		auth:          auth,
-		sourceStore:   sourceStore,
-		sourceClient:  NewSourceClient(limiter, ua, now),
-		now:           now,
-		sidecar:       sidecar,
+		httpClient:     hc,
+		limiter:        limiter,
+		web:            newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
+		ohg:            ohg,
+		app:            app,
+		commentApp:     commentApp,
+		commentOrigin:  commentOrigin,
+		store:          store,
+		cache:          cache,
+		scoreCache:     newBookScoreCache(cfg.Dir, now),
+		appScoreEnrich: appScoreEnrich,
+		auth:           auth,
+		sourceStore:    sourceStore,
+		sourceClient:   NewSourceClient(limiter, ua, now),
+		now:            now,
+		sidecar:        sidecar,
 	}, nil
 }
 
@@ -233,10 +243,12 @@ func (s *Service) Search(ctx context.Context, query string, offset, count int) (
 	}
 	res, err := s.web.Search(ctx, query, offset, count)
 	if err == nil && len(res.Items) > 0 {
+		s.enrichSummaries(ctx, res.Items)
 		return res, nil
 	}
 	if s.app != nil && ctx.Err() == nil {
 		if afb, aerr := s.app.Search(ctx, query, offset, count); aerr == nil && (err != nil || len(afb.Items) > 0) {
+			s.enrichSummaries(ctx, afb.Items)
 			return afb, nil
 		}
 	}
@@ -249,6 +261,7 @@ func (s *Service) Search(ctx context.Context, query string, offset, count int) (
 			cursor = strconv.Itoa(offset)
 		}
 		if fb, ferr := s.ohg.Search(ctx, query, cursor, count); ferr == nil {
+			s.enrichSummaries(ctx, fb.Items)
 			return fb, nil
 		}
 	}
@@ -279,6 +292,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 	if s.ohg != nil {
 		res, err := s.ohg.Discover(ctx, cursor)
 		if err == nil {
+			s.enrichSummaries(ctx, res.Items)
 			return res, nil
 		}
 		ohgErr = err
@@ -296,6 +310,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 		}
 		return nil, err
 	}
+	s.enrichSummaries(ctx, board.Items)
 	return &SearchResult{
 		Items:      board.Items,
 		Offset:     board.NextOffset,
@@ -310,6 +325,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 	res, err := s.web.Ranks(ctx)
 	if err == nil {
+		s.enrichRankBoards(ctx, res.Boards)
 		return res, nil
 	}
 	if s.ohg != nil && ctx.Err() == nil {
@@ -318,6 +334,7 @@ func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 			out := &RanksResult{Categories: cats, SourceName: SourceOHG}
 			if len(cats) > 0 && cats[0].ID != "" {
 				if board, berr := s.ohg.RankRows(ctx, cats[0].ID, 0); berr == nil {
+					s.enrichSummaries(ctx, board.Items)
 					out.Boards = append(out.Boards, *board)
 				}
 			}
@@ -329,17 +346,32 @@ func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 
 // RecommendList queries Fanqie's /api/rank/recommend/list endpoint.
 func (s *Service) RecommendList(ctx context.Context, limit, offset int) (*RankBoard, error) {
-	return s.web.RecommendList(ctx, limit, offset)
+	board, err := s.web.RecommendList(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // TopBookList queries Fanqie's /api/author/misc/top_book_list/v1/ endpoint.
 func (s *Service) TopBookList(ctx context.Context, limit, offset int) (*RankBoard, error) {
-	return s.web.TopBookList(ctx, limit, offset)
+	board, err := s.web.TopBookList(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // PublicationList queries Fanqie's /api/node/publication/list endpoint.
 func (s *Service) PublicationList(ctx context.Context, pageIndex, pageCount int) (*RankBoard, error) {
-	return s.web.PublicationList(ctx, pageIndex, pageCount)
+	board, err := s.web.PublicationList(ctx, pageIndex, pageCount)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // RankGroups returns ranking channels from openhongguo.
@@ -355,7 +387,12 @@ func (s *Service) RankRows(ctx context.Context, cellID string, offset int) (*Ran
 	if s.ohg == nil {
 		return nil, ErrUnavailable
 	}
-	return s.ohg.RankRows(ctx, cellID, offset)
+	board, err := s.ohg.RankRows(ctx, cellID, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // CategoryList queries Fanqie's top-level novel categories (/api/author/book/category_list/v0/).
@@ -391,8 +428,10 @@ func (s *Service) Categories(ctx context.Context, categoryID string) (*CategoryP
 		if landing.CategoryID == "" {
 			landing.CategoryID = categoryID
 		}
+		s.enrichSummaries(ctx, landing.Items)
 		return landing, nil
 	}
+	s.enrichSummaries(ctx, front.Items)
 	return front, nil
 }
 
@@ -405,7 +444,12 @@ func (s *Service) CategoryLanding(ctx context.Context, categoryID, tab string, f
 	if categoryID == "" {
 		categoryID = defaultNovelCategoryID
 	}
-	return s.ohg.CategoryLanding(ctx, categoryID, tab, filters, cursor)
+	pg, err := s.ohg.CategoryLanding(ctx, categoryID, tab, filters, cursor)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, pg.Items)
+	return pg, nil
 }
 
 // --- Book Detail, Directory, Reading & Font Fallback ---
@@ -417,14 +461,17 @@ func (s *Service) BookDetail(ctx context.Context, sourceID, bookID string) (*Boo
 	if isBuiltinSource(sourceID) {
 		detail, err := s.web.BookDetail(ctx, bookID)
 		if err == nil && detail != nil && strings.TrimSpace(detail.Title) != "" {
+			s.enrichBookDetail(ctx, detail)
 			return detail, nil
 		}
 		if !errors.Is(err, ErrInvalidID) && s.app != nil && ctx.Err() == nil {
 			if ad, aerr := s.app.BookDetail(ctx, bookID); aerr == nil {
+				s.enrichBookDetail(ctx, ad)
 				return ad, nil
 			}
 		}
 		if err == nil {
+			s.enrichBookDetail(ctx, detail)
 			return detail, nil
 		}
 		return nil, err
@@ -670,7 +717,15 @@ func makeSearchSnippet(text, lowerNeedle string, radius int) string {
 // --- Shelf, Progress & Bookmarks ---
 
 func (s *Service) AddToShelf(item ShelfItem) (ShelfItem, error) {
-	return s.store.AddToShelf(item)
+	item.Score = NormalizeBookScore(item.Score)
+	if item.Score == "" && isBuiltinSource(item.SourceID) {
+		item.Score = s.scoreCache.GetScore(item.BookID)
+	}
+	saved, err := s.store.AddToShelf(item)
+	if err == nil && saved.Score != "" && isBuiltinSource(saved.SourceID) {
+		s.scoreCache.Put(saved.BookID, saved.Score)
+	}
+	return saved, err
 }
 
 func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
@@ -678,19 +733,228 @@ func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
 }
 
 func (s *Service) SetProgress(item ShelfItem) (ShelfItem, error) {
-	return s.store.SetProgress(item)
+	item.Score = NormalizeBookScore(item.Score)
+	if item.Score == "" && isBuiltinSource(item.SourceID) {
+		item.Score = s.scoreCache.GetScore(item.BookID)
+	}
+	saved, err := s.store.SetProgress(item)
+	if err == nil && saved.Score != "" && isBuiltinSource(saved.SourceID) {
+		s.scoreCache.Put(saved.BookID, saved.Score)
+	}
+	return saved, err
 }
 
 func (s *Service) GetShelfItem(sourceID, bookID string) (ShelfItem, bool) {
-	return s.store.GetShelfItem(sourceID, bookID)
+	it, ok := s.store.GetShelfItem(sourceID, bookID)
+	if ok && it.Score == "" && isBuiltinSource(it.SourceID) {
+		it.Score = s.scoreCache.GetScore(it.BookID)
+	}
+	return it, ok
 }
 
 func (s *Service) ListShelf() []ShelfItem {
-	return s.store.ListShelf()
+	items := s.store.ListShelf()
+	s.fillShelfScoresFromCache(items)
+	return items
 }
 
 func (s *Service) ListRecent(limit int) []ShelfItem {
-	return s.store.ListRecent(limit)
+	items := s.store.ListRecent(limit)
+	s.fillShelfScoresFromCache(items)
+	return items
+}
+
+// RecordBookScore normalizes rawScore and persists it into both the score cache
+// (for built-in Fanqie books) and any matching shelf/recent store entry.
+func (s *Service) RecordBookScore(sourceID, bookID, rawScore string) string {
+	score := NormalizeBookScore(rawScore)
+	bookID = strings.TrimSpace(bookID)
+	if score == "" || bookID == "" {
+		return ""
+	}
+	if isBuiltinSource(sourceID) {
+		s.scoreCache.Put(bookID, score)
+	}
+	s.store.UpdateBookScore(sourceID, bookID, score)
+	return score
+}
+
+// EnrichShelfScores hydrates missing ratings for built-in Fanqie books on the
+// local bookshelf and recent reading list using cached scores first and one
+// batched multi-detail request for any uncached IDs.
+func (s *Service) EnrichShelfScores(ctx context.Context) int {
+	shelf := s.store.ListShelf()
+	recent := s.store.ListRecent(60)
+	seen := make(map[string]struct{}, len(shelf)+len(recent))
+	fromCache := make(map[string]string)
+	var missing []string
+
+	collect := func(items []ShelfItem) {
+		for _, it := range items {
+			if !isBuiltinSource(it.SourceID) || it.BookID == "" || NormalizeBookScore(it.Score) != "" {
+				continue
+			}
+			if _, dup := seen[it.BookID]; dup {
+				continue
+			}
+			seen[it.BookID] = struct{}{}
+			if cached, hit := s.scoreCache.Get(it.BookID); hit {
+				if cached != "" {
+					fromCache[it.BookID] = cached
+				}
+				continue
+			}
+			missing = append(missing, it.BookID)
+		}
+	}
+	collect(shelf)
+	collect(recent)
+
+	updated := 0
+	if len(fromCache) > 0 {
+		updated += s.store.UpdateBookScores(BuiltinSourceID, fromCache)
+	}
+	if len(missing) == 0 || !s.appScoreEnrich || ctx.Err() != nil {
+		return updated
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, missing)
+	if err != nil || len(fetched) == 0 {
+		return updated
+	}
+	s.scoreCache.PutBatch(fetched)
+	updated += s.store.UpdateBookScores(BuiltinSourceID, fetched)
+	return updated
+}
+
+func (s *Service) fillShelfScoresFromCache(items []ShelfItem) {
+	if s.scoreCache == nil {
+		return
+	}
+	for i := range items {
+		if items[i].Score != "" || !isBuiltinSource(items[i].SourceID) {
+			continue
+		}
+		if sc := s.scoreCache.GetScore(items[i].BookID); sc != "" {
+			items[i].Score = sc
+		}
+	}
+}
+
+func (s *Service) enrichBookDetail(ctx context.Context, detail *BookDetail) {
+	if detail == nil || !isBuiltinSource(detail.SourceID) || detail.BookID == "" {
+		return
+	}
+	detail.Score = NormalizeBookScore(detail.Score)
+	if detail.Score != "" {
+		s.scoreCache.Put(detail.BookID, detail.Score)
+		s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, detail.Score)
+		return
+	}
+	if cached, hit := s.scoreCache.Get(detail.BookID); hit {
+		if cached != "" {
+			detail.Score = cached
+			s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, cached)
+		}
+		return
+	}
+	if !s.appScoreEnrich || ctx.Err() != nil {
+		return
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, []string{detail.BookID})
+	if err != nil || len(fetched) == 0 {
+		return
+	}
+	s.scoreCache.PutBatch(fetched)
+	if sc := fetched[detail.BookID]; sc != "" {
+		detail.Score = sc
+		s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, sc)
+	}
+}
+
+func (s *Service) enrichRankBoards(ctx context.Context, boards []RankBoard) {
+	if len(boards) == 0 {
+		return
+	}
+	var all []*BookSummary
+	for bi := range boards {
+		for ii := range boards[bi].Items {
+			all = append(all, &boards[bi].Items[ii])
+		}
+	}
+	s.enrichSummaryPtrs(ctx, all)
+}
+
+func (s *Service) enrichSummaries(ctx context.Context, items []BookSummary) {
+	if len(items) == 0 {
+		return
+	}
+	ptrs := make([]*BookSummary, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	s.enrichSummaryPtrs(ctx, ptrs)
+}
+
+func (s *Service) enrichSummaryPtrs(ctx context.Context, items []*BookSummary) {
+	if len(items) == 0 {
+		return
+	}
+	known := make(map[string]string)
+	seenMissing := make(map[string]struct{})
+	var missing []string
+
+	for _, b := range items {
+		if b == nil {
+			continue
+		}
+		b.Score = NormalizeBookScore(b.Score)
+		if !isBuiltinSource(b.SourceID) || b.BookID == "" {
+			continue
+		}
+		if b.Score != "" {
+			known[b.BookID] = b.Score
+			continue
+		}
+		if cached, hit := s.scoreCache.Get(b.BookID); hit {
+			if cached != "" {
+				b.Score = cached
+			}
+			continue
+		}
+		if _, dup := seenMissing[b.BookID]; !dup {
+			seenMissing[b.BookID] = struct{}{}
+			missing = append(missing, b.BookID)
+		}
+	}
+
+	if len(known) > 0 {
+		s.scoreCache.PutBatch(known)
+		s.store.UpdateBookScores(BuiltinSourceID, known)
+	}
+
+	if len(missing) == 0 || !s.appScoreEnrich || ctx.Err() != nil {
+		return
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, missing)
+	if err != nil || len(fetched) == 0 {
+		return
+	}
+	s.scoreCache.PutBatch(fetched)
+	s.store.UpdateBookScores(BuiltinSourceID, fetched)
+	for _, b := range items {
+		if b == nil || b.Score != "" || !isBuiltinSource(b.SourceID) {
+			continue
+		}
+		if sc := fetched[b.BookID]; sc != "" {
+			b.Score = sc
+		}
+	}
 }
 
 func (s *Service) AddBookmark(bm Bookmark) (Bookmark, error) {

@@ -17,7 +17,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/dy"
-	"douyin/internal/hg"
 	"douyin/internal/media"
 	"douyin/internal/tiktok"
 )
@@ -55,8 +54,115 @@ var appFont = func() string {
 	if runtime.GOOS == "darwin" {
 		return "system-ui"
 	}
-	return "MiSans, system-ui, Microsoft YaHei UI"
+	return "MiSans, HarmonyOS Sans SC, PingFang SC, Noto Sans SC, Source Han Sans SC, system-ui, Microsoft YaHei UI"
 }()
+
+type uiFontPreset struct {
+	value  string // persisted in settings.UIFont ("" = default)
+	label  string // shown in Settings -> Appearance dropdown
+	family string // primary comma-separated family list
+}
+
+const uiFontCustomLabel = "自定义字体"
+
+var uiFontPresets = []uiFontPreset{
+	{value: "", label: "默认"},
+	{value: "HarmonyOS Sans SC", label: "HarmonyOS Sans SC", family: "HarmonyOS Sans SC"},
+	{value: "MiSans", label: "MiSans", family: "MiSans"},
+	{value: "LXGW WenKai", label: "霞鹜文楷", family: "LXGW WenKai, 霞鹜文楷, LXGW WenKai Screen"},
+	{value: "Noto Sans SC", label: "思源黑体 / Noto Sans SC", family: "Noto Sans SC, Source Han Sans SC, 思源黑体"},
+	{value: "PingFang SC", label: "苹方 / PingFang SC", family: "PingFang SC, 苹方-简, Hiragino Sans GB"},
+	{value: "Microsoft YaHei UI", label: "微软雅黑", family: "Microsoft YaHei UI, Microsoft YaHei"},
+}
+
+func isUIFontPreset(value string) bool {
+	value = strings.TrimSpace(value)
+	for _, p := range uiFontPresets {
+		if strings.EqualFold(p.value, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendFontFallback(primary, fallback string) string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(list string) {
+		for _, part := range strings.Split(list, ",") {
+			name := strings.TrimSpace(part)
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, name)
+		}
+	}
+	add(primary)
+	add(fallback)
+	return strings.Join(out, ", ")
+}
+
+func resolveUIFont(choice string) string {
+	choice = strings.TrimSpace(choice)
+	if choice == "" {
+		return appFont
+	}
+	for _, p := range uiFontPresets {
+		if p.value != "" && strings.EqualFold(p.value, choice) {
+			return appendFontFallback(p.family, appFont)
+		}
+	}
+	return appendFontFallback(choice, appFont)
+}
+
+func (a *app) effectiveUIFont() string {
+	return resolveUIFont(a.uiFont)
+}
+
+func (a *app) setUIFont(raw string) {
+	v := strings.TrimSpace(raw)
+	for _, p := range uiFontPresets {
+		if p.value != "" && strings.EqualFold(v, p.value) {
+			v = p.value
+			break
+		}
+	}
+	a.uiFont = v
+	a.uiFontDraft = v
+	a.uiFontCustom = v != "" && !isUIFontPreset(v)
+}
+
+func (a *app) uiFontSelectLabel() string {
+	if a.uiFontCustom {
+		return uiFontCustomLabel
+	}
+	v := strings.TrimSpace(a.uiFont)
+	for _, p := range uiFontPresets {
+		if strings.EqualFold(p.value, v) {
+			return p.label
+		}
+	}
+	if v != "" {
+		return uiFontCustomLabel
+	}
+	return uiFontPresets[0].label
+}
+
+func (a *app) applyCustomUIFont(raw string) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		a.setUIFont("")
+		a.toast = "界面字体已恢复默认"
+		return
+	}
+	a.setUIFont(v)
+	a.toast = "界面字体已切换：" + a.uiFont
+}
 
 var (
 	white     = ui.RGB(255, 255, 255)
@@ -141,7 +247,7 @@ func (a *app) view(c *ui.Context) {
 	t.Accent, t.AccentText = pal.accent, white
 	t.Inverse, t.InverseText = onOff(pal.dark, white, ui.Hex("#11141e")), onOff(pal.dark, ui.Hex("#11141e"), white) // toasts': by default the text is the Background, clear here
 	t.Selection = pal.accent.Alpha(0.35)
-	t.Font = appFont
+	t.Font = a.effectiveUIFont()
 	c.SetTheme(&t)
 	defer a.sweepModeImages(a.hubUI.open)
 	defer a.fqSweepImages()
@@ -151,7 +257,7 @@ func (a *app) view(c *ui.Context) {
 
 	liveInputFocused := a.isShortVideo() && a.liveChat != nil && c.Focused(a.liveChat.input)
 	commentInputFocused := a.isShortVideo() && a.sheet != nil && a.sheet.tab == sheetTabComments && (c.Focused(a.sheet.draft.input) || a.sheet.draft.emojiOpen)
-	settingsInputFocused := c.Focused(a.settingsSearchBox) || c.Focused(a.settingsKeyBox) || c.Focused(a.hgSignerURLBox) || c.Focused(a.hgSignerTokenBox) || c.Focused(a.dmBlockBox) || c.Focused(a.ext.argsBox) || c.Focused(a.pluginMarketURLBox)
+	settingsInputFocused := c.Focused(a.settingsSearchBox) || c.Focused(a.settingsKeyBox) || c.Focused(a.hgSignerURLBox) || c.Focused(a.hgSignerTokenBox) || c.Focused(a.dmBlockBox) || c.Focused(a.ext.argsBox) || c.Focused(a.pluginMarketURLBox) || c.Focused(a.uiFontBox)
 	hgSearchFocused := a.mode == modeHongguo && a.hg != nil && c.Focused(a.hg.searchBox)
 	biliSearchFocused := a.mode == modeBili && a.bili != nil && c.Focused(a.bili.searchBox)
 	biliPlayerInputFocused := a.mode == modeBili && a.bili != nil &&
@@ -254,7 +360,7 @@ func (a *app) view(c *ui.Context) {
 	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyEqual, func() { a.stepZoom(1) }) // ⌘+ where + takes Shift
 	c.OnWindowShortcut(ui.Cmd, ui.KeyMinus, func() { a.stepZoom(-1) })
 	c.OnWindowShortcut(ui.Cmd, ui.Key0, func() { a.stepZoom(0) })
-	root := ui.Box(c).Fill()
+	root := ui.Box(c).Fill().Font(t.Font)
 	a.dragTrack.watch(root)
 	shortVideoBlocked := modalOpen || textFocused
 	if toggle := a.playPause(modalOpen || textFocused, shortVideoBlocked); toggle != nil {
@@ -426,8 +532,8 @@ func (a *app) view(c *ui.Context) {
 							a.mineHeader(c)
 						case p.user != nil:
 							a.profileHeader(c, *p.user, false)
-						case len(p.users) > 0:
-							a.usersRow(c.Key("users"), p.users, nil)
+						case len(p.users) > 0 || len(p.searchLive) > 0:
+							a.usersRow(c.Key("users"), p.users, a.searchLiveRooms(p))
 						}
 					}
 					ui.Row(c).Grow(1).Padding(0, 16, 16, 0).Gap(16).AlignItems(ui.Stretch).Children(func() {
@@ -867,7 +973,10 @@ func (a *app) mineHeader(c *ui.Context) {
 		}
 		if a.mineTab == "观看历史" && a.mine["观看历史"] != nil {
 			ui.Box(c).Grow(1)
-			a.historyFindField(c)
+			ui.Row(c.Key("history-tools")).Gap(8).AlignItems(ui.Center).Children(func() {
+				a.historyFilterSelect(c)
+				a.historyFindField(c)
+			})
 		}
 		if p := a.mine[a.mineTab]; (a.mineTab == "喜欢" || a.mineTab == "收藏") && p != nil && len(p.list) > 0 {
 			ui.Box(c).Grow(1)
@@ -884,7 +993,7 @@ func (a *app) historyFindField(c *ui.Context) {
 		AlignItems(ui.Center).Background(pal.searchTint).Border(1, pal.searchBorder).Children(func() {
 		ui.Icon(c, iconSearch).Size(13, 13).TextColor(pal.faint)
 		in := ui.TextInputBase(c.Key("history-find-in"), &a.historyFind).Grow(1).MinWidth(0).
-			Placeholder(tl("搜看过的视频：标题、作者")).FontSize(13).Label(tl("搜索观看历史"))
+			Placeholder(tl("搜看过的视频或直播：标题、主播")).FontSize(13).Label(tl("搜索观看历史"))
 		if in.Submitted() && !in.Composing() {
 			a.findInHistory(a.historyFind)
 		}
@@ -1043,10 +1152,10 @@ func (a *app) topBar(c *ui.Context, p *page) {
 				ui.Text(c, tl("我的")).FontSize(15).FontWeight(600).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0).MaxWidth(220)
 			} else if a.pages[0] != p || p.grid && p.playing {
 				ui.Text(c, tl(p.title)).FontSize(15).FontWeight(600).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0).MaxWidth(220)
-				if p.query != "" && !(p.grid && p.playing) { // 综合 as Douyin's search opens, or 视频 only (#358)
-					tab := onOff(a.searchVideos, "视频", "综合")
-					if trSelect(c.Key("search-tab"), &tab, []string{"综合", "视频"}).Width(112).Label(tl("搜索分类")).Changed() {
-						a.setSearchVideos(p, tab == "视频")
+				if p.query != "" && !(p.grid && p.playing) { // 综合 as Douyin's search opens, or 视频 / 直播 (#358, #467)
+					tab := a.searchTabLabel(p)
+					if trSelect(c.Key("search-tab"), &tab, []string{"综合", "视频", "直播"}).Width(112).Label(tl("搜索分类")).Changed() {
+						a.setSearchTab(p, tab)
 					}
 				}
 			} else { // a root, which the dock names: the mark, where 引力场 has it
@@ -1057,11 +1166,12 @@ func (a *app) topBar(c *ui.Context, p *page) {
 						a.refresh(p)
 					}
 				}
-				if p == a.follow { // 综合排序 as Douyin orders it, or 最新发布 first (#227)
+				if p == a.follow { // 综合排序 as Douyin orders it, or 最新发布 first (#227), plus 全部/直播中/视频 filter (#467)
 					order := onOff(a.followLatest, "最新发布", "综合排序")
 					if trSelect(c.Key("follow-order"), &order, []string{"综合排序", "最新发布"}).Width(112).Label(tl("关注排序")).Changed() {
 						a.setFollowLatest(order == "最新发布")
 					}
+					a.followFilterSelect(c)
 				}
 			}
 		})
@@ -1336,7 +1446,11 @@ func (a *app) card(c *ui.Context, p *page, i int, s *slot, viewport ui.Element) 
 			ui.Row(c).Absolute().Left(0).Right(0).Bottom(0).Padding(18, 10, 7, 10).AlignItems(ui.Center).
 				Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.55), 180).Children(func() {
 				if v.Live != nil {
-					ui.Text(c, tl(v.Live.Viewers+" 人在看")).FontSize(12).FontWeight(500).TextColor(white)
+					if v.Live.Viewers != "" {
+						ui.Text(c, tl(v.Live.Viewers+" 人在看")).FontSize(12).FontWeight(500).TextColor(white)
+					} else {
+						ui.Text(c, tl("直播")).FontSize(12).FontWeight(500).TextColor(white)
+					}
 					return
 				}
 				ui.Icon(c, iconHeart).Size(13, 13).TextColor(white)
@@ -1544,8 +1658,13 @@ func (a *app) pictureInput(p *page, ev ui.InputEvent) bool {
 		return false
 	}
 	if ev.Kind == ui.InputPointerDown {
+		a.blurClick.onPointerDown(a.clockNow(), ev.Clicks, a.blurResume != nil)
 		s := a.shownVideo()
 		a.picturePress = picturePress{page: p, slot: s, nav: a.lastNav, x: ev.X, y: ev.Y, mouse: ev.Pointer == ui.PointerMouse}
+		if a.effectiveVideoZoom() > 1.005 {
+			st := a.dyZoom()
+			st.dragX, st.dragY, st.dragging = ev.X, ev.Y, true
+		}
 		if tap := a.pictureTap; ev.Clicks >= 2 && s != nil && tap.slot == s && tap.nav == a.lastNav && ev.Time.Sub(tap.at) < time.Second {
 			a.picturePress.second, a.picturePress.toggled = true, tap.toggled
 			a.pictureTap = pictureTap{}
@@ -1561,13 +1680,25 @@ func (a *app) pictureInput(p *page, ev ui.InputEvent) bool {
 	switch ev.Kind {
 	case ui.InputPointerMove:
 		press.moved = press.moved || max(dx, dy) >= clickSlop
+		if st := a.dyZoom(); st.dragging && press.moved {
+			st.panX += ev.X - st.dragX
+			st.panY += ev.Y - st.dragY
+			st.dragX, st.dragY = ev.X, ev.Y
+		}
 		return true
 	case ui.InputPointerUp:
+		suppressed := a.blurClick.onPointerUp(a.clockNow(), ev.Clicks, ev.Canceled, false)
 		started := *press
 		*press = picturePress{}
+		zoomedDrag := false
+		if st := a.dyZoom(); st.dragging {
+			st.dragging = false
+			zoomedDrag = started.moved || max(dx, dy) >= clickSlop
+		}
 		if !ev.Canceled && started.page == p && a.cur() == p && started.slot == a.shownVideo() && started.nav == a.lastNav {
 			s := started.slot
 			switch {
+			case zoomedDrag: // panned a zoomed frame instead of swiping the feed (#484)
 			case started.mouse && s != nil && dy >= swipeDistance && dy > dx:
 				a.stepVideo(p, onOff(ev.Y < started.y, 1, -1), time.Now())
 			case started.mouse && (started.moved || max(dx, dy) >= clickSlop): // a drag
@@ -1579,6 +1710,10 @@ func (a *app) pictureInput(p *page, ev ui.InputEvent) bool {
 				a.likeHeartSeq++
 				a.likeHeart = likeHeart{slot: s, x: ev.X, y: ev.Y, at: ev.Time, id: a.likeHeartSeq}
 				a.pictureTap = pictureTap{slot: s, nav: started.nav, at: ev.Time} // a third press likes too
+			case suppressed:
+				if s != nil && s.v.Live == nil {
+					a.pictureTap = pictureTap{slot: s, nav: started.nav, at: ev.Time}
+				}
 			case s == nil || s.v.Live != nil: // nothing a double click likes
 				a.toggle()
 			default:
@@ -1691,6 +1826,13 @@ func (a *app) stage(c *ui.Context, p *page) {
 		box.Background(ui.Color{})
 	}
 	box.HandleInput(func(ev ui.InputEvent) bool {
+		// Ctrl/Cmd+Wheel or trackpad pinch zooms the video stage instead of
+		// advancing to the previous/next feed item (#484).
+		if p.idx < len(p.list) && !p.list[p.idx].v.IsAlbum() && !a.listen && !a.pipOn {
+			if a.handleVideoZoomInput(ev) {
+				return true
+			}
+		}
 		// A sideways swipe goes through a 图文 post's pictures; up and down, the list.
 		var album *slot
 		if p.idx < len(p.list) && len(p.list[p.idx].photos()) > 1 {
@@ -1827,7 +1969,11 @@ func (a *app) stage(c *ui.Context, p *page) {
 				if a.watch(s, at) { // after this frame, which is building the stage
 					a.advanceAfterFrame(p, s)
 				}
-				a.loadDanmaku(s, at)
+				dmAt := at
+				if s.seeking {
+					dmAt = s.seekTarget
+				}
+				a.loadDanmaku(s, dmAt)
 			}
 		}
 		if !a.listen && !a.pipOn {
@@ -1858,6 +2004,9 @@ func (a *app) stage(c *ui.Context, p *page) {
 				if s.vp == nil {
 					return 0
 				}
+				if s.seeking {
+					return s.seekTarget
+				}
 				return s.at() - time.Duration(float64(late)*a.rate())
 			}
 			if isLive {
@@ -1865,7 +2014,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 				clock = func(late time.Duration) time.Duration { return time.Since(started) - late }
 			}
 			a.danmakuLayer(c, "danmaku-layer", !a.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
-				if overBar || a.stageHUD.overlayHovered { // the bar, the rail and the caption over the comments take the pointer
+				if overBar || a.stageHUD.overlayHovered || s.seeking { // the bar, the rail and the caption over the comments take the pointer
 					pt = dmPointer{}
 				}
 				if isLive {
@@ -2218,7 +2367,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 	fit := a.fitFor(c, s.vp, w, barBase(live), a.commentsPanel(c))
 	ordered := len(a.pages) > 0 && a.cur().ordered()
 	hasChapters := !live && !s.v.IsAlbum() && len(s.v.Chapters) > 0
-	show := barFit(w-fit.width(), live, canSkipLive, ordered, hasChapters, !a.dyScale.isDefault())
+	show := barFit(w-fit.width(), live, canSkipLive, ordered, hasChapters, !a.dyScale.isDefault() || a.hasCustomZoom())
 	of := slotDuration(s)
 	shown := at
 	if !live && a.dragging {
@@ -2240,7 +2389,9 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 				icon, label = iconPlay, "播放"
 			}
 			if iconButton(c.Key("toggle"), icon, 16, white, label).Clicked() {
-				a.toggle()
+				if !a.blurClick.consumeClick(a.clockNow()) {
+					a.toggle()
+				}
 			}
 			if live {
 				ui.Box(c).Size(7, 7).Radius(4).Background(vid.accent)
@@ -2523,12 +2674,12 @@ func (a *app) pipView(c *ui.Context) {
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.pickSeeThrough(a.seeThrough + 0.1); a.redraw() })
 	t := *ui.DarkTheme()
 	t.Background = ui.Color{}
-	t.Font = appFont
+	t.Font = a.effectiveUIFont()
 	c.SetTheme(&t)
 	a.syncAwake() // paused here while the main window builds no frame
 	a.pipVideo.begin(a.pip)
 	defer a.pipVideo.end()
-	box := ui.Box(c).Fill().DragWindow().HandleInput(func(ev ui.InputEvent) bool {
+	box := ui.Box(c).Fill().Font(t.Font).DragWindow().HandleInput(func(ev ui.InputEvent) bool {
 		if nav == nil || ev.Kind != ui.InputScroll || ev.Momentum || ev.DY == 0 {
 			return false
 		}
@@ -2589,11 +2740,7 @@ func (a *app) pipView(c *ui.Context) {
 			canPrev, canNext = hp.epIdx > 0, hp.epIdx+1 < len(hp.episodes)
 			prevLabel, nextLabel = "上一集", "下一集"
 			fly = func(w, h float32, late time.Duration) ([]dmFlying, time.Duration) {
-				if hp.seeking && hp.isSeeking() {
-					return nil, seekPollEvery
-				}
-				at := hp.at() - time.Duration(float64(late)*a.rate())
-				return rated(flyDanmakuArea(a, &hp.dm, hp.danmaku, func(d hg.Danmaku) dy.Danmaku { return dy.Danmaku{At: d.At, Text: d.Text} }, at, w, h, dmPointer{}))
+				return a.hgFly(hp, w, h, late, dmPointer{})
 			}
 		case bp != nil:
 			paused, title = bp.paused, biliPipTitle(bp)
@@ -2673,10 +2820,17 @@ func (a *app) pipView(c *ui.Context) {
 					of = s.ap.Duration()
 				}
 				progress = func() { a.progress(c, s, at, of, false) }
-				a.loadDanmaku(s, at) // as the stage does, which a minimized window builds none of
+				dmAt := at
+				if s.seeking {
+					dmAt = s.seekTarget
+				}
+				a.loadDanmaku(s, dmAt) // as the stage does, which a minimized window builds none of
 				fly = func(w, h float32, late time.Duration) ([]dmFlying, time.Duration) {
-					at := s.at() - time.Duration(float64(late)*a.rate())
-					return rated(flyDanmakuArea(a, &s.dm, s.danmaku, func(d dy.Danmaku) dy.Danmaku { return d }, at, w, h, dmPointer{}))
+					t := s.seekTarget
+					if !s.seeking {
+						t = s.at() - time.Duration(float64(late)*a.rate())
+					}
+					return rated(flyDanmakuArea(a, &s.dm, s.danmaku, func(d dy.Danmaku) dy.Danmaku { return d }, t, w, h, dmPointer{}))
 				}
 			}
 		}
@@ -3243,11 +3397,17 @@ func (a *app) videoInput(toggle func()) func(ui.InputEvent) bool {
 	return func(ev ui.InputEvent) bool {
 		switch {
 		case ev.Kind == ui.InputPointerDown && ev.Button == 0:
+			a.blurClick.onPointerDown(a.clockNow(), ev.Clicks, a.blurResume != nil)
 			return true
-		case ev.Kind == ui.InputPointerUp && !ev.Canceled && ev.Button == 0:
-			toggle()
-			if ev.Clicks == 2 {
-				a.toggleFullScreen()
+		case ev.Kind == ui.InputPointerUp && ev.Button == 0:
+			suppressed := a.blurClick.onPointerUp(a.clockNow(), ev.Clicks, ev.Canceled, true)
+			if !ev.Canceled {
+				if !suppressed {
+					toggle()
+				}
+				if ev.Clicks == 2 {
+					a.toggleFullScreen()
+				}
 			}
 			return true
 		}
@@ -3732,7 +3892,7 @@ func (a *app) rail(c *ui.Context, p *page, s *slot, height, alpha float32, activ
 		} else {
 			shares = "分享"
 		}
-		if s.v.Live != nil || a.isTikTok() { // a room's link is all there is to share
+		if a.isTikTok() {
 			if action("share", iconShare, "分享：复制链接", shares, white).Clicked() {
 				a.copyLink(s.v)
 			}
@@ -3804,7 +3964,7 @@ func (a *app) sharePanel(c *ui.Context, anchor ui.Element, s *slot) {
 						continue
 					}
 					shown++
-					state := a.shared[s.v.ID+"|"+u.ID]
+					state := a.shared[shareKey(s.v, u)]
 					ui.Row(c.Key("to:" + u.ID)).Height(56).PaddingX(16).Gap(12).AlignItems(ui.Center).Children(func() {
 						a.avatar(c, vid, u.Avatar, u.Name, 40)
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Shrink(1).MinWidth(0).Children(func() {
@@ -3880,9 +4040,9 @@ func (a *app) sharePanel(c *ui.Context, anchor ui.Element, s *slot) {
 }
 
 // canSave reports whether s can be saved to Downloads now: a video once
-// opened, a 图文 post at once, neither while a save is on its way.
+// opened, a 图文 post at once, never a live room or while a save is on its way.
 func canSave(s *slot) bool {
-	return (s.vp != nil || s.v.IsAlbum()) && s.saved != "保存中…"
+	return s.v.Live == nil && (s.vp != nil || s.v.IsAlbum()) && s.saved != "保存中…"
 }
 
 // moreMenu drops from the rail's 更多: saving the video to Downloads,
@@ -4022,6 +4182,10 @@ func (a *app) videoURL(v dy.Video) string {
 func (a *app) copyLink(v dy.Video) {
 	if err := copyText(a.videoURL(v)); err != nil {
 		a.toast = "复制失败：" + err.Error()
+		return
+	}
+	if v.Live != nil {
+		a.toast = "已复制直播间链接"
 		return
 	}
 	a.toast = "已复制视频链接"
@@ -4815,7 +4979,7 @@ func (a *app) jumpWorks(sh *sheet, f *sheetFeed) {
 			}
 			// A page playing the old list keeps it and its own pager.
 			f.page, f.items, f.next, f.done, f.msg = nil, vs, next, false, ""
-			f.startCursor, f.recenter = start, 0
+			f.startCursor, f.recenter, f.located = start, 0, true
 			f.list.ScrollTo(0, ui.Start)
 		})
 	}()
@@ -4831,7 +4995,7 @@ func (a *app) worksNewerBar(c *ui.Context, sh *sheet, f *sheetFeed) {
 			ui.Text(c, tl("↑ 回到最新作品")).FontSize(12.5).FontWeight(600).TextColor(pal.faint).SingleLine()
 		})
 		if b.Clicked() && !f.busy {
-			f.page, f.items, f.next, f.done, f.msg, f.startCursor = nil, nil, nil, false, "", 0
+			f.page, f.items, f.next, f.done, f.msg, f.startCursor, f.located = nil, nil, nil, false, "", 0, false
 			f.list.ScrollTo(0, ui.Start)
 			a.moreFeed(sh, sheetTabAuthor)
 		}
@@ -4876,7 +5040,7 @@ func (a *app) locatePlaying(sh *sheet, f *sheetFeed, vs []dy.Video, busy, done b
 			f.recenter = row
 			a.moreFeed(sh, sheetTabAuthor)
 		}
-		f.seeking, f.seekPages = false, 0
+		f.seeking, f.seekPages, f.located = false, 0, true
 		return
 	}
 	if busy || f.busy { // f.busy: a jump on its way, while a page plays the grid

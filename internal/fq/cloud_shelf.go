@@ -62,6 +62,7 @@ type cloudMetaPatch struct {
 	Author       string
 	CoverURL     string
 	Category     string
+	Score        string
 	ChapterTotal int
 }
 
@@ -390,6 +391,9 @@ func applyCloudMetaPatch(dst *ShelfItem, p cloudMetaPatch) {
 	if dst.Category == "" && p.Category != "" {
 		dst.Category = p.Category
 	}
+	if dst.Score == "" && p.Score != "" {
+		dst.Score = p.Score
+	}
 	if dst.ChapterTotal <= 0 && p.ChapterTotal > 0 {
 		dst.ChapterTotal = p.ChapterTotal
 	}
@@ -434,6 +438,7 @@ func (w *webClient) fetchCloudMultiDetail(ctx context.Context, cookieHeader stri
 				Author      string     `json:"author"`
 				ThumbURL    string     `json:"thumb_url"`
 				Category    string     `json:"category"`
+				Score       flexString `json:"score"`
 				SerialCount flexInt    `json:"serial_count"`
 			} `json:"detail_list"`
 		} `json:"data"`
@@ -467,6 +472,7 @@ func (w *webClient) fetchCloudMultiDetail(ctx context.Context, cookieHeader stri
 			Author:       StripHTMLText(row.Author),
 			CoverURL:     sanitizeCloudCoverURL(row.ThumbURL),
 			Category:     StripHTMLText(row.Category),
+			Score:        NormalizeBookScore(row.Score.String()),
 			ChapterTotal: max(0, row.SerialCount.Int()),
 		}
 	}
@@ -514,6 +520,7 @@ func (w *webClient) fetchCloudSimpleInfo(ctx context.Context, cookieHeader strin
 				BookType flexInt    `json:"book_type"`
 				ThumbURL string     `json:"thumb_url"`
 				Category string     `json:"category"`
+				Score    flexString `json:"score"`
 			} `json:"bookList"`
 		} `json:"data"`
 	}
@@ -546,6 +553,7 @@ func (w *webClient) fetchCloudSimpleInfo(ctx context.Context, cookieHeader strin
 			Author:   StripHTMLText(row.Author),
 			CoverURL: sanitizeCloudCoverURL(row.ThumbURL),
 			Category: StripHTMLText(row.Category),
+			Score:    NormalizeBookScore(row.Score.String()),
 		}
 	}
 	return out, nil
@@ -663,6 +671,9 @@ func (s *Service) syncCloudShelf(ctx context.Context) (CloudShelfSyncResult, err
 	added, removed, kept, err := s.store.MergeCloudShelf(items)
 	if err != nil {
 		return CloudShelfSyncResult{}, err
+	}
+	if ctx.Err() == nil {
+		s.EnrichShelfScores(ctx)
 	}
 	var historyProgress []CloudProgress
 	if ctx.Err() == nil {

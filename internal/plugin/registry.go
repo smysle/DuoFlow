@@ -108,6 +108,13 @@ var (
 	builtinInitErr error
 )
 
+// preinstalledBuiltins names embedded plugins that mount automatically on first
+// launch. Other directories under builtin/ (such as radio) serve as official
+// Plugin Market seed bundles installed on demand via SeedMarketItems/BuiltinBundle.
+var preinstalledBuiltins = map[string]bool{
+	"dongpian": true,
+}
+
 func loadBuiltinPlugins() ([]builtinBundle, error) {
 	builtinOnce.Do(func() {
 		entries, err := fs.ReadDir(builtinFS, "builtin")
@@ -116,7 +123,7 @@ func loadBuiltinPlugins() ([]builtinBundle, error) {
 			return
 		}
 		for _, de := range entries {
-			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") || !preinstalledBuiltins[de.Name()] {
 				continue
 			}
 			sub, err := fs.Sub(builtinFS, "builtin/"+de.Name())
@@ -530,7 +537,7 @@ func (r *Registry) Uninstall(id string) error {
 	if err := os.RemoveAll(filepath.Join(r.opts.PluginsDir, id)); err != nil {
 		return err
 	}
-	if _, isBuiltin := BuiltinBundle(id); isBuiltin {
+	if preinstalledBuiltins[id] {
 		if err := markBuiltinUninstalled(r.opts.PluginsDir, id); err != nil {
 			return err
 		}

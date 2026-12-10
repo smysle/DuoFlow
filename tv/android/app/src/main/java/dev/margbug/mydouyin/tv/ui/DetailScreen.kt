@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
@@ -20,6 +21,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +36,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -44,6 +48,7 @@ import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
 
@@ -58,7 +63,13 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
     val card = det?.card ?: ui.card
     val isTv = LocalIsTv.current
     val play = remember { FocusRequester() }
-    Box(Modifier.fillMaxSize().background(Color.Black).focusProperties { onEnter = { if (blocked) cancelFocusChange() } }) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .focusProperties { onEnter = { if (blocked) cancelFocusChange() } }
+            .focusGroup(),
+    ) {
         Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.62f).fillMaxHeight(0.75f).align(Alignment.TopEnd), alpha = 0.5f)
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.3f to Color.Black, 0.75f to Color(0x80000000), 1f to Color.Transparent)))
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 0.8f to Color.Black)))
@@ -95,20 +106,20 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
                 when (val load = ui.load) {
                     Load.Loading -> item("loading") { StatusMessage("加载详情…") }
                     is Load.Failed -> item("error") { ErrorPane(vm, load.error, autoFocus = true) { vm.openDetail(ui.card) } }
-                    is Load.Ready -> detailBody(vm, ui, load.value, play)
+                    is Load.Ready -> detailBody(vm, ui, load.value, play, isTv)
                 }
             }
         }
     }
-    if (isTv) LaunchedEffect(det != null) {
-        if (det != null) {
+    if (isTv) LaunchedEffect(det != null, blocked) {
+        if (det != null && !blocked) {
             withFrameNanos { }
             runCatching { play.requestFocus() }
         }
     }
 }
 
-private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppViewModel, ui: DetailUi, det: Detail, play: FocusRequester) {
+private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppViewModel, ui: DetailUi, det: Detail, play: FocusRequester, isTv: Boolean) {
     val route = det.routes.firstOrNull { it.id == ui.routeId } ?: det.routes.firstOrNull()
     val episodes = route?.episodes.orEmpty()
     val resumeEp = episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
@@ -157,7 +168,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppVie
             Column {
                 SectionTitle(if (audio) "选集区间" else "线路")
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
-                    items(det.routes, key = { it.id }) { r ->
+                    itemsIndexed(det.routes, key = { i, r -> "${r.id}:$i" }) { _, r ->
                         PillButton("${r.name.ifEmpty { r.id }} (${r.episodes.size})", { vm.selectRoute(r.id) }, selected = r.id == route?.id)
                     }
                 }
@@ -166,27 +177,82 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppVie
     }
     if (episodes.size > 1) {
         val groups = (episodes.size + EPISODES_PER_GROUP - 1) / EPISODES_PER_GROUP
-        item("episodes") {
+        val safeGroup = ui.group.coerceIn(0, (groups - 1).coerceAtLeast(0))
+        val shown = episodes.drop(safeGroup * EPISODES_PER_GROUP).take(EPISODES_PER_GROUP)
+        item("episodes_head") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionTitle(if (book) "目录 · 共 ${episodes.size} 章" else "选集 · 共 ${episodes.size} 集")
                 if (groups > 1) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
+                    val groupRowState = rememberLazyListState()
+                    LaunchedEffect(safeGroup, groups) {
+                        if (safeGroup in 0 until groups) groupRowState.scrollToItem(safeGroup)
+                    }
+                    LazyRow(
+                        state = groupRowState,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(4.dp),
+                        modifier = Modifier.focusRestorer(),
+                    ) {
                         items((0 until groups).toList()) { g ->
                             val from = g * EPISODES_PER_GROUP + 1
                             val to = minOf(episodes.size, (g + 1) * EPISODES_PER_GROUP)
-                            PillButton("$from-$to", { vm.selectEpisodeGroup(g) }, selected = g == ui.group)
+                            PillButton("$from-$to", { vm.selectEpisodeGroup(g) }, selected = g == safeGroup)
                         }
                     }
                 }
-                val shown = episodes.drop(ui.group * EPISODES_PER_GROUP).take(EPISODES_PER_GROUP)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
-                    itemsIndexed(shown, key = { _, e -> e.index }) { _, ep ->
-                        val here = canResume && ep.index == det.resumeEpisodeIndex
-                        PillButton(
-                            ep.title.ifEmpty { "第${ep.index + 1}集" },
-                            { vm.playFromDetail(ep.index, resume = here) },
-                            selected = here,
+                if (isTv || !book) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
+                        itemsIndexed(shown, key = { i, e -> "${e.index}:$i" }) { _, ep ->
+                            val here = canResume && ep.index == det.resumeEpisodeIndex
+                            PillButton(
+                                ep.title.ifEmpty { "第${ep.index + 1}集" },
+                                { vm.playFromDetail(ep.index, resume = here) },
+                                selected = here,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (!isTv && book) {
+            itemsIndexed(shown, key = { i, e -> "book_ch:${e.index}:$i" }) { _, ep ->
+                val here = canResume && ep.index == det.resumeEpisodeIndex
+                val accent = LocalAccent.current
+                TvSurface(
+                    onClick = { vm.playFromDetail(ep.index, resume = here) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    container = if (here) accent.copy(alpha = 0.24f) else TvColors.surface.copy(alpha = 0.85f),
+                    focusedContainer = if (here) accent.copy(alpha = 0.44f) else TvColors.focusFill,
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${ep.index + 1}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (here) accent else TvColors.textDim,
+                            maxLines = 1,
                         )
+                        Text(
+                            ep.title.ifEmpty { "第${ep.index + 1}章" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (here) FontWeight.SemiBold else FontWeight.Normal,
+                            color = TvColors.text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (here) {
+                            Text(
+                                "正在读",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -197,7 +263,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppVie
             Column {
                 SectionTitle(if (source == Mode.HONGGUO) "相关作品" else "相关推荐")
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(vertical = 10.dp, horizontal = 6.dp), modifier = Modifier.focusRestorer()) {
-                    items(det.related, key = { "${it.source.id}:${it.id}" }) { c ->
+                    itemsIndexed(det.related, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { _, c ->
                         MediaCardView(c, if (c.aspect == Aspect.LANDSCAPE) Aspect.LANDSCAPE else Aspect.POSTER, onClick = { vm.openDetail(c) })
                     }
                 }

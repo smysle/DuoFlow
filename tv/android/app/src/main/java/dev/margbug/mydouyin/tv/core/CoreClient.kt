@@ -129,6 +129,10 @@ class CoreClient(
     // --- playback ---
 
     suspend fun play(request: PlayRequest): PlaySession = post(v1("play"), request)
+    suspend fun closePlay(sessionId: String) {
+        if (sessionId.isBlank()) return
+        send<Unit>("DELETE", v1("play", sessionId))
+    }
     suspend fun reportProgress(report: ProgressReport) { post<ProgressReport, Unit>(v1("play", "progress"), report) }
     suspend fun interact(request: InteractRequest): PlayActions = post(v1("play", "interact"), request)
 
@@ -156,6 +160,7 @@ class CoreClient(
     // --- MyTV sources, disks, live ---
 
     suspend fun tvboxSources(): TvboxSources = get(v1("tvbox", "sources"))
+    suspend fun addSource(request: AddSourceRequest): AddSourceResult = post(v1("tvbox", "sources"), request)
     suspend fun deleteSource(id: String, kind: String) {
         send<Unit>("DELETE", v1("tvbox", "sources", id).addQueryParameter("kind", kind))
     }
@@ -196,6 +201,11 @@ class CoreClient(
     suspend fun companionStatus(): CompanionStatus = get(v1("companion", "status"))
     suspend fun companionSync() { post<Map<String, String>, Unit>(v1("companion", "sync"), emptyMap()) }
     suspend fun unpair() { send<Unit>("DELETE", v1("companion", "pair")) }
+    suspend fun activateCompanion(peerId: String): ActivateCompanionResult =
+        post(v1("companion", "activate"), ActivateCompanionRequest(peerId))
+    suspend fun removeSavedCompanion(peerId: String) {
+        send<Unit>("DELETE", v1("companion", "saved", peerId))
+    }
 
     // --- events ---
 

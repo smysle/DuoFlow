@@ -186,6 +186,8 @@ type Live struct {
 	paused      bool
 	closed      bool
 	speed       float64
+	vpReady     bool // true once Sync has seen vp.Ready() on the current player
+	ratePending bool // re-apply l.speed once Media Foundation finishes loading (#507)
 	muted       bool
 	pendingSeek time.Duration
 	hasPending  bool
@@ -379,7 +381,8 @@ func (l *Live) Sync() {
 		return // the next frame syncs the player it opened
 	}
 	unseen := video.Unseen(vp)
-	ready := pending && (vp.Ready() || vp.Duration() > 0)
+	vpReady := vp.Ready()
+	ready := pending && (vpReady || vp.Duration() > 0)
 	var (
 		pos         time.Duration
 		dur         time.Duration
@@ -406,6 +409,14 @@ func (l *Live) Sync() {
 	if l.diagRoute != nil && err != nil {
 		l.diagRoute.logMFPlaybackFailure(err.Error())
 		l.diagRoute = nil
+	}
+	if vpReady {
+		l.vpReady = true
+	}
+	applyRate := 0.0
+	if l.ratePending && vpReady && !l.paused {
+		l.ratePending = false
+		applyRate = l.speed
 	}
 	vol := -1.0
 	if l.normEnabled {
@@ -467,6 +478,10 @@ func (l *Live) Sync() {
 	}
 	if seekTo >= 0 {
 		vp.Seek(seekTo)
+	}
+	if applyRate > 0 {
+		vp.SetRate(applyRate)
+		VideoDiagf("player rate %v (ready)", applyRate)
 	}
 	if splitDone != nil {
 		splitDone.close()
@@ -559,6 +574,9 @@ func (l *Live) Play() {
 		return
 	}
 	l.paused = false
+	if !l.vpReady && l.speed != 1 {
+		l.ratePending = true
+	}
 	if l.split != nil && l.split.audioEnded && !l.split.parked {
 		l.split.audioEnded = false
 		l.split.tailSince = time.Time{}
@@ -605,12 +623,21 @@ func (l *Live) SetSpeed(speed float64) {
 		return
 	}
 	l.speed = speed
-	if l.split != nil && l.split.p != nil {
-		l.split.setSpeed(speed)
+	if l.split != nil {
+		l.split.onSpeedChange(speed)
+		l.split.pacedDiag = false
+		if l.split.p != nil {
+			l.split.setSpeed(speed)
+		}
 	}
 	// A paused player takes the speed when it plays: the preloaded ones
 	// would each make Media Foundation change rate on the UI thread (#26).
 	playing := !l.paused
+	if playing {
+		l.ratePending = !l.vpReady && speed != 1
+	} else {
+		l.ratePending = false
+	}
 	vp := l.unlockPinned()
 	defer l.unpin()
 	if playing {
@@ -670,6 +697,8 @@ func (l *Live) Seek(at time.Duration) {
 		return
 	}
 	if l.split != nil {
+		l.split.onSeek()
+		l.split.pacedDiag = false
 		l.split.audioEnded = false
 		l.split.tailSince = time.Time{}
 		if l.split.p != nil && (l.split.mp4 != nil || l.split.parked) {

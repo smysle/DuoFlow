@@ -44,6 +44,7 @@ import dev.margbug.mydouyin.tv.core.ChannelTab
 import dev.margbug.mydouyin.tv.core.FeedPage
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.Shelf
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
@@ -57,11 +58,48 @@ private val RowPivot = PivotSpec(0.2f)
 /** What a channel shows depends on its kind (contract §5 ChannelTab). */
 @Composable
 fun ChannelPane(vm: AppViewModel, tab: ChannelTab) {
-    when {
-        tab.kind == ChannelKind.SOURCES -> SourcesPane(vm)
-        tab.kind == ChannelKind.DISK -> DiskPane(vm)
-        tab.kind == ChannelKind.LIVE && vm.mode == Mode.TVBOX -> LivePane(vm)
-        else -> FeedPane(vm, tab)
+    val info = vm.modeInfo()
+    val searchable = modeSupportsSearch(vm.mode, info)
+    Column(Modifier.fillMaxSize()) {
+        if (searchable) {
+            ModeSearchBar(vm, info, tab)
+        }
+        Box(Modifier.weight(1f).fillMaxSize()) {
+            when {
+                tab.kind == ChannelKind.SOURCES -> SourcesPane(vm)
+                tab.kind == ChannelKind.DISK -> DiskPane(vm)
+                tab.kind == ChannelKind.LIVE && vm.mode == Mode.TVBOX -> LivePane(vm)
+                else -> FeedPane(vm, tab)
+            }
+        }
+    }
+}
+
+/** Compact right-pane top bar offering direct single-platform search (#469). */
+@Composable
+internal fun ModeSearchBar(vm: AppViewModel, info: ModeInfo, tab: ChannelTab) {
+    val isTv = LocalIsTv.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, end = 4.dp, bottom = if (isTv) 4.dp else 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "${info.label} · ${tab.title}",
+            style = if (isTv) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            color = TvColors.textDim,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+        )
+        PillButton(
+            text = modeSearchButtonLabel(info),
+            onClick = { vm.openModeSearch() },
+            leading = "⌕",
+            onFocus = { if (it) vm.onNonCardContentFocused() },
+        )
     }
 }
 
@@ -95,8 +133,8 @@ fun HeroBackdrop(vm: AppViewModel) {
 }
 
 @Composable
-private fun HeroHeader(card: MediaCard?) {
-    Column(Modifier.fillMaxWidth().height(176.dp).padding(top = 8.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
+private fun HeroHeader(card: MediaCard?, compact: Boolean = false) {
+    Column(Modifier.fillMaxWidth().height(if (compact) 136.dp else 176.dp).padding(top = 4.dp, end = 280.dp), verticalArrangement = Arrangement.Bottom) {
         if (card == null) return@Column
         Text(card.title, style = MaterialTheme.typography.headlineMedium, color = TvColors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
         val meta = listOf(card.score.takeIf { it.isNotEmpty() }?.let { "★ $it" }, card.badge, card.author, card.subtitle)
@@ -131,14 +169,19 @@ private fun ShelvesFeed(vm: AppViewModel, key: String, page: FeedPage) {
         return
     }
     Column(Modifier.fillMaxSize()) {
-        if (isTv && horizontal) HeroHeader(vm.hero ?: page.hero ?: shelves.firstOrNull()?.items?.firstOrNull())
+        if (isTv && horizontal) {
+            HeroHeader(
+                card = vm.hero ?: page.hero ?: shelves.firstOrNull()?.items?.firstOrNull(),
+                compact = modeSupportsSearch(vm.mode, vm.modeInfo()),
+            )
+        }
         CompositionLocalProvider(LocalBringIntoViewSpec provides ColumnPivot) {
             LazyColumn(
                 Modifier.fillMaxSize().focusRestorer(),
                 contentPadding = PaddingValues(top = 12.dp, bottom = if (isTv) 120.dp else 20.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                itemsIndexed(shelves, key = { _, s -> s.id }) { row, shelf -> ShelfRow(vm, key, shelf, first = row == 0) }
+                itemsIndexed(shelves, key = { i, s -> "${s.id}:$i" }) { row, shelf -> ShelfRow(vm, key, shelf, first = row == 0) }
             }
         }
     }
@@ -162,7 +205,7 @@ private fun ShelfRow(vm: AppViewModel, key: String, shelf: Shelf, first: Boolean
                         card = card,
                         aspect = aspect,
                         onClick = { vm.openCard(card, shelf.items, if (shelf.id == "all") key else null) },
-                        onFocused = { vm.onCardFocused(card, focusKey) },
+                        onFocused = { vm.onCardFocused(card, focusKey, shelf.items, if (shelf.id == "all") key else null) },
                         restoreFocus = vm.restoreFocusKey == focusKey || (first && i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
                         onRestored = { vm.restoreFocusKey = null },
                     )
@@ -191,7 +234,7 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(group.label, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.width(56.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp, horizontal = 4.dp)) {
-                            items(group.options, key = { it.value }) { opt ->
+                            itemsIndexed(group.options, key = { i, opt -> "${opt.value}:$i" }) { _, opt ->
                                 val selected = (state.filter[group.key] ?: group.options.first().value) == opt.value
                                 PillButton(opt.label, { vm.setFilter(group.key, opt.value) }, selected = selected)
                             }
@@ -249,7 +292,7 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                             width = null,
                             onClick = { vm.openCard(card, items, key) },
                             onFocused = {
-                                vm.onCardFocused(card, focusKey)
+                                vm.onCardFocused(card, focusKey, items, key)
                                 if (isTv && nearGridEnd(i, items.size, columns)) vm.loadMore(mode, tab.id)
                             },
                             restoreFocus = vm.restoreFocusKey == focusKey || (i == 0 && vm.restoreFocusKey == FOCUS_FIRST),

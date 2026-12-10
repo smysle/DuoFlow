@@ -18,13 +18,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.margbug.mydouyin.tv.ui.theme.TvIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,6 +50,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -100,9 +102,12 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
         focusManager.clearFocus()
         contentSelected()
     }
+    fun enterContent() {
+        if (isTv) vm.intent(UiIntent.EnterContent) else contentSelected()
+    }
     fun openPage(page: Page) {
         vm.showPage(page)
-        if (!isTv) contentSelected()
+        enterContent()
     }
     Box(
         modifier
@@ -120,29 +125,32 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                 RailItem(TvIcons.Menu, if (expanded) "收起导航" else "展开导航", expanded) { expanded = !expanded }
             }
             RailItem(TvIcons.Search, "搜索", expanded, selected = vm.page == Page.SEARCH,
-                afterPointerClick = ::leaveRailAfterPointerClick) { openPage(Page.SEARCH) }
+                onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.SEARCH) },
+                afterPointerClick = ::leaveRailAfterPointerClick) { vm.openGlobalSearch(); enterContent() }
             RailItem(TvIcons.History, "继续观看", expanded, selected = vm.page == Page.HISTORY,
+                onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.HISTORY) },
                 afterPointerClick = ::leaveRailAfterPointerClick) { openPage(Page.HISTORY) }
             ModeCapsule(
                 vm = vm,
                 expanded = expanded,
                 afterPointerClick = ::leaveRailAfterPointerClick,
-                onModeSwitched = { if (!isTv) contentSelected() },
+                onModeSwitched = ::enterContent,
             )
             Box(Modifier.padding(vertical = 4.dp, horizontal = 12.dp).fillMaxWidth().height(1.dp).background(Color(0x22FFFFFF)))
             val channels = vm.channels.valueOrNull.orEmpty()
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(channels, key = { it.id }) { tab ->
+                itemsIndexed(channels, key = { i, tab -> "${tab.id}:$i" }) { _, tab ->
                     RailItem(
                         icon = TvIcons.Movie,
                         label = tab.title,
                         expanded = expanded,
                         selected = vm.page == Page.FEED && vm.channelId == tab.id,
                         glyph = tab.title.take(1),
+                        onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.CHANNEL) },
                         afterPointerClick = ::leaveRailAfterPointerClick,
                     ) {
                         vm.selectChannel(tab)
-                        if (!isTv) contentSelected()
+                        enterContent()
                     }
                 }
             }
@@ -160,6 +168,7 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                     label = label,
                     expanded = expanded,
                     dot = if (signedIn) TvColors.ok else null,
+                    onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.ACCOUNT) },
                 ) {
                     when {
                         signedIn -> vm.openAccount(vm.mode)
@@ -168,7 +177,8 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                     }
                 }
             }
-            RailItem(TvIcons.QrCode2, "手机扫码助手", expanded) { vm.openPhoneRemote() }
+            RailItem(TvIcons.QrCode2, "手机扫码助手", expanded,
+                onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.PHONE_REMOTE) }) { vm.openPhoneRemote() }
             RailItem(
                 TvIcons.Computer,
                 when {
@@ -178,6 +188,7 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                 },
                 expanded,
                 selected = vm.page == Page.COMPANION,
+                onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.COMPANION) },
                 afterPointerClick = ::leaveRailAfterPointerClick,
                 dot = when {
                     vm.companion.online -> TvColors.ok
@@ -186,6 +197,7 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                 },
             ) { openPage(Page.COMPANION) }
             RailItem(TvIcons.Settings, "设置", expanded, selected = vm.page == Page.SETTINGS,
+                onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.SETTINGS) },
                 afterPointerClick = ::leaveRailAfterPointerClick) { openPage(Page.SETTINGS) }
         }
     }
@@ -204,6 +216,7 @@ private fun ModeCapsule(
         label = "${info.name} · 切换模式",
         expanded = expanded,
         dot = LocalAccent.current,
+        onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.MODE) },
     ) { vm.intent(UiIntent.OpenModePicker) }
     val apiBaseUrl = vm.client?.endpoint?.apiBaseUrl
     ModeGroup.of(vm.mode, vm.modes).siblingsOf(vm.mode, vm.hiddenModes, vm.modes).forEach { sibling ->
@@ -215,6 +228,7 @@ private fun ModeCapsule(
             apiBaseUrl = apiBaseUrl,
             label = "切换到 ${siblingInfo.label}",
             expanded = expanded,
+            onFocus = { if (it) vm.onRailItemFocused(RailFocusItem.MODE) },
             afterPointerClick = afterPointerClick,
         ) {
             vm.chooseMode(sibling)
@@ -235,14 +249,25 @@ private fun RailItem(
     modeForIcon: Mode? = null,
     modeInfoForIcon: ModeInfo? = null,
     apiBaseUrl: String? = null,
+    onFocus: ((Boolean) -> Unit)? = null,
     afterPointerClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val accent = LocalAccent.current
     val isTv = LocalIsTv.current
+    var focused by remember { mutableStateOf(false) }
     val touchLabel = if (isTv) Modifier else Modifier.semantics { contentDescription = label }
+    val itemInk = when {
+        focused -> Color.White
+        selected -> accent
+        else -> TvColors.text
+    }
     TvSurface(
         onClick = onClick,
+        onFocus = {
+            focused = it
+            onFocus?.invoke(it)
+        },
         onPointerClick = afterPointerClick?.let { afterClick ->
             {
                 onClick()
@@ -252,7 +277,8 @@ private fun RailItem(
         modifier = Modifier.fillMaxWidth().height(if (isTv) 38.dp else 46.dp).then(touchLabel),
         shape = RoundedCornerShape(12.dp),
         container = if (selected) accent.copy(alpha = 0.22f) else Color.Transparent,
-        focusedContainer = if (selected) accent.copy(alpha = 0.4f) else TvColors.focusFill,
+        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.focusFill,
+        focusScale = 1.0f,
     ) {
         Row(Modifier.padding(horizontal = if (isTv) 10.dp else 20.dp).fillMaxHeight(), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
@@ -268,14 +294,20 @@ private fun RailItem(
                         contentDescription = null,
                         modifier = Modifier.size(20.dp).clip(RoundedCornerShape(5.dp)),
                     )
-                    glyph != null -> Text(glyph, style = MaterialTheme.typography.labelLarge, color = if (selected) accent else TvColors.text)
-                    icon != null -> Image(icon, null, colorFilter = ColorFilter.tint(if (selected) accent else TvColors.text), modifier = Modifier.size(22.dp))
+                    glyph != null -> Text(glyph, style = MaterialTheme.typography.labelLarge, color = itemInk)
+                    icon != null -> Image(icon, null, colorFilter = ColorFilter.tint(itemInk), modifier = Modifier.size(22.dp))
                 }
                 if (dot != null) Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(dot, CircleShape))
             }
             if (expanded) {
                 Spacer(Modifier.width(12.dp))
-                Text(label, style = MaterialTheme.typography.labelLarge, color = TvColors.text, maxLines = 1)
+                val labelStyle = MaterialTheme.typography.labelLarge
+                Text(
+                    label,
+                    style = if (focused) labelStyle.copy(fontWeight = FontWeight.Bold) else labelStyle,
+                    color = if (focused) Color.White else TvColors.text,
+                    maxLines = 1,
+                )
             }
         }
     }

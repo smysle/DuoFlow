@@ -270,6 +270,19 @@ func fqAutoReadPageWords(rd *fqReaderState) float64 {
 	if rd == nil {
 		return 1
 	}
+	if rd.dualActive() && rd.bookLayout != nil && len(rd.bookLayout.pages) > 0 {
+		cols := max(1, rd.dualEffectiveCols())
+		start := max(0, min(len(rd.bookLayout.pages)-1, (max(0, rd.pageIdx)/cols)*cols))
+		end := min(len(rd.bookLayout.pages), start+cols)
+		sum := 0
+		for p := start; p < end; p++ {
+			sum += rd.bookLayout.pages[p].wordCount
+		}
+		if sum > 0 {
+			return float64(sum)
+		}
+		return 1
+	}
 	totalWords := max(1, fqAutoReadChapterWords(rd))
 	totalPages := max(1, rd.totalPages)
 	if !rd.paraMeasured || len(rd.paraY) != len(rd.trimmedParas) || rd.pageStep <= 0 {
@@ -413,7 +426,11 @@ func (a *app) fqAutoReadTick(c *ui.Context, f *fqApp, rd *fqReaderState, nb fqNe
 		ar.pageDuration = fqAutoReadPageDuration(fqAutoReadPageWords(rd), ar.speedWPM())
 		ar.pageElapsed += dt
 		if ar.pageElapsed >= ar.pageDuration {
-			if rd.pageIdx+1 < max(1, rd.totalPages) {
+			stepCols := 1
+			if a.fqPageModeValue() == fqPageModeDouble {
+				stepCols = max(1, rd.dualEffectiveCols())
+			}
+			if rd.pageIdx+stepCols < max(1, rd.totalPages) {
 				a.fqReaderStepPage(1)
 				ar.pageTrackIdx = rd.pageIdx
 				ar.pageElapsed = 0

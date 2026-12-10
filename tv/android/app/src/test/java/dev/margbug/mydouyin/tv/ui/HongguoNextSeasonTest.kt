@@ -44,6 +44,9 @@ class HongguoNextSeasonTest {
     private lateinit var server: MockWebServer
     private val playRequests = CopyOnWriteArrayList<PlayRequest>()
     private val detailRequests = CopyOnWriteArrayList<String>()
+    private val deletedSessions = CopyOnWriteArrayList<String>()
+    @Volatile
+    private var playResponder: ((PlayRequest) -> PlaySession)? = null
 
     private val season1Card = MediaCard(
         source = Mode.HONGGUO,
@@ -99,15 +102,23 @@ class HongguoNextSeasonTest {
     fun setUp() {
         playRequests.clear()
         detailRequests.clear()
+        deletedSessions.clear()
+        playResponder = null
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
-                return when (url.encodedPath) {
+                val path = url.encodedPath
+                if (request.method == "DELETE" && path.startsWith("/api/v1/play/")) {
+                    deletedSessions.add(path.removePrefix("/api/v1/play/"))
+                    return MockResponse().setResponseCode(204)
+                }
+                return when (path) {
                     "/api/v1/play" -> {
                         val req = CoreJson.decodeFromString<PlayRequest>(request.body.readUtf8())
                         playRequests.add(req)
-                        MockResponse().setResponseCode(200).setBody(CoreJson.encodeToString(season2Session))
+                        val responseSession = playResponder?.invoke(req) ?: season2Session
+                        MockResponse().setResponseCode(200).setBody(CoreJson.encodeToString(responseSession))
                     }
                     "/api/v1/modes/hongguo/detail" -> {
                         val id = url.queryParameter("id").orEmpty()
@@ -161,6 +172,13 @@ class HongguoNextSeasonTest {
             ShadowLooper.idleMainLooper()
         }
         assertTrue("timed out waiting for expected ViewModel state", predicate())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun prefetchedMap(vm: AppViewModel): Map<String, PlaySession> {
+        val field = AppViewModel::class.java.getDeclaredField("prefetched")
+        field.isAccessible = true
+        return field.get(vm) as Map<String, PlaySession>
     }
 
     @Test
@@ -261,8 +279,10 @@ class HongguoNextSeasonTest {
 
         waitUntil { playRequests.isNotEmpty() && vm.playback.session?.id == "1002" }
         waitUntil { vm.detail?.card?.id == "1002" && vm.detail?.load is Load.Ready }
+        // Opening Season 2 Ep 1 also prefetches Season 2 Ep 2 in the background.
+        waitUntil { playRequests.any { it.id == "1002" && it.episodeIndex == 1 && it.episodeId == "s2-ep-2" } }
 
-        val req = playRequests.single()
+        val req = playRequests.first()
         assertEquals(Mode.HONGGUO, req.source)
         assertEquals("1002", req.id)
         assertEquals(0, req.episodeIndex)
@@ -333,5 +353,153 @@ class HongguoNextSeasonTest {
         assertEquals("1001", vm.playback.session?.id)
         assertEquals(SleepTimerState.Expired, vm.sleepTimer.state)
         assertFalse(vm.playback.isPlaying)
+    }
+
+    @Test
+    fun multiEpisodeHongguoPrefetchesNextEpisodeAndAdvancesWithZeroExtraPlayCall() {
+        val vm = createReadyVm()
+        val episodes = listOf(
+            Episode(index = 0, id = "s1-ep-1", title = "第1集"),
+            Episode(index = 1, id = "s1-ep-2", title = "第2集"),
+            Episode(index = 2, id = "s1-ep-3", title = "第3集"),
+        )
+        val unrelatedNextCard = MediaCard(
+            source = Mode.HONGGUO,
+            id = "9999",
+            title = "其他短剧",
+            isVertical = true,
+            totalEpisodes = 20,
+        )
+        playResponder = { req ->
+            PlaySession(
+                sessionId = "hg-${req.id}-ep-${req.episodeIndex}",
+                source = req.source,
+                id = req.id,
+                title = "好一个乖乖女第一季",
+                subtitle = "第${req.episodeIndex + 1}集",
+                isVertical = true,
+                streamUrl = "http://127.0.0.1/${req.id}-${req.episodeIndex}.m3u8",
+                episodes = episodes,
+                currentEpisodeIndex = req.episodeIndex,
+                nextCard = if (req.episodeIndex == episodes.lastIndex) season2Card else null,
+            )
+        }
+
+        vm.openCard(season1Card, listOf(season1Card, unrelatedNextCard), "hongguo/recommend")
+
+        // Ep 1 opens and automatically prefetches Ep 2 (NOT unrelatedNextCard from the browse queue).
+        waitUntil {
+            vm.playback.session?.currentEpisodeIndex == 0 &&
+                prefetchedMap(vm).values.any { it.id == "1001" && it.currentEpisodeIndex == 1 }
+        }
+        assertFalse("must not prefetch unrelated feed card while drama has more episodes", playRequests.any { it.id == "9999" })
+
+        // Mark Ep 1's first frame rendered, then advance to Ep 2.
+        vm.playback.onFirstFrameRendered()
+        val ep2CountBeforeAdvance = playRequests.count { it.id == "1001" && it.episodeIndex == 1 }
+        assertEquals(1, ep2CountBeforeAdvance)
+
+        vm.onPlaybackEnded()
+
+        // Prefetch hit hands off synchronously: Ep 2 is active right away with preserveSeriesFrame=true and zero extra /play for Ep 2.
+        assertEquals(1, vm.playback.session?.currentEpisodeIndex)
+        assertFalse(vm.playback.switching)
+        assertTrue(vm.playback.preserveSeriesFrame)
+        assertEquals(
+            "advancing to prefetched episode must not issue a duplicate /api/v1/play call",
+            1,
+            playRequests.count { it.id == "1001" && it.episodeIndex == 1 },
+        )
+
+        // Opening Ep 2 immediately triggers prefetch for Ep 3.
+        waitUntil { playRequests.any { it.id == "1001" && it.episodeIndex == 2 && it.episodeId == "s1-ep-3" } }
+        assertEquals(1, playRequests.count { it.id == "1001" && it.episodeIndex == 1 })
+    }
+
+    @Test
+    fun finalEpisodePrefetchesNextSeasonAndConsumesWithoutExtraPlayCall() {
+        val vm = createReadyVm()
+        val s1Episodes = listOf(
+            Episode(index = 0, id = "s1-ep-1", title = "第1集"),
+            Episode(index = 1, id = "s1-ep-2", title = "第2集"),
+        )
+        playResponder = { req ->
+            when (req.id) {
+                "1001" -> PlaySession(
+                    sessionId = "hg-1001-ep-${req.episodeIndex}",
+                    source = Mode.HONGGUO,
+                    id = "1001",
+                    title = "好一个乖乖女第一季",
+                    isVertical = true,
+                    streamUrl = "http://127.0.0.1/s1-${req.episodeIndex}.m3u8",
+                    episodes = s1Episodes,
+                    currentEpisodeIndex = req.episodeIndex,
+                    nextCard = if (req.episodeIndex == 1) season2Card else null,
+                )
+                else -> season2Session.copy(
+                    sessionId = "hg-1002-ep-${req.episodeIndex}",
+                    currentEpisodeIndex = req.episodeIndex,
+                )
+            }
+        }
+
+        // Open Season 1 directly at its final episode (episode=2 -> 0-based index 1).
+        vm.openCard(season1Card.copy(episode = 2), listOf(season1Card.copy(episode = 2)), "hongguo/recommend")
+
+        waitUntil {
+            vm.playback.session?.id == "1001" &&
+                vm.playback.session?.currentEpisodeIndex == 1 &&
+                prefetchedMap(vm).values.any { it.id == "1002" && it.currentEpisodeIndex == 0 }
+        }
+        assertEquals(1, playRequests.count { it.id == "1002" && it.episodeIndex == 0 })
+
+        // Finishing Season 1 consumes the prefetched Season 2 Ep 1 with zero extra /api/v1/play call.
+        vm.onPlaybackEnded()
+        waitUntil { vm.playback.session?.id == "1002" && vm.playback.session?.currentEpisodeIndex == 0 }
+        assertEquals(
+            "final-episode advance must reuse prefetched next-season session",
+            1,
+            playRequests.count { it.id == "1002" && it.episodeIndex == 0 },
+        )
+    }
+
+    @Test
+    fun jumpingAcrossEpisodeGridEvictsAndClosesStalePrefetchedCoreSessions() {
+        val vm = createReadyVm()
+        val episodes = (0 until 10).map { Episode(index = it, id = "ep-${it + 1}", title = "第${it + 1}集") }
+        playResponder = { req ->
+            PlaySession(
+                sessionId = "hg-jump-ep-${req.episodeIndex}",
+                source = Mode.HONGGUO,
+                id = req.id,
+                title = "长短剧测试",
+                isVertical = true,
+                streamUrl = "http://127.0.0.1/${req.id}-${req.episodeIndex}.m3u8",
+                episodes = episodes,
+                currentEpisodeIndex = req.episodeIndex,
+            )
+        }
+
+        // Open Ep 0 -> prefetches Ep 1 (cache size = 1).
+        vm.openCard(season1Card, listOf(season1Card), "hongguo/recommend")
+        waitUntil {
+            vm.playback.session?.currentEpisodeIndex == 0 &&
+                prefetchedMap(vm).values.any { it.sessionId == "hg-jump-ep-1" }
+        }
+
+        // Jump to Ep 4 -> prefetches Ep 5 (cache size = 2: {ep1, ep5}).
+        vm.playEpisode(4)
+        waitUntil {
+            vm.playback.session?.currentEpisodeIndex == 4 &&
+                prefetchedMap(vm).values.any { it.sessionId == "hg-jump-ep-5" }
+        }
+
+        // Jump to Ep 7 -> prefetches Ep 8 -> exceeds MAX_PREFETCHED (2) and evicts/closes ep1.
+        vm.playEpisode(7)
+        waitUntil {
+            vm.playback.session?.currentEpisodeIndex == 7 &&
+                deletedSessions.contains("hg-jump-ep-1")
+        }
+        assertTrue("evicted stale prefetched session must be closed via DELETE /api/v1/play/{id}", deletedSessions.contains("hg-jump-ep-1"))
     }
 }

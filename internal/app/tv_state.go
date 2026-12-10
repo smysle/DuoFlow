@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -119,7 +120,7 @@ func (l *tvVodList) appendUnique(items []tvbox.Vod) int {
 }
 
 // tvSubBoxes are the focus handles of one 添加订阅 form (tvSubForm).
-type tvSubBoxes struct{ name, url ui.Handle }
+type tvSubBoxes struct{ name, url, ua ui.Handle }
 
 // tvSearchState is one aggregated search, filled site by site as answers come.
 type tvSearchState struct {
@@ -218,17 +219,19 @@ type tvApp struct {
 	vodList     *tvVodList
 
 	// 直播
-	liveSrc      int
-	liveGroups   []tvbox.LiveGroup
-	liveLoading  bool
-	liveLoaded   bool
-	liveErr      string
-	liveGen      int
-	liveGroupIdx int
-	liveFilter   string
-	liveFiltered tvLiveFilterCache
-	liveFilterBx ui.Handle
-	liveList     ui.ListState
+	liveSrc            int
+	liveGroups         []tvbox.LiveGroup
+	liveLoading        bool
+	liveLoaded         bool
+	liveErr            string
+	liveGen            int
+	liveGroupIdx       int
+	liveFilter         string
+	liveFiltered       tvLiveFilterCache
+	liveFilterBx       ui.Handle
+	liveList           ui.ListState
+	liveSearchMu       sync.RWMutex
+	liveSearchChannels map[string]tvbox.LiveChannel
 
 	searchBox     ui.Handle
 	searchFieldEl ui.Element
@@ -330,11 +333,12 @@ type tvApp struct {
 	compJavaBox     ui.Handle
 	compURLBox      ui.Handle
 	compPkgBox      ui.Handle
-	compDialogs     []tvCompDialog // the spider's open dialogs, oldest first: the last shows, as on Android
-	compHint        string         // the app the spider said scans its QR code (夸克, UC浏览器…)
-	netdiskBusy     bool           // 网盘扫码登录 looking for the config center's login card
-	netdiskWant     string         // the app 重新扫码 logs in: its 未登录 button in the spider's list is pressed for the user
-	netdiskFor      *tvPlayer      // the player 重新扫码 came from, retried once the login dialogs close
+	compDialogs     []*tvCompDialog // the spider's open dialogs, oldest first: the last shows, as on Android
+	compActionSeq   int             // negative IDs for FongMi JSON action dialogs (-1, -2, ...)
+	compHint        string          // the app the spider said scans its QR code (夸克, UC浏览器…)
+	netdiskBusy     bool            // 网盘扫码登录 looking for the config center's login card
+	netdiskWant     string          // the app 重新扫码 logs in: its 未登录 button in the spider's list is pressed for the user
+	netdiskFor      *tvPlayer       // the player 重新扫码 came from, retried once the login dialogs close
 	compUIStarted   bool
 	compUICancel    context.CancelFunc
 
@@ -354,8 +358,12 @@ type tvApp struct {
 	dialogBoxes   tvSubBoxes
 	subName       string
 	subURL        string
+	subUA         string
 	subSubmitting bool
 	subErr        string
+	editUASubID   string
+	editUA        string
+	editUABox     ui.Handle
 	subScroll     ui.ScrollState
 	siteMenuOpen  bool
 	siteMenuX     float32
@@ -446,6 +454,39 @@ func (t *tvApp) initImages(a *app) {
 	}
 	im.releasePixels = a.win != nil
 	t.img = im
+	if a.companionClientEngineURL() != "" {
+		a.tvApplyCompanionEngine(t)
+	}
+}
+
+func (a *app) tvEffectiveCompanionConfig(t *tvApp) (dir, javaPath, extURL string) {
+	if u := a.companionClientEngineURL(); u != "" {
+		return "", "", u
+	}
+	if t == nil {
+		return "", "", ""
+	}
+	return t.state.CompanionDir, t.state.CompanionJavaPath, t.state.CompanionURL
+}
+
+func (a *app) tvApplyCompanionEngine(t *tvApp) {
+	if t == nil {
+		return
+	}
+	cs := t.companion()
+	if cs == nil {
+		return
+	}
+	dir, javaPath, extURL := a.tvEffectiveCompanionConfig(t)
+	t.compStatus = cs.ConfigureCompanion(dir, javaPath, extURL)
+	t.compPolled = time.Now()
+}
+
+func (a *app) tvSyncCompanionEngine() {
+	if a.tv == nil {
+		return
+	}
+	a.tvApplyCompanionEngine(a.tv)
 }
 
 func (t *tvApp) top() *tvPage {
@@ -558,6 +599,24 @@ func (a *app) tvEscape() {
 	default:
 		a.tvPop()
 	}
+}
+
+// tvEnsureSubLoaded makes sure the active subscription's config is loading or
+// loaded even when MyTV is shown in the secondary split pane rather than a.mode.
+func (a *app) tvEnsureSubLoaded() bool {
+	t := a.ensureTV()
+	if t.svc == nil {
+		return false
+	}
+	if t.loaded != nil {
+		return true
+	}
+	if !t.configLoading && t.configErr == "" {
+		if sub, ok := t.initialSub(); ok {
+			a.tvActivateSub(sub)
+		}
+	}
+	return false
 }
 
 // tvEnsureActiveLoaded loads whatever the visible MyTV surface still lacks:
@@ -688,14 +747,27 @@ func (a *app) tvOpenSubDialog() {
 	t.siteMenuOpen = false
 	t.subDialogOpen = true
 	t.subErr = ""
+	t.editUASubID, t.editUA = "", ""
+}
+
+func tvLoadSubscription(ctx context.Context, svc tvbox.Service, sub tvbox.Subscription, depot string) (*tvbox.LoadedConfig, error) {
+	if loader, ok := svc.(tvbox.SubscriptionLoader); ok {
+		return loader.LoadSubscription(ctx, sub, depot)
+	}
+	return svc.LoadConfig(ctx, sub.URL, depot)
 }
 
 // tvAddSubscription loads rawURL and only once it loads saves it as the
 // active subscription: an address that does not work leaves the list and the
 // subscription in use as they were, its error under the field to fix.
 func (a *app) tvAddSubscription(name, rawURL string) {
+	a.tvAddSubscriptionWithUA(name, rawURL, "")
+}
+
+func (a *app) tvAddSubscriptionWithUA(name, rawURL, userAgent string) {
 	t := a.ensureTV()
 	rawURL = strings.TrimSpace(rawURL)
+	userAgent = strings.TrimSpace(userAgent)
 	if rawURL == "" {
 		t.subErr = "请填写订阅地址"
 		return
@@ -706,9 +778,10 @@ func (a *app) tvAddSubscription(name, rawURL string) {
 	}
 	t.subSubmitting, t.subErr = true, ""
 	svc := t.svc
+	reqSub := tvbox.Subscription{Name: strings.TrimSpace(name), URL: rawURL, UserAgent: userAgent}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), tvConfigTimeout)
-		cfg, err := svc.LoadConfig(ctx, rawURL, "")
+		cfg, err := tvLoadSubscription(ctx, svc, reqSub, "")
 		cancel()
 		if err == nil && cfg == nil {
 			err = tvbox.ErrEmptySubscription
@@ -728,13 +801,13 @@ func (a *app) tvAddSubscription(name, rawURL string) {
 				}
 				return
 			}
-			sub, st, err := t.store.AddSubscription(strings.TrimSpace(name), rawURL)
+			sub, st, err := t.store.AddSubscriptionWithUA(strings.TrimSpace(name), rawURL, userAgent)
 			if err != nil {
 				t.subErr = "保存订阅失败：" + err.Error()
 				return
 			}
 			t.state = st
-			t.subName, t.subURL = "", ""
+			t.subName, t.subURL, t.subUA = "", "", ""
 			if t.root == tvRootDiscover {
 				t.root = tvRootVod
 			}
@@ -742,6 +815,32 @@ func (a *app) tvAddSubscription(name, rawURL string) {
 			a.tvApplyConfig(cfg, true)
 		})
 	}()
+}
+
+// tvUpdateSubscriptionUA saves a custom User-Agent (or clears it when empty) on
+// subscription id and reloads when it is active.
+func (a *app) tvUpdateSubscriptionUA(id, userAgent string) {
+	t := a.ensureTV()
+	if t.store == nil {
+		return
+	}
+	sub, st, err := t.store.SetSubscriptionUserAgent(id, userAgent)
+	if err != nil {
+		a.toast = "更新 User-Agent 失败：" + err.Error()
+		return
+	}
+	t.state = st
+	t.editUASubID, t.editUA = "", ""
+	if sub.UserAgent != "" {
+		a.toast = "User-Agent 已更新"
+	} else {
+		a.toast = "已清除自定义 User-Agent"
+	}
+	if id == t.activeSubID {
+		t.activeSub = sub
+		a.tvResetConfig()
+		a.tvLoadConfig()
+	}
 }
 
 // tvLooksInline reports whether the subscription field holds a pasted config
@@ -760,10 +859,15 @@ func tvLooksInline(raw string) bool {
 // path as is, or pasted text validated by the client and saved in MyTV's
 // folder, so it reloads like any subscription.
 func (a *app) tvAddSubscriptionOrText(name, rawInput string) {
+	a.tvAddSubscriptionOrTextWithUA(name, rawInput, "")
+}
+
+func (a *app) tvAddSubscriptionOrTextWithUA(name, rawInput, userAgent string) {
 	t := a.ensureTV()
 	raw := strings.TrimSpace(rawInput)
+	userAgent = strings.TrimSpace(userAgent)
 	if !tvLooksInline(raw) {
-		a.tvAddSubscription(name, raw)
+		a.tvAddSubscriptionWithUA(name, raw, userAgent)
 		return
 	}
 	cine, dir := t.cine(), a.tvDir()
@@ -796,7 +900,7 @@ func (a *app) tvAddSubscriptionOrText(name, rawInput string) {
 			if len(cfg.Sites) == 0 && len(cfg.Lives) > 0 {
 				defName = "粘贴的直播源"
 			}
-			a.tvAddSubscription(tvFirst(name, defName), file)
+			a.tvAddSubscriptionWithUA(tvFirst(name, defName), file, userAgent)
 		})
 	}()
 }
@@ -902,7 +1006,7 @@ func (a *app) tvActivateSub(sub tvbox.Subscription) {
 // one loaded.
 func (a *app) tvSetActiveSub(sub tvbox.Subscription) {
 	t := a.ensureTV()
-	if sub.ID != t.activeSubID || sub.URL != t.activeSub.URL {
+	if sub.ID != t.activeSubID || sub.URL != t.activeSub.URL || sub.UserAgent != t.activeSub.UserAgent {
 		a.tvResetConfig()
 	}
 	t.activeSub, t.activeSubID = sub, sub.ID
@@ -942,10 +1046,10 @@ func (a *app) tvLoadConfig() {
 	t.configGen++
 	gen := t.configGen
 	t.configLoading, t.configErr = true, ""
-	svc, subURL, depot := t.svc, t.activeSub.URL, t.state.ActiveDepotURL
+	svc, sub, depot := t.svc, t.activeSub, t.state.ActiveDepotURL
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), tvConfigTimeout)
-		cfg, err := svc.LoadConfig(ctx, subURL, depot)
+		cfg, err := tvLoadSubscription(ctx, svc, sub, depot)
 		cancel()
 		a.post(func() {
 			if a.tv != t || t.configGen != gen {
@@ -1847,7 +1951,8 @@ func (a *app) tvRefreshCompanion() {
 	if cs == nil || t.compInstallBusy {
 		return
 	}
-	st := cs.ConfigureCompanion(t.state.CompanionDir, t.state.CompanionJavaPath, t.state.CompanionURL)
+	dir, javaPath, extURL := a.tvEffectiveCompanionConfig(t)
+	st := cs.ConfigureCompanion(dir, javaPath, extURL)
 	t.compStatus, t.compPolled = st, time.Now()
 	t.compOK, t.compMsg = st.Err == "", onOff(st.Err == "", "已重新探测安卓源引擎", "")
 }
@@ -1960,29 +2065,46 @@ func (a *app) tvStartCompanionUI() {
 	}()
 }
 
-// tvCompDialog is an Android dialog a T3 spider has open, its images decoded.
+// tvCompDialog is an Android dialog a T3 spider has open (or a FongMi JSON
+// action dialog synthesized from Spider.action()), its images decoded and
+// EditText inputs tracked across frames.
 type tvCompDialog struct {
-	d    *tvbox.CompanionUIDialog
-	imgs map[int]*ui.Bitmap
+	d            *tvbox.CompanionUIDialog
+	imgs         map[int]*ui.Bitmap
+	inputs       map[int]string
+	serverInputs map[int]string
+	handles      map[int]*ui.Handle
+	scroll       ui.ScrollState
+	actionSite   tvbox.Site
+	actionJSON   *tvbox.SpiderActionPayload
 }
 
 // qr reports whether the dialog shows a picture, which spiders only do for a
 // code to scan.
-func (d tvCompDialog) qr() bool { return len(d.imgs) > 0 }
+func (d *tvCompDialog) qr() bool { return d != nil && len(d.imgs) > 0 }
 
 // topDialog is the dialog that shows, nil when none is open.
 func (t *tvApp) topDialog() *tvCompDialog {
 	if len(t.compDialogs) == 0 {
 		return nil
 	}
-	return &t.compDialogs[len(t.compDialogs)-1]
+	return t.compDialogs[len(t.compDialogs)-1]
+}
+
+func (t *tvApp) dialogByID(id int) *tvCompDialog {
+	for _, dlg := range t.compDialogs {
+		if dlg != nil && dlg.d != nil && dlg.d.ID == id {
+			return dlg
+		}
+	}
+	return nil
 }
 
 // tvDropDialog forgets dialog id, uncovering the one under it. With none
 // left the scan hint goes too, and a player that sent the user to log in plays
 // again.
 func (a *app) tvDropDialog(t *tvApp, id int) {
-	t.compDialogs = slices.DeleteFunc(t.compDialogs, func(d tvCompDialog) bool { return d.d.ID == id })
+	t.compDialogs = slices.DeleteFunc(t.compDialogs, func(d *tvCompDialog) bool { return d == nil || d.d == nil || d.d.ID == id })
 	if len(t.compDialogs) > 0 {
 		return
 	}
@@ -1995,20 +2117,124 @@ func (a *app) tvDropDialog(t *tvApp, id int) {
 	}
 }
 
-// tvPanAliases are the names spiders such as 饭太硬's give each netdisk.
-var tvPanAliases = [][]string{{"夸克", "夸父"}, {"UC", "优汐"}, {"百度", "嘟嘟"}, {"阿里", "阿狸"}}
+func tvSyncDialogInputs(dlg *tvCompDialog, node *tvbox.CompanionUINode) {
+	if dlg == nil || node == nil {
+		return
+	}
+	if node.Kind == "input" {
+		if dlg.inputs == nil {
+			dlg.inputs = map[int]string{}
+		}
+		if dlg.serverInputs == nil {
+			dlg.serverInputs = map[int]string{}
+		}
+		if dlg.handles == nil {
+			dlg.handles = map[int]*ui.Handle{}
+		}
+		if _, exists := dlg.inputs[node.ID]; !exists {
+			dlg.inputs[node.ID] = node.Text
+			dlg.serverInputs[node.ID] = node.Text
+		} else if node.Text != dlg.serverInputs[node.ID] {
+			// Reflect remote edits pushed by the spider (e.g. phone QR input).
+			dlg.inputs[node.ID] = node.Text
+			dlg.serverInputs[node.ID] = node.Text
+		}
+		if _, ok := dlg.handles[node.ID]; !ok {
+			dlg.handles[node.ID] = &ui.Handle{}
+		}
+	}
+	for _, ch := range node.Children {
+		tvSyncDialogInputs(dlg, ch)
+	}
+}
 
-// tvPanLoginNode is the 未登录 button of app's netdisk (夸克, UC浏览器…)
-// in a spider's login list, as 饭太硬's 「我的夸父- 未登录」; nil when none.
+func tvDialogInputsPayload(dlg *tvCompDialog) map[string]string {
+	if dlg == nil || len(dlg.inputs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(dlg.inputs))
+	for id, val := range dlg.inputs {
+		out[strconv.Itoa(id)] = val
+	}
+	return out
+}
+
+// tvNodeText collects all visible text inside a dialog node tree, skipping
+// decorative chevrons so clickable group rows get clean labels and matching.
+func tvNodeText(n *tvbox.CompanionUINode) string {
+	if n == nil {
+		return ""
+	}
+	var parts []string
+	var walk func(*tvbox.CompanionUINode)
+	walk = func(cur *tvbox.CompanionUINode) {
+		if cur == nil {
+			return
+		}
+		if s := strings.TrimSpace(cur.Text); s != "" && s != "›" && s != ">" {
+			parts = append(parts, s)
+		}
+		for _, ch := range cur.Children {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return strings.Join(parts, " ")
+}
+
+// tvPanAliases are the names spiders such as 饭太硬's and FishConfig give each netdisk.
+var tvPanAliases = [][]string{
+	{"夸克", "夸父", "QUARK"},
+	{"UC", "优汐"},
+	{"百度", "嘟嘟", "BAIDU"},
+	{"阿里", "阿狸", "ALI"},
+	{"115", "PAN115"},
+	{"天翼", "189", "TIANYI"},
+	{"移动", "139", "YIDONG"},
+	{"迅雷", "XUNLEI"},
+	{"123", "PAN123"},
+	{"光鸭", "GUANGYA"},
+}
+
+func tvMatchesPanApp(text, app string) bool {
+	upperApp := strings.ToUpper(strings.TrimSpace(app))
+	upperTxt := strings.ToUpper(text)
+	if upperApp == "" || upperTxt == "" {
+		return false
+	}
+	for _, names := range tvPanAliases {
+		appHit := false
+		for _, alias := range names {
+			if strings.HasPrefix(upperApp, alias) || strings.Contains(upperApp, alias) {
+				appHit = true
+				break
+			}
+		}
+		if !appHit {
+			continue
+		}
+		for _, alias := range names {
+			if strings.Contains(upperTxt, alias) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tvPanLoginNode finds the clickable login entry of app's netdisk (夸克, UC…)
+// inside a spider's login list — both 饭太硬's 「我的夸父- 未登录」 buttons and
+// FishConfig's clickable group rows such as 「夸克网盘 扫码登录夸克账号」.
 func tvPanLoginNode(n *tvbox.CompanionUINode, app string) *tvbox.CompanionUINode {
 	if n == nil {
 		return nil
 	}
-	if n.Clickable && strings.Contains(n.Text, "未登录") {
-		for _, names := range tvPanAliases {
-			if strings.HasPrefix(strings.ToUpper(app), names[0]) && (strings.Contains(n.Text, names[0]) || strings.Contains(n.Text, names[1])) {
-				return n
-			}
+	if n.Clickable {
+		txt := tvNodeText(n)
+		if !strings.Contains(txt, "清除") && !strings.Contains(txt, "禁用") &&
+			(strings.Contains(txt, "未登录") || strings.Contains(txt, "登录") || strings.Contains(txt, "扫码") || strings.Contains(txt, "授权")) &&
+			tvMatchesPanApp(txt, app) {
+			return n
 		}
 	}
 	for _, ch := range n.Children {
@@ -2037,20 +2263,24 @@ func (a *app) tvApplyCompanionUIEvent(t *tvApp, ev tvbox.CompanionUIEvent) {
 		if ev.Dialog == nil {
 			return
 		}
-		d := tvCompDialog{d: ev.Dialog, imgs: map[int]*ui.Bitmap{}}
-		tvDecodeDialogImages(ev.Dialog.Content, d.imgs)
-		if i := slices.IndexFunc(t.compDialogs, func(o tvCompDialog) bool { return o.d.ID == d.d.ID }); i >= 0 {
-			t.compDialogs[i] = d
+		var dlg *tvCompDialog
+		if i := slices.IndexFunc(t.compDialogs, func(o *tvCompDialog) bool { return o != nil && o.d != nil && o.d.ID == ev.Dialog.ID }); i >= 0 {
+			dlg = t.compDialogs[i]
+			dlg.d = ev.Dialog
+			dlg.imgs = map[int]*ui.Bitmap{}
 		} else {
-			t.compDialogs = append(t.compDialogs, d)
+			dlg = &tvCompDialog{d: ev.Dialog, imgs: map[int]*ui.Bitmap{}}
+			t.compDialogs = append(t.compDialogs, dlg)
 		}
-		if tp := t.player; d.qr() && tp != nil && tp.loading {
+		tvDecodeDialogImages(ev.Dialog.Content, dlg.imgs)
+		tvSyncDialogInputs(dlg, ev.Dialog.Content)
+		if tp := t.player; dlg.qr() && tp != nil && tp.loading {
 			tp.qrApp = tvFirst(t.compHint, "网盘")
 		}
-		if t.netdiskWant != "" && !d.qr() {
-			if n := tvPanLoginNode(d.d.Content, t.netdiskWant); n != nil {
+		if t.netdiskWant != "" && !dlg.qr() {
+			if n := tvPanLoginNode(dlg.d.Content, t.netdiskWant); n != nil {
 				t.netdiskWant = ""
-				a.tvSendCompanionInput(map[string]any{"dialog": d.d.ID, "type": "click", "view": n.ID})
+				a.tvSendCompanionInput(map[string]any{"dialog": dlg.d.ID, "type": "click", "view": n.ID})
 			}
 		}
 	case "dismiss":
@@ -2095,13 +2325,21 @@ func (a *app) tvSendCompanionInput(payload map[string]any) {
 	if t == nil {
 		return
 	}
+	id, _ := payload["dialog"].(int)
+	dlg := t.dialogByID(id)
+	if dlg != nil && dlg.actionJSON != nil {
+		a.tvHandleJSONActionInput(t, dlg, payload)
+		return
+	}
 	uis := t.companionUI()
 	if uis == nil {
 		return
 	}
-	if typ, _ := payload["type"].(string); typ == "cancel" {
-		id, _ := payload["dialog"].(int)
+	typ, _ := payload["type"].(string)
+	if typ == "cancel" {
 		a.tvDropDialog(t, id)
+	} else if inputs := tvDialogInputsPayload(dlg); len(inputs) > 0 {
+		payload["inputs"] = inputs
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2110,17 +2348,212 @@ func (a *app) tvSendCompanionInput(payload map[string]any) {
 	}()
 }
 
+// tvOpenJSONActionDialog renders a FongMi / OK Spider.action() JSON payload
+// (menu, input, multiInput, or image/QR prompt) using the shared companion
+// dialog overlay.
+func (a *app) tvOpenJSONActionDialog(t *tvApp, site tvbox.Site, fallbackTitle string, p *tvbox.SpiderActionPayload) {
+	t.compActionSeq--
+	id := t.compActionSeq
+	title := tvFirst(strings.TrimSpace(p.Title), strings.TrimSpace(fallbackTitle), "网盘设置")
+	d := &tvbox.CompanionUIDialog{
+		ID:         id,
+		Title:      title,
+		Message:    strings.TrimSpace(p.Msg),
+		Cancelable: true,
+	}
+	if len(p.Option) > 0 {
+		items := make([]string, 0, len(p.Option))
+		for _, opt := range p.Option {
+			items = append(items, tvFirst(strings.TrimSpace(opt.Name), strings.TrimSpace(opt.Action)))
+		}
+		d.List = &tvbox.CompanionUIList{Mode: "list", Items: items}
+	}
+	var children []*tvbox.CompanionUINode
+	nextNodeID := 1
+	imgNodeID := 0
+	imgURL := tvFirst(strings.TrimSpace(p.ImageURL), strings.TrimSpace(p.QRCode))
+	if imgURL != "" {
+		imgNodeID = nextNodeID
+		nextNodeID++
+		children = append(children, &tvbox.CompanionUINode{ID: imgNodeID, Kind: "image"})
+	}
+	if len(p.Items) > 0 {
+		for _, it := range p.Items {
+			if lbl := strings.TrimSpace(it.Name); lbl != "" {
+				children = append(children, &tvbox.CompanionUINode{ID: nextNodeID, Kind: "text", Text: lbl, Bold: true})
+				nextNodeID++
+			}
+			children = append(children, &tvbox.CompanionUINode{
+				ID: nextNodeID, Kind: "input", Text: it.Value, Hint: tvFirst(strings.TrimSpace(it.Tip), strings.TrimSpace(it.Name)),
+			})
+			nextNodeID++
+		}
+		d.Buttons = []tvbox.CompanionUIButton{
+			{Which: -2, Text: "取消", Enabled: true},
+			{Which: -1, Text: "保存", Enabled: true},
+		}
+	} else if typ := strings.ToLower(strings.TrimSpace(p.Type)); typ == "input" || typ == "edit" {
+		children = append(children, &tvbox.CompanionUINode{
+			ID: nextNodeID, Kind: "input", Text: p.Value, Hint: tvFirst(strings.TrimSpace(p.Tip), "请输入内容"),
+		})
+		nextNodeID++
+		d.Buttons = []tvbox.CompanionUIButton{
+			{Which: -2, Text: "取消", Enabled: true},
+			{Which: -1, Text: "保存", Enabled: true},
+		}
+	}
+	if len(children) > 0 {
+		d.Content = &tvbox.CompanionUINode{ID: 0, Kind: "group", Axis: "v", Children: children}
+	}
+	dlg := &tvCompDialog{
+		d:          d,
+		imgs:       map[int]*ui.Bitmap{},
+		actionSite: site,
+		actionJSON: p,
+	}
+	tvSyncDialogInputs(dlg, d.Content)
+	t.compDialogs = append(t.compDialogs, dlg)
+	if imgURL != "" && imgNodeID != 0 {
+		a.tvLoadActionDialogImage(t, dlg, imgNodeID, imgURL)
+	}
+}
+
+func (a *app) tvLoadActionDialogImage(t *tvApp, dlg *tvCompDialog, nodeID int, rawURL string) {
+	if strings.HasPrefix(rawURL, "data:") {
+		if _, b64, ok := strings.Cut(rawURL, ","); ok {
+			if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				if bmp, err := ui.DecodeBitmap(raw); err == nil && bmp != nil {
+					dlg.imgs[nodeID] = bmp
+				}
+			}
+		}
+		return
+	}
+	if t.svc == nil || (!strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://")) {
+		return
+	}
+	svc := t.svc
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		data, err := svc.FetchImage(ctx, rawURL, nil)
+		cancel()
+		if err != nil || len(data) == 0 {
+			return
+		}
+		bmp, err := ui.DecodeBitmap(data)
+		if err != nil || bmp == nil {
+			return
+		}
+		a.post(func() {
+			if a.tv != t || t.dialogByID(dlg.d.ID) != dlg {
+				return
+			}
+			dlg.imgs[nodeID] = bmp
+		})
+	}()
+}
+
+func (a *app) tvHandleJSONActionInput(t *tvApp, dlg *tvCompDialog, payload map[string]any) {
+	p := dlg.actionJSON
+	typ, _ := payload["type"].(string)
+	switch typ {
+	case "cancel":
+		a.tvDropDialog(t, dlg.d.ID)
+	case "item":
+		idx, _ := payload["index"].(int)
+		if idx < 0 || idx >= len(p.Option) {
+			return
+		}
+		opt := p.Option[idx]
+		a.tvDropDialog(t, dlg.d.ID)
+		if opt.Action != "" {
+			a.tvRunSpiderAction(dlg.actionSite, tvbox.Vod{Title: opt.Name, Action: opt.Action})
+		}
+	case "button", "submit":
+		if typ == "button" {
+			which, _ := payload["which"].(int)
+			if which != -1 {
+				a.tvDropDialog(t, dlg.d.ID)
+				return
+			}
+		}
+		actionID := tvFirst(strings.TrimSpace(p.ActionID), strings.TrimSpace(p.ID))
+		req := map[string]string{}
+		if actionID != "" {
+			req["actionId"] = actionID
+		}
+		if len(p.Items) > 0 {
+			// Match input nodes in order of p.Items.
+			var inputIDs []int
+			var collect func(*tvbox.CompanionUINode)
+			collect = func(n *tvbox.CompanionUINode) {
+				if n == nil {
+					return
+				}
+				if n.Kind == "input" {
+					inputIDs = append(inputIDs, n.ID)
+				}
+				for _, ch := range n.Children {
+					collect(ch)
+				}
+			}
+			collect(dlg.d.Content)
+			for i, it := range p.Items {
+				if i < len(inputIDs) {
+					key := tvFirst(strings.TrimSpace(it.ID), strings.TrimSpace(it.Name))
+					if key != "" {
+						req[key] = strings.TrimSpace(dlg.inputs[inputIDs[i]])
+					}
+				}
+			}
+		} else {
+			for _, val := range dlg.inputs {
+				req["value"] = strings.TrimSpace(val)
+				break
+			}
+		}
+		raw, _ := json.Marshal(req)
+		a.tvDropDialog(t, dlg.d.ID)
+		a.tvRunSpiderAction(dlg.actionSite, tvbox.Vod{Title: p.Title, Action: string(raw)})
+	}
+}
+
 // tvIsConfigCenterSite reports whether s is a TVBox netdisk config/login
-// center (e.g. 王二小's 🐮配置┃中心🐮 or 饭太硬's 🗂我的云盘┃配置).
+// center (e.g. 王二小's 🐮配置┃中心🐮, 饭太硬's 🗂我的云盘┃配置, or 摸鱼's 🍼┆设置┆中心).
 func tvIsConfigCenterSite(s tvbox.Site) bool {
 	if s.Type != tvbox.SiteSpider {
 		return false
 	}
-	lower := strings.ToLower(s.Key + " " + s.API + " " + s.Name)
+	keyLower := strings.ToLower(strings.TrimSpace(s.Key))
+	apiLower := strings.ToLower(strings.TrimSpace(s.API))
+	lower := keyLower + " " + apiLower + " " + strings.ToLower(s.Name)
 	return strings.Contains(s.Name, "配置") ||
+		strings.Contains(s.Name, "设置") ||
 		strings.Contains(lower, "panconfig") ||
+		strings.Contains(lower, "fishconfig") ||
 		strings.Contains(lower, "mydrive") ||
-		strings.Contains(lower, "wexconfig")
+		strings.Contains(lower, "wexconfig") ||
+		strings.HasSuffix(apiLower, "config") ||
+		strings.HasSuffix(keyLower, "config")
+}
+
+// tvIsFishConfigSite reports whether s is a csp_FishConfig spider (y456y.com / 摸鱼).
+func tvIsFishConfigSite(s tvbox.Site) bool {
+	if s.Type != tvbox.SiteSpider {
+		return false
+	}
+	lower := strings.ToLower(s.Key + " " + s.API)
+	return strings.Contains(lower, "fishconfig")
+}
+
+// tvIsInteractiveConfigCenter reports whether s uses Spider.action() Android
+// dialogs for netdisk login instead of port-9978 /proxy?do=pan&action=config.
+func tvIsInteractiveConfigCenter(s tvbox.Site) bool {
+	if s.Type != tvbox.SiteSpider {
+		return false
+	}
+	lower := strings.ToLower(s.Key + " " + s.API)
+	return strings.Contains(lower, "fishconfig") || strings.Contains(lower, "mydrive") || strings.Contains(lower, "mdrive")
 }
 
 func tvConfigCenterSite(t *tvApp) (tvbox.Site, bool) {
@@ -2250,6 +2683,16 @@ func (a *app) tvRunSpiderAction(site tvbox.Site, v tvbox.Vod) {
 				a.toast = "操作失败：" + tvErrorText(err)
 				return
 			}
+			if p, ok := tvbox.ParseSpiderActionPayload(msg); ok {
+				if p.Interactive() {
+					a.tvOpenJSONActionDialog(t, site, v.Title, p)
+					return
+				}
+				if m := strings.TrimSpace(p.Msg); m != "" {
+					a.toast = m
+				}
+				return
+			}
 			if msg != "" && msg != "{}" && !strings.HasPrefix(msg, "{") {
 				a.toast = msg
 			}
@@ -2281,7 +2724,8 @@ func (a *app) tvSaveCompanionConfig(dir, javaPath, extURL string) {
 	}
 	t.state = st
 	t.compEdited = false
-	cst := cs.ConfigureCompanion(st.CompanionDir, st.CompanionJavaPath, st.CompanionURL)
+	effDir, effJava, effURL := a.tvEffectiveCompanionConfig(t)
+	cst := cs.ConfigureCompanion(effDir, effJava, effURL)
 	a.tvCompanionDone(t, cst, cst.Err == "", tvFirst(cst.Err, "已保存引擎配置"), true)
 }
 
@@ -2472,14 +2916,7 @@ func (t *tvApp) liveChannels() []tvbox.LiveChannel {
 		}
 		return nil
 	}
-	var out []tvbox.LiveChannel
-	for _, g := range t.liveGroups {
-		for _, ch := range g.Channels {
-			if strings.Contains(strings.ToLower(ch.Name), q) {
-				out = append(out, ch)
-			}
-		}
-	}
+	out := tvMatchLiveChannels(t.liveGroups, q)
 	t.liveFiltered = tvLiveFilterCache{filter: t.liveFilter, channels: out}
 	return out
 }
@@ -2565,17 +3002,161 @@ func tvHubDecodeID(id string) (siteKey, vodID string, ok bool) {
 	return siteKey, vodID, ok && siteKey != "" && vodID != ""
 }
 
-// tvHubProvider serves MyTV: its local watch history, and a search over the
-// subscription's first searchable sites. The hub calls it off the main
-// goroutine, so it holds a snapshot of the sites taken when it was made.
-type tvHubProvider struct {
-	store *tvbox.Store
-	svc   tvbox.Service
-	sites []tvbox.Site
+const tvHubLivePrefix = "tvlive::"
+
+func tvHubEncodeLiveID(group, name string) string {
+	return tvHubLivePrefix + strings.TrimSpace(group) + "::" + strings.TrimSpace(name)
 }
 
-func newTVHubProvider(t *tvApp) tvHubProvider {
-	return tvHubProvider{store: t.store, svc: t.svc, sites: t.searchSites(tvHubSearchSites)}
+func tvHubIsLiveID(id string) bool {
+	return strings.HasPrefix(id, tvHubLivePrefix)
+}
+
+func tvCompactQuery(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		switch r {
+		case ' ', '\t', '-', '_':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func tvLiveMatches(text, ql, qCompact string) bool {
+	if text == "" {
+		return false
+	}
+	tl := strings.ToLower(text)
+	if strings.Contains(tl, ql) {
+		return true
+	}
+	return qCompact != "" && strings.Contains(tvCompactQuery(tl), qCompact)
+}
+
+// tvMatchLiveChannels returns live channels matching q by channel name first,
+// then by group name, deduplicated by group + channel name.
+func tvMatchLiveChannels(groups []tvbox.LiveGroup, q string) []tvbox.LiveChannel {
+	ql := strings.ToLower(strings.TrimSpace(q))
+	if ql == "" {
+		return nil
+	}
+	qCompact := tvCompactQuery(ql)
+	seen := map[string]bool{}
+	var nameHits, groupHits []tvbox.LiveChannel
+	for _, g := range groups {
+		for _, ch := range g.Channels {
+			if strings.TrimSpace(ch.Name) == "" {
+				continue
+			}
+			grp := tvFirst(ch.Group, g.Name)
+			key := tvHubEncodeLiveID(grp, ch.Name)
+			if seen[key] {
+				continue
+			}
+			nameMatch := tvLiveMatches(ch.Name, ql, qCompact)
+			groupMatch := !nameMatch && tvLiveMatches(grp, ql, qCompact)
+			if !nameMatch && !groupMatch {
+				continue
+			}
+			seen[key] = true
+			matched := ch
+			matched.Group = grp
+			if nameMatch {
+				nameHits = append(nameHits, matched)
+			} else {
+				groupHits = append(groupHits, matched)
+			}
+		}
+	}
+	return append(nameHits, groupHits...)
+}
+
+func (t *tvApp) rememberLiveChannel(id string, ch tvbox.LiveChannel) {
+	if t == nil || id == "" {
+		return
+	}
+	t.liveSearchMu.Lock()
+	if t.liveSearchChannels == nil {
+		t.liveSearchChannels = map[string]tvbox.LiveChannel{}
+	}
+	t.liveSearchChannels[id] = ch
+	t.liveSearchMu.Unlock()
+}
+
+func (t *tvApp) lookupLiveChannel(it hub.Item) (tvbox.LiveChannel, bool) {
+	if t == nil || (!it.Live && !tvHubIsLiveID(it.ID)) {
+		return tvbox.LiveChannel{}, false
+	}
+	t.liveSearchMu.RLock()
+	ch, ok := t.liveSearchChannels[it.ID]
+	t.liveSearchMu.RUnlock()
+	if ok && len(ch.URLs) > 0 {
+		return ch, true
+	}
+	for _, g := range t.liveGroups {
+		for _, c := range g.Channels {
+			grp := tvFirst(c.Group, g.Name)
+			if tvHubEncodeLiveID(grp, c.Name) == it.ID || (it.Title != "" && c.Name == it.Title) {
+				matched := c
+				matched.Group = grp
+				return matched, true
+			}
+		}
+	}
+	return ch, ok
+}
+
+// tvHubProvider serves MyTV: its local watch history, live channels, and a
+// search over the subscription's first searchable sites. The hub calls it off
+// the main goroutine, so it holds snapshots taken when it was made.
+type tvHubProvider struct {
+	t            *tvApp
+	store        *tvbox.Store
+	svc          tvbox.Service
+	sites        []tvbox.Site
+	liveGroups   []tvbox.LiveGroup
+	lives        []tvbox.LiveSource
+	liveSrc      int
+	sub          tvbox.Subscription
+	hasSub       bool
+	depot        string
+	onLiveLoaded func(srcIdx int, groups []tvbox.LiveGroup)
+}
+
+func newTVHubProvider(a *app, t *tvApp) tvHubProvider {
+	p := tvHubProvider{
+		t:          t,
+		store:      t.store,
+		svc:        t.svc,
+		sites:      t.searchSites(tvHubSearchSites),
+		liveGroups: slices.Clone(t.liveGroups),
+		liveSrc:    t.liveSrc,
+		depot:      t.state.ActiveDepotURL,
+	}
+	if t.loaded != nil {
+		p.lives = slices.Clone(t.loaded.Lives)
+	} else {
+		p.sub, p.hasSub = t.initialSub()
+	}
+	if a != nil {
+		p.onLiveLoaded = func(srcIdx int, groups []tvbox.LiveGroup) {
+			a.post(func() {
+				if a.tv != t || t.liveLoaded || t.liveSrc != srcIdx {
+					return
+				}
+				t.liveLoaded = true
+				t.liveLoading = false
+				t.liveErr = ""
+				t.liveGroups = groups
+				t.liveFiltered = tvLiveFilterCache{}
+			})
+		}
+	}
+	return p
 }
 
 func (p tvHubProvider) Source() hub.Source { return hub.TVBox }
@@ -2606,22 +3187,62 @@ func (p tvHubProvider) Recent(context.Context) ([]hub.Item, error) {
 }
 
 func (p tvHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error) {
-	if len(p.sites) == 0 {
+	q = strings.TrimSpace(q)
+	if q == "" {
 		return nil, nil
 	}
-	var out []hub.Item
-	for _, h := range p.svc.SearchSites(ctx, p.sites, q, nil) {
-		for _, v := range h.Items {
-			if v.ID == "" {
-				continue
+	sites, liveGroups, lives, liveSrc := p.sites, p.liveGroups, p.lives, p.liveSrc
+	if len(sites) == 0 && len(liveGroups) == 0 && len(lives) == 0 && p.hasSub && p.svc != nil {
+		if cfg, err := tvLoadSubscription(ctx, p.svc, p.sub, p.depot); err == nil && cfg != nil {
+			for _, s := range cfg.Sites {
+				if len(sites) >= tvHubSearchSites {
+					break
+				}
+				if (s.Type.Supported() || s.Type == tvbox.SiteSpider) && s.API != "" && s.CanSearch() {
+					sites = append(sites, s)
+				}
 			}
-			out = append(out, hub.Item{
-				Source: hub.TVBox,
-				ID:     tvHubEncodeID(tvFirst(v.SiteKey, h.SiteKey), v.ID),
-				Title:  v.Title,
-				Author: tvJoin(tvFirst(v.SiteName, h.SiteName), v.Year, v.Remarks),
-				Cover:  v.CoverURL,
-			})
+			lives = cfg.Lives
+		}
+	}
+	if len(liveGroups) == 0 && len(lives) > 0 && p.svc != nil {
+		if liveSrc < 0 || liveSrc >= len(lives) {
+			liveSrc = 0
+		}
+		if groups, err := p.svc.LoadLive(ctx, lives[liveSrc]); err == nil && len(groups) > 0 {
+			liveGroups = groups
+			if p.onLiveLoaded != nil {
+				p.onLiveLoaded(liveSrc, groups)
+			}
+		}
+	}
+	var out []hub.Item
+	for _, ch := range tvMatchLiveChannels(liveGroups, q) {
+		id := tvHubEncodeLiveID(ch.Group, ch.Name)
+		p.t.rememberLiveChannel(id, ch)
+		out = append(out, hub.Item{
+			Source: hub.TVBox,
+			ID:     id,
+			Title:  ch.Name,
+			Author: tvJoin("直播", ch.Group),
+			Cover:  ch.Logo,
+			Live:   true,
+		})
+	}
+	if len(sites) > 0 && p.svc != nil {
+		for _, h := range p.svc.SearchSites(ctx, sites, q, nil) {
+			for _, v := range h.Items {
+				if v.ID == "" {
+					continue
+				}
+				out = append(out, hub.Item{
+					Source: hub.TVBox,
+					ID:     tvHubEncodeID(tvFirst(v.SiteKey, h.SiteKey), v.ID),
+					Title:  v.Title,
+					Author: tvJoin(tvFirst(v.SiteName, h.SiteName), v.Year, v.Remarks),
+					Cover:  v.CoverURL,
+				})
+			}
 		}
 	}
 	return out, nil
@@ -2629,11 +3250,15 @@ func (p tvHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error)
 
 // tvHubOpen resumes a timeline or search entry in MyTV.
 func (a *app) tvHubOpen(it hub.Item) {
+	t := a.ensureTV()
+	if ch, ok := t.lookupLiveChannel(it); ok {
+		a.tvOpenLive(ch)
+		return
+	}
 	siteKey, vodID, ok := tvHubDecodeID(it.ID)
 	if !ok {
 		return
 	}
-	t := a.ensureTV()
 	epIdx, route, pos := max(0, it.Episode-1), "", it.Progress
 	if t.store != nil {
 		if h, ok := t.store.LookupHistory(siteKey, vodID); ok {

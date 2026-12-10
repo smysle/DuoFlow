@@ -406,14 +406,23 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 	return Peer{}, ErrProbeTimeout
 }
 
-// LocalLANAddrs returns this machine's non-loopback, non-link-local private
-// IPv4 addresses sorted with common home LAN ranges (192.168.x.x) first.
-func LocalLANAddrs() []string {
+// LANAddr describes one private IPv4 address bound on a local network interface.
+type LANAddr struct {
+	Addr      string `json:"addr"`
+	Interface string `json:"interface"`
+	Virtual   bool   `json:"virtual,omitempty"`
+}
+
+// LocalLANAddrDetails returns this machine's non-loopback, non-link-local
+// private IPv4 addresses with interface metadata, sorting physical LAN
+// interfaces before virtual/container/bridge interfaces and common home LAN
+// ranges (192.168.x.x) first within each group.
+func LocalLANAddrDetails() []LANAddr {
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
-	var ips []net.IP
+	var entries []LANAddr
 	for _, ifc := range ifs {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagPointToPoint != 0 {
 			continue
@@ -422,17 +431,166 @@ func LocalLANAddrs() []string {
 		if err != nil {
 			continue
 		}
+		virt := isVirtualInterfaceName(ifc.Name)
 		for _, a := range addrs {
 			n, ok := a.(*net.IPNet)
 			if !ok {
 				continue
 			}
 			if ip4 := n.IP.To4(); isLANIPv4(ip4) {
-				ips = append(ips, ip4)
+				entries = append(entries, LANAddr{
+					Addr:      ip4.String(),
+					Interface: ifc.Name,
+					Virtual:   virt,
+				})
 			}
 		}
 	}
-	return rankLANIPs(ips)
+	return rankLANAddrDetails(entries)
+}
+
+// LocalLANAddrs returns this machine's non-loopback, non-link-local private
+// IPv4 addresses sorted with physical LAN interfaces and common home LAN ranges
+// (192.168.x.x) first. When at least one physical LAN address exists, virtual
+// container/bridge interfaces are omitted; otherwise virtual addresses are
+// returned as a fallback.
+func LocalLANAddrs() []string {
+	return selectLANAddrs(LocalLANAddrDetails())
+}
+
+func selectLANAddrs(details []LANAddr) []string {
+	if len(details) == 0 {
+		return nil
+	}
+	physical := make([]string, 0, len(details))
+	all := make([]string, 0, len(details))
+	for _, d := range details {
+		if d.Addr == "" {
+			continue
+		}
+		all = append(all, d.Addr)
+		if !d.Virtual {
+			physical = append(physical, d.Addr)
+		}
+	}
+	if len(physical) > 0 {
+		return physical
+	}
+	return all
+}
+
+var virtualInterfacePrefixes = []string{
+	"docker",
+	"br-",
+	"veth",
+	"cni",
+	"flannel",
+	"virbr",
+	"vboxnet",
+	"vmnet",
+	"podman",
+	"kube",
+	"cali",
+	"zt",
+	"tailscale",
+	"wg",
+	"tun",
+	"tap",
+	"utun",
+	"bridge",
+	"cilium",
+	"weave",
+	"lxcbr",
+	"lxdbr",
+	"incusbr",
+	"vxlan",
+	"dummy",
+	"awdl",
+	"llw",
+	"anpi",
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "lo" {
+		return true
+	}
+	for _, p := range virtualInterfacePrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func physicalInterfacePriority(name string) int {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, p := range []string{"eth", "eno", "enp", "ens", "en", "wlan", "wl", "bond", "em", "team"} {
+		if strings.HasPrefix(lower, p) {
+			return 0
+		}
+	}
+	return 1
+}
+
+func rankLANAddrDetails(entries []LANAddr) []LANAddr {
+	type item struct {
+		detail LANAddr
+		ip4    net.IP
+	}
+	byAddr := make(map[string]item, len(entries))
+	for _, e := range entries {
+		ip4 := net.ParseIP(strings.TrimSpace(e.Addr)).To4()
+		if !isLANIPv4(ip4) {
+			continue
+		}
+		addr := ip4.String()
+		name := strings.TrimSpace(e.Interface)
+		virt := e.Virtual || isVirtualInterfaceName(name)
+		cand := item{
+			detail: LANAddr{
+				Addr:      addr,
+				Interface: name,
+				Virtual:   virt,
+			},
+			ip4: ip4,
+		}
+		if prev, exists := byAddr[addr]; exists {
+			// Prefer physical over virtual when the same IP appears twice.
+			if prev.detail.Virtual && !cand.detail.Virtual {
+				byAddr[addr] = cand
+			}
+			continue
+		}
+		byAddr[addr] = cand
+	}
+	list := make([]item, 0, len(byAddr))
+	for _, it := range byAddr {
+		list = append(list, it)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if a.detail.Virtual != b.detail.Virtual {
+			return !a.detail.Virtual
+		}
+		if !a.detail.Virtual {
+			if pa, pb := physicalInterfacePriority(a.detail.Interface), physicalInterfacePriority(b.detail.Interface); pa != pb {
+				return pa < pb
+			}
+		}
+		if pi, pj := lanIPPriority(a.ip4), lanIPPriority(b.ip4); pi != pj {
+			return pi < pj
+		}
+		if a.detail.Addr != b.detail.Addr {
+			return a.detail.Addr < b.detail.Addr
+		}
+		return a.detail.Interface < b.detail.Interface
+	})
+	out := make([]LANAddr, len(list))
+	for i, it := range list {
+		out[i] = it.detail
+	}
+	return out
 }
 
 func isLANIPv4(ip net.IP) bool {

@@ -187,6 +187,7 @@ type SearchResult struct {
 // BookDetail extends BookSummary with SSR book page metadata and chapter list.
 type BookDetail struct {
 	BookSummary
+	ScoreCount       int64         `json:"score_count,omitempty"`
 	CategoryV2       string        `json:"category_v2,omitempty"`
 	Status           string        `json:"status,omitempty"`
 	LastChapterID    string        `json:"last_chapter_id,omitempty"`
@@ -352,6 +353,7 @@ type ShelfItem struct {
 	Author         string         `json:"author,omitempty"`
 	CoverURL       string         `json:"cover_url,omitempty"`
 	Category       string         `json:"category,omitempty"`
+	Score          string         `json:"score,omitempty"`
 	ChapterTotal   int            `json:"chapter_total,omitempty"`
 	LastItemID     string         `json:"last_item_id,omitempty"`
 	LastTitle      string         `json:"last_title,omitempty"`

@@ -381,10 +381,13 @@ public struct HistoryView: View {
 
     @ViewBuilder
     private func historyContextMenu(for card: MediaCard) -> some View {
+        let isAudio = card.isRadioCard || card.source.isAudioMode(modeInfos: modeInfos)
+        let actionTitle = card.source.isReaderMode ? "继续阅读" : (isAudio ? "继续收听" : "继续观看")
+        let actionIcon = card.source.isReaderMode ? "book.fill" : (isAudio ? "headphones" : "play.fill")
         Button {
             onOpenCard(card, playbackQueue(for: card))
         } label: {
-            Label(card.source.isReaderMode ? "继续阅读" : "继续观看", systemImage: card.source.isReaderMode ? "book.fill" : "play.fill")
+            Label(actionTitle, systemImage: actionIcon)
         }
 
         Button(role: .destructive) {
@@ -408,6 +411,9 @@ public struct HistoryView: View {
     }
 
     private func resumeEpisodeBadge(for card: MediaCard) -> String? {
+        if card.isRadioCard || card.isLive {
+            return card.badge.isEmpty ? nil : card.badge
+        }
         if card.episode > 0 && card.totalEpisodes > 0 {
             return card.source.isReaderMode
                 ? "第\(card.episode)/\(card.totalEpisodes)章"
@@ -423,7 +429,7 @@ public struct HistoryView: View {
     }
 
     private func resumeTimestampText(for card: MediaCard) -> String? {
-        guard !card.source.isReaderMode else { return nil }
+        guard !card.source.isReaderMode && !card.isRadioCard && !card.isLive else { return nil }
         if card.progressSec > 0 && card.durationSec > 0 {
             return "\(DuoFormatters.duration(card.progressSec)) / \(DuoFormatters.duration(card.durationSec))"
         }
@@ -441,8 +447,8 @@ public struct HistoryView: View {
         if let ep = resumeEpisodeBadge(for: card) {
             parts.append(ep)
         }
-        if card.progressSec > 0 && !card.source.isReaderMode {
-            let verb = card.source.isAudioMode ? "听到" : "看到"
+        if card.progressSec > 0 && !card.source.isReaderMode && !card.isRadioCard && !card.isLive {
+            let verb = (card.source.isAudioMode(modeInfos: modeInfos) || card.isRadioCard) ? "听到" : "看到"
             parts.append("\(verb) \(DuoFormatters.duration(card.progressSec))")
         }
         if parts.isEmpty, !card.subtitle.isEmpty {

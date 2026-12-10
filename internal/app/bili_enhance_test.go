@@ -527,6 +527,233 @@ func TestBiliSinglePartAndMultiPartBatchDASHDownload(t *testing.T) {
 	})
 }
 
+func TestBiliDownloadCoverDanmakuAndSubtitleSidecarsAndSettings(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	videoFile, audioFile, vInitR, vIdxR, aInitR, aIdxR := buildTestBiliDASHFixture()
+	singleCover := []byte("JPEG-BILI-SINGLE-COVER")
+	pgcCover := []byte("JPEG-BILI-PGC-POSTER")
+
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v.m4s":
+			http.ServeContent(w, r, "v.m4s", time.Time{}, bytes.NewReader(videoFile))
+		case "/a.m4s":
+			http.ServeContent(w, r, "a.m4s", time.Time{}, bytes.NewReader(audioFile))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdn.Close()
+
+	dlRoot := t.TempDir()
+	origDownloadsDir := downloadsDir
+	downloadsDir = func() (string, error) { return dlRoot, nil }
+	t.Cleanup(func() { downloadsDir = origDownloadsDir })
+
+	var failSidecars atomic.Bool
+	dashPB := func(bvid string, cid int64) bili.Playback {
+		return bili.Playback{
+			BVID:         bvid,
+			CID:          cid,
+			Quality:      80,
+			QualityLabel: "1080P",
+			Duration:     2 * time.Second,
+			MediaHeaders: map[string]string{"Referer": "https://www.bilibili.com/"},
+			DASH: &bili.DASHStream{
+				Video: bili.DASHMedia{ID: 80, URLs: []string{cdn.URL + "/v.m4s"}, Bandwidth: 2000000, Codecs: "avc1.64001f", CodecID: 7, Width: 1280, Height: 720, InitRange: vInitR, IndexRange: vIdxR},
+				Audio: &bili.DASHMedia{ID: 30280, URLs: []string{cdn.URL + "/a.m4s"}, Bandwidth: 128000, Codecs: "mp4a.40.2", InitRange: aInitR, IndexRange: aIdxR},
+			},
+		}
+	}
+
+	svc := &stubBiliService{
+		detailFn: func(_ context.Context, bvid string) (bili.VideoDetail, error) {
+			title := "单视频封面与字幕测试"
+			if bvid == "BV1sideFail1" {
+				title = "侧车失败不阻断测试"
+			} else if bvid == "BV1sideOff01" {
+				title = "关闭侧车测试"
+			}
+			return bili.VideoDetail{
+				Video: bili.Video{
+					AID: 300, BVID: bvid, CID: 3001,
+					Title: title,
+					Cover: "https://i0.hdslb.com/bfs/archive/single.jpg",
+					Owner: bili.Author{MID: 9, Name: "测试UP"},
+				},
+				Pages: []bili.Page{{CID: 3001, Index: 1, Part: "P1", Duration: 2 * time.Second}},
+			}, nil
+		},
+		playURLFn: func(_ context.Context, bvid string, cid int64, _ int) (bili.Playback, error) {
+			return dashPB(bvid, cid), nil
+		},
+		pgcDetailFn: func(_ context.Context, seasonID, epID int64) (bili.PGCSeason, error) {
+			return bili.PGCSeason{
+				SeasonID: 9901,
+				Title:    "灵笼特别篇",
+				Cover:    "https://i0.hdslb.com/bfs/bangumi/pgc.jpg",
+				Episodes: []bili.PGCEpisode{
+					{EPID: 7901, CID: 8901, BVID: "BV1pgcEp0001", Title: "1", LongTitle: "终章", Duration: 20 * time.Minute},
+				},
+			}, nil
+		},
+		pgcPlayURLFn: func(_ context.Context, epID, cid int64, _ int) (bili.Playback, error) {
+			return dashPB("BV1pgcEp0001", cid), nil
+		},
+		fetchImageFn: func(u string) ([]byte, error) {
+			if failSidecars.Load() {
+				return nil, errors.New("cover cdn timeout")
+			}
+			if strings.Contains(u, "pgc.jpg") {
+				return pgcCover, nil
+			}
+			return singleCover, nil
+		},
+		danmakuFn: func(_ context.Context, cid int64, _ time.Duration) ([]bili.Danmaku, error) {
+			if failSidecars.Load() {
+				return nil, errors.New("dm error")
+			}
+			return []bili.Danmaku{
+				{ID: 501, At: 2500 * time.Millisecond, Mode: 1, Color: 0xFB7299, Text: "名场面打卡"},
+			}, nil
+		},
+		playerInfoFn: func(_ context.Context, bvid string, cid int64) (bili.PlayerInfo, error) {
+			if failSidecars.Load() {
+				return bili.PlayerInfo{}, errors.New("sub info error")
+			}
+			return bili.PlayerInfo{
+				Subtitles: []bili.SubtitleTrack{
+					{ID: 1, Lang: "zh-CN", Label: "中文", URL: "https://aisubtitle.hdslb.com/zh.json"},
+				},
+			}, nil
+		},
+		fetchSubtitleFn: func(_ context.Context, rawURL string) ([]bili.SubtitleCue, error) {
+			return []bili.SubtitleCue{
+				{From: 1500 * time.Millisecond, To: 3250 * time.Millisecond, Text: "第一句字幕"},
+			}, nil
+		},
+	}
+
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.dl.gap = 5 * time.Millisecond
+	tt.SetSize(1600, 960)
+
+	// 1. Toggle both download sidecar settings via Settings search + UI and verify settings.json persistence.
+	a.openSettings(settingsWatch)
+	a.settingsQuery = "下载时保存"
+	tt.Frame()
+	if !tt.HasText("下载时保存封面") || !tt.HasText("下载时保存字幕与弹幕") {
+		t.Fatalf("settings search missing download sidecar toggles: %q", tt.Texts())
+	}
+	if err := tt.Click("下载时保存封面开关"); err != nil {
+		t.Fatalf("toggle DownloadCover: %v", err)
+	}
+	if err := tt.Click("下载时保存字幕与弹幕开关"); err != nil {
+		t.Fatalf("toggle DownloadDanmakuSub: %v", err)
+	}
+	tt.Frame()
+	if err := a.flushSettings(); err != nil {
+		t.Fatalf("flushSettings: %v", err)
+	}
+	reloaded := &app{}
+	reloaded.loadSettings(a.settingsFile)
+	if !reloaded.dl.saveCover || !reloaded.dl.saveDanmakuSub {
+		t.Fatalf("download sidecar settings did not persist: cover=%v dmsub=%v", reloaded.dl.saveCover, reloaded.dl.saveDanmakuSub)
+	}
+	a.settingsOpen = false
+	a.switchMode(modeBili)
+
+	// 2. Single-P video with toggles ON writes .mp4 + .jpg + .xml + .zh-CN.srt.
+	a.biliOpenVideo(bili.Video{AID: 300, BVID: "BV1sideOn001", CID: 3001, Title: "单视频封面与字幕测试"})
+	waitUntil(t, a, tt, "single video detail loaded", func() bool {
+		return a.bili.player != nil && a.bili.player.detailLoaded
+	})
+	a.biliDownloadCurrentPart(a.bili.player)
+	singleMP4 := filepath.Join(dlRoot, "单视频封面与字幕测试.mp4")
+	waitUntil(t, a, tt, "single video finished with sidecars", func() bool {
+		j := a.dl.find(platformBili, "ugc:BV1sideOn001:3001")
+		return j != nil && j.Completed && onDiskFile(singleMP4)
+	})
+	if got, err := os.ReadFile(filepath.Join(dlRoot, "单视频封面与字幕测试.jpg")); err != nil || !bytes.Equal(got, singleCover) {
+		t.Fatalf("single video cover mismatch: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(dlRoot, "单视频封面与字幕测试.xml")); err != nil || !strings.Contains(string(got), "名场面打卡") {
+		t.Fatalf("single video danmaku xml mismatch: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(dlRoot, "单视频封面与字幕测试.ass")); err != nil || !strings.Contains(string(got), "PlayResX: 1920") || !strings.Contains(string(got), "名场面打卡") {
+		t.Fatalf("single video danmaku ass mismatch: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(dlRoot, "单视频封面与字幕测试.zh-CN.srt")); err != nil || !strings.Contains(string(got), "00:00:01,500 --> 00:00:03,250") || !strings.Contains(string(got), "第一句字幕") {
+		t.Fatalf("single video subtitle srt mismatch: err=%v got=%q", err, got)
+	}
+
+	// 3. PGC Bangumi with toggles ON writes <番剧名>/poster.jpg + episode .mp4/.xml/.zh-CN.srt.
+	a.biliOpenPGC(9901, 7901, "灵笼特别篇", "")
+	waitUntil(t, a, tt, "pgc loaded", func() bool {
+		return a.bili.player != nil && a.bili.player.pgc != nil && len(a.bili.player.pgc.Episodes) == 1
+	})
+	a.biliDownloadCurrentPart(a.bili.player)
+	pgcDir := filepath.Join(dlRoot, "灵笼特别篇")
+	pgcMP4 := filepath.Join(pgcDir, "第01集-终章.mp4")
+	waitUntil(t, a, tt, "pgc ep finished with sidecars", func() bool {
+		j := a.dl.find(platformBili, "pgc:7901:8901")
+		return j != nil && j.Completed && onDiskFile(pgcMP4)
+	})
+	if got, err := os.ReadFile(filepath.Join(pgcDir, "poster.jpg")); err != nil || !bytes.Equal(got, pgcCover) {
+		t.Fatalf("pgc poster.jpg mismatch: err=%v got=%q", err, got)
+	}
+	if !onDiskFile(filepath.Join(pgcDir, "第01集-终章.xml")) || !onDiskFile(filepath.Join(pgcDir, "第01集-终章.zh-CN.srt")) {
+		t.Fatalf("pgc episode missing xml or srt sidecar")
+	}
+
+	// 4. Sidecar errors must never fail the video download itself.
+	failSidecars.Store(true)
+	a.biliOpenVideo(bili.Video{AID: 301, BVID: "BV1sideFail1", CID: 3001, Title: "侧车失败不阻断测试"})
+	waitUntil(t, a, tt, "fail-sidecar video loaded", func() bool {
+		return a.bili.player != nil && a.bili.player.detailLoaded && a.bili.player.video.BVID == "BV1sideFail1"
+	})
+	a.biliDownloadCurrentPart(a.bili.player)
+	failMP4 := filepath.Join(dlRoot, "侧车失败不阻断测试.mp4")
+	waitUntil(t, a, tt, "video succeeds despite sidecar errors", func() bool {
+		j := a.dl.find(platformBili, "ugc:BV1sideFail1:3001")
+		return j != nil && j.cancel == nil
+	})
+	if j := a.dl.find(platformBili, "ugc:BV1sideFail1:3001"); j == nil || !j.Completed || !onDiskFile(failMP4) {
+		t.Fatalf("expected video download to succeed despite sidecar failure: %+v", j)
+	}
+
+	// 5. Turning both toggles OFF skips all sidecars cleanly.
+	failSidecars.Store(false)
+	a.dl.saveCover = false
+	a.dl.saveDanmakuSub = false
+	a.biliOpenVideo(bili.Video{AID: 302, BVID: "BV1sideOff01", CID: 3001, Title: "关闭侧车测试"})
+	waitUntil(t, a, tt, "off-sidecar video loaded", func() bool {
+		return a.bili.player != nil && a.bili.player.detailLoaded && a.bili.player.video.BVID == "BV1sideOff01"
+	})
+	a.biliDownloadCurrentPart(a.bili.player)
+	waitUntil(t, a, tt, "off-sidecar video finished", func() bool {
+		j := a.dl.find(platformBili, "ugc:BV1sideOff01:3001")
+		return j != nil && j.Completed
+	})
+	for _, forbidden := range []string{
+		filepath.Join(dlRoot, "关闭侧车测试.jpg"),
+		filepath.Join(dlRoot, "关闭侧车测试.xml"),
+		filepath.Join(dlRoot, "关闭侧车测试.ass"),
+		filepath.Join(dlRoot, "关闭侧车测试.zh-CN.srt"),
+	} {
+		if onDiskFile(forbidden) {
+			t.Fatalf("expected no sidecar when toggles off, found %s", forbidden)
+		}
+	}
+
+	// 6. Verify WebVTT -> SRT conversion helper for TikTok/Douyin captions.
+	vtt := []byte("WEBVTT\n\n00:00:01.200 --> 00:00:03.450 align:middle\nHello world\n")
+	srt := string(formatSRT(parseWebVTTToSRT(vtt)))
+	if !strings.Contains(srt, "00:00:01,200 --> 00:00:03,450\nHello world") {
+		t.Fatalf("unexpected WebVTT->SRT output: %q", srt)
+	}
+}
+
 // buildTestBiliDASHFixture constructs a minimal valid ISO-BMFF AVC video + AAC audio
 // DASH pair (ftyp + moov + sidx + 1 moof/mdat fragment each) for app-layer download tests.
 func buildTestBiliDASHFixture() (videoFile, audioFile []byte, vInitR, vIdxR, aInitR, aIdxR string) {

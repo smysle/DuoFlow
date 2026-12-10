@@ -1,0 +1,438 @@
+package bili
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func verifySignedQuery(t *testing.T, raw, wantAppKey, appSec string) url.Values {
+	t.Helper()
+	base, gotSign, ok := strings.Cut(raw, "&sign=")
+	if !ok || len(gotSign) != 32 {
+		t.Fatalf("missing or invalid sign in %q", raw)
+	}
+	sum := md5.Sum([]byte(base + appSec))
+	if wantSign := hex.EncodeToString(sum[:]); gotSign != wantSign {
+		t.Fatalf("sign = %q, want %q (base=%q)", gotSign, wantSign, base)
+	}
+	vals, err := url.ParseQuery(base)
+	if err != nil {
+		t.Fatalf("ParseQuery(%q): %v", base, err)
+	}
+	if got := vals.Get("appkey"); got != wantAppKey {
+		t.Fatalf("appkey = %q, want %q", got, wantAppKey)
+	}
+	return vals
+}
+
+func TestAppQRAuthFlowSigningAndCookies(t *testing.T) {
+	t.Parallel()
+	var (
+		mu         sync.Mutex
+		pollRound  int
+		genBody    string
+		pollBodies []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"b_3":"B3_TV","b_4":"B4_TV"}}`))
+		case "/x/passport-tv-login/qrcode/auth_code":
+			if r.Method != http.MethodPost {
+				t.Errorf("auth_code method = %s, want POST", r.Method)
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			genBody = string(b)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"message":"0","data":{"url":"https://passport.snm0516.aisee.tv/h5/auth?auth_code=AUTH_CODE_1","auth_code":"AUTH_CODE_1"}}`))
+		case "/x/passport-tv-login/qrcode/poll":
+			if r.Method != http.MethodPost {
+				t.Errorf("poll method = %s, want POST", r.Method)
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			pollRound++
+			round := pollRound
+			pollBodies = append(pollBodies, string(b))
+			mu.Unlock()
+			switch round {
+			case 1:
+				_, _ = w.Write([]byte(`{"code":86039,"message":"二维码尚未确认"}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"code":86090,"message":"二维码已扫码未确认"}`))
+			case 3:
+				_, _ = w.Write([]byte(`{"code":86038,"message":"二维码已失效"}`))
+			default:
+				_, _ = w.Write([]byte(`{
+					"code": 0,
+					"message": "0",
+					"data": {
+						"mid": 2002,
+						"access_token": "APP_AK_2002",
+						"refresh_token": "APP_RT_2002",
+						"expires_in": 15552000,
+						"token_info": {
+							"mid": 2002,
+							"access_token": "APP_AK_2002",
+							"refresh_token": "APP_RT_2002",
+							"expires_in": 15552000
+						},
+						"cookie_info": {
+							"cookies": [
+								{"name": "SESSDATA", "value": "SESS_TV_2002"},
+								{"name": "bili_jct", "value": "CSRF_TV_2002"},
+								{"name": "DedeUserID", "value": "2002"},
+								{"name": "DedeUserID__ckMd5", "value": "MD5_TV_2002"},
+								{"name": "sid", "value": "SID_TV_2002"}
+							]
+						}
+					}
+				}`))
+			}
+		case "/x/web-interface/nav":
+			if strings.Contains(r.Header.Get("Cookie"), "SESSDATA=SESS_TV_2002") {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"isLogin":true,"mid":2002,"uname":"电视扫码号","level_info":{"current_level":6},"vipType":2,"vipStatus":1,"vip_label":{"text":"年度大会员"}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":-101,"data":{"isLogin":false}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Unix(1735689600, 0)
+	c := New(Config{
+		ProfileDir:  dir,
+		BaseURL:     srv.URL,
+		PassportURL: srv.URL,
+		HTTPClient:  srv.Client(),
+	})
+	c.nowFn = func() time.Time { return now }
+
+	ctx := context.Background()
+	qr, err := c.AppQRGenerate(ctx)
+	if err != nil {
+		t.Fatalf("AppQRGenerate: %v", err)
+	}
+	if qr.Key != "AUTH_CODE_1" || !strings.Contains(qr.URL, "AUTH_CODE_1") {
+		t.Fatalf("unexpected QR: %+v", qr)
+	}
+	genVals := verifySignedQuery(t, genBody, tvAuthAppKey, tvAuthAppSec)
+	if genVals.Get("local_id") != "0" || genVals.Get("ts") != "1735689600" {
+		t.Fatalf("unexpected auth_code params: %v", genVals)
+	}
+
+	r1, err := c.AppQRPoll(ctx, qr.Key)
+	if err != nil || r1.Status != QRWaiting {
+		t.Fatalf("poll 1 = %+v, err=%v", r1, err)
+	}
+	r2, err := c.AppQRPoll(ctx, qr.Key)
+	if err != nil || r2.Status != QRScanned {
+		t.Fatalf("poll 2 = %+v, err=%v", r2, err)
+	}
+	r3, err := c.AppQRPoll(ctx, qr.Key)
+	if err != nil || r3.Status != QRExpired {
+		t.Fatalf("poll 3 = %+v, err=%v", r3, err)
+	}
+	r4, err := c.AppQRPoll(ctx, qr.Key)
+	if err != nil || r4.Status != QRSuccess {
+		t.Fatalf("poll 4 = %+v, err=%v", r4, err)
+	}
+	if r4.Account.MID != 2002 || r4.Account.Name != "电视扫码号" {
+		t.Fatalf("poll 4 account = %+v", r4.Account)
+	}
+	if !c.LoggedIn() || !c.HasAppAuth() {
+		t.Fatalf("expected LoggedIn=%v HasAppAuth=%v", c.LoggedIn(), c.HasAppAuth())
+	}
+
+	mu.Lock()
+	firstPollBody := pollBodies[0]
+	mu.Unlock()
+	pollVals := verifySignedQuery(t, firstPollBody, tvAuthAppKey, tvAuthAppSec)
+	if pollVals.Get("auth_code") != "AUTH_CODE_1" || pollVals.Get("local_id") != "0" {
+		t.Fatalf("unexpected poll params: %v", pollVals)
+	}
+
+	// Reload from disk and confirm access_key, app_refresh_token, and expiry persisted.
+	reloaded := New(Config{ProfileDir: dir})
+	reloaded.nowFn = func() time.Time { return now.Add(time.Hour) }
+	if !reloaded.HasAppAuth() {
+		t.Fatal("reloaded client lost HasAppAuth()")
+	}
+	accs := reloaded.Accounts()
+	if len(accs) != 1 || accs[0].Session.AccessKey != "APP_AK_2002" || accs[0].Session.AppRefreshToken != "APP_RT_2002" {
+		t.Fatalf("unexpected reloaded accounts: %+v", accs)
+	}
+	wantExp := now.Add(15552000 * time.Second)
+	if !accs[0].Session.AppTokenExpiresAt.Equal(wantExp) {
+		t.Fatalf("AppTokenExpiresAt = %v, want %v", accs[0].Session.AppTokenExpiresAt, wantExp)
+	}
+}
+
+func TestAppQRAuthorizeExistingWebAccountWithoutReturnedCookies(t *testing.T) {
+	t.Parallel()
+	var pollMID int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/passport-tv-login/qrcode/poll":
+			if pollMID == 1001 {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"mid":1001,"access_token":"AK_ONLY_1001","refresh_token":"RT_ONLY_1001","expires_in":3600}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"mid":9999,"access_token":"AK_OTHER_9999","refresh_token":"RT_9999","expires_in":3600}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Config{
+		ProfileDir:  t.TempDir(),
+		BaseURL:     srv.URL,
+		PassportURL: srv.URL,
+		HTTPClient:  srv.Client(),
+	})
+	c.SetSession(Session{
+		SESSDATA:     "SESS_WEB_1001",
+		BiliJCT:      "CSRF_WEB_1001",
+		DedeUserID:   "1001",
+		RefreshToken: "WEB_AC_TIME_1001",
+		Account:      Account{MID: 1001, Name: "网页已登录号"},
+	})
+
+	// Scanning a different account without returned Web cookies must fail cleanly without corrupting account 1001.
+	pollMID = 9999
+	if _, err := c.AppQRPoll(context.Background(), "CODE_OTHER"); err == nil {
+		t.Fatal("expected error when token-only poll returns mismatched MID")
+	}
+	if c.HasAppAuth() || c.CurrentAccount().MID != 1001 {
+		t.Fatalf("mismatched poll corrupted active state: hasApp=%v acc=%+v", c.HasAppAuth(), c.CurrentAccount())
+	}
+
+	// Scanning matching account 1001 attaches access_key while preserving Web cookies & web RefreshToken.
+	pollMID = 1001
+	res, err := c.AppQRPoll(context.Background(), "CODE_MATCH")
+	if err != nil || res.Status != QRSuccess {
+		t.Fatalf("AppQRPoll matching MID: res=%+v err=%v", res, err)
+	}
+	if !c.HasAppAuth() {
+		t.Fatal("expected HasAppAuth() == true after matching token-only poll")
+	}
+	accs := c.Accounts()
+	if len(accs) != 1 || accs[0].Session.SESSDATA != "SESS_WEB_1001" || accs[0].Session.RefreshToken != "WEB_AC_TIME_1001" || accs[0].Session.AccessKey != "AK_ONLY_1001" {
+		t.Fatalf("unexpected account session after attach: %+v", accs)
+	}
+}
+
+func TestMultiAccountAccessKeySwitchPersistenceAndCookieRefresh(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"b_3":"B3_MA","b_4":"B4_MA"}}`))
+		case "/x/passport-login/web/cookie/info":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"refresh":true,"timestamp":1735000000000}}`))
+		case "/x/passport-login/web/cookie/refresh":
+			http.SetCookie(w, &http.Cookie{Name: "SESSDATA", Value: "SESS_A_ROTATED"})
+			http.SetCookie(w, &http.Cookie{Name: "bili_jct", Value: "CSRF_A_ROTATED"})
+			_, _ = w.Write([]byte(`{"code":0,"data":{"refresh_token":"WEB_REF_A_NEW"}}`))
+		case "/x/passport-login/web/confirm/refresh":
+			_, _ = w.Write([]byte(`{"code":0}`))
+		default:
+			if strings.HasPrefix(r.URL.Path, "/correspond/1/") {
+				_, _ = w.Write([]byte(`<html><body><div id="1-name">R_CSRF_A</div></body></html>`))
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Unix(1735689600, 0)
+	c := New(Config{
+		ProfileDir:  dir,
+		BaseURL:     srv.URL,
+		PassportURL: srv.URL,
+		WebURL:      srv.URL,
+		HTTPClient:  srv.Client(),
+	})
+	c.nowFn = func() time.Time { return now }
+
+	// Account A has an access_key; Account B has Web cookies only.
+	c.SetSession(Session{
+		SESSDATA:          "SESS_A",
+		BiliJCT:           "CSRF_A",
+		DedeUserID:        "1001",
+		RefreshToken:      "WEB_REF_A",
+		AccessKey:         "AK_ACCOUNT_A",
+		AppRefreshToken:   "ART_ACCOUNT_A",
+		AppTokenExpiresAt: now.Add(24 * time.Hour),
+		Account:           Account{MID: 1001, Name: "账号A"},
+	})
+	c.SetSession(Session{
+		SESSDATA:   "SESS_B",
+		BiliJCT:    "CSRF_B",
+		DedeUserID: "2002",
+		Account:    Account{MID: 2002, Name: "账号B"},
+	})
+
+	if c.HasAppAuth() {
+		t.Fatal("Account B should not have AppAuth")
+	}
+
+	// Switch to Account A -> gains Account A's access_key.
+	if err := c.SwitchAccount("1001"); err != nil {
+		t.Fatalf("SwitchAccount(1001): %v", err)
+	}
+	if !c.HasAppAuth() || c.appAccessKey() != "AK_ACCOUNT_A" {
+		t.Fatalf("Account A access_key = %q, want AK_ACCOUNT_A", c.appAccessKey())
+	}
+
+	// Web cookie refresh on Account A must preserve Account A's access_key.
+	refreshed, err := c.CheckAndRefreshCookie(context.Background())
+	if err != nil || !refreshed {
+		t.Fatalf("CheckAndRefreshCookie = (%v, %v)", refreshed, err)
+	}
+	if !c.HasAppAuth() || c.appAccessKey() != "AK_ACCOUNT_A" {
+		t.Fatalf("cookie refresh wiped access_key: has=%v ak=%q", c.HasAppAuth(), c.appAccessKey())
+	}
+
+	// Switch back to Account B, then reload from disk -> each account retains its own access_key state.
+	if err := c.SwitchAccount("2002"); err != nil {
+		t.Fatalf("SwitchAccount(2002): %v", err)
+	}
+	c2 := New(Config{ProfileDir: dir})
+	c2.nowFn = func() time.Time { return now.Add(time.Hour) }
+	if c2.HasAppAuth() {
+		t.Fatal("reloaded active Account B should not have AppAuth")
+	}
+	if err := c2.SwitchAccount("1001"); err != nil {
+		t.Fatalf("reloaded SwitchAccount(1001): %v", err)
+	}
+	if !c2.HasAppAuth() || c2.appAccessKey() != "AK_ACCOUNT_A" {
+		t.Fatalf("reloaded Account A lost access_key: has=%v ak=%q", c2.HasAppAuth(), c2.appAccessKey())
+	}
+}
+
+func TestAppRecommendSignsAccessKeyAndHandlesExpiredTokenGracefully(t *testing.T) {
+	t.Parallel()
+	var (
+		mu      sync.Mutex
+		queries []string
+		reject  bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"b_3":"B3_FEED","b_4":"B4_FEED"}}`))
+		case "/x/v2/feed/index":
+			mu.Lock()
+			queries = append(queries, r.URL.RawQuery)
+			shouldReject := reject
+			mu.Unlock()
+			if shouldReject && r.URL.Query().Get("access_key") != "" {
+				_, _ = w.Write([]byte(`{"code":-658,"message":"Token 过期"}`))
+				return
+			}
+			title := "游客推荐视频"
+			if r.URL.Query().Get("access_key") == "AK_PERSONAL_1" {
+				title = "个性化已授权视频"
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"card_goto":"av","goto":"av","param":"80433022","title":"` + title + `","args":{"aid":80433022,"up_id":546195,"up_name":"老番茄"},"player_args":{"aid":80433022,"cid":137649199,"duration":180}}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Unix(1735689600, 0)
+	c := New(Config{
+		ProfileDir: dir,
+		BaseURL:    srv.URL,
+		AppBaseURL: srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	c.nowFn = func() time.Time { return now }
+	c.SetSession(Session{
+		SESSDATA:          "SESS_KEEP",
+		BiliJCT:           "CSRF_KEEP",
+		DedeUserID:        "1001",
+		AccessKey:         "AK_PERSONAL_1",
+		AppRefreshToken:   "RT_1",
+		AppTokenExpiresAt: now.Add(2 * time.Hour),
+		Account:           Account{MID: 1001, Name: "测试号"},
+	})
+
+	// 1. Authorized request includes access_key BEFORE signing.
+	videos, err := c.AppRecommend(context.Background(), 1, true)
+	if err != nil {
+		t.Fatalf("AppRecommend(authed): %v", err)
+	}
+	if len(videos) != 1 || videos[0].Title != "个性化已授权视频" {
+		t.Fatalf("unexpected videos: %+v", videos)
+	}
+	mu.Lock()
+	q0 := queries[0]
+	mu.Unlock()
+	if !strings.HasPrefix(q0, "access_key=AK_PERSONAL_1&appkey="+appFeedKey) {
+		t.Fatalf("expected access_key sorted first before appkey in %q", q0)
+	}
+	vals0 := verifySignedQuery(t, q0, appFeedKey, appFeedSec)
+	if vals0.Get("access_key") != "AK_PERSONAL_1" {
+		t.Fatalf("access_key = %q", vals0.Get("access_key"))
+	}
+
+	// 2. Server rejects access_key with -658: clears ONLY access_key, keeps Web session, retries once without access_key.
+	mu.Lock()
+	reject = true
+	queries = nil
+	mu.Unlock()
+
+	videos2, err := c.AppRecommend(context.Background(), 2, false)
+	if err != nil {
+		t.Fatalf("AppRecommend(expired fallback): %v", err)
+	}
+	if len(videos2) != 1 || videos2[0].Title != "游客推荐视频" {
+		t.Fatalf("expected seamless fallback video, got %+v", videos2)
+	}
+	mu.Lock()
+	gotQ := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(gotQ) != 2 {
+		t.Fatalf("expected 2 requests (with expired access_key, then retry without), got %d: %v", len(gotQ), gotQ)
+	}
+	if !strings.Contains(gotQ[0], "access_key=AK_PERSONAL_1") {
+		t.Fatalf("first attempt missing access_key: %q", gotQ[0])
+	}
+	if strings.Contains(gotQ[1], "access_key=") {
+		t.Fatalf("retry attempt must omit access_key: %q", gotQ[1])
+	}
+	verifySignedQuery(t, gotQ[1], appFeedKey, appFeedSec)
+
+	if c.HasAppAuth() {
+		t.Fatal("expected expired access_key to be cleared after -658")
+	}
+	if !c.LoggedIn() || c.CurrentAccount().MID != 1001 {
+		t.Fatalf("Web session must remain intact after clearing expired access_key: loggedIn=%v acc=%+v", c.LoggedIn(), c.CurrentAccount())
+	}
+
+	// Confirm cleared access_key persisted to disk while Web cookies remain persisted.
+	cReload := New(Config{ProfileDir: dir})
+	if !cReload.LoggedIn() || cReload.HasAppAuth() {
+		t.Fatalf("reloaded state after token clear: loggedIn=%v hasAppAuth=%v", cReload.LoggedIn(), cReload.HasAppAuth())
+	}
+}

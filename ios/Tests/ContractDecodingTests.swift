@@ -123,6 +123,7 @@ final class ContractDecodingTests: XCTestCase {
 
         let settings = try decodeFixture(CoreSettings.self, key: "settings", from: fixtures)
         XCTAssertEqual(settings.preferredQuality, "1080P")
+        XCTAssertFalse(settings.tvboxUseProxy)
         XCTAssertTrue(settings.hiddenModes.contains(.tiktok))
         XCTAssertEqual(settings.danmakuBlock, ["剧透"])
 
@@ -140,6 +141,41 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(comp.port, 43220)
         XCTAssertEqual(comp.lastSyncAt, "2026-12-03T18:00:00Z")
         XCTAssertEqual(comp.capabilities, ["handoff", "history"])
+        XCTAssertEqual(comp.saved.count, 2)
+        XCTAssertEqual(comp.saved[0].id, "peer-1")
+        XCTAssertEqual(comp.saved[0].peerId, "peer-1")
+        XCTAssertEqual(comp.saved[0].peerName, "书房电脑")
+        XCTAssertEqual(comp.saved[0].host, "192.168.1.10")
+        XCTAssertEqual(comp.saved[0].port, 43220)
+        XCTAssertEqual(comp.saved[0].version, "1")
+        XCTAssertTrue(comp.saved[0].active)
+        XCTAssertTrue(comp.saved[0].online)
+        XCTAssertEqual(comp.saved[0].capabilities, ["handoff", "history"])
+        XCTAssertEqual(comp.saved[0].lastSyncAt, "2026-12-03T18:00:00Z")
+        XCTAssertTrue(comp.saved[0].hasSnapshot)
+        XCTAssertEqual(comp.saved[0].snapshotFiles, 3)
+        XCTAssertEqual(comp.saved[1].id, "peer-2")
+        XCTAssertEqual(comp.saved[1].peerId, "peer-2")
+        XCTAssertEqual(comp.saved[1].peerName, "MyDouyin NAS")
+        XCTAssertEqual(comp.saved[1].host, "192.168.1.20")
+        XCTAssertEqual(comp.saved[1].port, 43220)
+        XCTAssertEqual(comp.saved[1].version, "1")
+        XCTAssertFalse(comp.saved[1].active)
+        XCTAssertFalse(comp.saved[1].online)
+        XCTAssertEqual(comp.saved[1].capabilities, ["export", "tvbox-engine"])
+        XCTAssertEqual(comp.saved[1].lastSyncAt, "2026-12-02T10:00:00Z")
+        XCTAssertTrue(comp.saved[1].hasSnapshot)
+        XCTAssertEqual(comp.saved[1].snapshotFiles, 2)
+
+        let activateReq = try decodeFixture(ActivateCompanionRequest.self, key: "activateCompanionRequest", from: fixtures)
+        XCTAssertEqual(activateReq.peerId, "peer-2")
+        let activateRes = try decodeFixture(ActivateCompanionResult.self, key: "activateCompanionResult", from: fixtures)
+        XCTAssertTrue(activateRes.ok)
+        XCTAssertEqual(activateRes.peerId, "peer-2")
+        XCTAssertEqual(activateRes.peerName, "MyDouyin NAS")
+        XCTAssertFalse(activateRes.online)
+        XCTAssertTrue(activateRes.appliedSnapshot)
+        XCTAssertEqual(activateRes.lastSyncAt, "2026-12-02T10:00:00Z")
 
         _ = try decodeFixture(PairRequest.self, key: "pairRequest", from: fixtures)
         _ = try decodeFixture(PairResult.self, key: "pairResult", from: fixtures)
@@ -305,6 +341,55 @@ final class ContractDecodingTests: XCTestCase {
         let minimalSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1minimal"}"#.utf8))
         XCTAssertEqual(minimalSession.authorId, "")
         XCTAssertEqual(minimalSession.authorAvatar, "")
+
+        // 0.3.4 CoreSettings.tvboxUseProxy defaults to false when omitted.
+        let emptySettings = try decoder.decode(CoreSettings.self, from: emptyObj)
+        XCTAssertFalse(emptySettings.tvboxUseProxy)
+
+        // 0.3.4 SourceEntry.userAgent defaults to "" when omitted and decodes custom UA when present.
+        let emptySourceEntry = try decoder.decode(SourceEntry.self, from: emptyObj)
+        XCTAssertEqual(emptySourceEntry.userAgent, "")
+        XCTAssertFalse(emptySourceEntry.fromSub)
+        let uaEntry = try decoder.decode(
+            SourceEntry.self,
+            from: Data(#"{"id":"sub-ua","name":"定制源","url":"https://example.com/sub.json","kind":"sub","userAgent":"okhttp/4.12.0","active":true}"#.utf8)
+        )
+        XCTAssertEqual(uaEntry.userAgent, "okhttp/4.12.0")
+        XCTAssertTrue(uaEntry.active)
+
+        // 0.3.4 CompanionStatus.saved, SavedCompanion (including empty-peerId `.id` fallback), & ActivateCompanionResult.
+        let emptyCompStatus = try decoder.decode(CompanionStatus.self, from: emptyObj)
+        XCTAssertFalse(emptyCompStatus.paired)
+        XCTAssertFalse(emptyCompStatus.online)
+        XCTAssertTrue(emptyCompStatus.saved.isEmpty)
+
+        let emptySaved = try decoder.decode(SavedCompanion.self, from: emptyObj)
+        XCTAssertEqual(emptySaved.peerId, "")
+        XCTAssertEqual(emptySaved.peerName, "")
+        XCTAssertEqual(emptySaved.host, "")
+        XCTAssertEqual(emptySaved.port, 0)
+        XCTAssertEqual(emptySaved.version, "")
+        XCTAssertFalse(emptySaved.active)
+        XCTAssertFalse(emptySaved.online)
+        XCTAssertTrue(emptySaved.capabilities.isEmpty)
+        XCTAssertEqual(emptySaved.lastSyncAt, "")
+        XCTAssertFalse(emptySaved.hasSnapshot)
+        XCTAssertEqual(emptySaved.snapshotFiles, 0)
+
+        let hostFallbackSaved = try decoder.decode(
+            SavedCompanion.self,
+            from: Data(#"{"host":"192.168.1.99","port":43220}"#.utf8)
+        )
+        XCTAssertEqual(hostFallbackSaved.peerId, "")
+        XCTAssertEqual(hostFallbackSaved.id, "192.168.1.99:43220")
+
+        let emptyActivateRes = try decoder.decode(ActivateCompanionResult.self, from: emptyObj)
+        XCTAssertFalse(emptyActivateRes.ok)
+        XCTAssertEqual(emptyActivateRes.peerId, "")
+        XCTAssertEqual(emptyActivateRes.peerName, "")
+        XCTAssertFalse(emptyActivateRes.online)
+        XCTAssertFalse(emptyActivateRes.appliedSnapshot)
+        XCTAssertEqual(emptyActivateRes.lastSyncAt, "")
     }
 
     func testJSONEncodeDecodeRoundTrips() throws {
@@ -315,6 +400,7 @@ final class ContractDecodingTests: XCTestCase {
             theme: "dark",
             oledBlack: true,
             proxyUrl: "socks5://127.0.0.1:7891",
+            tvboxUseProxy: true,
             skipLive: true,
             autoNext: false,
             danmaku: true,
@@ -335,8 +421,31 @@ final class ContractDecodingTests: XCTestCase {
             knownModes: [.tvbox, .bili, .douyin]
         )
         let settingsData = try encoder.encode(originalSettings)
+        let rawSettings = try XCTUnwrap(JSONSerialization.jsonObject(with: settingsData) as? [String: Any])
+        XCTAssertEqual(rawSettings["tvboxUseProxy"] as? Bool, true)
         let decodedSettings = try decoder.decode(CoreSettings.self, from: settingsData)
         XCTAssertEqual(decodedSettings, originalSettings)
+        XCTAssertTrue(decodedSettings.tvboxUseProxy)
+
+        let sourceInput = TVSourceInput(
+            kind: "sub",
+            name: "自定义订阅",
+            url: "https://example.com/tvbox.json",
+            userAgent: "MyTV/1.0"
+        )
+        let sourceInputData = try encoder.encode(sourceInput)
+        let rawSourceInput = try XCTUnwrap(JSONSerialization.jsonObject(with: sourceInputData) as? [String: Any])
+        XCTAssertEqual(rawSourceInput["userAgent"] as? String, "MyTV/1.0")
+        let decodedSourceInput = try decoder.decode(TVSourceInput.self, from: sourceInputData)
+        XCTAssertEqual(decodedSourceInput, sourceInput)
+        XCTAssertEqual(decodedSourceInput.userAgent, "MyTV/1.0")
+
+        let activateReq = ActivateCompanionRequest(peerId: "peer-nas-1")
+        let activateReqData = try encoder.encode(activateReq)
+        let rawActivateReq = try XCTUnwrap(JSONSerialization.jsonObject(with: activateReqData) as? [String: Any])
+        XCTAssertEqual(rawActivateReq["peerId"] as? String, "peer-nas-1")
+        let decodedActivateReq = try decoder.decode(ActivateCompanionRequest.self, from: activateReqData)
+        XCTAssertEqual(decodedActivateReq, activateReq)
 
         let originalPlayReq = PlayRequest(
             source: .tvbox,

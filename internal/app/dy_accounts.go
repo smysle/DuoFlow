@@ -85,7 +85,7 @@ func (a *app) resetAccount() {
 	a.followLive, a.followLiveSync = nil, syncGate{}
 	a.followState, a.followBusy = nil, nil
 	a.videoFeedback, a.feedbackNotice = nil, nil
-	a.unread, a.dySync = 0, accountSync{}
+	a.unread, a.rawUnread, a.notesOpened, a.notesReadSynced, a.dySync = 0, 0, false, false, accountSync{}
 	a.watched = nil // the account's, not the next one's
 	if a.watchTimer != nil {
 		a.watchTimer.Stop()

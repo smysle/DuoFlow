@@ -24,11 +24,18 @@ import (
 	"douyin/internal/yt"
 )
 
-// 客厅伴侣服务: the desktop serves paired MyDouyin TVs on the LAN (package
-// companion): its config and sign-ins, the watch history, its YouTube
-// signer, its Douyin and TikTok pages, and its TVBox engine. Off by default.
+const (
+	companionModeOff    = "off"
+	companionModeServer = "server"
+	companionModeClient = "client"
+)
+
+// 客厅伴侣服务: the desktop either serves paired MyDouyin TVs on the LAN
+// ("server"), connects as a client to an external companion such as a NAS
+// headless companion or another desktop ("client"), or stays off ("off").
 type companionSvc struct {
-	on         bool // the setting
+	mode       string // "off", "server", or "client"
+	on         bool   // mirrors mode == "server" for backward compatibility
 	srv        *companion.Server
 	err        string
 	code       string
@@ -36,6 +43,50 @@ type companionSvc struct {
 	fw         companionFirewall
 	lanAddrs   []string
 	lanAddrsAt time.Time
+
+	cli companionClientState
+}
+
+func normalizeCompanionMode(mode string, legacyOn bool) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case companionModeServer:
+		return companionModeServer
+	case companionModeClient:
+		return companionModeClient
+	case companionModeOff:
+		return companionModeOff
+	default:
+		if legacyOn {
+			return companionModeServer
+		}
+		return companionModeOff
+	}
+}
+
+func (c *companionSvc) effectiveMode() string {
+	return normalizeCompanionMode(c.mode, c.on)
+}
+
+func companionModeLabel(mode string) string {
+	switch mode {
+	case companionModeServer:
+		return "作为伴侣服务端"
+	case companionModeClient:
+		return "连接外部伴侣"
+	default:
+		return "关闭"
+	}
+}
+
+func companionModeFromLabel(label string) string {
+	switch label {
+	case "作为伴侣服务端":
+		return companionModeServer
+	case "连接外部伴侣":
+		return companionModeClient
+	default:
+		return companionModeOff
+	}
 }
 
 // companionFirewall is whether Windows Firewall lets TVs reach the
@@ -49,15 +100,36 @@ const (
 	fwAsking // the UAC prompt to allow it is up
 )
 
-// setCompanion turns the service on or off, now and in the settings. byUser
-// is a turn of the switch: one Windows Firewall blocks then asks to allow
-// it, with Windows' UAC prompt, where a start with the app only checks.
+// setCompanion turns the local companion server on or off (backward-compatible
+// wrapper over setCompanionMode).
 func (a *app) setCompanion(on, byUser bool) {
-	a.comp.on = on
-	if !on {
-		a.stopCompanion()
-		return
+	a.setCompanionMode(onOff(on, companionModeServer, companionModeOff), byUser)
+}
+
+// setCompanionMode switches between "off", "server", and "client", always
+// stopping the previous role cleanly before starting the new one.
+func (a *app) setCompanionMode(mode string, byUser bool) {
+	mode = normalizeCompanionMode(mode, false)
+	a.comp.mode = mode
+	a.comp.on = mode == companionModeServer
+
+	if mode != companionModeServer {
+		a.stopCompanionServer()
 	}
+	if mode != companionModeClient {
+		a.stopCompanionClient()
+	}
+
+	switch mode {
+	case companionModeServer:
+		a.startCompanionServer(byUser)
+	case companionModeClient:
+		a.startCompanionClient()
+	}
+	a.tvSyncCompanionEngine()
+}
+
+func (a *app) startCompanionServer(byUser bool) {
 	if a.comp.srv != nil {
 		return
 	}
@@ -110,12 +182,40 @@ func (a *app) checkCompanionFirewall(allow bool) {
 	}()
 }
 
-func (a *app) stopCompanion() {
+func (a *app) stopCompanionServer() {
 	if a.comp.srv != nil {
 		a.comp.srv.Close()
 		a.comp.srv = nil
 	}
 	a.comp.code = ""
+	a.comp.err = ""
+}
+
+func (a *app) stopCompanion() {
+	a.stopCompanionServer()
+	a.stopCompanionClient()
+}
+
+func (a *app) companionStatusPill() (string, bool) {
+	switch a.comp.effectiveMode() {
+	case companionModeServer:
+		if a.comp.srv != nil {
+			return "服务端运行中", true
+		}
+		return "启动失败", false
+	case companionModeClient:
+		if c := a.comp.cli.client; c != nil {
+			if _, paired := c.Paired(); paired {
+				if c.Online() || a.comp.cli.online {
+					return "已连接", true
+				}
+				return "离线缓存", false
+			}
+		}
+		return "待配对", false
+	default:
+		return "未开启", false
+	}
 }
 
 func (a *app) companionHandlers() companion.Handlers {
@@ -183,7 +283,7 @@ func (a *app) companionExport(ctx context.Context, parts []string) (companion.Ex
 }
 
 func companionExportWithPlugins(_ context.Context, parts []string, extraPluginIDs []string) (companion.Export, error) {
-	root, err := os.UserConfigDir()
+	root, err := appUserConfigDir()
 	if err != nil {
 		return companion.Export{}, err
 	}
@@ -351,13 +451,20 @@ func fmtClock(d time.Duration) string {
 }
 
 // companionRows are the settings' rows of 客厅伴侣服务.
-func (a *app) companionRows(c *ui.Context, row func(label, note string, control func())) {
-	row("客厅伴侣服务", "让同一局域网的 MyDouyin 电视版同步这台电脑的订阅、登录和观看记录，并代算 YouTube、抖音、TikTok 签名", func() {
-		on := a.comp.on
-		if ui.Switch(c.Key("companion"), &on).Label(tl("客厅伴侣服务开关")).Changed() {
-			a.setCompanion(on, true)
-		}
+func (a *app) companionRows(c *ui.Context, row func(label, note string, control func()), seg func(key, label, cur string, opts []string, onPick func(string))) {
+	mode := a.comp.effectiveMode()
+	row("伴侣角色", "作为服务端向电视同步本机配置，或作为客户端连接外部伴侣（如 NAS / 另一台电脑）", func() {
+		seg("companion-mode", "客厅伴侣角色", companionModeLabel(mode), []string{"关闭", "作为伴侣服务端", "连接外部伴侣"}, func(picked string) {
+			a.setCompanionMode(companionModeFromLabel(picked), true)
+		})
 	})
+	if mode == companionModeClient {
+		a.companionClientRows(c, row)
+		return
+	}
+	if mode != companionModeServer {
+		return
+	}
 	if a.comp.err != "" {
 		row(a.comp.err, "", nil)
 	}

@@ -7,10 +7,13 @@
 #   tvbox-engine-<ver>-darwin-amd64.zip   the same, with an x86_64 JRE for Intel Macs
 #   tvbox-engine-<ver>-windows-amd64.zip  companion/dist + runtime/jre from the
 #                                         upstream Windows portable release
+#   tvbox-engine-<ver>-jvm.zip            JRE-less pure-Java archive for Linux
+#                                         (linux-amd64, linux-arm64, and jvm)
 #   tvbox-engine-<ver>-source.tar.gz      the matching upstream source
 #   tvbox-engine.json                     per-platform url + sha256 (no-cache)
 #
-# Usage: scripts/publish-tvbox-engine.sh [--version 1.3.0] [--out DIR] [--no-upload]
+# Usage: scripts/publish-tvbox-engine.sh [--version 1.3.3] [--out DIR] [--no-upload]
+#        scripts/publish-tvbox-engine.sh --sync-r2-from-github [--version 1.3.3] [--out DIR] [--no-upload]
 #        scripts/publish-tvbox-engine.sh --upload-only DIR
 set -euo pipefail
 
@@ -22,6 +25,7 @@ version=1.3.3
 upload=1
 out=
 upload_only=
+sync_from_github=0
 bucket=${R2_BUCKET:-almago-releases}
 prefix=${R2_PREFIX:-mydouyin}
 public_url=${R2_PUBLIC_URL:-https://dl.imclawd.tech/mydouyin}
@@ -34,7 +38,8 @@ while [[ $# -gt 0 ]]; do
     --out) out=$2; shift 2 ;;
     --no-upload) upload=0; shift ;;
     --upload-only) upload_only=$2; shift 2 ;;
-    -h|--help) sed -n 2,12p "$0"; exit 0 ;;
+    --sync-r2-from-github|--republish-existing) sync_from_github=1; shift ;;
+    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -51,6 +56,9 @@ upload_dir() { # packages first, so the manifest never points at a missing file
   echo "Done: $public_url/tvbox-engine.json"
   local ver
   ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$1/tvbox-engine.json")
+  if [[ ${R2_PRUNE:-1} != 0 && -f "$repo/scripts/prune-r2.go" ]]; then
+    GOWORK=off go run "$repo/scripts/prune-r2.go" -config "$repo/mygo.json" -scope tvbox -bucket "$bucket" -prefix "$prefix" -version "$ver"
+  fi
   echo "GitHub release v$ver on $upstream"
   if gh release view "v$ver" -R "$upstream" >/dev/null 2>&1; then
     gh release upload "v$ver" -R "$upstream" --clobber "$1"/tvbox-engine*
@@ -77,39 +85,80 @@ Upstream: https://github.com/$upstream/tree/$commit
 Source:   $public_url/tvbox-engine-$version-source.tar.gz
 EOF
 
-echo "==> Source tarball"
-src_tgz=$out/tvbox-engine-$version-source.tar.gz
-curl -fsSL "https://github.com/$upstream/archive/$commit.tar.gz" -o "$src_tgz"
-mkdir -p "$work/legal"
-tar -xzf "$src_tgz" -C "$work/legal" --strip-components 1 '*/LICENSE' '*/THIRD_PARTY_LICENSES.md'
-
-echo "==> macOS arm64: building from source"
 mac=$out/tvbox-engine-$version-darwin-arm64.zip
-"$repo/scripts/build-tvbox-engine.sh" --repo "https://github.com/$upstream.git" --ref "$tag" --bundle-jre --out-dir "$work/built" --zip "$mac"
-(cd "$work" && zip -q "$mac" SOURCE.txt)
-
-echo "==> macOS x64: building from source with an x86_64 JRE"
 macx=$out/tvbox-engine-$version-darwin-amd64.zip
-"$repo/scripts/build-tvbox-engine.sh" --repo "https://github.com/$upstream.git" --ref "$tag" --bundle-jre --jre-arch x64 --zip "$macx"
-(cd "$work" && zip -q "$macx" SOURCE.txt)
+win=$out/tvbox-engine-$version-windows-amd64.zip
+jvm=$out/tvbox-engine-$version-jvm.zip
+src_tgz=$out/tvbox-engine-$version-source.tar.gz
 
-echo "==> Windows x64: combining upstream runtime ($win_runtime_repo $win_runtime_tag) with newly built companion-service.jar"
-gh release download "$win_runtime_tag" -R "$win_runtime_repo" -p "*windows-x64-*portable.zip" -D "$work"
-mkdir -p "$work/win" "$work/winpkg"
-unzip -q "$work"/*portable.zip 'companion/dist/*' 'runtime/jre/*' -d "$work/win"
-cp -R "$work/win/companion/dist/." "$work/winpkg/"
-cp -R "$work/win/runtime/jre" "$work/winpkg/jre"
-cp "$work/built/companion-service.jar" "$work/winpkg/companion-service.jar"
-cp "$work/SOURCE.txt" "$work/legal/LICENSE" "$work/legal/THIRD_PARTY_LICENSES.md" "$work/winpkg/"
-[[ -f $work/winpkg/companion-service.jar && -f $work/winpkg/jre/bin/javaw.exe ]] || { echo "unexpected upstream layout" >&2; exit 1; }
-(cd "$work/winpkg" && zip -qr "$out/tvbox-engine-$version-windows-amd64.zip" .)
+if [[ $sync_from_github -eq 1 ]]; then
+  echo "==> Downloading existing $tag assets from $upstream"
+  gh release download "$tag" -R "$upstream" --clobber -D "$out" \
+    -p "tvbox-engine-$version-darwin-arm64.zip" \
+    -p "tvbox-engine-$version-darwin-amd64.zip" \
+    -p "tvbox-engine-$version-windows-amd64.zip" \
+    -p "tvbox-engine-$version-source.tar.gz"
+  for req in "$mac" "$macx" "$win" "$src_tgz"; do
+    [[ -f $req ]] || { echo "missing expected release asset: $req" >&2; exit 1; }
+  done
+  mkdir -p "$work/legal"
+  tar -xzf "$src_tgz" -C "$work/legal" --strip-components 1 '*/LICENSE' '*/THIRD_PARTY_LICENSES.md'
+
+  echo "==> Linux / JVM (JRE-less): building from source"
+  "$repo/scripts/build-tvbox-engine.sh" --repo "https://github.com/$upstream.git" --ref "$tag" --out-dir "$work/built"
+else
+  echo "==> Source tarball"
+  curl -fsSL "https://github.com/$upstream/archive/$commit.tar.gz" -o "$src_tgz"
+  mkdir -p "$work/legal"
+  tar -xzf "$src_tgz" -C "$work/legal" --strip-components 1 '*/LICENSE' '*/THIRD_PARTY_LICENSES.md'
+
+  echo "==> macOS arm64: building from source"
+  "$repo/scripts/build-tvbox-engine.sh" --repo "https://github.com/$upstream.git" --ref "$tag" --bundle-jre --out-dir "$work/built" --zip "$mac"
+  (cd "$work" && zip -q "$mac" SOURCE.txt)
+
+  echo "==> macOS x64: building from source with an x86_64 JRE"
+  "$repo/scripts/build-tvbox-engine.sh" --repo "https://github.com/$upstream.git" --ref "$tag" --bundle-jre --jre-arch x64 --zip "$macx"
+  (cd "$work" && zip -q "$macx" SOURCE.txt)
+
+  echo "==> Windows x64: combining upstream runtime ($win_runtime_repo $win_runtime_tag) with newly built companion-service.jar"
+  gh release download "$win_runtime_tag" -R "$win_runtime_repo" -p "*windows-x64-*portable.zip" -D "$work"
+  mkdir -p "$work/win" "$work/winpkg"
+  unzip -q "$work"/*portable.zip 'companion/dist/*' 'runtime/jre/*' -d "$work/win"
+  cp -R "$work/win/companion/dist/." "$work/winpkg/"
+  cp -R "$work/win/runtime/jre" "$work/winpkg/jre"
+  cp "$work/built/companion-service.jar" "$work/winpkg/companion-service.jar"
+  cp "$work/SOURCE.txt" "$work/legal/LICENSE" "$work/legal/THIRD_PARTY_LICENSES.md" "$work/winpkg/"
+  [[ -f $work/winpkg/companion-service.jar && -f $work/winpkg/jre/bin/javaw.exe ]] || { echo "unexpected upstream layout" >&2; exit 1; }
+  (cd "$work/winpkg" && zip -qr "$win" .)
+fi
+
+echo "==> Linux / JVM (JRE-less): packaging platform-independent archive"
+mkdir -p "$work/jvmpkg"
+cp -R "$work/built/." "$work/jvmpkg/"
+rm -rf "$work/jvmpkg/jre" "$work/jvmpkg/runtime"
+cp "$work/SOURCE.txt" "$work/legal/LICENSE" "$work/legal/THIRD_PARTY_LICENSES.md" "$work/jvmpkg/"
+[[ -f $work/jvmpkg/companion-service.jar && ! -e $work/jvmpkg/jre && ! -e $work/jvmpkg/runtime ]] || { echo "unexpected jvm package layout" >&2; exit 1; }
+rm -f "$jvm"
+(cd "$work/jvmpkg" && zip -qr "$jvm" .)
 
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-python3 - "$out" "$version" "$public_url" "$(sha "$mac")" "$(sha "$macx")" "$(sha "$out/tvbox-engine-$version-windows-amd64.zip")" > "$out/tvbox-engine.json" <<'PY'
+python3 - "$out" "$version" "$public_url" "$(sha "$mac")" "$(sha "$macx")" "$(sha "$win")" "$(sha "$jvm")" > "$out/tvbox-engine.json" <<'PY'
 import json, sys
-out, ver, base, mac, macx, win = sys.argv[1:]
+out, ver, base, mac, macx, win, jvm = sys.argv[1:]
 pkg = lambda plat, s: {"url": f"{base}/tvbox-engine-{ver}-{plat}.zip", "sha256": s}
-json.dump({"version": ver, "packages": {"darwin-arm64": pkg("darwin-arm64", mac), "darwin-amd64": pkg("darwin-amd64", macx), "windows-amd64": pkg("windows-amd64", win)}}, sys.stdout, indent=2)
+jvm_pkg = pkg("jvm", jvm)
+json.dump({
+    "version": ver,
+    "packages": {
+        "darwin-arm64": pkg("darwin-arm64", mac),
+        "darwin-amd64": pkg("darwin-amd64", macx),
+        "windows-amd64": pkg("windows-amd64", win),
+        "linux-amd64": jvm_pkg,
+        "linux-arm64": jvm_pkg,
+        "jvm": jvm_pkg,
+    },
+}, sys.stdout, indent=2)
+print()
 PY
 ls -lh "$out"
 cat "$out/tvbox-engine.json"

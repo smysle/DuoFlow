@@ -220,10 +220,13 @@ func (a *app) biliDock(c *ui.Context, b *biliApp, winH float32) {
 		{key: "mine", icon: iconUser, label: "我的", root: biliRootMine},
 	}
 
-	dock, look := a.dockFrame(c, "bili-dock", winH, len(items)+1, 1) // 历史 and its divider
+	dock, look := a.dockFrame(c, "bili-dock", winH, len(items)+2, 1) // 历史, 下载列表 and their divider
 	dock.Children(func() {
 		if dockRow(c, "bili-dock:hist", iconHistory, "历史", a.hubUI.open, pal.accent, look, "") {
 			a.openHubHistory()
+		}
+		if dockRow(c, "bili-dock:downloads", iconDownload, "下载列表", a.dl.open, pal.accent, look, "") {
+			a.dl.open = true
 		}
 		ui.Box(c.Key("bili-div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
@@ -555,6 +558,10 @@ func (a *app) biliHomeView(c *ui.Context, b *biliApp) {
 					renderChip(fmt.Sprintf("bpt-all:%d", pt.ID), pt, true)
 				}
 			})
+		}
+
+		if a.biliShouldShowAppAuthPrompt(b) {
+			a.biliAppAuthPromptBanner(c, b)
 		}
 	})
 
@@ -937,9 +944,10 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 	if spec.framed {
 		spec.coverRadius = 6
 	}
+	items := l.items
 	nCardRows := 0
-	if len(l.items) > 0 {
-		nCardRows = (len(l.items) + cols - 1) / cols
+	if len(items) > 0 {
+		nCardRows = (len(items) + cols - 1) / cols
 	}
 	totalRows := nCardRows + 1
 	l.list.KeepOffset = true
@@ -964,7 +972,7 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 				switch {
 				case l.loading:
 					text = "载入中…"
-				case l.loaded && len(l.items) == 0:
+				case l.loaded && len(items) == 0:
 					text = emptyText
 				case l.loaded && !l.hasMore:
 					text = "没有更多了"
@@ -980,8 +988,8 @@ func (a *app) biliVideoGrid(c *ui.Context, b *biliApp, key string, l *biliVideoL
 		ui.Row(c).Padding(0, inset+barGutter, spec.rowGap, inset).Gap(spec.gap).AlignItems(onOff(spec.framed, ui.Stretch, ui.Start)).Children(func() {
 			for j := range cols {
 				idx := start + j
-				if idx < len(l.items) {
-					v := l.items[idx]
+				if idx < len(items) {
+					v := items[idx]
 					var openFn func()
 					if l.onOpen != nil && v.Link == "" {
 						cardIdx, cardVideo := idx, v

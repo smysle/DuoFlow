@@ -203,26 +203,35 @@ public struct TVBoxSourcesView: View {
                                 .font(.title3)
                                 .foregroundStyle(isActive ? accentColor : DuoTheme.textTertiary)
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(sub.name.isEmpty ? sub.id : sub.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(DuoTheme.textPrimary)
-                                        .lineLimit(1)
-                                    if isActive {
-                                        DuoTagBadge(
-                                            "当前启用",
-                                            foreground: accentColor,
-                                            background: accentColor.opacity(0.18),
-                                            horizontalPadding: 6
-                                        )
-                                    }
-                                }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(sub.name.isEmpty ? sub.id : sub.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DuoTheme.textPrimary)
+                                    .lineLimit(1)
                                 Text(sub.url)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(DuoTheme.textSecondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                if isActive || !sub.userAgent.isEmpty {
+                                    HStack(spacing: 6) {
+                                        if isActive {
+                                            DuoTagBadge(
+                                                "当前启用",
+                                                foreground: accentColor,
+                                                background: accentColor.opacity(0.18),
+                                                horizontalPadding: 6
+                                            )
+                                        }
+                                        if !sub.userAgent.isEmpty {
+                                            DuoTagBadge(
+                                                "自定义 UA",
+                                                font: .caption2.weight(.medium),
+                                                horizontalPadding: 6
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
                             Spacer(minLength: 0)
@@ -335,26 +344,35 @@ public struct TVBoxSourcesView: View {
                                 .font(.title3)
                                 .foregroundStyle(DuoTheme.ok)
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(live.name.isEmpty ? live.id : live.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(DuoTheme.textPrimary)
-                                        .lineLimit(1)
-                                    if live.fromSub {
-                                        DuoTagBadge(
-                                            "订阅自带",
-                                            foreground: accentColor,
-                                            background: accentColor.opacity(0.18),
-                                            horizontalPadding: 6
-                                        )
-                                    }
-                                }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(live.name.isEmpty ? live.id : live.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DuoTheme.textPrimary)
+                                    .lineLimit(1)
                                 Text(live.url)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(DuoTheme.textSecondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                if live.fromSub || !live.userAgent.isEmpty {
+                                    HStack(spacing: 6) {
+                                        if live.fromSub {
+                                            DuoTagBadge(
+                                                "订阅自带",
+                                                foreground: accentColor,
+                                                background: accentColor.opacity(0.18),
+                                                horizontalPadding: 6
+                                            )
+                                        }
+                                        if !live.userAgent.isEmpty {
+                                            DuoTagBadge(
+                                                "自定义 UA",
+                                                font: .caption2.weight(.medium),
+                                                horizontalPadding: 6
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
                             Spacer(minLength: 0)
@@ -741,6 +759,7 @@ private struct AddTVBoxSourceSheet: View {
     private enum Field: Hashable {
         case name
         case url
+        case userAgent
         case username
         case password
         case token
@@ -757,6 +776,7 @@ private struct AddTVBoxSourceSheet: View {
     @State private var kind: AddSourceKind
     @State private var name: String = ""
     @State private var url: String = ""
+    @State private var userAgent: String = ""
     @State private var diskType: DiskBackendType = .openlist
     @State private var username: String = ""
     @State private var password: String = ""
@@ -819,6 +839,19 @@ private struct AddTVBoxSourceSheet: View {
                         .autocorrectionDisabled(true)
                         .keyboardType(kind == .tmdb ? .asciiCapable : .URL)
                         .focused($focusedField, equals: .url)
+
+                    if kind == .sub || kind == .live {
+                        TextField("User-Agent（可选，留空默认）", text: $userAgent)
+                            .font(.system(.callout, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                Task { await submit() }
+                            }
+                            .focused($focusedField, equals: .userAgent)
+                    }
                 }
 
                 if kind == .disk {
@@ -881,6 +914,10 @@ private struct AddTVBoxSourceSheet: View {
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(DuoTheme.canvasBackground(oledBlack: oledBlack))
+            .onChange(of: kind) { _, _ in
+                focusedField = nil
+                errorMessage = ""
+            }
             .navigationTitle("添加片源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -916,6 +953,7 @@ private struct AddTVBoxSourceSheet: View {
             kind: kind.rawValue,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+            userAgent: (kind == .sub || kind == .live) ? userAgent.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             type: kind == .disk ? diskType.rawValue : "",
             username: kind == .disk ? username.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             password: kind == .disk ? password : "",

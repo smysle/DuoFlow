@@ -14,7 +14,37 @@ import (
 	"douyin/internal/tvbox"
 )
 
-const tvboxInspectTimeout = 10 * time.Second
+const (
+	tvboxInspectTimeout      = 10 * time.Second
+	tvboxProbeTimeout        = 15 * time.Second
+	tvboxSearchProbeTimeout  = 8 * time.Second
+	tvboxMaxSampleHitTitles  = 5
+)
+
+// TVBoxProbeSiteResult describes one site's liveness/latency or search test result.
+type TVBoxProbeSiteResult struct {
+	Key           string   `json:"key"`
+	Name          string   `json:"name"`
+	Type          int      `json:"type"`
+	OK            bool     `json:"ok"`
+	LatencyMs     int      `json:"latencyMs"`
+	CategoryCount int      `json:"categoryCount,omitempty"`
+	HitCount      int      `json:"hitCount,omitempty"`
+	SampleHits    []string `json:"sampleHits,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+// TVBoxProbeResult is returned by POST /admin/api/tvbox/probe.
+type TVBoxProbeResult struct {
+	URL             string                 `json:"url"`
+	Keyword         string                 `json:"keyword,omitempty"`
+	ConfigLatencyMs int                    `json:"configLatencyMs"`
+	TotalSites      int                    `json:"totalSites"`
+	TestedSites     int                    `json:"testedSites"`
+	OKSites         int                    `json:"okSites"`
+	FailedSites     int                    `json:"failedSites"`
+	Sites           []TVBoxProbeSiteResult `json:"sites"`
+}
 
 var javaVersionRe = regexp.MustCompile(`version\s+"([^"]+)"|openjdk\s+([0-9][^\s"]*)`)
 
@@ -273,6 +303,138 @@ func (m *tvboxManager) RemoveSource(ctx context.Context, rawURL string) (TVBoxVi
 func (m *tvboxManager) SetTMDBKey(key string) error {
 	_, err := m.store.SetTMDBKey(key)
 	return err
+}
+
+func (m *tvboxManager) ReloadFromDisk() {
+	m.mu.Lock()
+	m.store = tvbox.NewStore(m.dir)
+	m.siteCounts = map[string]int{}
+	m.activeURL = ""
+	m.activeLives = []TVBoxLiveView{}
+	m.mu.Unlock()
+}
+
+func (m *tvboxManager) Probe(ctx context.Context, rawURL, keyword string) (TVBoxProbeResult, error) {
+	targetURL := strings.TrimSpace(rawURL)
+	keyword = strings.TrimSpace(keyword)
+	depotURL := ""
+
+	st := m.store.LoadState()
+	if targetURL == "" {
+		for _, sub := range st.Subscriptions {
+			if sub.ID == st.ActiveSubID {
+				targetURL = strings.TrimSpace(sub.URL)
+				depotURL = strings.TrimSpace(st.ActiveDepotURL)
+				break
+			}
+		}
+		if targetURL == "" && len(st.Subscriptions) > 0 {
+			targetURL = strings.TrimSpace(st.Subscriptions[0].URL)
+		}
+	}
+	if targetURL == "" {
+		return TVBoxProbeResult{}, errBadInput("请先添加或指定要检测的订阅源地址")
+	}
+
+	cfgCtx, cfgCancel := context.WithTimeout(ctx, tvboxInspectTimeout)
+	cfgStart := time.Now()
+	cfg, err := m.client.LoadConfig(cfgCtx, targetURL, depotURL)
+	cfgLatencyMs := int(time.Since(cfgStart).Milliseconds())
+	cfgCancel()
+	if err != nil {
+		return TVBoxProbeResult{}, err
+	}
+	if cfg == nil {
+		return TVBoxProbeResult{}, errors.New("订阅源返回空配置")
+	}
+
+	m.mu.Lock()
+	m.siteCounts[targetURL] = len(cfg.Sites)
+	m.mu.Unlock()
+
+	siteByKey := make(map[string]tvbox.Site, len(cfg.Sites))
+	for _, s := range cfg.Sites {
+		siteByKey[s.Key] = s
+	}
+
+	res := TVBoxProbeResult{
+		URL:             targetURL,
+		Keyword:         keyword,
+		ConfigLatencyMs: cfgLatencyMs,
+		TotalSites:      len(cfg.Sites),
+		Sites:           []TVBoxProbeSiteResult{},
+	}
+
+	if keyword == "" {
+		pctx, cancel := context.WithTimeout(ctx, tvboxProbeTimeout)
+		probes := m.client.ProbeSites(pctx, cfg.Sites, nil)
+		cancel()
+
+		res.Sites = make([]TVBoxProbeSiteResult, 0, len(probes))
+		for _, p := range probes {
+			site := siteByKey[p.SiteKey]
+			entry := TVBoxProbeSiteResult{
+				Key:           p.SiteKey,
+				Name:          firstNonEmpty(p.SiteName, site.Name, p.SiteKey),
+				Type:          int(site.Type),
+				OK:            p.OK,
+				LatencyMs:     p.LatencyMs,
+				CategoryCount: p.CategoryCount,
+				Error:         strings.TrimSpace(p.Err),
+			}
+			if entry.OK {
+				res.OKSites++
+			} else {
+				res.FailedSites++
+			}
+			res.Sites = append(res.Sites, entry)
+		}
+		res.TestedSites = len(res.Sites)
+		return res, nil
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, tvboxSearchProbeTimeout)
+	searchStart := time.Now()
+	latencyByKey := make(map[string]int, len(cfg.Sites))
+	hits := m.client.SearchSites(sctx, cfg.Sites, keyword, func(h tvbox.SearchHit) {
+		latencyByKey[h.SiteKey] = int(time.Since(searchStart).Milliseconds())
+	})
+	cancel()
+
+	res.Sites = make([]TVBoxProbeSiteResult, 0, len(hits))
+	for _, h := range hits {
+		site := siteByKey[h.SiteKey]
+		samples := make([]string, 0, min(len(h.Items), tvboxMaxSampleHitTitles))
+		for _, item := range h.Items {
+			title := strings.TrimSpace(item.Title)
+			if title == "" {
+				continue
+			}
+			samples = append(samples, title)
+			if len(samples) >= tvboxMaxSampleHitTitles {
+				break
+			}
+		}
+		errMsg := strings.TrimSpace(h.Err)
+		ok := errMsg == ""
+		if ok {
+			res.OKSites++
+		} else {
+			res.FailedSites++
+		}
+		res.Sites = append(res.Sites, TVBoxProbeSiteResult{
+			Key:        h.SiteKey,
+			Name:       firstNonEmpty(h.SiteName, site.Name, h.SiteKey),
+			Type:       int(site.Type),
+			OK:         ok,
+			LatencyMs:  latencyByKey[h.SiteKey],
+			HitCount:   len(h.Items),
+			SampleHits: samples,
+			Error:      errMsg,
+		})
+	}
+	res.TestedSites = len(res.Sites)
+	return res, nil
 }
 
 func (m *tvboxManager) EngineAction(ctx context.Context, action string) (TVBoxEngineView, error) {

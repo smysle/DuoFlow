@@ -69,7 +69,7 @@ func (a *app) hubProviders() []hub.Provider {
 		ps = append(ps, rrHubProvider{a: a, r: a.rr})
 	}
 	if a.tv != nil && a.tv.svc != nil {
-		ps = append(ps, newTVHubProvider(a.tv))
+		ps = append(ps, newTVHubProvider(a, a.tv))
 	}
 	if a.fq != nil && a.fq.svc != nil {
 		ps = append(ps, fqHubProvider{svc: a.fq.svc})

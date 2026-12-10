@@ -25,6 +25,7 @@ import (
 	"douyin/internal/fq"
 	livepkg "douyin/internal/live"
 	"douyin/internal/plugin"
+	"douyin/internal/tvbox"
 	"douyin/internal/xm"
 )
 
@@ -39,11 +40,13 @@ const (
 	webdavFQSourcesName    = "mydouyin-fanqie-sources.json"
 	webdavLiveFollowsName  = "mydouyin-live-follows.json"
 	webdavXMSubsName       = "mydouyin-ximalaya-subs.json"
+	webdavTVBoxStateName   = "mydouyin-tvbox-state.json"
 	webdavPluginsIndexName = "mydouyin-plugins-index.json"
 	webdavProbeName        = "mydouyin-test.json" // 测试连接 puts it and takes it away
 	webdavTimeout          = 30 * time.Second
 	liveMaxFollowsBytes    = 8 << 20
 	xmMaxSubsBytes         = 8 << 20
+	tvboxMaxStateBytes     = 8 << 20
 	pluginMaxHistoryBytes  = 8 << 20
 	pluginMaxSessionBytes  = 2 << 20
 )
@@ -80,6 +83,7 @@ func (s *settings) keepLocal(from settings) {
 	s.DownloadDir = from.DownloadDir
 	s.ProxyURL = from.ProxyURL
 	s.Companion = from.Companion
+	s.CompanionMode = from.CompanionMode
 	var cfg, local aisub.Config
 	if s.AISub != nil {
 		cfg = *s.AISub
@@ -438,6 +442,7 @@ type davBackupBundle struct {
 	fqSources       []byte
 	liveFollows     []byte
 	xmSubs          []byte
+	tvboxState      []byte
 	pluginHistories map[string][]byte
 	pluginSessions  map[string][]byte
 }
@@ -471,6 +476,11 @@ func (d davClient) uploadBundle(ctx context.Context, bundle davBackupBundle) err
 	}
 	if len(bundle.xmSubs) > 0 {
 		if err := d.put(ctx, dir.JoinPath(webdavXMSubsName), bundle.xmSubs); err != nil {
+			return err
+		}
+	}
+	if len(bundle.tvboxState) > 0 {
+		if err := d.put(ctx, dir.JoinPath(webdavTVBoxStateName), bundle.tvboxState); err != nil {
 			return err
 		}
 	}
@@ -581,6 +591,11 @@ func (d davClient) downloadBundle(ctx context.Context, includeFQ bool) (davBacku
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.xmSubs = xmSubs
+		}
+		if tvState, exists, err := d.getOptional(ctx, dir.JoinPath(webdavTVBoxStateName), tvboxMaxStateBytes); err != nil {
+			return davBackupBundle{}, err
+		} else if exists {
+			bundle.tvboxState = tvState
 		}
 		pluginIDs := slices.Clone(knownPluginIDs())
 		if idxRaw, exists, err := d.getOptional(ctx, dir.JoinPath(webdavPluginsIndexName), 64<<10); err != nil {
@@ -1012,6 +1027,167 @@ func (a *app) restoreXMBackup(payload []byte) error {
 	return os.Rename(tmp, path)
 }
 
+func (a *app) tvboxStateBackupPayload() ([]byte, error) {
+	var st tvbox.State
+	if a.tv != nil && a.tv.store != nil {
+		st = a.tv.store.LoadState()
+	} else {
+		dir := a.tvDir()
+		path := filepath.Join(dir, "tvbox-state.json")
+		if dir == "" || !localFileExists(path) {
+			return nil, nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return nil, err
+		}
+	}
+	if len(st.Subscriptions) == 0 && len(st.Libraries) == 0 && len(st.SkipRules) == 0 && st.ActiveSubID == "" {
+		return nil, nil
+	}
+	// Strip machine-local paths and credentials before cloud backup.
+	st.CustomPlayerPath = ""
+	st.CompanionDir = ""
+	st.CompanionJavaPath = ""
+	st.CompanionURL = ""
+	st.TMDBKey = ""
+	st.PanCookies = nil
+	return json.MarshalIndent(st, "", "  ")
+}
+
+func (a *app) restoreTVBoxStateBackup(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	var incoming tvbox.State
+	if err := json.Unmarshal(payload, &incoming); err != nil {
+		return err
+	}
+	var store *tvbox.Store
+	if a.tv != nil && a.tv.store != nil {
+		store = a.tv.store
+	} else {
+		dir := a.tvDir()
+		if dir == "" {
+			return errors.New("找不到设置文件夹")
+		}
+		store = tvbox.NewStore(dir)
+	}
+	merged := mergeTVBoxStateBackup(store.LoadState(), incoming)
+	if err := store.SaveState(merged); err != nil {
+		return err
+	}
+	if a.tv != nil {
+		a.tv.state = merged
+		if a.tv.activeSubID != merged.ActiveSubID {
+			a.tv.activeSubID = ""
+			a.tv.loaded = nil
+			a.tv.configErr = ""
+		}
+	}
+	return nil
+}
+
+func mergeTVBoxStateBackup(local, incoming tvbox.State) tvbox.State {
+	out := local
+	out.Subscriptions = append([]tvbox.Subscription(nil), local.Subscriptions...)
+	out.Libraries = append([]tvbox.RemoteLibrary(nil), local.Libraries...)
+	out.SearchHistory = append([]string(nil), local.SearchHistory...)
+	if local.SkipRules != nil {
+		out.SkipRules = make(map[string]tvbox.SkipRule, len(local.SkipRules))
+		for k, v := range local.SkipRules {
+			out.SkipRules[k] = v
+		}
+	}
+	idByURL := make(map[string]int, len(out.Subscriptions))
+	for i, sub := range out.Subscriptions {
+		if u := strings.TrimSpace(sub.URL); u != "" {
+			idByURL[u] = i
+		}
+	}
+	incomingActiveURL := ""
+	for _, sub := range incoming.Subscriptions {
+		u := strings.TrimSpace(sub.URL)
+		if u == "" {
+			continue
+		}
+		if sub.ID != "" && sub.ID == incoming.ActiveSubID {
+			incomingActiveURL = u
+		}
+		if idx, ok := idByURL[u]; ok {
+			if strings.TrimSpace(sub.Name) != "" {
+				out.Subscriptions[idx].Name = strings.TrimSpace(sub.Name)
+			}
+			if strings.TrimSpace(sub.UserAgent) != "" {
+				out.Subscriptions[idx].UserAgent = strings.TrimSpace(sub.UserAgent)
+			}
+			continue
+		}
+		sub.URL = u
+		idByURL[u] = len(out.Subscriptions)
+		out.Subscriptions = append(out.Subscriptions, sub)
+	}
+	if incomingActiveURL != "" {
+		if idx, ok := idByURL[incomingActiveURL]; ok {
+			out.ActiveSubID = out.Subscriptions[idx].ID
+		}
+	} else if out.ActiveSubID == "" && len(out.Subscriptions) > 0 {
+		out.ActiveSubID = out.Subscriptions[0].ID
+	}
+	if strings.TrimSpace(incoming.ActiveDepotURL) != "" {
+		out.ActiveDepotURL = strings.TrimSpace(incoming.ActiveDepotURL)
+	}
+	if strings.TrimSpace(incoming.ActiveSiteKey) != "" {
+		out.ActiveSiteKey = strings.TrimSpace(incoming.ActiveSiteKey)
+	}
+	if strings.TrimSpace(incoming.ExternalPlayerID) != "" {
+		out.ExternalPlayerID = strings.TrimSpace(incoming.ExternalPlayerID)
+	}
+	if incoming.FilterAds != nil {
+		v := *incoming.FilterAds
+		out.FilterAds = &v
+	}
+	if incoming.DefaultExternalPlayer {
+		out.DefaultExternalPlayer = true
+	}
+	libSeen := make(map[string]bool, len(out.Libraries))
+	libKey := func(l tvbox.RemoteLibrary) string {
+		return string(l.Kind) + "\x00" + strings.TrimSpace(l.BaseURL) + "\x00" + strings.TrimSpace(l.RootPath)
+	}
+	for _, l := range out.Libraries {
+		libSeen[libKey(l)] = true
+	}
+	for _, l := range incoming.Libraries {
+		k := libKey(l)
+		if strings.TrimSpace(l.BaseURL) == "" || libSeen[k] {
+			continue
+		}
+		libSeen[k] = true
+		out.Libraries = append(out.Libraries, l)
+	}
+	for k, rule := range incoming.SkipRules {
+		if out.SkipRules == nil {
+			out.SkipRules = map[string]tvbox.SkipRule{}
+		}
+		if _, exists := out.SkipRules[k]; !exists {
+			out.SkipRules[k] = rule
+		}
+	}
+	for _, q := range incoming.SearchHistory {
+		q = strings.TrimSpace(q)
+		if q == "" || slices.ContainsFunc(out.SearchHistory, func(s string) bool { return strings.EqualFold(s, q) }) {
+			continue
+		}
+		if len(out.SearchHistory) < 30 {
+			out.SearchHistory = append(out.SearchHistory, q)
+		}
+	}
+	return out
+}
+
 func (a *app) webdavBackupBundle(now time.Time) (davBackupBundle, error) {
 	data, err := a.settingsBackupJSON(now)
 	if err != nil {
@@ -1035,6 +1211,11 @@ func (a *app) webdavBackupBundle(now time.Time) (davBackupBundle, error) {
 			return davBackupBundle{}, err
 		}
 		bundle.xmSubs = xmSubs
+		tvState, err := a.tvboxStateBackupPayload()
+		if err != nil {
+			return davBackupBundle{}, err
+		}
+		bundle.tvboxState = tvState
 		for _, m := range a.pluginManifests() {
 			id := sanitizePluginFileID(m.ID)
 			if id == "" {
@@ -1088,6 +1269,12 @@ func (a *app) restoreWebDAVBundle(bundle davBackupBundle) (backupFile, bool, err
 			return bk, false, err
 		}
 	}
+	hasTVBox := len(bundle.tvboxState) > 0
+	if hasTVBox {
+		if err := a.restoreTVBoxStateBackup(bundle.tvboxState); err != nil {
+			return bk, false, err
+		}
+	}
 	hasPlugins := false
 	for id, payload := range bundle.pluginHistories {
 		if len(payload) == 0 {
@@ -1107,7 +1294,7 @@ func (a *app) restoreWebDAVBundle(bundle davBackupBundle) (backupFile, bool, err
 			return bk, false, err
 		}
 	}
-	return bk, hasFQ || hasLive || hasXM || hasPlugins, nil
+	return bk, hasFQ || hasLive || hasXM || hasTVBox || hasPlugins, nil
 }
 
 // backupState is the settings' 备份 page: the WebDAV fields being edited,

@@ -1361,7 +1361,7 @@ func (a *app) biliSeek(bp *biliPlayer, target time.Duration) {
 		target = max(0, target)
 	}
 	bp.jump(target)
-	bp.dm = dmField{}
+	bp.dm.seek(target)
 	bp.sponsor.seekedTo(target)
 }
 
@@ -2125,6 +2125,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		}
 
 		a.biliStageStatusOverlay(c, bp)
+		a.boostBadge(c)
 		a.stageIndicator(c)
 		a.biliSponsorOverlay(c, bp, at, wantControls)
 		a.biliResumeHintOverlay(c, bp, wantControls)
@@ -2554,14 +2555,18 @@ func (a *app) biliProgress(c *ui.Context, bp *biliPlayer, at, dur time.Duration)
 // frame late as danmakuLayer gives it.
 func (a *app) biliFly(bp *biliPlayer, w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 	if bp.seeking && bp.isSeeking() {
-		return nil, seekPollEvery
+		flying, _ := flyDanmakuArea(a, &bp.dm, bp.danmaku, func(d bili.Danmaku) dy.Danmaku {
+			return dy.Danmaku{At: d.At, Text: d.Text}
+		}, bp.seekTo, w, h, dmPointer{})
+		return flying, seekPollEvery
 	}
-	t := bp.at() - time.Duration(float64(late)*a.speedOf(modeBili))
+	rate := a.rateOf(modeBili)
+	t := bp.at() - time.Duration(float64(late)*rate)
 	flying, next := flyDanmakuArea(a, &bp.dm, bp.danmaku, func(d bili.Danmaku) dy.Danmaku {
 		return dy.Danmaku{At: d.At, Text: d.Text}
 	}, t, w, h, pt)
 	if next > 0 {
-		next = time.Duration(float64(next) / a.speedOf(modeBili))
+		next = time.Duration(float64(next) / rate)
 	}
 	return flying, next
 }

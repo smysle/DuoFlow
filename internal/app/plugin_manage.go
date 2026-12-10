@@ -348,7 +348,7 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 				ui.Row(c.Key("plg-mkt-src-"+srcURL)).Padding(10, 14, 10, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 					rawText(c, srcURL).FontSize(12).TextColor(pal.text).Grow(1).Shrink(1).MinWidth(0).SingleLine()
 					if ui.Button(c.Key("plg-mkt-src-rm-"+srcURL), tl("移除源")).Clicked() {
-						a.pluginMarketURLs = slices.DeleteFunc(a.pluginMarketURLs, func(u string) bool { return u == srcURL })
+						a.pluginMarketURLs = slices.DeleteFunc(slices.Clone(a.pluginMarketURLs), func(u string) bool { return u == srcURL })
 						a.refreshPluginMarket(true)
 					}
 				})

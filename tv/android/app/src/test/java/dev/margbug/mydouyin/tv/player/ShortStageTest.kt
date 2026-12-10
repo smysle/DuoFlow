@@ -4,14 +4,23 @@ import android.content.ContextWrapper
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import dev.margbug.mydouyin.tv.core.Aspect
+import dev.margbug.mydouyin.tv.core.CoreClient
+import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.TvSettings
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -190,6 +199,111 @@ class ShortStageTest {
     }
 
     @Test
+    fun inSeriesEpisodeSwitchHoldsFrameWithoutPosterCoverAndPreservesCrossCardCover() {
+        val pb = controller()
+        val episodes = listOf(
+            Episode(index = 0, id = "ep-1", title = "第1集"),
+            Episode(index = 1, id = "ep-2", title = "第2集"),
+            Episode(index = 2, id = "ep-3", title = "第3集"),
+        )
+        val dramaA = MediaCard(Mode.HONGGUO, "hg-1001", aspect = Aspect.VERTICAL, isVertical = true, totalEpisodes = 3)
+        val dramaB = MediaCard(Mode.HONGGUO, "hg-2002", aspect = Aspect.VERTICAL, isVertical = true, totalEpisodes = 3)
+        fun hgSession(id: String, ep: Int) = PlaySession(
+            sessionId = "s-$id-$ep",
+            source = Mode.HONGGUO,
+            id = id,
+            streamUrl = "http://127.0.0.1/$id-$ep.m3u8",
+            aspectRatio = 9f / 16f,
+            episodes = episodes,
+            currentEpisodeIndex = ep,
+        )
+        fun hgReq(id: String, ep: Int) = PlayRequest(Mode.HONGGUO, id, episodeIndex = ep, episodeId = "ep-${ep + 1}")
+
+        // Cold entry before any frame renders still uses the opaque poster cover (#265).
+        pb.prepareSwitch(dramaA)
+        assertFalse(pb.canSeamlessEpisodeSwitch())
+        assertEquals(
+            ShortStageOverlay.LOADING,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+        pb.applyOpenedState(hgSession("hg-1001", 0), hgReq("hg-1001", 0), startAtSec = 0, origin = dramaA)
+        assertFalse(pb.preserveSeriesFrame)
+        assertFalse(pb.canSeamlessEpisodeSwitch())
+        assertEquals(
+            ShortStageOverlay.LOADING,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+
+        // First frame renders: live surface is uncovered and seamless switching is armed.
+        pb.onFirstFrameRendered()
+        assertTrue(pb.renderedFirstFrame)
+        assertFalse(pb.preserveSeriesFrame)
+        assertTrue(pb.canSeamlessEpisodeSwitch())
+        assertEquals(
+            ShortStageOverlay.NONE,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+
+        // Prefetch-hit episode handoff (direct open without prepareSwitch): holds previous frame with no poster cover.
+        pb.applyOpenedState(hgSession("hg-1001", 1), hgReq("hg-1001", 1), startAtSec = 0, origin = dramaA)
+        assertFalse(pb.switching)
+        assertFalse(pb.renderedFirstFrame)
+        assertTrue(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.SEAMLESS_LOADING,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+        pb.onFirstFrameRendered()
+        assertTrue(pb.renderedFirstFrame)
+        assertFalse(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.NONE,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+
+        // Prefetch-miss episode handoff (prepareEpisodeSwitch -> open): holds previous frame without flashing cover.
+        pb.prepareEpisodeSwitch()
+        assertTrue(pb.switching)
+        assertFalse(pb.renderedFirstFrame)
+        assertTrue(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.SEAMLESS_LOADING,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+        pb.applyOpenedState(hgSession("hg-1001", 2), hgReq("hg-1001", 2), startAtSec = 0, origin = dramaA)
+        assertFalse(pb.switching)
+        assertTrue(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.SEAMLESS_LOADING,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+
+        // Failed seamless episode switch dims for error text without flashing the poster cover.
+        pb.prepareEpisodeSwitch()
+        pb.failSwitch("剧集加载失败")
+        assertFalse(pb.switching)
+        assertEquals("剧集加载失败", pb.error)
+        assertEquals(
+            ShortStageOverlay.SEAMLESS_ERROR,
+            shortStageOverlay(pb.session, dramaA.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+
+        // Switching to a different drama clears preserveSeriesFrame and restores the #265 opaque cover.
+        pb.prepareSwitch(dramaB)
+        assertFalse(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.LOADING,
+            shortStageOverlay(pb.session, dramaB.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+        pb.applyOpenedState(hgSession("hg-2002", 0), hgReq("hg-2002", 0), startAtSec = 0, origin = dramaB)
+        assertFalse(pb.preserveSeriesFrame)
+        assertEquals(
+            ShortStageOverlay.LOADING,
+            shortStageOverlay(pb.session, dramaB.id, pb.switching, pb.renderedFirstFrame, pb.error != null, pb.preserveSeriesFrame),
+        )
+    }
+
+    @Test
     fun ximalayaAudioStageTracksPlaybackStateAndLeavesVideoModesUntouched() {
         val origin = MediaCard(
             source = Mode.XIMALAYA,
@@ -237,5 +351,72 @@ class ShortStageTest {
         val buffering = requireNotNull(audioStageInfo(xmSession, origin, "", isPlaying = true, buffering = true))
         assertEquals("缓冲中…", buffering.statusText)
         assertFalse(buffering.active)
+    }
+
+    @Test
+    fun closingReplacingAndSuspendingSessionsSendDeletePlayRequests() {
+        val deleted = CopyOnWriteArrayList<String>()
+        var nextDeleteLatch = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                if (request.method == "DELETE" && path.startsWith("/api/v1/play/")) {
+                    deleted += path
+                    nextDeleteLatch.countDown()
+                    return MockResponse().setResponseCode(if (path.endsWith("/live-4")) 404 else 204)
+                }
+                return MockResponse().setResponseCode(204)
+            }
+        }
+        server.start()
+        try {
+            val client = CoreClient(CoreEndpoint(apiBaseUrl = server.url("/").toString().trimEnd('/'), token = "tok"))
+            val pb = PlaybackController(
+                ContextWrapper(null),
+                CoroutineScope(Dispatchers.Unconfined),
+                { client },
+                { TvSettings() },
+                {},
+            )
+
+            // 1. Replacing an active session closes the previous session ID immediately.
+            val live1 = PlaySession(sessionId = "live-1", source = Mode.LIVE, id = "room1", streamUrl = "http://127.0.0.1/1.flv", isLive = true)
+            val live2 = PlaySession(sessionId = "live-2", source = Mode.LIVE, id = "room2", streamUrl = "http://127.0.0.1/2.flv", isLive = true)
+            pb.applyOpenedState(live1, PlayRequest(Mode.LIVE, "room1"))
+            pb.applyOpenedState(live2, PlayRequest(Mode.LIVE, "room2"))
+            assertTrue(nextDeleteLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("/api/v1/play/live-1"), deleted.toList())
+
+            // 2. Suspending (Activity onStop) closes the live session and prepares a reopen request for onStart.
+            nextDeleteLatch = CountDownLatch(1)
+            pb.suspend()
+            assertTrue(nextDeleteLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("/api/v1/play/live-1", "/api/v1/play/live-2"), deleted.toList())
+            assertEquals(PlayRequest(Mode.LIVE, "room2") to null, pb.reopenRequestAfterSuspend())
+
+            // 3. prepareSwitch tears down the outgoing session once, and close() does not duplicate it.
+            nextDeleteLatch = CountDownLatch(1)
+            val vod = PlaySession(sessionId = "vod-3", source = Mode.BILI, id = "BV1", streamUrl = "http://127.0.0.1/3.mp4")
+            pb.applyOpenedState(vod, PlayRequest(Mode.BILI, "BV1"))
+            pb.prepareSwitch()
+            assertTrue(nextDeleteLatch.await(3, TimeUnit.SECONDS))
+            pb.close()
+            Thread.sleep(100)
+            assertEquals(listOf("/api/v1/play/live-1", "/api/v1/play/live-2", "/api/v1/play/vod-3"), deleted.toList())
+
+            // 4. close() sends DELETE and tolerates an older core returning 404 without crashing.
+            nextDeleteLatch = CountDownLatch(1)
+            val live4 = PlaySession(sessionId = "live-4", source = Mode.LIVE, id = "room4", streamUrl = "http://127.0.0.1/4.flv", isLive = true)
+            pb.applyOpenedState(live4, PlayRequest(Mode.LIVE, "room4"))
+            pb.close()
+            assertTrue(nextDeleteLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(
+                listOf("/api/v1/play/live-1", "/api/v1/play/live-2", "/api/v1/play/vod-3", "/api/v1/play/live-4"),
+                deleted.toList(),
+            )
+        } finally {
+            server.shutdown()
+        }
     }
 }

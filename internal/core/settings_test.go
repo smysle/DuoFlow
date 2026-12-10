@@ -17,6 +17,9 @@ func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T)
 	if fresh.NewModesDisabled {
 		t.Fatal("fresh NewModesDisabled = true, want false")
 	}
+	if fresh.TVBoxUseProxy {
+		t.Fatal("fresh TVBoxUseProxy = true, want false")
+	}
 	if !slices.Equal(fresh.KnownModes, AllModes) {
 		t.Fatalf("fresh KnownModes = %v, want %v", fresh.KnownModes, AllModes)
 	}
@@ -29,6 +32,9 @@ func TestOpenSettingsLegacyAndFreshPopulateKnownModesWithoutHiding(t *testing.T)
 	legacy := openSettings(legacyPath).Get()
 	if legacy.DefaultMode != ModeBili || legacy.TikTokRegion != "JP" {
 		t.Fatalf("legacy fields lost: %+v", legacy)
+	}
+	if legacy.TVBoxUseProxy {
+		t.Fatal("legacy TVBoxUseProxy = true, want false")
 	}
 	if len(legacy.HiddenModes) != 0 {
 		t.Fatalf("legacy upgrade hid modes unexpectedly: %v", legacy.HiddenModes)

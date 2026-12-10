@@ -14,9 +14,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/beilunyang/openhongguo/adapters/memstore"
 	"github.com/beilunyang/openhongguo/sdk"
@@ -324,4 +326,241 @@ func TestResolvePlaybackFallsBackForNonComicContent(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestResolvePlaybackNegotiatesOSPlayerOnByteVC2Only(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const epID = "7703172116828408856"
+	var (
+		mu       sync.Mutex
+		v5Bodies []map[string]any
+		v5Query  []string
+	)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "device_register"):
+			_, _ = w.Write([]byte(`{"device_id":7100000000000001,"install_id":7200000000000001,"device_id_str":"7100000000000001","install_id_str":"7200000000000001"}`))
+		case r.URL.Path == defaultV5PlayerPath:
+			zr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("gzip reader: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			raw, _ := io.ReadAll(zr)
+			_ = zr.Close()
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			v5Bodies = append(v5Bodies, body)
+			v5Query = append(v5Query, r.URL.RawQuery)
+			mu.Unlock()
+
+			biz, _ := body["biz_param"].(map[string]any)
+			useOS, _ := biz["use_os_player"].(bool)
+			dl, _ := biz["device_level"].(float64)
+			codec, streamURL := "bytevc2", "https://cdn.example/v5-vvc.mp4"
+			if useOS && dl == 0 && strings.Contains(r.URL.RawQuery, "player_so_load=0") {
+				codec, streamURL = "bytevc1", "https://cdn.example/v5-hevc.mp4"
+			}
+			_, _ = w.Write([]byte(mustJSON(t, map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					epID: map[string]any{"video_model": videoModelJSON(t, streamURL, codec)},
+				},
+			})))
+		case r.URL.Path == defaultVideoTabPath:
+			_, _ = w.Write([]byte(mustJSON(t, map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"video_model_data": map[string]any{
+						epID: map[string]any{"video_model": videoModelJSON(t, "https://cdn.example/vt-vvc.mp4", "bytevc2")},
+					},
+				},
+			})))
+		case r.URL.Path == defaultLegacyPath:
+			_, _ = w.Write([]byte(mustJSON(t, map[string]any{
+				"code": 0,
+				"data": map[string]any{"video_model": videoModelJSON(t, "https://cdn.example/legacy-vvc.mp4", "bytevc2")},
+			})))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer apiSrv.Close()
+
+	c := newHermeticPlaybackClient(t, Config{ProfileDir: t.TempDir(), Direct: true, PlaybackConfigURL: "-"}, apiSrv.URL)
+	pb, err := c.ResolvePlayback(context.Background(), epID)
+	if err != nil {
+		t.Fatalf("ResolvePlayback: %v", err)
+	}
+	if len(pb.Streams) != 1 || pb.Streams[0].Codec != "bytevc1" || pb.Streams[0].URL != "https://cdn.example/v5-hevc.mp4" {
+		t.Fatalf("streams = %+v, want bytevc1 from OS-player retry", pb.Streams)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(v5Bodies) != 2 {
+		t.Fatalf("v5_player calls = %d, want 2 (default + OS-player retry)", len(v5Bodies))
+	}
+	if !strings.Contains(v5Query[0], "player_so_load=1") || !strings.Contains(v5Query[1], "player_so_load=0") {
+		t.Fatalf("v5 queries = %v, want player_so_load 1 then 0", v5Query)
+	}
+}
+
+func TestResolvePlaybackNegotiatesFallbackAPIOnByteVC2Only(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const epID = "7703172116828408856"
+	var (
+		mu         sync.Mutex
+		fbQuery    string
+		fbCookie   string
+		fbToken    string
+		srvURL     string
+	)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "device_register"):
+			_, _ = w.Write([]byte(`{"device_id":7100000000000001,"install_id":7200000000000001,"device_id_str":"7100000000000001","install_id_str":"7200000000000001"}`))
+		case r.URL.Path == "/video/fplay/1/sig/v02test":
+			mu.Lock()
+			fbQuery = r.URL.RawQuery
+			fbCookie = r.Header.Get("Cookie")
+			fbToken = r.Header.Get("x-tt-token")
+			mu.Unlock()
+			if r.URL.Query().Get("codec_type") != "3" || r.URL.Query().Get("force_fids") != "keepme" {
+				_, _ = w.Write([]byte(`{"video_info":{"message":"error check params","code":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(mustJSON(t, map[string]any{
+				"video_info": map[string]any{
+					"data": map[string]any{
+						"video_id":       "v02test",
+						"video_duration": 50.8,
+						"url_expire":     1999999999,
+						"video_list": map[string]any{
+							"video_1": map[string]any{
+								"main_url": "https://cdn.example/fplay-1080-hevc.mp4",
+								"video_meta": map[string]any{
+									"definition": "1080p",
+									"codec_type": "bytevc1",
+									"vwidth":     1922,
+									"vheight":    1080,
+								},
+							},
+						},
+					},
+				},
+			})))
+		case r.URL.Path == defaultV5PlayerPath || r.URL.Path == defaultVideoTabPath || r.URL.Path == defaultLegacyPath:
+			vvcModel := mustJSON(t, map[string]any{
+				"video_id":       "v02test",
+				"video_duration": 50.8,
+				"url_expire":     1999999999,
+				"fallback_api": map[string]any{
+					"fallback_api": srvURL + "/video/fplay/1/sig/v02test?codec_type=4&force_fids=keepme&auth_policy=abc",
+				},
+				"video_list": []any{
+					map[string]any{
+						"main_url":     "https://cdn.example/only-vvc.mp4",
+						"encrypt_info": map[string]any{"encrypt": true, "spade_a": spadeFixture, "encryption_method": "cenc-aes-ctr"},
+						"video_meta":   map[string]any{"definition": "1080p", "codec_type": "bytevc2", "vwidth": 1922, "vheight": 1080},
+					},
+				},
+			})
+			switch r.URL.Path {
+			case defaultVideoTabPath:
+				_, _ = w.Write([]byte(mustJSON(t, map[string]any{
+					"code": 0,
+					"data": map[string]any{"video_model_data": map[string]any{epID: map[string]any{"video_model": vvcModel}}},
+				})))
+			case defaultLegacyPath:
+				_, _ = w.Write([]byte(mustJSON(t, map[string]any{"code": 0, "data": map[string]any{"video_model": vvcModel}})))
+			default:
+				_, _ = w.Write([]byte(mustJSON(t, map[string]any{"code": 0, "data": map[string]any{epID: map[string]any{"video_model": vvcModel}}})))
+			}
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer apiSrv.Close()
+	srvURL = apiSrv.URL
+
+	c := newHermeticPlaybackClient(t, Config{ProfileDir: t.TempDir(), Direct: true, PlaybackConfigURL: "-"}, apiSrv.URL)
+	pb, err := c.ResolvePlayback(context.Background(), epID)
+	if err != nil {
+		t.Fatalf("ResolvePlayback: %v", err)
+	}
+	if len(pb.Streams) != 1 || pb.Streams[0].Codec != "bytevc1" || pb.Streams[0].URL != "https://cdn.example/fplay-1080-hevc.mp4" {
+		t.Fatalf("streams = %+v, want bytevc1 from fallback_api", pb.Streams)
+	}
+	if pb.Protected {
+		t.Fatalf("fallback_api clear stream marked protected: %+v", pb)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(fbQuery, "codec_type=3") || !strings.Contains(fbQuery, "force_fids=keepme") || !strings.Contains(fbQuery, "auth_policy=abc") {
+		t.Fatalf("fallback_api query = %q, want codec_type=3 with signed params preserved", fbQuery)
+	}
+	if fbCookie != "" || fbToken != "" {
+		t.Fatalf("fallback_api leaked credentials: cookie=%q token=%q", fbCookie, fbToken)
+	}
+}
+
+func TestResolvePlaybackFallbackAPIRejectsDisallowedHost(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c, err := New(Config{ProfileDir: t.TempDir(), Direct: true, PlaybackConfigURL: "-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.resolveFallbackAPI(context.Background(), "https://evil.example/video/fplay?codec_type=4", "123"); err == nil {
+		t.Fatal("resolveFallbackAPI accepted non-ByteDance host, want error")
+	}
+}
+
+func TestClassifyUnsupportedCodecErrorNeverBlamesHEVC(t *testing.T) {
+	mfErr := errors.New("video: Media Foundation could not play the video (error 4, 0xc00d5212)")
+	info := ClassifyError(&UnsupportedCodecError{Codec: "bytevc2", Code: 0xc00d5212, Cause: mfErr})
+	if info.Kind != ErrKindCodecUnsupported || info.CanInstallCodec || info.UnsupportedCodec != "bytevc2" || info.Code != 0xc00d5212 {
+		t.Fatalf("ClassifyError(bytevc2) = %+v", info)
+	}
+	if !strings.Contains(info.Message, "ByteVC2") || strings.Contains(info.Message, "HEVC") {
+		t.Fatalf("ClassifyError(bytevc2) message = %q, want ByteVC2 and no HEVC", info.Message)
+	}
+}
+
+func TestPlaybackRouteHealthPrefersHealthyAndCoolsDownFailed(t *testing.T) {
+	var h playbackRouteHealth
+	base := []PlaybackRoute{RouteV5Player, RouteV5, RouteVideoTab, RouteLegacy}
+	t0 := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+
+	// Initial order is unchanged.
+	if got := h.order(base, t0); !slices.Equal(got, base) {
+		t.Fatalf("initial order = %v, want %v", got, base)
+	}
+
+	// RouteV5Player fails with empty 200 (30s cooldown) and RouteLegacy succeeds:
+	// RouteLegacy should be promoted first and RouteV5Player moved to the back.
+	h.recordFailure(RouteV5Player, t0, true)
+	h.recordSuccess(RouteLegacy, t0.Add(time.Second))
+	got := h.order(base, t0.Add(2*time.Second))
+	want := []PlaybackRoute{RouteLegacy, RouteV5, RouteVideoTab, RouteV5Player}
+	if !slices.Equal(got, want) {
+		t.Fatalf("after failure+success order = %v, want %v", got, want)
+	}
+
+	// After cooldown expires, RouteLegacy still stays first because it succeeded most recently,
+	// while RouteV5Player returns ahead of never-tried routes' tail.
+	gotAfter := h.order(base, t0.Add(35*time.Second))
+	wantAfter := []PlaybackRoute{RouteLegacy, RouteV5Player, RouteV5, RouteVideoTab}
+	if !slices.Equal(gotAfter, wantAfter) {
+		t.Fatalf("after cooldown order = %v, want %v", gotAfter, wantAfter)
+	}
+
+	// Reset clears learned order.
+	h.reset()
+	if gotReset := h.order(base, t0.Add(40*time.Second)); !slices.Equal(gotReset, base) {
+		t.Fatalf("after reset order = %v, want %v", gotReset, base)
+	}
 }

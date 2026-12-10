@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -307,5 +309,201 @@ func TestHGRemoveHistoryTheAccountKeeps(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("误点刷剧") {
 		t.Fatalf("played again but not listed: %q", tt.Texts())
+	}
+}
+
+type desktopRetryAccount struct {
+	fakeHGAccount
+	histReads   atomic.Int32
+	histErr     atomic.Bool
+	failCooling atomic.Bool
+	cooldownRem time.Duration
+}
+
+func (d *desktopRetryAccount) CloudHistory(ctx context.Context, bookType, offset, limit int) (hg.CloudHistoryPage, error) {
+	if bookType == hg.BookTypeSeries && offset == 0 {
+		d.histReads.Add(1)
+	}
+	if d.histErr.Load() {
+		return hg.CloudHistoryPage{}, errors.New("network timeout")
+	}
+	return d.fakeHGAccount.CloudHistory(ctx, bookType, offset, limit)
+}
+
+func (d *desktopRetryAccount) UploadCloudProgress(ctx context.Context, p hg.CloudProgress) error {
+	if d.failCooling.Load() {
+		return hg.ErrReportCooling
+	}
+	return d.fakeHGAccount.UploadCloudProgress(ctx, p)
+}
+
+func (d *desktopRetryAccount) ReportCooldownRemaining() time.Duration {
+	if d.failCooling.Load() {
+		return d.cooldownRem
+	}
+	return 0
+}
+
+// #506 C-D1, C-D2, C-D3: cold-start mounts pull cloud once and persist merged
+// records to hongguo-history.json on disk; periodic timer and debounced
+// window-refocus refresh pick up remote device progress automatically.
+func TestHGDesktopAutoSyncColdStartPeriodicRefocusAndPersist(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	acct := &desktopRetryAccount{
+		fakeHGAccount: fakeHGAccount{
+			loggedIn: true,
+			account:  hg.Account{BizUserID: "1", Name: "桌面同步号"},
+			hist: []hg.CloudProgress{{
+				Series:       hg.Series{ID: "9201", Title: "手机同步剧", EpisodeCount: 60},
+				EpisodeID:    "ep-10",
+				EpisodeIndex: 10,
+				Position:     33 * time.Second,
+				Duration:     90 * time.Second,
+				UpdatedAt:    now.Add(-2 * time.Minute),
+				EpisodeCount: 60,
+			}},
+		},
+	}
+
+	focused := true
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	waitUntil(t, a, tt, "cold-start cloud history loaded", func() bool {
+		return a.hg.auth.histLoaded && !a.hg.auth.histLoading
+	})
+	if got := acct.histReads.Load(); got != 1 {
+		t.Fatalf("cold-start histReads = %d, want 1", got)
+	}
+
+	// C-D3: cloud history persisted on disk survives app restart even when the
+	// next cloud refresh fails offline.
+	acct.histErr.Store(true)
+	a2 := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 128),
+		settingsFile: a.settingsFile,
+		hgDirect:     true,
+		newHGService: func(hg.Config) (hg.Service, error) { return &stubHGService{}, nil },
+		newHGAccount: func(hg.Service) hgAccountAPI { return acct },
+	})
+	tt2 := newTester(a2)
+	a2.switchMode(modeHongguo)
+	tt2.Frame()
+	waitUntil(t, a2, tt2, "offline restart refresh settled", func() bool {
+		return !a2.hg.auth.histLoading
+	})
+	if e, ok := hgMergedProgress(a2.hg, "9201"); !ok || e.EpisodeIndex != 10 || e.Position != 33*time.Second {
+		t.Fatalf("offline restart merged progress = %+v, ok=%v; want ep 10 @ 33s from disk cache", e, ok)
+	}
+	acct.histErr.Store(false)
+	acct.histReads.Store(1)
+
+	// Hook focus state for C-D1 refocus check.
+	a.hg.auth.windowFocused = func() bool { return focused }
+	tt.Frame() // records initial focused=true
+
+	// Short blur (10s < 45s) then refocus -> must NOT trigger refresh.
+	focused = false
+	tt.Frame()
+	tt.Advance(10 * time.Second)
+	focused = true
+	tt.Frame()
+	if got := acct.histReads.Load(); got != 1 {
+		t.Fatalf("short refocus triggered refresh unexpectedly: histReads=%d", got)
+	}
+
+	// Update remote cloud progress to ep 25, then blur for >= 45s and refocus -> triggers refresh.
+	acct.mu.Lock()
+	acct.hist = []hg.CloudProgress{{
+		Series:       hg.Series{ID: "9201", Title: "手机同步剧", EpisodeCount: 60},
+		EpisodeID:    "ep-25",
+		EpisodeIndex: 25,
+		Position:     51 * time.Second,
+		Duration:     90 * time.Second,
+		UpdatedAt:    now.Add(5 * time.Minute),
+		EpisodeCount: 60,
+	}}
+	acct.mu.Unlock()
+
+	focused = false
+	tt.Frame()
+	tt.Advance(hgCloudRefocusMinIdle)
+	focused = true
+	tt.Frame()
+	waitUntil(t, a, tt, "refocus cloud refresh", func() bool {
+		return acct.histReads.Load() >= 2 && !a.hg.auth.histLoading
+	})
+	if e, ok := hgMergedProgress(a.hg, "9201"); !ok || e.EpisodeIndex != 25 || e.Position != 51*time.Second {
+		t.Fatalf("progress after refocus sync = %+v, ok=%v; want ep 25 @ 51s", e, ok)
+	}
+
+	// Periodic refresh after hgCloudRefreshInterval while focused triggers another pull.
+	tt.Advance(hgCloudRefreshInterval)
+	tt.Frame()
+	waitUntil(t, a, tt, "periodic cloud refresh", func() bool {
+		return acct.histReads.Load() >= 3 && !a.hg.auth.histLoading
+	})
+}
+
+// #506 C-U1 & C-U2: throttled progress inside hgCloudUploadInterval and
+// uploads rejected by ErrReportCooling are retained and flushed by retry timer.
+func TestHGDesktopProgressUploadRetriesAcrossThrottleAndCooldown(t *testing.T) {
+	origInterval := hgCloudUploadInterval
+	origRetry := hgCloudUploadRetryWait
+	hgCloudUploadInterval = 40 * time.Millisecond
+	hgCloudUploadRetryWait = 25 * time.Millisecond
+	t.Cleanup(func() {
+		hgCloudUploadInterval = origInterval
+		hgCloudUploadRetryWait = origRetry
+	})
+
+	acct := &desktopRetryAccount{
+		fakeHGAccount: fakeHGAccount{
+			loggedIn: true,
+			account:  hg.Account{BizUserID: "1"},
+		},
+		cooldownRem: 20 * time.Millisecond,
+	}
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	waitUntil(t, a, tt, "initial cloud load", func() bool { return a.hg.auth.histLoaded })
+
+	series := hg.Series{ID: "9202", Title: "桌面补传剧", EpisodeCount: 40}
+	ep := hg.Episode{ID: "ep-1", Index: 1, Duration: 90 * time.Second}
+
+	// 1. First forced upload succeeds at 10s; a non-forced update at 22s inside
+	// the throttle window is retained and flushed once the interval elapses.
+	a.hgSyncProgress(series, ep, 10*time.Second, 90*time.Second, true)
+	waitUntil(t, a, tt, "first upload sent", func() bool {
+		ups, _, _ := acct.snapshot()
+		return len(ups) == 1 && ups[0].Position == 10*time.Second
+	})
+
+	a.hgSyncProgress(series, ep, 22*time.Second, 90*time.Second, false)
+	waitUntil(t, a, tt, "trailing throttled upload flushed", func() bool {
+		ups, _, _ := acct.snapshot()
+		return len(ups) >= 2 && ups[len(ups)-1].Position == 22*time.Second
+	})
+
+	// 2. Next forced upload hits ErrReportCooling, is retained in upDeferred,
+	// and succeeds automatically after cooldown clears.
+	acct.failCooling.Store(true)
+	a.hgSyncProgress(series, ep, 55*time.Second, 90*time.Second, true)
+	waitUntil(t, a, tt, "cooling upload deferred", func() bool {
+		return !a.hg.auth.upBusy && a.hg.auth.upDeferred[series.ID].Position == 55*time.Second
+	})
+
+	acct.failCooling.Store(false)
+	waitUntil(t, a, tt, "cooling upload retried and succeeded", func() bool {
+		ups, _, _ := acct.snapshot()
+		return len(ups) >= 3 && ups[len(ups)-1].Position == 55*time.Second
+	})
+	if len(a.hg.auth.upDeferred) != 0 {
+		t.Fatalf("expected upDeferred cleared after retry, got %+v", a.hg.auth.upDeferred)
 	}
 }

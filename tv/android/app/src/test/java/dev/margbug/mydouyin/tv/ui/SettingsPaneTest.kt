@@ -134,4 +134,12 @@ class SettingsPaneTest {
         assertEquals(Mode.TVBOX, startupMode(lastModeId = "novavod", defaultMode = Mode.TVBOX, modes = allInfos, hiddenModes = setOf(nova)))
         assertEquals(nova, nextDefaultMode(Mode.DONGPIAN, emptySet(), allInfos))
     }
+
+    @Test
+    fun tvboxProxySummaryReflectsDirectDefaultAndOptInModes() {
+        assertEquals("关（默认直连）", tvboxProxySummary(TvSettings()))
+        assertEquals("关（默认直连）", tvboxProxySummary(TvSettings(proxyUrl = "http://192.168.1.2:7890", tvboxUseProxy = false)))
+        assertEquals("开 · 跟随系统代理", tvboxProxySummary(TvSettings(proxyUrl = "", tvboxUseProxy = true)))
+        assertEquals("开 · http://192.168.1.2:7890", tvboxProxySummary(TvSettings(proxyUrl = "http://192.168.1.2:7890", tvboxUseProxy = true)))
+    }
 }

@@ -56,6 +56,9 @@ type Client struct {
 	// fallbackBase is the playback fallback's API origin; tests point it
 	// at a local server.
 	fallbackBase string
+	// routeHealth remembers recently working/failing local playback routes
+	// so healthy fast routes are tried first on subsequent episodes.
+	routeHealth playbackRouteHealth
 }
 
 // clientRuntime is what Reconfigure rebuilds from a Config.
@@ -112,6 +115,7 @@ func (c *Client) Reconfigure(cfg Config) error {
 		c.commentOrigin = defaultCommentOrigin
 	}
 	c.mu.Unlock()
+	c.routeHealth.reset()
 	return nil
 }
 
@@ -860,6 +864,7 @@ func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playbac
 		var gwErr *PlaybackGatewayError
 		if errors.As(err, &gwErr) && (fallbackBase == "" || cfgURL != "") && cfgStore != nil {
 			if newCfg, changed := cfgStore.RefreshOnFailure(localCtx); changed {
+				c.routeHealth.reset()
 				pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, newCfg)
 			}
 		}
@@ -936,6 +941,7 @@ func (c *Client) ListDanmaku(ctx context.Context, seriesID, episodeID string, st
 }
 
 func (c *Client) ResetDevice(ctx context.Context) error {
+	c.routeHealth.reset()
 	localSC, remoteSC := c.playbackClients()
 	err := localSC.ResetDevice(ctx)
 	if remoteSC != nil {

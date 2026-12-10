@@ -512,6 +512,9 @@ func (a *app) pinButton(c *ui.Context) ui.Element {
 	b.ContextMenu(func(m *ui.Menu) { // 透明度 at a click, the keys' steps (#15)
 		for _, v := range seeThroughSteps {
 			if m.Item(seeThroughLabel(v)).Radio(a.seeThrough == v).Chosen() {
+				if a.pip == nil && v > 0.05 {
+					a.alwaysOnTop = true
+				}
 				a.pickSeeThrough(v)
 			}
 		}
@@ -936,6 +939,17 @@ func (a *app) topRight(c *ui.Context) {
 	row.Children(func() {
 		if !horizSplit {
 			a.updatePill(c)
+			ui.Box(c.Key("top-dl-wrap")).Children(func() {
+				active := a.hasActiveDownloads()
+				if iconButton(c.Key("top-downloads"), iconDownload, 16, onOff(active, pal.accent, pal.muted), "下载列表").Clicked() {
+					a.openDownloadsList()
+				}
+				if active {
+					ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).
+						Background(pal.accent).
+						HitTest(func(float32, float32, ui.Rect) bool { return false })
+				}
+			})
 			themeIcon := onOff(pal.dark, iconSun, iconMoon)
 			themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
 			if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {

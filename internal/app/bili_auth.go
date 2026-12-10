@@ -33,6 +33,7 @@ type biliAuthTab uint8
 
 const (
 	biliAuthTabQR biliAuthTab = iota
+	biliAuthTabAppQR
 	biliAuthTabWeb
 	biliAuthTabCookie
 )
@@ -56,9 +57,50 @@ type biliLoginState struct {
 }
 
 var (
-	biliLoginStatesMu sync.Mutex
-	biliLoginStates   = map[*biliApp]*biliLoginState{}
+	biliLoginStatesMu      sync.Mutex
+	biliLoginStates        = map[*biliApp]*biliLoginState{}
+	biliAppAuthDismissedMu sync.Mutex
+	biliAppAuthDismissed   = map[*biliApp]string{}
 )
+
+func biliAppAuthAccountKey(b *biliApp) string {
+	if b == nil {
+		return ""
+	}
+	if b.account.MID > 0 {
+		return strconv.FormatInt(b.account.MID, 10)
+	}
+	return "signed-in"
+}
+
+func biliIsAppAuthDismissed(b *biliApp) bool {
+	if b == nil {
+		return false
+	}
+	key := biliAppAuthAccountKey(b)
+	biliAppAuthDismissedMu.Lock()
+	defer biliAppAuthDismissedMu.Unlock()
+	return biliAppAuthDismissed[b] == key
+}
+
+func biliDismissAppAuthPrompt(b *biliApp) {
+	if b == nil {
+		return
+	}
+	key := biliAppAuthAccountKey(b)
+	biliAppAuthDismissedMu.Lock()
+	biliAppAuthDismissed[b] = key
+	biliAppAuthDismissedMu.Unlock()
+}
+
+func biliClearAppAuthDismissed(b *biliApp) {
+	if b == nil {
+		return
+	}
+	biliAppAuthDismissedMu.Lock()
+	delete(biliAppAuthDismissed, b)
+	biliAppAuthDismissedMu.Unlock()
+}
 
 func biliLoginStateOf(b *biliApp) *biliLoginState {
 	if b == nil {
@@ -242,6 +284,19 @@ func (b *biliApp) accountMgr() bili.AccountManager {
 	return am
 }
 
+func (b *biliApp) appAuthMgr() bili.AppAuthManager {
+	if b == nil || b.svc == nil {
+		return nil
+	}
+	mgr, _ := b.svc.(bili.AppAuthManager)
+	return mgr
+}
+
+func (b *biliApp) hasAppAuth() bool {
+	mgr := b.appAuthMgr()
+	return mgr != nil && mgr.HasAppAuth()
+}
+
 func (b *biliApp) savedAccounts() []bili.SavedAccount {
 	if am := b.accountMgr(); am != nil {
 		return am.Accounts()
@@ -277,7 +332,7 @@ func (b *biliApp) vipProvider() (bili.SavedAccount, bool) {
 	return bili.SavedAccount{}, false
 }
 
-// biliOpenLogin opens the Bilibili login modal (QR / WebView / Cookie) and starts on QR login.
+// biliOpenLogin opens the Bilibili login modal (QR / App Auth / WebView / Cookie) and starts on QR login.
 func (a *app) biliOpenLogin() {
 	b := a.ensureBili()
 	if b == nil || b.svc == nil {
@@ -293,6 +348,25 @@ func (a *app) biliOpenLogin() {
 	st.cookieBusy = false
 	st.cookieGen++
 	a.biliStartQR()
+}
+
+// biliOpenAppAuth opens the Bilibili login modal directly on the APP QR
+// authorization tab so users can obtain an access_key for personalized App feeds.
+func (a *app) biliOpenAppAuth() {
+	b := a.ensureBili()
+	if b == nil || b.svc == nil {
+		return
+	}
+	b.accountOpen = false
+	b.loginOpen = true
+	a.biliCloseWebLogin()
+	st := biliLoginStateOf(b)
+	st.tab = biliAuthTabAppQR
+	st.cookieInput = ""
+	st.cookieErr = ""
+	st.cookieBusy = false
+	st.cookieGen++
+	a.biliStartAppQR()
 }
 
 func (a *app) biliStopQR() {
@@ -340,6 +414,9 @@ func (a *app) biliSwitchAuthTab(tab biliAuthTab) {
 	case biliAuthTabQR:
 		a.biliCloseWebLogin()
 		a.biliStartQR()
+	case biliAuthTabAppQR:
+		a.biliCloseWebLogin()
+		a.biliStartAppQR()
 	case biliAuthTabWeb:
 		a.biliStopQR()
 		a.biliOpenWebLogin()
@@ -350,11 +427,31 @@ func (a *app) biliSwitchAuthTab(tab biliAuthTab) {
 }
 
 func (a *app) biliStartQR() {
+	a.biliStartQRFlow(false)
+}
+
+func (a *app) biliStartAppQR() {
+	a.biliStartQRFlow(true)
+}
+
+func (a *app) biliStartQRFlow(appAuth bool) {
 	b := a.bili
 	if b == nil || b.svc == nil {
 		return
 	}
 	a.biliStopQR()
+	var appMgr bili.AppAuthManager
+	if appAuth {
+		appMgr = b.appAuthMgr()
+		if appMgr == nil {
+			b.qrErr = "当前环境暂不支持 APP 授权"
+			b.qrMsg = ""
+			b.qrKey = ""
+			b.qrURL = ""
+			b.qrBmp = nil
+			return
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b.qrCancel = cancel
 	gen := b.qrGen
@@ -364,21 +461,37 @@ func (a *app) biliStartQR() {
 	b.qrURL = ""
 	b.qrBmp = nil
 	b.qrStatus = bili.QRWaiting
-	b.qrMsg = "正在生成登录二维码…"
+	if appAuth {
+		b.qrMsg = "正在生成 APP 授权二维码…"
+	} else {
+		b.qrMsg = "正在生成登录二维码…"
+	}
 	svc := b.svc
 	qrActive := func() bool {
 		if a.bili != b || b.qrGen != gen {
 			return false
 		}
-		if a.liveBiliQRActive() {
+		if !appAuth && a.liveBiliQRActive() {
 			return true
 		}
-		return b.loginOpen && biliLoginStateOf(b).tab == biliAuthTabQR
+		wantTab := biliAuthTabQR
+		if appAuth {
+			wantTab = biliAuthTabAppQR
+		}
+		return b.loginOpen && biliLoginStateOf(b).tab == wantTab
 	}
 
 	go func() {
 		gctx, gcancel := context.WithTimeout(ctx, biliRequestTimeout)
-		qr, err := svc.QRGenerate(gctx)
+		var (
+			qr  bili.QRCode
+			err error
+		)
+		if appAuth {
+			qr, err = appMgr.AppQRGenerate(gctx)
+		} else {
+			qr, err = svc.QRGenerate(gctx)
+		}
 		gcancel()
 		var bmp *ui.Bitmap
 		if err == nil {
@@ -402,7 +515,11 @@ func (a *app) biliStartQR() {
 			b.qrURL = qr.URL
 			b.qrBmp = bmp
 			b.qrStatus = bili.QRWaiting
-			b.qrMsg = "请使用哔哩哔哩 App 扫码登录"
+			if appAuth {
+				b.qrMsg = "请使用哔哩哔哩 App 扫码授权"
+			} else {
+				b.qrMsg = "请使用哔哩哔哩 App 扫码登录"
+			}
 		})
 		if err != nil {
 			return
@@ -422,12 +539,31 @@ func (a *app) biliStartQR() {
 			case <-tk.C:
 			}
 			pctx, pcancel := context.WithTimeout(ctx, 12*time.Second)
-			res, perr := svc.QRPoll(pctx, qr.Key)
+			var (
+				res  bili.QRPollResult
+				perr error
+			)
+			if appAuth {
+				res, perr = appMgr.AppQRPoll(pctx, qr.Key)
+			} else {
+				res, perr = svc.QRPoll(pctx, qr.Key)
+			}
 			pcancel()
 			if ctx.Err() != nil {
 				return
 			}
 			if perr != nil {
+				if appAuth && strings.HasPrefix(perr.Error(), "bili:") {
+					errText := perr.Error()
+					a.post(func() {
+						if !qrActive() {
+							return
+						}
+						b.qrErr = errText
+						b.qrMsg = ""
+					})
+					return
+				}
 				continue
 			}
 			done := res.Status == bili.QRExpired || res.Status == bili.QRSuccess
@@ -438,7 +574,11 @@ func (a *app) biliStartQR() {
 				b.qrStatus = res.Status
 				b.qrMsg = res.Message
 				if res.Status == bili.QRSuccess {
-					a.biliOnLoginSuccess(res.Account)
+					if appAuth {
+						a.biliOnAppAuthSuccess(res.Account)
+					} else {
+						a.biliOnLoginSuccess(res.Account)
+					}
 				}
 			})
 			if done {
@@ -778,12 +918,41 @@ func (a *app) biliOnLoginSuccess(acc bili.Account) {
 	b.acctGen++
 	b.signedIn = true
 	b.account = acc
+	biliClearAppAuthDismissed(b)
 	a.biliCloseLogin()
 	name := strings.TrimSpace(acc.Name)
 	if name == "" {
 		name = "B 站账号"
 	}
 	a.toast = "已登录 B 站：" + name
+	a.biliResetAccountViews(b)
+}
+
+func (a *app) biliOnAppAuthSuccess(acc bili.Account) {
+	b := a.bili
+	if b == nil {
+		return
+	}
+	b.acctGen++
+	if b.svc != nil {
+		b.signedIn = b.svc.LoggedIn()
+		if acc.MID <= 0 {
+			acc = b.svc.CurrentAccount()
+		}
+	} else {
+		b.signedIn = true
+	}
+	b.account = acc
+	biliClearAppAuthDismissed(b)
+	a.biliCloseLogin()
+	if name := strings.TrimSpace(acc.Name); name != "" {
+		a.toast = "已开启个性化 App 推荐：" + name
+	} else {
+		a.toast = "已开启个性化 App 推荐"
+	}
+	if b.root != biliRootHome || b.partitionID != 0 || len(b.stack) > 0 {
+		b.homeList(0).reset()
+	}
 	a.biliResetAccountViews(b)
 }
 
@@ -885,6 +1054,7 @@ func (a *app) biliLogout() {
 			}
 			b.signedIn = false
 			b.account = bili.Account{}
+			biliClearAppAuthDismissed(b)
 			a.biliClearSignedOutViews(b)
 			a.toast = "已退出 B 站账号"
 		})
@@ -914,7 +1084,7 @@ func (a *app) biliLoginDialog(c *ui.Context) {
 	st := biliLoginStateOf(b)
 	_, winH := c.Size()
 	isWeb := st.tab == biliAuthTabWeb
-	panelW := onOff[float32](isWeb, 540, 396)
+	panelW := onOff[float32](isWeb, 540, 448)
 
 	dlg := ui.DialogBase(c.Key("bili-login"), &b.loginOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.56))
@@ -937,18 +1107,23 @@ func (a *app) biliLoginDialog(c *ui.Context) {
 			}
 		})
 
+		type authTabItem struct {
+			id    biliAuthTab
+			key   string
+			label string
+		}
+		tabs := []authTabItem{{biliAuthTabQR, "qr", "扫码登录"}}
+		if b.appAuthMgr() != nil {
+			tabs = append(tabs, authTabItem{biliAuthTabAppQR, "app-qr", "APP 授权"})
+		}
+		tabs = append(tabs,
+			authTabItem{biliAuthTabWeb, "web", "网页登录"},
+			authTabItem{biliAuthTabCookie, "cookie", "Cookie 登录"},
+		)
 		ui.Row(c.Key("bili-auth-tabs")).Padding(3).Gap(3).Radius(10).
 			Background(onOff(pal.dark, ui.RGBA(0, 0, 0, 0.28), ui.RGBA(17, 20, 30, 0.06))).
 			Border(1, pal.hairline).Children(func() {
-			for _, tb := range []struct {
-				id    biliAuthTab
-				key   string
-				label string
-			}{
-				{biliAuthTabQR, "qr", "扫码登录"},
-				{biliAuthTabWeb, "web", "网页登录"},
-				{biliAuthTabCookie, "cookie", "Cookie 登录"},
-			} {
+			for _, tb := range tabs {
 				tabID := tb.id
 				on := st.tab == tabID
 				btn := ui.ButtonBase(c.Key("bili-auth-tab:" + tb.key)).Height(28).Radius(7).Grow(1).Center().
@@ -971,7 +1146,9 @@ func (a *app) biliLoginDialog(c *ui.Context) {
 
 		switch st.tab {
 		case biliAuthTabQR:
-			a.biliLoginQRBody(c, b)
+			a.biliLoginQRBody(c, b, false)
+		case biliAuthTabAppQR:
+			a.biliLoginQRBody(c, b, true)
 		case biliAuthTabWeb:
 			a.biliLoginWebBody(c, st)
 		case biliAuthTabCookie:
@@ -983,9 +1160,15 @@ func (a *app) biliLoginDialog(c *ui.Context) {
 	}
 }
 
-func (a *app) biliLoginQRBody(c *ui.Context, b *biliApp) {
+func (a *app) biliLoginQRBody(c *ui.Context, b *biliApp, appAuth bool) {
+	restart := a.biliStartQR
+	hint := "登录后解锁 1080P+/4K DASH 高清画质、AI 字幕、云端进度及完整互动"
+	if appAuth {
+		restart = a.biliStartAppQR
+		hint = "使用哔哩哔哩 App 扫码完成客户端授权，开启个性化 App 推荐（同时支持直接登录）"
+	}
 	ui.Column(c.Key("bili-qr-body")).AlignItems(ui.Center).Gap(12).Children(func() {
-		ui.Text(c, tl("登录后解锁 1080P+/4K DASH 高清画质、AI 字幕、云端进度及完整互动")).
+		ui.Text(c, tl(hint)).
 			FontSize(12).TextColor(pal.muted).TextAlign(ui.Center)
 
 		// Crisp QR code box with pure white quiet zone for instant mobile scanning.
@@ -998,7 +1181,7 @@ func (a *app) biliLoginQRBody(c *ui.Context, b *biliApp) {
 				ui.Column(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, tl(b.qrErr)).FontSize(12).TextColor(biliAccent).TextAlign(ui.Center).MaxLines(3)
 					if ui.Button(c.Key("bili-qr-retry"), tl("重新获取")).Clicked() {
-						a.biliStartQR()
+						restart()
 					}
 				})
 			case b.qrBmp != nil:
@@ -1008,7 +1191,7 @@ func (a *app) biliLoginQRBody(c *ui.Context, b *biliApp) {
 						Background(ui.RGBA(0, 0, 0, 0.74)).Center().Gap(10).Children(func() {
 						ui.Text(c, tl("二维码已过期")).FontSize(13).FontWeight(600).TextColor(white)
 						if ui.Button(c.Key("bili-qr-refresh"), tl("点击刷新")).Clicked() {
-							a.biliStartQR()
+							restart()
 						}
 					})
 				}
@@ -1032,12 +1215,45 @@ func (a *app) biliLoginQRBody(c *ui.Context, b *biliApp) {
 
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			if ui.Button(c.Key("bili-qr-reload"), tl("刷新二维码")).Disabled(b.qrLoading).Clicked() {
-				a.biliStartQR()
+				restart()
 			}
 			if ui.Button(c.Key("bili-qr-cancel"), tl("取消")).Clicked() {
 				a.biliCloseLogin()
 			}
 		})
+	})
+}
+
+func (a *app) biliShouldShowAppAuthPrompt(b *biliApp) bool {
+	if b == nil || b.partitionID != 0 || !b.signedIn {
+		return false
+	}
+	if a.biliRecSource(b) != biliRecSourceApp {
+		return false
+	}
+	if b.appAuthMgr() == nil || b.hasAppAuth() {
+		return false
+	}
+	return !biliIsAppAuthDismissed(b)
+}
+
+func (a *app) biliAppAuthPromptBanner(c *ui.Context, b *biliApp) {
+	ui.Row(c.Key("bili-app-auth-prompt")).Padding(7, 12).Gap(10).Radius(10).AlignItems(ui.Center).
+		Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
+		ui.Text(c, tl("当前 App 推荐未完成客户端授权，可能仅展示游客推荐")).
+			FontSize(12.5).TextColor(pal.text).Grow(1).Shrink(1).MinWidth(0).MaxLines(2)
+		act := ui.ButtonBase(c.Key("bili-app-auth-go")).Height(26).PaddingX(10).Radius(6).
+			Center().FocusRing(false).Cursor(ui.CursorPointer).Label(tl("扫码开启个性化推荐"))
+		act.Background(onOff(act.Hovered(), pal.accent.Alpha(0.24), pal.accent.Alpha(0.16))).
+			Border(1, pal.accent.Alpha(0.38)).Children(func() {
+			ui.Text(c, tl("扫码开启个性化推荐")).FontSize(12).FontWeight(600).TextColor(pal.accent).SingleLine()
+		})
+		if act.Clicked() {
+			a.biliOpenAppAuth()
+		}
+		if iconButton(c.Key("bili-app-auth-dismiss"), iconClose, 13, pal.muted, "暂不提示").Clicked() {
+			biliDismissAppAuthPrompt(b)
+		}
 	})
 }
 
@@ -1143,6 +1359,11 @@ func (a *app) biliAccountDialog(c *ui.Context) {
 							ui.Text(c, tl(vipLabel)).FontSize(10.5).FontWeight(600).TextColor(pal.accent)
 						})
 					}
+					if b.hasAppAuth() {
+						ui.Row(c).Height(18).PaddingX(6).Radius(4).AlignItems(ui.Center).Background(ui.Hex("#22c55e").Alpha(0.16)).Children(func() {
+							ui.Text(c, tl("APP 已授权")).FontSize(10.5).FontWeight(600).TextColor(ui.Hex("#22c55e"))
+						})
+					}
 				})
 			})
 			if iconButton(c.Key("bili-acc-close"), iconClose, 16, pal.muted, "关闭").Clicked() {
@@ -1161,6 +1382,17 @@ func (a *app) biliAccountDialog(c *ui.Context) {
 				Background(pal.accent.Alpha(0.10)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
 				ui.Text(c, tl("高清视频流将自动优先使用大会员账号 "+vipProv.DisplayName())).
 					FontSize(12).FontWeight(500).TextColor(pal.accent).MaxLines(2)
+			})
+		}
+
+		if b.appAuthMgr() != nil && !b.hasAppAuth() {
+			ui.Row(c.Key("bili-acc-app-auth")).Padding(8, 10).Gap(8).Radius(8).AlignItems(ui.Center).
+				Background(pal.hover).Border(1, pal.hairline).Children(func() {
+				ui.Text(c, tl("扫码授权后可开启个性化 App 推荐")).
+					FontSize(12).TextColor(pal.muted).Grow(1).Shrink(1).MinWidth(0).MaxLines(2)
+				if ui.Button(c.Key("bili-acc-app-auth-btn"), tl("APP 授权")).Clicked() {
+					a.biliOpenAppAuth()
+				}
 			})
 		}
 

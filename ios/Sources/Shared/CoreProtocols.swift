@@ -119,6 +119,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
 
     // Playback & Danmaku & Subtitles
     func play(request: PlayRequest) async throws -> PlaySession
+    func closePlay(sessionId: String) async throws
     func reportProgress(_ report: ProgressReport) async throws
     func interact(_ request: InteractRequest) async throws -> PlayActions
     func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem]
@@ -167,6 +168,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func companionStatus() async throws -> CompanionStatus
     func companionSync() async throws
     func unpair() async throws
+    func activateCompanion(peerId: String) async throws -> ActivateCompanionResult
+    func removeSavedCompanion(peerId: String) async throws
 
     // Live Event Stream
     func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent>

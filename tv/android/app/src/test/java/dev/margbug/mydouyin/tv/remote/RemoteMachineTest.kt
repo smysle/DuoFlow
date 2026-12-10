@@ -50,14 +50,31 @@ class RemoteMachineTest {
     }
 
     @Test
-    fun menuOpensModePickerAndBackRestoresTheZone() {
+    fun menuOpensContextMenuAndBackOrMenuRestoresTheZoneAndCanReachModePicker() {
         val d = Driver(RemoteState.BrowseRail).down(MENU)
-        assertEquals(RemoteState.ModePicker(RemoteState.BrowseRail), d.state)
+        assertEquals(RemoteState.Modal(ModalKind.CONTEXT_MENU, RemoteState.BrowseRail), d.state)
         d.down(BACK)
         assertEquals(RemoteState.BrowseRail, d.state)
-        d.down(MENU).intent(UiIntent.ModeChosen)
+        d.down(MENU).down(MENU)
+        assertEquals(RemoteState.BrowseRail, d.state)
+        d.down(MENU).intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseRail), d.state)
+        d.intent(UiIntent.ModeChosen)
         assertEquals(RemoteState.BrowseContent, d.state)
-        assertEquals(listOf(Effect.FocusRail, Effect.FocusContent), d.effects)
+        assertEquals(listOf(Effect.FocusRail, Effect.FocusRail, Effect.FocusContent), d.effects)
+    }
+
+    @Test
+    fun openModePickerFromPlayerClosesPlayerAndEntersModePicker() {
+        val long = Driver(RemoteState.LongPlayer(false, RemoteState.BrowseContent))
+            .intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseContent), long.state)
+        assertEquals(listOf(Effect.ClosePlayer), long.effects)
+
+        val shorts = Driver(RemoteState.ShortFeed(RemoteState.BrowseContent))
+            .intent(UiIntent.OpenModePicker)
+        assertEquals(RemoteState.ModePicker(RemoteState.BrowseContent), shorts.state)
+        assertEquals(listOf(Effect.ClosePlayer), shorts.effects)
     }
 
     @Test

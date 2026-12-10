@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"douyin/internal/fq"
+	"douyin/internal/tvbox"
 )
 
 // fakeDAV is a WebDAV server with one account: folders and files in memory.
@@ -536,5 +537,84 @@ func TestWebDAVFanqieBackupRestoreMergeAnd404Compat(t *testing.T) {
 	}
 	if len(f.shelf) != 2 || len(f.sources) != 1 || f.sources[0].ID != "src_cloud" {
 		t.Fatalf("live reloadLocal mismatch: shelf=%+v sources=%+v", f.shelf, f.sources)
+	}
+}
+
+func TestWebDAVTVBoxStateBackupAndRestore(t *testing.T) {
+	t.Parallel()
+	dav := &fakeDAV{dirs: map[string]bool{"/dav/": true}, files: map[string][]byte{}}
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+	ctx := context.Background()
+
+	from := settingsApp(t, `{"autoNext":true}`)
+	from.backup.dav = webdavConfig{URL: srv.URL + "/dav/MyDouyin", User: "me", Password: "dav-pass"}
+	fromStore := tvbox.NewStore(from.tvDir())
+	subCloud, _, err := fromStore.AddSubscriptionWithUA("云端影视源", "https://cloud.example/tvbox.json", "CloudUA/1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fromStore.SetCompanionConfig("/opt/from-engine", "/opt/from-java", "http://127.0.0.1:18080"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fromStore.SetTMDBKey("secret-tmdb-key"); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := from.webdavBackupBundle(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.tvboxState) == 0 {
+		t.Fatal("expected mydouyin-tvbox-state.json payload in WebDAV bundle")
+	}
+	for _, secret := range []string{"/opt/from-engine", "/opt/from-java", "secret-tmdb-key"} {
+		if strings.Contains(string(bundle.tvboxState), secret) {
+			t.Fatalf("tvbox-state backup leaked machine-local/secret value %q:\n%s", secret, bundle.tvboxState)
+		}
+	}
+
+	d := davClient{cfg: from.backup.dav, http: srv.Client()}
+	if err := d.uploadBundle(ctx, bundle); err != nil {
+		t.Fatal(err)
+	}
+	dav.mu.Lock()
+	_, uploaded := dav.files["/dav/MyDouyin/"+webdavTVBoxStateName]
+	dav.mu.Unlock()
+	if !uploaded {
+		t.Fatalf("WebDAV server missing %s", webdavTVBoxStateName)
+	}
+
+	to := settingsApp(t, `{"autoNext":false}`)
+	toStore := tvbox.NewStore(to.tvDir())
+	if _, _, err := toStore.AddSubscription("本地影视源", "https://local.example/tvbox.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := toStore.SetCompanionConfig("/local/engine", "/local/java", "http://127.0.0.1:19090"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := toStore.SetTMDBKey("local-tmdb-key"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl, err := d.downloadBundle(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dl.tvboxState) == 0 {
+		t.Fatal("downloadBundle missing tvboxState")
+	}
+	if _, hasExtras, err := to.restoreWebDAVBundle(dl); err != nil || !hasExtras {
+		t.Fatalf("restoreWebDAVBundle: hasExtras=%v err=%v", hasExtras, err)
+	}
+	got := tvbox.NewStore(to.tvDir()).LoadState()
+	if len(got.Subscriptions) != 2 {
+		t.Fatalf("expected 2 merged TVBox subscriptions, got %+v", got.Subscriptions)
+	}
+	if got.ActiveSubID != subCloud.ID {
+		t.Fatalf("activeSubId = %q, want cloud active %q", got.ActiveSubID, subCloud.ID)
+	}
+	if got.CompanionDir != "/local/engine" || got.CompanionJavaPath != "/local/java" || got.CompanionURL != "http://127.0.0.1:19090" || got.TMDBKey != "local-tmdb-key" {
+		t.Fatalf("local TVBox machine config clobbered on WebDAV restore: %+v", got)
 	}
 }

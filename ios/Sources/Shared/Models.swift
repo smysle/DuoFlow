@@ -31,6 +31,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     public static let live = CoreMode("live")
     public static let fanqie = CoreMode("fanqie")
     public static let ximalaya = CoreMode("ximalaya")
+    public static let radio = CoreMode("radio")
     public static let dongpian = CoreMode("dongpian")
 
     public static let allBuiltins: [CoreMode] = [
@@ -50,6 +51,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
         case "live": return "聚合直播"
         case "fanqie": return "番茄小说"
         case "ximalaya": return "喜马拉雅"
+        case "radio": return "网络电台"
         case "dongpian": return "懂片帝"
         default: return id
         }
@@ -60,7 +62,16 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     }
 
     public var isAudioMode: Bool {
-        id == "ximalaya"
+        id == "ximalaya" || id == "radio"
+    }
+
+    public func isAudioMode(modeInfos: [ModeInfo]) -> Bool {
+        if isAudioMode { return true }
+        guard !isReaderMode else { return false }
+        let group = modeInfos.first(where: { $0.id == self })?.group
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return group == "read_listen"
     }
 
     public var isReaderMode: Bool {
@@ -76,7 +87,15 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     /// - Dynamic or built-in plugin vertical dramas (e.g. `dongpian` `short_drama`, or plugins with `isVertical`)
     /// Never routes live rooms, books, audio modes, folders, or unreleased reservations to `ShortFeedStage`.
     public func supportsVerticalShortStage(card: MediaCard, modeInfo: ModeInfo? = nil) -> Bool {
-        guard !card.isLive && !isReaderMode && !isAudioMode && !card.isFolder && !card.isReservationOnly else {
+        let isDynamicAudio = !isReaderMode
+            && modeInfo?.group.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "read_listen"
+        guard !card.isLive
+            && !isReaderMode
+            && !isAudioMode
+            && !isDynamicAudio
+            && !card.isRadioCard
+            && !card.isFolder
+            && !card.isReservationOnly else {
             return false
         }
         if isShortFeedDefault {
@@ -495,6 +514,12 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// True when this card represents a creator/user search result (`extra["kind"] == "user"` or `"user:..."`).
     public var isUserCard: Bool {
         extra["kind"]?.stringValue == "user" || id.hasPrefix("user:")
+    }
+
+    /// True when this card represents a live/online radio station (built-in `.radio` or `extra["contentKind"] == "radio"`).
+    public var isRadioCard: Bool {
+        source == .radio
+            || extra["contentKind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "radio"
     }
 
     /// True when this card refers to a standalone audio file (e.g. OpenList/WebDAV remote disk audio).
@@ -1254,18 +1279,20 @@ public struct SourceEntry: Codable, Equatable, Identifiable, Sendable {
     public var name: String
     public var url: String
     public var kind: String
+    public var userAgent: String
     public var active: Bool
     public var fromSub: Bool
     public var username: String
     public var rootPath: String
 
-    enum CodingKeys: String, CodingKey { case id, name, url, kind, active, fromSub, username, rootPath }
+    enum CodingKeys: String, CodingKey { case id, name, url, kind, userAgent, active, fromSub, username, rootPath }
 
     public init(
         id: String,
         name: String = "",
         url: String = "",
         kind: String = "",
+        userAgent: String = "",
         active: Bool = false,
         fromSub: Bool = false,
         username: String = "",
@@ -1275,6 +1302,7 @@ public struct SourceEntry: Codable, Equatable, Identifiable, Sendable {
         self.name = name
         self.url = url
         self.kind = kind
+        self.userAgent = userAgent
         self.active = active
         self.fromSub = fromSub
         self.username = username
@@ -1287,6 +1315,7 @@ public struct SourceEntry: Codable, Equatable, Identifiable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
         active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
         fromSub = try c.decodeIfPresent(Bool.self, forKey: .fromSub) ?? false
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
@@ -1384,14 +1413,30 @@ public struct TVSourceInput: Codable, Equatable, Sendable {
     public var kind: String // sub | disk | live | tmdb
     public var name: String
     public var url: String
+    public var userAgent: String
     public var type: String // openlist | webdav
     public var username: String
     public var password: String
     public var token: String
 
-    public init(kind: String, name: String = "", url: String, type: String = "", username: String = "", password: String = "", token: String = "") {
-        self.kind = kind; self.name = name; self.url = url; self.type = type
-        self.username = username; self.password = password; self.token = token
+    public init(
+        kind: String,
+        name: String = "",
+        url: String,
+        userAgent: String = "",
+        type: String = "",
+        username: String = "",
+        password: String = "",
+        token: String = ""
+    ) {
+        self.kind = kind
+        self.name = name
+        self.url = url
+        self.userAgent = userAgent
+        self.type = type
+        self.username = username
+        self.password = password
+        self.token = token
     }
 }
 
@@ -1661,6 +1706,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     public var theme: String
     public var oledBlack: Bool
     public var proxyUrl: String
+    public var tvboxUseProxy: Bool
     public var skipLive: Bool
     public var autoNext: Bool
     public var danmaku: Bool
@@ -1684,6 +1730,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         theme: String = "dark",
         oledBlack: Bool = false,
         proxyUrl: String = "",
+        tvboxUseProxy: Bool = false,
         skipLive: Bool = false,
         autoNext: Bool = true,
         danmaku: Bool = true,
@@ -1704,6 +1751,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         knownModes: [CoreMode] = []
     ) {
         self.theme = theme; self.oledBlack = oledBlack; self.proxyUrl = proxyUrl
+        self.tvboxUseProxy = tvboxUseProxy
         self.skipLive = skipLive; self.autoNext = autoNext; self.danmaku = danmaku
         self.danmakuDensity = danmakuDensity; self.danmakuSize = danmakuSize
         self.danmakuOpacity = danmakuOpacity; self.danmakuArea = danmakuArea
@@ -1716,7 +1764,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, oledBlack, proxyUrl, skipLive, autoNext, danmaku
+        case theme, oledBlack, proxyUrl, tvboxUseProxy, skipLive, autoNext, danmaku
         case danmakuDensity, danmakuSize, danmakuOpacity, danmakuArea, danmakuBlock
         case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro
         case tiktokRegion, defaultMode, preferredQuality, hiddenModes, newModesDisabled, knownModes
@@ -1727,6 +1775,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? "dark"
         oledBlack = try c.decodeIfPresent(Bool.self, forKey: .oledBlack) ?? false
         proxyUrl = try c.decodeIfPresent(String.self, forKey: .proxyUrl) ?? ""
+        tvboxUseProxy = try c.decodeIfPresent(Bool.self, forKey: .tvboxUseProxy) ?? false
         skipLive = try c.decodeIfPresent(Bool.self, forKey: .skipLive) ?? false
         autoNext = try c.decodeIfPresent(Bool.self, forKey: .autoNext) ?? true
         danmaku = try c.decodeIfPresent(Bool.self, forKey: .danmaku) ?? true
@@ -1818,6 +1867,66 @@ public struct PairResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct SavedCompanion: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { peerId.isEmpty ? "\(host):\(port)" : peerId }
+    public var peerId: String
+    public var peerName: String
+    public var host: String
+    public var port: Int
+    public var version: String
+    public var active: Bool
+    public var online: Bool
+    public var capabilities: [String]
+    public var lastSyncAt: String
+    public var hasSnapshot: Bool
+    public var snapshotFiles: Int
+
+    public init(
+        peerId: String = "",
+        peerName: String = "",
+        host: String = "",
+        port: Int = 0,
+        version: String = "",
+        active: Bool = false,
+        online: Bool = false,
+        capabilities: [String] = [],
+        lastSyncAt: String = "",
+        hasSnapshot: Bool = false,
+        snapshotFiles: Int = 0
+    ) {
+        self.peerId = peerId
+        self.peerName = peerName
+        self.host = host
+        self.port = port
+        self.version = version
+        self.active = active
+        self.online = online
+        self.capabilities = capabilities
+        self.lastSyncAt = lastSyncAt
+        self.hasSnapshot = hasSnapshot
+        self.snapshotFiles = snapshotFiles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case peerId, peerName, host, port, version, active, online, capabilities, lastSyncAt, hasSnapshot, snapshotFiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        peerId = try c.decodeIfPresent(String.self, forKey: .peerId) ?? ""
+        peerName = try c.decodeIfPresent(String.self, forKey: .peerName) ?? ""
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        lastSyncAt = try c.decodeIfPresent(String.self, forKey: .lastSyncAt) ?? ""
+        hasSnapshot = try c.decodeIfPresent(Bool.self, forKey: .hasSnapshot) ?? false
+        snapshotFiles = try c.decodeIfPresent(Int.self, forKey: .snapshotFiles) ?? 0
+    }
+}
+
 public struct CompanionStatus: Codable, Equatable, Sendable {
     public var paired: Bool
     public var online: Bool
@@ -1827,6 +1936,7 @@ public struct CompanionStatus: Codable, Equatable, Sendable {
     public var port: Int
     public var capabilities: [String]
     public var lastSyncAt: String
+    public var saved: [SavedCompanion]
 
     public init(
         paired: Bool = false,
@@ -1836,7 +1946,8 @@ public struct CompanionStatus: Codable, Equatable, Sendable {
         host: String = "",
         port: Int = 0,
         capabilities: [String] = [],
-        lastSyncAt: String = ""
+        lastSyncAt: String = "",
+        saved: [SavedCompanion] = []
     ) {
         self.paired = paired
         self.online = online
@@ -1846,10 +1957,11 @@ public struct CompanionStatus: Codable, Equatable, Sendable {
         self.port = port
         self.capabilities = capabilities
         self.lastSyncAt = lastSyncAt
+        self.saved = saved
     }
 
     enum CodingKeys: String, CodingKey {
-        case paired, online, peerId, peerName, host, port, capabilities, lastSyncAt
+        case paired, online, peerId, peerName, host, port, capabilities, lastSyncAt, saved
     }
 
     public init(from decoder: Decoder) throws {
@@ -1861,6 +1973,54 @@ public struct CompanionStatus: Codable, Equatable, Sendable {
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
         capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        lastSyncAt = try c.decodeIfPresent(String.self, forKey: .lastSyncAt) ?? ""
+        saved = try c.decodeIfPresent([SavedCompanion].self, forKey: .saved) ?? []
+    }
+}
+
+public struct ActivateCompanionRequest: Codable, Equatable, Sendable {
+    public var peerId: String
+
+    public init(peerId: String) {
+        self.peerId = peerId
+    }
+}
+
+public struct ActivateCompanionResult: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var peerId: String
+    public var peerName: String
+    public var online: Bool
+    public var appliedSnapshot: Bool
+    public var lastSyncAt: String
+
+    public init(
+        ok: Bool = false,
+        peerId: String = "",
+        peerName: String = "",
+        online: Bool = false,
+        appliedSnapshot: Bool = false,
+        lastSyncAt: String = ""
+    ) {
+        self.ok = ok
+        self.peerId = peerId
+        self.peerName = peerName
+        self.online = online
+        self.appliedSnapshot = appliedSnapshot
+        self.lastSyncAt = lastSyncAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, peerId, peerName, online, appliedSnapshot, lastSyncAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        peerId = try c.decodeIfPresent(String.self, forKey: .peerId) ?? ""
+        peerName = try c.decodeIfPresent(String.self, forKey: .peerName) ?? ""
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+        appliedSnapshot = try c.decodeIfPresent(Bool.self, forKey: .appliedSnapshot) ?? false
         lastSyncAt = try c.decodeIfPresent(String.self, forKey: .lastSyncAt) ?? ""
     }
 }

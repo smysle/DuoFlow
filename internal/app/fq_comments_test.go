@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -485,5 +488,374 @@ func TestFQCustomBookSourceGracefullyDisablesAppComments(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("仅内置番茄小说书源支持同步 App 评论") {
 		t.Fatalf("expected custom source notice in reader comments drawer, got %q", tt.Texts())
+	}
+}
+
+func TestFQReaderCommentSummaryDoesNotMutateParagraphTextOrLayout(t *testing.T) {
+	a, tt := newFQTestApp(t, nil)
+	tt.SetSize(1080, 640)
+	a.switchMode(modeFanqie)
+
+	const (
+		bookID = "7143038691944959099"
+		itemID = "7173216089122439099"
+	)
+	paras := make([]string, 40)
+	for i := range paras {
+		paras[i] = fmt.Sprintf("第%d段测试正文内容，用于验证段评汇总异步到达时不会改写段落文本或触发整章重排。", i+1)
+	}
+
+	f := a.ensureFQ()
+	f.push(&fqPage{kind: fqPageReader, title: "阅读"})
+	rd := &f.reader
+	rd.sourceID = fq.BuiltinSourceID
+	rd.bookID = bookID
+	rd.itemID = itemID
+	rd.order = 1
+	rd.chapter = &fq.ChapterContent{
+		SourceID:   fq.BuiltinSourceID,
+		BookID:     bookID,
+		ItemID:     itemID,
+		Title:      "第一章 稳定排版测试",
+		Paragraphs: paras,
+	}
+	tt.Frame()
+	tt.Frame()
+
+	p0Shown := "\u3000\u3000" + paras[0]
+	p1Shown := "\u3000\u3000" + paras[1]
+	p0Before, ok := tt.Find(p0Shown)
+	if !ok {
+		t.Fatalf("missing paragraph 0 before summary: %q", tt.Texts())
+	}
+	p1Before, ok := tt.Find(p1Shown)
+	if !ok {
+		t.Fatalf("missing paragraph 1 before summary")
+	}
+
+	// Simulate async ChapterCommentSummary arriving mid-scroll for all 40 paragraphs.
+	sum := &fq.ChapterCommentSummary{
+		ItemID:     itemID,
+		Paragraphs: make(map[int]fq.ParagraphCommentMeta, len(paras)),
+	}
+	for i := range paras {
+		sum.Paragraphs[i] = fq.ParagraphCommentMeta{Count: 100 + i, IsAuthorComment: i == 0}
+	}
+	rd.comments.summary = sum
+	rd.comments.summaryItemID = itemID
+	tt.Frame()
+
+	// Paragraph text must never be mutated with trailing NBSP padding, and bounds must stay identical.
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "\u00a0") {
+			t.Fatalf("rendered text unexpectedly contains NBSP trailing reserve: %q", txt)
+		}
+	}
+	p0After, ok := tt.Find(p0Shown)
+	if !ok {
+		t.Fatalf("paragraph 0 text mutated after summary loaded")
+	}
+	p1After, ok := tt.Find(p1Shown)
+	if !ok {
+		t.Fatalf("paragraph 1 text mutated after summary loaded")
+	}
+	if p0After != p0Before || p1After != p1Before {
+		t.Fatalf("paragraph bounds shifted after summary loaded: p0 %+v->%+v, p1 %+v->%+v", p0Before, p0After, p1Before, p1After)
+	}
+
+	// Visible paragraph bubble sits in the right gutter without overlapping text and is clickable.
+	b0, ok := tt.Find("段评 100")
+	if !ok {
+		t.Fatalf("missing visible paragraph 0 comment bubble: %q", tt.Texts())
+	}
+	if b0.X < p0After.X+p0After.W-0.5 {
+		t.Fatalf("paragraph 0 bubble overlaps text: bubble=%+v para=%+v", b0, p0After)
+	}
+	if b0.X+b0.W > 1080.5 {
+		t.Fatalf("paragraph 0 bubble overflows viewport: %+v", b0)
+	}
+	tt.Click("段评 100")
+	tt.Frame()
+	if !rd.comments.open || rd.comments.scope != fqCommentScopePara || rd.comments.paraIdx != 0 {
+		t.Fatalf("clicking paragraph 0 bubble did not open para 0 comments: open=%v scope=%v paraIdx=%d",
+			rd.comments.open, rd.comments.scope, rd.comments.paraIdx)
+	}
+	rd.comments.open = false
+	tt.Frame()
+
+	// Far off-screen paragraph bubble should stay unmounted while at top of chapter,
+	// and appear once scrolled into range.
+	lastIdx := len(paras) - 1
+	lastBubble := fmt.Sprintf("段评 %d", 100+lastIdx)
+	if rd.paraMeasured && rd.paraY[lastIdx] > rd.scroll.Y+2*rd.viewportH {
+		if _, ok := tt.Find(lastBubble); ok {
+			t.Fatalf("off-screen bubble %q should not be mounted while scrolled at top", lastBubble)
+		}
+		rd.scroll.Y = rd.scroll.MaxY
+		tt.Frame()
+		if _, ok := tt.Find(lastBubble); !ok {
+			t.Fatalf("bubble %q did not appear after scrolling to bottom", lastBubble)
+		}
+	}
+}
+
+func TestFQCommentsCenteredModalBackdropCloseAndNoBodyShift(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		bookID = "7143038691944959101"
+		itemID = "7173216089122439101"
+	)
+	paras := []string{
+		"第一段正文用于验证居中弹窗模式打开与关闭评论窗口时，不会挤压或重排正文排版。",
+		"第二段正文继续保持居中版心宽度不变。",
+	}
+
+	a, tt := newFQTestApp(t, nil)
+	a.loadSettings(filepath.Join(t.TempDir(), "settings.json"))
+	tt.SetSize(1080, 720)
+	a.switchMode(modeFanqie)
+
+	f := a.ensureFQ()
+	f.push(&fqPage{kind: fqPageReader, title: "阅读"})
+	rd := &f.reader
+	rd.sourceID = fq.BuiltinSourceID
+	rd.bookID = bookID
+	rd.itemID = itemID
+	rd.order = 1
+	rd.chapter = &fq.ChapterContent{
+		SourceID:   fq.BuiltinSourceID,
+		BookID:     bookID,
+		ItemID:     itemID,
+		Title:      "第一章 居中弹窗测试",
+		Paragraphs: paras,
+	}
+	rd.comments.summary = &fq.ChapterCommentSummary{
+		ItemID:     itemID,
+		TotalCount: 24,
+		Paragraphs: map[int]fq.ParagraphCommentMeta{
+			0: {Count: 24},
+		},
+	}
+	rd.comments.summaryItemID = itemID
+	tt.Frame()
+
+	if got := a.fqCommentsLayoutValue(); got != fqCommentsLayoutModal {
+		t.Fatalf("default fqCommentsLayout = %q, want %q", got, fqCommentsLayoutModal)
+	}
+
+	p0Shown := "\u3000\u3000" + paras[0]
+	p1Shown := "\u3000\u3000" + paras[1]
+	p0Before, ok := tt.Find(p0Shown)
+	if !ok {
+		t.Fatalf("missing paragraph 0 before opening modal: %q", tt.Texts())
+	}
+	p1Before, ok := tt.Find(p1Shown)
+	if !ok {
+		t.Fatalf("missing paragraph 1 before opening modal: %q", tt.Texts())
+	}
+
+	// Open comments modal on book scope first: zero pixel shift on any paragraph behind it.
+	rd.comments.scope = fqCommentScopeBook
+	rd.comments.scopeSet = true
+	tt.Key(0, ui.KeyC)
+	tt.Frame()
+	if !rd.comments.open {
+		t.Fatal("expected shortcut C to open comments modal")
+	}
+	if p0Book, ok := tt.Find(p0Shown); !ok || p0Book != p0Before {
+		t.Fatalf("opening modal shifted paragraph 0: before=%+v after=%+v", p0Before, p0Book)
+	}
+	if p1Book, ok := tt.Find(p1Shown); !ok || p1Book != p1Before {
+		t.Fatalf("opening modal shifted paragraph 1: before=%+v after=%+v", p1Before, p1Book)
+	}
+	a.fqReaderCloseComments()
+	tt.Frame()
+
+	// Open paragraph comments via inline bubble -> centered modal appears without shrinking reading column.
+	if err := tt.Click("段评 24"); err != nil {
+		t.Fatalf("click bubble: %v", err)
+	}
+	tt.Frame()
+	if !rd.comments.open {
+		t.Fatal("expected comments modal to open")
+	}
+
+	modalRect, ok := tt.Find("评论窗口")
+	if !ok {
+		t.Fatalf("expected centered modal dialog '评论窗口', texts=%q", tt.Texts())
+	}
+	if math.Abs(float64(modalRect.W-560)) > 2 || math.Abs(float64(modalRect.H-640)) > 2 {
+		t.Fatalf("modal size = %.1fx%.1f, want ~560x640", modalRect.W, modalRect.H)
+	}
+	centerX := modalRect.X + modalRect.W/2
+	centerY := modalRect.Y + modalRect.H/2
+	if math.Abs(float64(centerX-540)) > 4 || math.Abs(float64(centerY-360)) > 4 {
+		t.Fatalf("modal center = (%.1f, %.1f), want ~(540, 360)", centerX, centerY)
+	}
+
+	p1After, ok := tt.Find(p1Shown)
+	if !ok {
+		t.Fatal("missing paragraph 1 while modal is open")
+	}
+	if p1After.X != p1Before.X || p1After.W != p1Before.W {
+		t.Fatalf("modal changed reading column horizontal layout: before=%+v after=%+v", p1Before, p1After)
+	}
+
+	// Clicking blank area inside the modal card must NOT close it.
+	tt.ClickAt(modalRect.X+modalRect.W/2, modalRect.Y+modalRect.H-20)
+	tt.Frame()
+	if !rd.comments.open {
+		t.Fatal("clicking inside modal card unexpectedly closed comments")
+	}
+
+	// Clicking an interactive tab inside the modal keeps it open and switches scope.
+	if err := tt.Click("书评"); err != nil {
+		t.Fatalf("click 书评 tab inside modal: %v", err)
+	}
+	tt.Frame()
+	if !rd.comments.open || rd.comments.scope != fqCommentScopeBook {
+		t.Fatalf("expected modal open on book scope, open=%v scope=%v", rd.comments.open, rd.comments.scope)
+	}
+
+	// Clicking the blank backdrop outside the centered modal immediately closes it.
+	tt.ClickAt(12, 12)
+	tt.Frame()
+	if rd.comments.open {
+		t.Fatal("clicking backdrop scrim outside modal did not close comments")
+	}
+
+	// Re-open and verify Escape also closes the centered modal.
+	tt.Key(0, ui.KeyC)
+	tt.Frame()
+	if !rd.comments.open {
+		t.Fatal("shortcut C did not reopen comments modal")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if rd.comments.open {
+		t.Fatal("Escape did not close comments modal")
+	}
+}
+
+func TestFQCommentsLayoutModeSwitchAndPersistence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	const (
+		bookID = "7143038691944959102"
+		itemID = "7173216089122439102"
+	)
+	paras := []string{"一段足够长的小说正文内容，用于观察切换到右侧停靠栏时正文版心位置的变化。"}
+
+	a, tt := newFQTestApp(t, nil)
+	a.loadSettings(settingsPath)
+	tt.SetSize(1080, 720)
+	a.switchMode(modeFanqie)
+
+	f := a.ensureFQ()
+	f.push(&fqPage{kind: fqPageReader, title: "阅读"})
+	rd := &f.reader
+	rd.sourceID = fq.BuiltinSourceID
+	rd.bookID = bookID
+	rd.itemID = itemID
+	rd.order = 1
+	rd.chapter = &fq.ChapterContent{
+		SourceID:   fq.BuiltinSourceID,
+		BookID:     bookID,
+		ItemID:     itemID,
+		Title:      "第二章 布局切换测试",
+		Paragraphs: paras,
+	}
+	tt.Frame()
+
+	p0Shown := "\u3000\u3000" + paras[0]
+	p0Modal, ok := tt.Find(p0Shown)
+	if !ok {
+		t.Fatalf("missing paragraph 0: %q", tt.Texts())
+	}
+
+	// Open comments in default modal mode, then switch to right-docked mode via header button.
+	a.fqReaderToggleComments()
+	tt.Frame()
+	if _, ok := tt.Find("评论窗口"); !ok {
+		t.Fatal("expected centered modal before switching to docked")
+	}
+	if err := tt.Click("切换为右侧栏"); err != nil {
+		t.Fatalf("click header switch to docked: %v", err)
+	}
+	tt.Frame()
+	if a.fqCommentsLayoutValue() != fqCommentsLayoutDocked {
+		t.Fatalf("layout = %q, want %q", a.fqCommentsLayoutValue(), fqCommentsLayoutDocked)
+	}
+	if _, ok := tt.Find("评论窗口"); ok {
+		t.Fatal("centered modal should not be shown after switching to docked mode")
+	}
+	if _, ok := tt.Find("切换为居中弹窗"); !ok {
+		t.Fatalf("expected docked header toggle '切换为居中弹窗', texts=%q", tt.Texts())
+	}
+	p0Docked, ok := tt.Find(p0Shown)
+	if !ok {
+		t.Fatal("missing paragraph 0 in docked mode")
+	}
+	if p0Docked.X >= p0Modal.X-1 {
+		t.Fatalf("expected docked sidebar to shrink reading stage width: modalX=%.1f dockedX=%.1f", p0Modal.X, p0Docked.X)
+	}
+
+	// Verify persistence of docked layout across saveSettings / loadSettings.
+	flushTestSettings(t, a)
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"fqCommentsLayout": "docked"`) {
+		t.Fatalf("settings.json missing fqCommentsLayout=docked:\n%s", raw)
+	}
+	reloaded := &app{}
+	reloaded.loadSettings(settingsPath)
+	if reloaded.fqCommentsLayoutValue() != fqCommentsLayoutDocked {
+		t.Fatalf("reloaded layout = %q, want %q", reloaded.fqCommentsLayoutValue(), fqCommentsLayoutDocked)
+	}
+
+	// Switch back to centered modal via the docked header button, then toggle via 排版设置 popover.
+	if err := tt.Click("切换为居中弹窗"); err != nil {
+		t.Fatalf("click header switch to modal: %v", err)
+	}
+	tt.Frame()
+	if a.fqCommentsLayoutValue() != fqCommentsLayoutModal {
+		t.Fatalf("layout after header toggle back = %q, want %q", a.fqCommentsLayoutValue(), fqCommentsLayoutModal)
+	}
+	if _, ok := tt.Find("评论窗口"); !ok {
+		t.Fatal("expected centered modal to reappear after switching back")
+	}
+
+	// Close modal, open 排版 popover, and switch layout using 评论位置 segmented row.
+	a.fqReaderCloseComments()
+	tt.Frame()
+	if err := tt.Click("排版"); err != nil {
+		t.Fatalf("click 排版: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("评论位置") || !tt.HasText("居中弹窗") || !tt.HasText("右侧栏") {
+		t.Fatalf("排版 popover missing 评论位置 controls, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("右侧栏"); err != nil {
+		t.Fatalf("click 右侧栏 in 排版 popover: %v", err)
+	}
+	tt.Frame()
+	if a.fqCommentsLayoutValue() != fqCommentsLayoutDocked {
+		t.Fatalf("layout after clicking 右侧栏 = %q, want docked", a.fqCommentsLayoutValue())
+	}
+	if err := tt.Click("居中弹窗"); err != nil {
+		t.Fatalf("click 居中弹窗 in 排版 popover: %v", err)
+	}
+	tt.Frame()
+	if a.fqCommentsLayoutValue() != fqCommentsLayoutModal {
+		t.Fatalf("layout after clicking 居中弹窗 = %q, want modal", a.fqCommentsLayoutValue())
+	}
+
+	flushTestSettings(t, a)
+	reloadedDefault := &app{}
+	reloadedDefault.loadSettings(settingsPath)
+	if reloadedDefault.fqCommentsLayoutValue() != fqCommentsLayoutModal {
+		t.Fatalf("reloaded default layout = %q, want modal", reloadedDefault.fqCommentsLayoutValue())
 	}
 }

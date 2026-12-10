@@ -343,7 +343,14 @@ func (s *Service) BookComments(ctx context.Context, bookID, cursor string, sort 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return CommentPage{}, fmt.Errorf("fq: book comments HTTP %d", resp.StatusCode)
 	}
-	return parseFQCommentListResponse(raw, bookID, bookID, cursor, BookCommentGroupType, BookCommentType, -1, true)
+	page, err := parseFQCommentListResponse(raw, bookID, bookID, cursor, BookCommentGroupType, BookCommentType, -1, true)
+	if err != nil {
+		return CommentPage{}, err
+	}
+	if page.Score != "" {
+		page.Score = s.RecordBookScore(BuiltinSourceID, bookID, page.Score)
+	}
+	return page, nil
 }
 
 // ChapterCommentSummary fetches per-paragraph and chapter-title comment counts
@@ -817,6 +824,9 @@ func parseFQCommentListResponse(raw []byte, bookID, groupID, cursor string, grou
 		}
 		if s == "0" || strings.HasPrefix(s, "-") {
 			s = ""
+		}
+		if norm := NormalizeBookScore(s); norm != "" {
+			s = norm
 		}
 		page.Score = s
 		cnt, _ := rowInt64(extra, "score_cnt")

@@ -189,7 +189,25 @@ class ContractJsonTest {
 
         val compStatus = fixture("companionStatus", CompanionStatus.serializer())
         assertTrue(compStatus.paired && compStatus.online)
+        assertEquals("192.168.1.10", compStatus.host)
+        assertEquals(43220, compStatus.port)
         assertEquals(listOf("handoff", "history"), compStatus.capabilities)
+        assertEquals(2, compStatus.saved.size)
+        val saved0: SavedCompanion = compStatus.saved[0]
+        assertTrue(saved0.active && saved0.online && saved0.hasSnapshot)
+        assertEquals(3, saved0.snapshotFiles)
+        val saved1: SavedCompanion = compStatus.saved[1]
+        assertEquals("peer-2", saved1.peerId)
+        assertEquals("MyDouyin NAS", saved1.peerName)
+        assertFalse(saved1.active)
+        assertTrue(saved1.hasSnapshot)
+        assertEquals(2, saved1.snapshotFiles)
+
+        val activateReq = fixture("activateCompanionRequest", ActivateCompanionRequest.serializer())
+        assertEquals("peer-2", activateReq.peerId)
+        val activateRes = fixture("activateCompanionResult", ActivateCompanionResult.serializer())
+        assertTrue(activateRes.ok && activateRes.appliedSnapshot && !activateRes.online)
+        assertEquals("MyDouyin NAS", activateRes.peerName)
     }
 
     @Test
@@ -267,6 +285,7 @@ class ContractJsonTest {
         val s = CoreJson.decodeFromString(TvSettings.serializer(), core.toString())
         assertEquals(listOf("剧透"), s.danmakuBlock)
         assertEquals(Mode.TVBOX, s.defaultMode)
+        assertFalse(s.tvboxUseProxy)
         assertEquals("1080P", s.preferredQuality)
         assertEquals(listOf(Mode.TIKTOK), s.hiddenModes)
         assertTrue(s.newModesDisabled)
@@ -279,9 +298,10 @@ class ContractJsonTest {
             if (a != null && b != null) assertEquals(k, a, b, 1e-6) else assertEquals(k, v, back[k])
         }
 
-        // Legacy JSON without #414 visibility fields still decodes cleanly to defaults.
+        // Legacy JSON without #414 visibility or #494 tvboxUseProxy fields still decodes cleanly to defaults.
         val legacy = CoreJson.decodeFromString(TvSettings.serializer(), """{"theme":"dark","defaultMode":"bili"}""")
         assertEquals(Mode.BILI, legacy.defaultMode)
+        assertFalse(legacy.tvboxUseProxy)
         assertTrue(legacy.hiddenModes.isEmpty())
         assertFalse(legacy.newModesDisabled)
         assertTrue(legacy.knownModes.isEmpty())
@@ -448,5 +468,35 @@ class ContractJsonTest {
         )
         assertEquals(nova, roundTripped.defaultMode)
         assertTrue(nova in roundTripped.knownModes)
+    }
+
+    @Test
+    fun tvboxAddSourceAndCustomUserAgentRoundTrip() {
+        val req = AddSourceRequest(
+            kind = "live",
+            name = "家用直播",
+            url = "https://iptv.example/live.m3u",
+            userAgent = "AptvPlayer/1.4.10",
+        )
+        val encoded = CoreJson.encodeToString(AddSourceRequest.serializer(), req)
+        val reqObj = CoreJson.parseToJsonElement(encoded).jsonObject
+        assertEquals("live", reqObj["kind"]!!.jsonPrimitive.content)
+        assertEquals("AptvPlayer/1.4.10", reqObj["userAgent"]!!.jsonPrimitive.content)
+        assertEquals(req, CoreJson.decodeFromString(AddSourceRequest.serializer(), encoded))
+
+        val res = CoreJson.decodeFromString(
+            AddSourceResult.serializer(),
+            """{"id":"live-1","kind":"live","name":"家用直播"}""",
+        )
+        assertEquals("live-1", res.id)
+        assertEquals("live", res.kind)
+        assertEquals("家用直播", res.name)
+
+        val sources = CoreJson.decodeFromString(
+            TvboxSources.serializer(),
+            """{"subscriptions":[{"id":"sub-1","name":"订阅","url":"https://box.example/tv.json","userAgent":"SubUA/1.0","active":true}],"disks":[],"lives":[{"id":"live-1","name":"家用直播","url":"https://iptv.example/live.m3u","userAgent":"AptvPlayer/1.4.10","fromSub":false}],"activeSubId":"sub-1","tmdbKey":""}""",
+        )
+        assertEquals("SubUA/1.0", sources.subscriptions.single().userAgent)
+        assertEquals("AptvPlayer/1.4.10", sources.lives.single().userAgent)
     }
 }

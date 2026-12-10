@@ -11,9 +11,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/hub"
 )
 
 // A failed page keeps its cursor: the retry gets the page, not 列表已过期 (#267).
@@ -122,19 +128,28 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 }
 
 type fakeDYAPI struct {
-	videoPages [][]dy.Video
-	videoErr   error
-	livePages  [][]dy.Video
-	liveErr    error
-	users      []dy.User
-	usersErr   error
-	profiles   map[string]dy.User
-	profileErr error
-	postPages  map[string][][]dy.Video
-	postErr    error
+	followPages  [][]dy.Video
+	followErr    error
+	followLive   []dy.Video
+	followLiveEr error
+	historyPages [][]dy.Video
+	historyErr   error
+	liveRooms    map[string]dy.Video
+	liveRoomErr  error
+	videoPages   [][]dy.Video
+	videoErr     error
+	livePages    [][]dy.Video
+	liveErr      error
+	users        []dy.User
+	usersErr     error
+	profiles     map[string]dy.User
+	profileErr   error
+	postPages    map[string][][]dy.Video
+	postErr      error
 
-	profileCalls int
-	followCalls  []struct {
+	profileCalls  int
+	liveRoomCalls int
+	followCalls   []struct {
 		uid, sec string
 		on       bool
 	}
@@ -153,6 +168,29 @@ func slicePager(pages [][]dy.Video, err error) dy.Pager[dy.Video] {
 		idx++
 		return p, nil
 	}
+}
+
+func (f *fakeDYAPI) FollowFeed() dy.Pager[dy.Video] {
+	return slicePager(f.followPages, f.followErr)
+}
+
+func (f *fakeDYAPI) FollowLive() ([]dy.Video, error) {
+	return f.followLive, f.followLiveEr
+}
+
+func (f *fakeDYAPI) History() dy.Pager[dy.Video] {
+	return slicePager(f.historyPages, f.historyErr)
+}
+
+func (f *fakeDYAPI) LiveRoom(_ context.Context, webRID string) (dy.Video, error) {
+	f.liveRoomCalls++
+	if f.liveRoomErr != nil {
+		return dy.Video{}, f.liveRoomErr
+	}
+	if v, ok := f.liveRooms[webRID]; ok {
+		return v, nil
+	}
+	return dy.Video{}, dy.ErrLiveEnded
 }
 
 func (f *fakeDYAPI) SearchGeneralElseVideos(string) dy.Pager[dy.Video] {
@@ -443,5 +481,640 @@ func TestDouyinSearchAndAuthorFeedHTTP(t *testing.T) {
 	}
 	if feed.Hero == nil || feed.Hero.Title != "猫奴" || len(feed.Items) != 4 {
 		t.Fatalf("unexpected author feed: hero=%+v items=%d", feed.Hero, len(feed.Items))
+	}
+}
+
+type tracingDYAPI struct {
+	mu           sync.Mutex
+	inFlight     atomic.Int32
+	maxInFlight  atomic.Int32
+	order        []string
+	videoPages   func(q string) dy.Pager[dy.Video]
+	usersFn      func(q string) ([]dy.User, error)
+	livePages    func(q string) dy.Pager[dy.Video]
+	usersCalls   int
+	liveCalls    int
+	videoQueries []string
+}
+
+func (f *tracingDYAPI) enter(name string) func() {
+	cur := f.inFlight.Add(1)
+	for {
+		prev := f.maxInFlight.Load()
+		if cur <= prev || f.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	f.mu.Lock()
+	f.order = append(f.order, name)
+	f.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	return func() { f.inFlight.Add(-1) }
+}
+
+func (f *tracingDYAPI) SearchGeneralElseVideos(q string) dy.Pager[dy.Video] {
+	f.mu.Lock()
+	f.videoQueries = append(f.videoQueries, q)
+	f.mu.Unlock()
+	base := f.videoPages(q)
+	return func() ([]dy.Video, error) {
+		defer f.enter("videos:" + q)()
+		return base()
+	}
+}
+
+func (f *tracingDYAPI) SearchUsers(q string) ([]dy.User, error) {
+	defer f.enter("users:" + q)()
+	f.mu.Lock()
+	f.usersCalls++
+	f.mu.Unlock()
+	return f.usersFn(q)
+}
+
+func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
+	f.mu.Lock()
+	f.liveCalls++
+	f.mu.Unlock()
+	base := f.livePages(q)
+	return func() ([]dy.Video, error) {
+		defer f.enter("live:" + q)()
+		return base()
+	}
+}
+
+func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]  { return slicePager(nil, nil) }
+func (f *tracingDYAPI) FollowLive() ([]dy.Video, error) { return nil, nil }
+func (f *tracingDYAPI) History() dy.Pager[dy.Video]     { return slicePager(nil, nil) }
+func (f *tracingDYAPI) LiveRoom(context.Context, string) (dy.Video, error) {
+	return dy.Video{}, errors.New("unused")
+}
+func (f *tracingDYAPI) Profile(string) (dy.User, error) { return dy.User{}, errors.New("unused") }
+func (f *tracingDYAPI) Posts(string) dy.Pager[dy.Video] { return slicePager(nil, nil) }
+func (f *tracingDYAPI) SetFollowed(string, string, bool) (int, error) {
+	return 0, errors.New("unused")
+}
+
+// #459: SearchMulti serializes video -> users -> live instead of fanning out
+// simultaneous signed requests, puts throttled aux endpoints on cooldown when
+// ErrVerify fires, skips live in the same search after a users verify block,
+// and still surfaces videos + user-embedded live rooms on consecutive searches.
+func TestDouyinSearchMultiSerializesAndCoolsDownAuxVerify(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	usersErr := error(nil)
+	liveErr := error(nil)
+	userLive := dy.Video{
+		ID: "live:r-user", Desc: "博主直播", Author: "主播甲", AuthorID: "sec-u1",
+		Live: &dy.Live{RoomID: "r-user", WebRID: "w-user", Viewers: "321", HLS: "https://example.com/u.m3u8"},
+	}
+	api := &tracingDYAPI{
+		videoPages: func(q string) dy.Pager[dy.Video] {
+			return slicePager([][]dy.Video{makeDYVideos(q+"-", 1, 12)}, nil)
+		},
+		usersFn: func(q string) ([]dy.User, error) {
+			if usersErr != nil {
+				return nil, usersErr
+			}
+			return []dy.User{{ID: "sec-u1", UID: "1", Name: "主播甲", Live: &userLive}}, nil
+		},
+		livePages: func(q string) dy.Pager[dy.Video] {
+			if liveErr != nil {
+				return slicePager(nil, liveErr)
+			}
+			return slicePager([][]dy.Video{{userLive}}, nil)
+		},
+	}
+	m := newTestDYMode(t, api, true)
+	m.nowFunc = func() time.Time { return now }
+
+	// Search 1: runs videos, then users, then live sequentially (never >1 in flight)
+	// and deduplicates userLive returned by both users and live search.
+	secs, err := m.SearchMulti(t.Context(), "猫", "")
+	if err != nil {
+		t.Fatalf("search 1: %v", err)
+	}
+	if api.maxInFlight.Load() != 1 {
+		t.Fatalf("maxInFlight = %d, want 1 (no simultaneous fan-out)", api.maxInFlight.Load())
+	}
+	wantOrder := []string{"videos:猫", "users:猫", "live:猫"}
+	if !slices.Equal(api.order, wantOrder) {
+		t.Fatalf("call order = %v, want %v", api.order, wantOrder)
+	}
+	if len(secs) != 3 || secs[1].Kind != "live" || len(secs[1].Items) != 1 {
+		t.Fatalf("unexpected sections / live dedupe: %+v", secs)
+	}
+
+	// Search 2: SearchUsers hits ErrVerify -> skips SearchLive in this search and puts users on cooldown.
+	usersErr = dy.ErrVerify
+	api.order = nil
+	secs, err = m.SearchMulti(t.Context(), "狗", "")
+	if err != nil {
+		t.Fatalf("search 2 should keep videos when users hits verify: %v", err)
+	}
+	if len(secs) != 1 || secs[0].Kind != "video" || len(secs[0].Items) != 12 {
+		t.Fatalf("search 2 sections = %+v", secs)
+	}
+	if !slices.Equal(api.order, []string{"videos:狗", "users:狗"}) {
+		t.Fatalf("search 2 order = %v, want live skipped after users ErrVerify", api.order)
+	}
+
+	// Search 3 (during cooldown): skips SearchUsers completely, runs videos then live.
+	api.order = nil
+	liveErr = dy.ErrVerify
+	secs, err = m.SearchMulti(t.Context(), "鱼", "")
+	if err != nil || len(secs) != 1 || secs[0].Kind != "video" {
+		t.Fatalf("search 3 = %+v, %v", secs, err)
+	}
+	if !slices.Equal(api.order, []string{"videos:鱼", "live:鱼"}) {
+		t.Fatalf("search 3 order = %v, want users skipped on cooldown", api.order)
+	}
+
+	// Search 4 (both aux endpoints on cooldown): only video search runs.
+	api.order = nil
+	secs, err = m.SearchMulti(t.Context(), "鸟", "")
+	if err != nil || len(secs) != 1 || secs[0].Kind != "video" {
+		t.Fatalf("search 4 = %+v, %v", secs, err)
+	}
+	if !slices.Equal(api.order, []string{"videos:鸟"}) {
+		t.Fatalf("search 4 order = %v, want both aux skipped on cooldown", api.order)
+	}
+
+	// After cooldown expires, aux endpoints run again.
+	now = now.Add(dySearchAuxCooldown + time.Second)
+	usersErr, liveErr = nil, nil
+	api.order = nil
+	secs, err = m.SearchMulti(t.Context(), "花", "")
+	if err != nil || len(secs) != 3 {
+		t.Fatalf("search 5 after cooldown = %d sections, %v", len(secs), err)
+	}
+	if !slices.Equal(api.order, []string{"videos:花", "users:花", "live:花"}) {
+		t.Fatalf("search 5 order = %v", api.order)
+	}
+}
+
+// #459: SearchMulti returns ErrVerify directly without poking aux endpoints
+// when primary video search itself fails with ErrVerify, and preserves the
+// pagination cursor when a top-up fetch hits a transient error.
+func TestDouyinSearchMultiPrimaryVerifyAndCursorPreservation(t *testing.T) {
+	t.Run("primary ErrVerify short-circuits aux calls", func(t *testing.T) {
+		api := &tracingDYAPI{
+			videoPages: func(string) dy.Pager[dy.Video] { return slicePager(nil, dy.ErrVerify) },
+			usersFn:    func(string) ([]dy.User, error) { return nil, nil },
+			livePages:  func(string) dy.Pager[dy.Video] { return slicePager(nil, nil) },
+		}
+		m := newTestDYMode(t, api, true)
+		if _, err := m.SearchMulti(t.Context(), "猫", ""); err == nil {
+			t.Fatal("expected verify error")
+		}
+		if api.usersCalls != 0 || api.liveCalls != 0 {
+			t.Fatalf("aux endpoints should not be called after primary ErrVerify: users=%d live=%d", api.usersCalls, api.liveCalls)
+		}
+	})
+
+	t.Run("low-yield initial fetch keeps valid cursor if page 2 fails transiently", func(t *testing.T) {
+		calls := 0
+		api := &tracingDYAPI{
+			videoPages: func(string) dy.Pager[dy.Video] {
+				return func() ([]dy.Video, error) {
+					calls++
+					switch calls {
+					case 1:
+						return makeDYVideos("v", 1, 5), nil
+					case 2:
+						return nil, errors.New("temporary timeout")
+					case 3:
+						return makeDYVideos("v", 6, 7), nil
+					default:
+						return nil, nil
+					}
+				}
+			},
+			usersFn:   func(string) ([]dy.User, error) { return nil, nil },
+			livePages: func(string) dy.Pager[dy.Video] { return slicePager(nil, nil) },
+		}
+		m := newTestDYMode(t, api, true)
+
+		secs, err := m.SearchMulti(t.Context(), "稀缺", "")
+		if err != nil {
+			t.Fatalf("initial search failed: %v", err)
+		}
+		if len(secs) != 1 || len(secs[0].Items) != 5 || secs[0].NextCursor == "" {
+			t.Fatalf("expected 5 items with preserved cursor, got %+v", secs)
+		}
+
+		// Retrying with the returned cursor succeeds and yields page 2 items cleanly.
+		more, err := m.SearchMulti(t.Context(), "稀缺", secs[0].NextCursor)
+		if err != nil {
+			t.Fatalf("next page retry failed: %v", err)
+		}
+		if len(more) != 1 || len(more[0].Items) != 7 || more[0].Items[0].ID != "v6" {
+			t.Fatalf("unexpected retry page: %+v", more)
+		}
+	})
+}
+
+// #477: Android 9 WebViews can fail to boot creator.douyin.com's React bundle,
+// leaving LoginStateJS returning empty Src. QRPoll falls back from creator ->
+// sso.douyin.com direct QR -> www.douyin.com/user/self, and fails cleanly after
+// the empty-QR timeout instead of hanging forever.
+func TestDouyinQRFallbackToSSOAndConfirm(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	client, err := dy.NewAt(dir, &http.Transport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoStep := 0
+	var seenPages []string
+	m := &dyMode{
+		e:       &env{profileDir: dir, settings: openSettings(filepath.Join(dir, "settings.json"))},
+		c:       client,
+		pages:   newCursorPages[dy.Video](),
+		notes:   newCursorPages[dy.Comment](),
+		videos:  newVideoCache(),
+		users:   newUserCache(),
+		nowFunc: func() time.Time { return now },
+		qrEval: func(_ context.Context, pageURL, js string) (WebResult, error) {
+			seenPages = append(seenPages, pageURL)
+			switch {
+			case strings.HasPrefix(pageURL, "https://creator.douyin.com/"):
+				return WebResult{Value: []byte(`{"src":"","scanned":false,"expired":false,"verify":false}`)}, nil
+			case strings.HasPrefix(pageURL, "https://sso.douyin.com/"):
+				if strings.Contains(js, "/get_qrcode/") {
+					return WebResult{Value: []byte(`{"ok":true,"token":"tok-1","qrcode":"QUJD"}`)}, nil
+				}
+				ssoStep++
+				if ssoStep == 1 {
+					return WebResult{Value: []byte(`{"ok":true,"status":"2","redirectUrl":""}`)}, nil
+				}
+				return WebResult{Value: []byte(`{"ok":true,"status":"3","redirectUrl":"https://www.douyin.com/passport/sso/login?ticket=1"}`)}, nil
+			case strings.HasPrefix(pageURL, "https://www.douyin.com/passport/sso/login"):
+				return WebResult{Value: []byte(`true`)}, nil
+			case pageURL == dy.LoginURL:
+				return WebResult{
+					Value:   []byte(`"valid"`),
+					Cookies: []webCookie{{Name: "sessionid", Value: "sid-sso", Domain: ".douyin.com", Path: "/"}},
+				}, nil
+			default:
+				return WebResult{}, fmt.Errorf("unexpected page %s", pageURL)
+			}
+		},
+	}
+
+	start, err := m.QRStart(t.Context())
+	if err != nil {
+		t.Fatalf("QRStart: %v", err)
+	}
+	// Poll 1: creator returns empty -> stays waiting on creator.
+	p1, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || p1.Status != QRWaiting || p1.QRURL != "" {
+		t.Fatalf("poll 1 = %+v, %v", p1, err)
+	}
+	// Poll 2: creator empty again (2 empty polls) -> advances to SSO in the same poll and yields data URI QR.
+	now = now.Add(2 * time.Second)
+	p2, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || p2.Status != QRWaiting || p2.QRURL != "data:image/png;base64,QUJD" {
+		t.Fatalf("poll 2 = %+v, %v; want SSO data URI QR", p2, err)
+	}
+	// Poll 3: SSO reports scanned.
+	now = now.Add(2 * time.Second)
+	p3, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || p3.Status != QRScanned {
+		t.Fatalf("poll 3 = %+v, %v; want scanned", p3, err)
+	}
+	// Poll 4: SSO reports confirmed with redirect -> confirms LoginCheckJS and saves cookies.
+	now = now.Add(2 * time.Second)
+	p4, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || p4.Status != QRConfirmed {
+		t.Fatalf("poll 4 = %+v, %v; want confirmed", p4, err)
+	}
+	if !m.signedIn() {
+		t.Fatal("cookies were not saved after SSO confirmation")
+	}
+}
+
+func TestDouyinQRFallsBackToWebAndBoundsTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	var stages []string
+	webReturnQR := false
+	m := &dyMode{
+		e:       &env{profileDir: dir, settings: openSettings(filepath.Join(dir, "settings.json"))},
+		pages:   newCursorPages[dy.Video](),
+		notes:   newCursorPages[dy.Comment](),
+		videos:  newVideoCache(),
+		users:   newUserCache(),
+		nowFunc: func() time.Time { return now },
+		qrEval: func(_ context.Context, pageURL, _ string) (WebResult, error) {
+			stages = append(stages, pageURL)
+			if pageURL == dy.LoginURL && webReturnQR {
+				return WebResult{Value: []byte(`{"src":"data:image/png;base64,V0VC","scanned":false,"expired":false,"verify":false}`)}, nil
+			}
+			if strings.HasPrefix(pageURL, "https://sso.douyin.com/") {
+				return WebResult{Value: []byte(`{"ok":false,"errorCode":-1}`)}, nil
+			}
+			return WebResult{Value: []byte(`{"src":"","scanned":false,"expired":false,"verify":false}`)}, nil
+		},
+	}
+
+	// Case 1: creator fails empty -> SSO fails empty -> www.douyin.com/user/self succeeds.
+	webReturnQR = true
+	start, err := m.QRStart(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.QRPoll(t.Context(), start.SessionID) // creator #1
+	now = now.Add(2 * time.Second)
+	_, _ = m.QRPoll(t.Context(), start.SessionID) // creator #2 -> SSO #1
+	now = now.Add(2 * time.Second)
+	p, err := m.QRPoll(t.Context(), start.SessionID) // SSO #2 -> web LoginURL succeeds
+	if err != nil || p.Status != QRWaiting || p.QRURL != "data:image/png;base64,V0VC" {
+		t.Fatalf("web fallback poll = %+v, %v; stages=%v", p, err, stages)
+	}
+
+	// Case 2: all stages yield empty QR past 20s -> returns QRFailed with actionable guidance.
+	webReturnQR = false
+	start2, err := m.QRStart(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(dyQREmptyTimeout + time.Second)
+	failed, err := m.QRPoll(t.Context(), start2.SessionID)
+	if err != nil || failed.Status != QRFailed || !strings.Contains(failed.Message, "手机遥控") {
+		t.Fatalf("timeout poll = %+v, %v; want actionable QRFailed", failed, err)
+	}
+}
+
+// #459 / #467: 关注 channel prepends live followed creators (and survives FollowLive
+// errors), 关注直播 channel lists live followed creators, Play refreshes preview live
+// rooms and records them to hub history, and 历史 merges watched live rooms with badge.
+func TestDouyinFollowLivePlayAndHistoryMerge(t *testing.T) {
+	hls := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+	}))
+	t.Cleanup(hls.Close)
+
+	livePreview := dy.Video{
+		ID: "live:r1", Desc: "深夜聊天", Author: "主播甲", AuthorID: "sec-live1",
+		Avatar: "https://example.com/a.jpg", Cover: "https://example.com/live.jpg",
+		Live: &dy.Live{RoomID: "r1", WebRID: "w1", Viewers: "2.3万"},
+	}
+	liveFull := livePreview
+	liveFull.Live = &dy.Live{
+		RoomID: "r1", WebRID: "w1", Viewers: "2.3万",
+		HLS: hls.URL + "/live.m3u8", Streams: []dy.LiveStream{{Name: "蓝光", URL: hls.URL + "/live.m3u8", H264: true}},
+	}
+	api := &fakeDYAPI{
+		followLive:   []dy.Video{livePreview},
+		followPages:  [][]dy.Video{makeDYVideos("f", 1, 3)},
+		historyPages: [][]dy.Video{makeDYVideos("h", 1, 2)},
+		liveRooms:    map[string]dy.Video{"w1": liveFull},
+	}
+	m := newTestDYMode(t, api, true)
+	hlog, err := hub.OpenLog(filepath.Join(m.e.profileDir, "hub.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.e.hub = hlog
+
+	// 1. 关注 page 1 prepends live followed creator with 直播中 badge ahead of videos.
+	fp, err := m.Feed(t.Context(), FeedQuery{Channel: "follow"})
+	if err != nil {
+		t.Fatalf("follow feed: %v", err)
+	}
+	if len(fp.Items) != 4 || !fp.Items[0].IsLive || fp.Items[0].ID != "live:w1" || fp.Items[0].Badge != "直播中" {
+		t.Fatalf("follow feed items = %+v", fp.Items)
+	}
+
+	// 2. 关注直播 channel returns only live followed creators.
+	flp, err := m.Feed(t.Context(), FeedQuery{Channel: "follow_live"})
+	if err != nil || len(flp.Items) != 1 || flp.Items[0].ID != "live:w1" {
+		t.Fatalf("follow_live feed = %+v, %v", flp, err)
+	}
+
+	// 3. Playing the preview live card fetches fresh stream URLs via LiveRoom and records to hub.
+	scope := newScope(m.e)
+	t.Cleanup(scope.release)
+	sess, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: "live:w1"})
+	if err != nil || !sess.IsLive || api.liveRoomCalls != 1 {
+		t.Fatalf("play live preview = %+v, err=%v, liveRoomCalls=%d", sess, err, api.liveRoomCalls)
+	}
+
+	// 4. 历史 channel merges the watched Douyin live room at the top with 直播 badge.
+	hp, err := m.Feed(t.Context(), FeedQuery{Channel: "history"})
+	if err != nil {
+		t.Fatalf("history feed: %v", err)
+	}
+	if len(hp.Items) != 3 || !hp.Items[0].IsLive || hp.Items[0].ID != "live:w1" || hp.Items[0].Badge != "直播" {
+		t.Fatalf("history feed items = %+v", hp.Items)
+	}
+
+	// 5. If FollowLive fails with ErrVerify, 关注 feed still returns videos cleanly.
+	api.followLiveEr = dy.ErrVerify
+	fp2, err := m.Feed(t.Context(), FeedQuery{Channel: "follow"})
+	if err != nil || len(fp2.Items) != 3 || fp2.Items[0].IsLive {
+		t.Fatalf("follow feed should survive FollowLive verify error: %+v, %v", fp2.Items, err)
+	}
+}
+
+// #482: On HEVC-capable devices (Android TV), Douyin game live rooms whose high
+// tiers are HEVC and only 流畅 is H.264 must default to 原画 (not 流畅), match
+// remembered live quality to the nearest tier at or below when absent, and mark
+// the opened tier active whether HLS or FLV answered.
+func TestPlayLiveGameRoomDefaultsToOriginOnHEVCAndNearestQualityFallback(t *testing.T) {
+	oldPrefer := livePreferH264
+	livePreferH264 = func() bool { return false }
+	t.Cleanup(func() { livePreferH264 = oldPrefer })
+
+	flvBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "flv", "avc_aac.flv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hitPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPaths = append(hitPaths, r.URL.Path)
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".flv"):
+			w.Header().Set("Content-Type", "video/x-flv")
+			_, _ = w.Write(flvBytes)
+		case strings.HasSuffix(r.URL.Path, ".m3u8"):
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m := newTestDYMode(t, &fakeDYAPI{}, true)
+	gameRoom := dy.Video{
+		ID: "live:game1", Desc: "LOL 排位", Author: "游戏主播",
+		Live: &dy.Live{
+			RoomID:    "game1",
+			WebRID:    "game1",
+			HLS:       srv.URL + "/hd.m3u8",
+			H264HLS:   srv.URL + "/md_h264.m3u8",
+			FetchedAt: time.Now(),
+			Streams: []dy.LiveStream{
+				{Name: "原画", SDKKey: "origin", URL: srv.URL + "/origin.m3u8", FLV: srv.URL + "/origin.flv", H264: false, Level: 6},
+				{Name: "超清", SDKKey: "hd", URL: srv.URL + "/hd.m3u8", BackupURL: srv.URL + "/hd_bak.m3u8", H264: false, Level: 4},
+				{Name: "流畅", SDKKey: "md", URL: srv.URL + "/md_h264.m3u8", H264: true, Level: 1},
+			},
+		},
+	}
+	m.videos.put(cardID(gameRoom), gameRoom)
+
+	activeOf := func(qs []Quality) string {
+		for _, q := range qs {
+			if q.Active {
+				return q.ID
+			}
+		}
+		return ""
+	}
+
+	// 1. Default quality ("") on HEVC picks 原画 (via FLV -> proxy HLS), NOT 流畅.
+	scope1 := newScope(m.e)
+	t.Cleanup(scope1.release)
+	s1, err := m.Play(t.Context(), scope1, PlayRequest{Source: ModeDouyin, ID: "live:game1"})
+	if err != nil {
+		t.Fatalf("play default live: %v", err)
+	}
+	if active := activeOf(s1.Qualities); active != "原画" {
+		t.Fatalf("default HEVC live active = %q, want 原画 (qualities=%+v)", active, s1.Qualities)
+	}
+	if len(hitPaths) == 0 || hitPaths[0] != "/origin.flv" {
+		t.Fatalf("first live hit = %v, want /origin.flv", hitPaths)
+	}
+
+	// 2. Requesting remembered "蓝光" (missing in room) falls back to nearest tier at or below ("超清").
+	hitPaths = nil
+	scope2 := newScope(m.e)
+	t.Cleanup(scope2.release)
+	s2, err := m.Play(t.Context(), scope2, PlayRequest{Source: ModeDouyin, ID: "live:game1", Quality: "蓝光"})
+	if err != nil {
+		t.Fatalf("play remembered 蓝光: %v", err)
+	}
+	if active := activeOf(s2.Qualities); active != "超清" {
+		t.Fatalf("remembered 蓝光 active = %q, want 超清 (qualities=%+v)", active, s2.Qualities)
+	}
+
+	// 3. On H.264-only platforms, default picks 流畅 (H264HLS).
+	livePreferH264 = func() bool { return true }
+	scope3 := newScope(m.e)
+	t.Cleanup(scope3.release)
+	s3, err := m.Play(t.Context(), scope3, PlayRequest{Source: ModeDouyin, ID: "live:game1"})
+	if err != nil {
+		t.Fatalf("play h264-only live: %v", err)
+	}
+	if active := activeOf(s3.Qualities); active != "流畅" {
+		t.Fatalf("h264-only live active = %q, want 流畅 (qualities=%+v)", active, s3.Qualities)
+	}
+}
+
+// #482: Cached live rooms older than 2 minutes proactively refresh LiveRoom, and
+// a fresh-looking cached room whose signed URLs expired refreshes once on error.
+func TestDouyinLiveRefreshesStaleAndExpiredCachedRooms(t *testing.T) {
+	oldPrefer := livePreferH264
+	livePreferH264 = func() bool { return false }
+	t.Cleanup(func() { livePreferH264 = oldPrefer })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/fresh") {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+			return
+		}
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	freshRoom := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/fresh.m3u8",
+			FetchedAt: baseNow,
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/fresh.m3u8"}},
+		},
+	}
+
+	// Case 1: Cached stream older than 2 minutes proactively refreshes LiveRoom.
+	api1 := &fakeDYAPI{liveRooms: map[string]dy.Video{"w10": freshRoom}}
+	m1 := newTestDYMode(t, api1, true)
+	m1.nowFunc = func() time.Time { return baseNow }
+	stale := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/stale.m3u8",
+			FetchedAt: baseNow.Add(-3 * time.Minute),
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/stale.m3u8"}},
+		},
+	}
+	m1.videos.put("live:w10", stale)
+	scope1 := newScope(m1.e)
+	t.Cleanup(scope1.release)
+	if _, err := m1.Play(t.Context(), scope1, PlayRequest{Source: ModeDouyin, ID: "live:w10"}); err != nil {
+		t.Fatalf("stale live refresh failed: %v", err)
+	}
+	if api1.liveRoomCalls != 1 {
+		t.Fatalf("stale liveRoomCalls = %d, want 1", api1.liveRoomCalls)
+	}
+
+	// Case 2: Cached stream <2m old fails (403 expired) -> retries LiveRoom once and succeeds.
+	api2 := &fakeDYAPI{liveRooms: map[string]dy.Video{"w10": freshRoom}}
+	m2 := newTestDYMode(t, api2, true)
+	m2.nowFunc = func() time.Time { return baseNow }
+	expired := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/expired.m3u8",
+			FetchedAt: baseNow.Add(-30 * time.Second),
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/expired.m3u8"}},
+		},
+	}
+	m2.videos.put("live:w10", expired)
+	scope2 := newScope(m2.e)
+	t.Cleanup(scope2.release)
+	if _, err := m2.Play(t.Context(), scope2, PlayRequest{Source: ModeDouyin, ID: "live:w10"}); err != nil {
+		t.Fatalf("expired live retry failed: %v", err)
+	}
+	if api2.liveRoomCalls != 1 {
+		t.Fatalf("expired liveRoomCalls = %d, want 1", api2.liveRoomCalls)
+	}
+}
+
+func TestPlayVODFallsBackToBackupCDNURLs(t *testing.T) {
+	cdn := fakeCDN(t)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "edge error", http.StatusBadGateway)
+	}))
+	t.Cleanup(bad.Close)
+
+	m := newTestDYMode(t, &fakeDYAPI{}, true)
+	m.videos.put("v-fb", dy.Video{
+		ID:             "v-fb",
+		PlayURL:        bad.URL + "/aweme/v1/play/?video_id=dead",
+		PlayBackupURLs: []string{cdn.URL + "/ok/smart-backup.mp4"},
+		Qualities: []dy.Quality{
+			{
+				Name:       "1080P",
+				URL:        bad.URL + "/aweme/v1/play/?video_id=1080-dead",
+				BackupURLs: []string{cdn.URL + "/ok/1080-backup.mp4"},
+			},
+		},
+	})
+
+	scope := newScope(m.e)
+	t.Cleanup(scope.release)
+	s, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: "v-fb", Quality: "1080P"})
+	if err != nil {
+		t.Fatalf("playVOD with backup CDN failed: %v", err)
+	}
+	if got := httpGet(t, s.StreamURL); got != "FAKE-VIDEO:/ok/1080-backup.mp4" {
+		t.Fatalf("backup CDN body = %q, want FAKE-VIDEO:/ok/1080-backup.mp4", got)
 	}
 }

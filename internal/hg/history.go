@@ -14,6 +14,104 @@ import (
 
 const maxNonFavoriteHistory = 200
 
+// cloudRegressGrace is the minimum age advantage a lower-progress cloud record
+// needs before it can move a device's further-ahead local episode or position
+// backward, avoiding stale concurrent-device writes regressing progress (#505).
+const cloudRegressGrace = 2 * time.Minute
+
+// ShouldPreferCloudProgress reports whether a cloud watch record should
+// replace the device's local WatchEntry.
+func ShouldPreferCloudProgress(local WatchEntry, hasLocal bool, cloud CloudProgress) bool {
+	if cloud.Series.ID == "" || cloud.EpisodeIndex <= 0 {
+		return false
+	}
+	if !hasLocal || !hasWatchHistory(local) {
+		return true
+	}
+	if !cloud.UpdatedAt.After(local.UpdatedAt) {
+		return false
+	}
+	if cloud.EpisodeIndex > local.EpisodeIndex {
+		return true
+	}
+	if cloud.EpisodeIndex == local.EpisodeIndex && cloud.Position >= local.Position {
+		return true
+	}
+	return cloud.UpdatedAt.Sub(local.UpdatedAt) >= cloudRegressGrace
+}
+
+// MergeCloudHistory writes newer or further-ahead cloud watch records into the
+// local store and schedules persistence to disk. Entries removed locally via
+// RemoveHistory stay hidden until cloud has a strictly newer watch (#348).
+func (s *HistoryStore) MergeCloudHistory(items []CloudProgress) int {
+	if s == nil || len(items) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := 0
+	for _, p := range items {
+		id := p.Series.ID
+		if id == "" || p.EpisodeIndex <= 0 {
+			continue
+		}
+		if gone, hidden := s.hidden[id]; hidden && !p.UpdatedAt.After(gone) {
+			continue
+		}
+		local, hasLocal := s.entries[id]
+		if ShouldPreferCloudProgress(local, hasLocal, p) {
+			entry := local
+			entry.SeriesID = id
+			mergeSeriesMeta(&entry, p.Series)
+			if entry.EpisodeCount == 0 && p.EpisodeCount > 0 {
+				entry.EpisodeCount = p.EpisodeCount
+			}
+			if p.EpisodeID != local.EpisodeID || p.EpisodeIndex != local.EpisodeIndex {
+				entry.Finished = false
+				entry.Duration = 0
+			}
+			if p.Duration > 0 {
+				entry.Duration = p.Duration
+			}
+			entry.EpisodeID = p.EpisodeID
+			entry.EpisodeIndex = p.EpisodeIndex
+			entry.Position = p.Position
+			if !p.UpdatedAt.IsZero() {
+				entry.UpdatedAt = p.UpdatedAt
+			} else if entry.UpdatedAt.IsZero() {
+				entry.UpdatedAt = s.now()
+			}
+			if entry.Positions == nil {
+				entry.Positions = map[string]time.Duration{}
+			}
+			if p.EpisodeID != "" {
+				entry.Positions[p.EpisodeID] = p.Position
+			}
+			delete(s.hidden, id)
+			s.entries[id] = entry
+			changed++
+			continue
+		}
+		if hasLocal {
+			before := local
+			mergeSeriesMeta(&local, p.Series)
+			if local.EpisodeCount == 0 && p.EpisodeCount > 0 {
+				local.EpisodeCount = p.EpisodeCount
+			}
+			if local.Title != before.Title || local.CoverURL != before.CoverURL || local.EpisodeCount != before.EpisodeCount {
+				s.entries[id] = local
+				changed++
+			}
+		}
+	}
+	if changed > 0 {
+		s.pruneLocked()
+		s.scheduleSaveLocked()
+	}
+	return changed
+}
+
 type WatchEntry struct {
 	SeriesID     string        `json:"series_id"`
 	Title        string        `json:"title"`

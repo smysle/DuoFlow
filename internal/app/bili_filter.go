@@ -263,7 +263,7 @@ func (a *app) biliPruneFilteredFeeds(b *biliApp) {
 		if l == nil || len(l.items) == 0 {
 			return false
 		}
-		kept := l.items[:0]
+		kept := make([]bili.Video, 0, len(l.items))
 		removed := 0
 		for _, it := range l.items {
 			if b.filter.shouldHide(it) {
@@ -272,7 +272,9 @@ func (a *app) biliPruneFilteredFeeds(b *biliApp) {
 			}
 			kept = append(kept, it)
 		}
-		l.items = kept
+		if removed > 0 {
+			l.items = kept
+		}
 		return removed > 0
 	}
 	homeChanged := pruneList(b.homeList(0))
@@ -348,7 +350,7 @@ func (a *app) biliUnmuteTopic(topic string) {
 	}
 	a.biliEnsurePrefsLoaded(b)
 	norm := bili.NormalizeTopicKey(topic)
-	b.filter.MutedTopics = slices.DeleteFunc(b.filter.MutedTopics, func(x string) bool {
+	b.filter.MutedTopics = slices.DeleteFunc(slices.Clone(b.filter.MutedTopics), func(x string) bool {
 		return x == topic || (norm != "" && bili.NormalizeTopicKey(x) == norm)
 	})
 	a.biliSaveFilter(b)
@@ -420,7 +422,7 @@ func (a *app) biliUnblockAuthor(mid int64, name string) {
 	if disp == "" && mid > 0 {
 		disp = fmt.Sprintf("UID %d", mid)
 	}
-	b.filter.BlockedAuthors = slices.DeleteFunc(b.filter.BlockedAuthors, func(x biliBlockedAuthor) bool {
+	b.filter.BlockedAuthors = slices.DeleteFunc(slices.Clone(b.filter.BlockedAuthors), func(x biliBlockedAuthor) bool {
 		if mid > 0 && x.MID == mid {
 			return true
 		}

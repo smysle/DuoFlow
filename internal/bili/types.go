@@ -189,16 +189,40 @@ func (a Account) IsVIP() bool {
 	return a.VIPType > 0
 }
 
-// Session persists authenticated Bilibili Web cookies and refresh token.
+// Session persists authenticated Bilibili Web cookies, refresh token, and
+// optional TV/App OAuth credentials used for personalized app.bilibili.com feeds.
 type Session struct {
-	SESSDATA      string  `json:"sessdata"`
-	BiliJCT       string  `json:"bili_jct"`
-	DedeUserID    string  `json:"dede_user_id"`
-	DedeUserIDMd5 string  `json:"dede_user_id_ckmd5"`
-	SID           string  `json:"sid,omitempty"`
-	BNut          string  `json:"b_nut,omitempty"`
-	RefreshToken  string  `json:"refresh_token"`
-	Account       Account `json:"account"`
+	SESSDATA          string    `json:"sessdata"`
+	BiliJCT           string    `json:"bili_jct"`
+	DedeUserID        string    `json:"dede_user_id"`
+	DedeUserIDMd5     string    `json:"dede_user_id_ckmd5"`
+	SID               string    `json:"sid,omitempty"`
+	BNut              string    `json:"b_nut,omitempty"`
+	RefreshToken      string    `json:"refresh_token"`
+	AccessKey         string    `json:"access_key,omitempty"`
+	AppRefreshToken   string    `json:"app_refresh_token,omitempty"`
+	AppTokenExpiresAt time.Time `json:"app_token_expires_at,omitempty"`
+	Account           Account   `json:"account"`
+}
+
+// HasAppAuth reports whether s holds a non-empty App OAuth access_key that has
+// not expired as of now.
+func (s Session) HasAppAuth(now time.Time) bool {
+	if strings.TrimSpace(s.AccessKey) == "" {
+		return false
+	}
+	if !s.AppTokenExpiresAt.IsZero() && !s.AppTokenExpiresAt.After(now) {
+		return false
+	}
+	return true
+}
+
+// AppAuthManager exposes Bilibili TV/App OAuth QR authorization for obtaining
+// an access_key while keeping the Service interface backwards compatible.
+type AppAuthManager interface {
+	HasAppAuth() bool
+	AppQRGenerate(ctx context.Context) (QRCode, error)
+	AppQRPoll(ctx context.Context, authCode string) (QRPollResult, error)
 }
 
 // QRCode holds a freshly generated Web login QR code.

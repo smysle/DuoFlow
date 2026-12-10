@@ -26,18 +26,24 @@ type Music struct {
 }
 
 func OpenMusic(ctx context.Context, source string, opts StreamOptions, start, end time.Duration) (*Music, error) {
-	return openMusic(ctx, source, opts, start, true)
+	return openMusic(ctx, source, opts, start, true, true)
 }
 
 func OpenAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
-	return openMusic(ctx, source, opts, 0, false)
+	return openMusic(ctx, source, opts, 0, false, true)
 }
 
-func openMusic(ctx context.Context, source string, opts StreamOptions, start time.Duration, loop bool) (*Music, error) {
+// OpenLiveAudio opens a live audio stream using vod=false so the loopback proxy
+// skips VOD head preflight buffering.
+func OpenLiveAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
+	return openMusic(ctx, source, opts, 0, false, false)
+}
+
+func openMusic(ctx context.Context, source string, opts StreamOptions, start time.Duration, loop, vod bool) (*Music, error) {
 	if source == "" {
 		return nil, errors.New("media: empty music address")
 	}
-	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, true)
+	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, vod)
 	if err != nil {
 		return nil, err
 	}

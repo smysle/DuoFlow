@@ -124,6 +124,10 @@ textarea{min-height:96px;resize:vertical}
     <input id="sname" placeholder="例如：家用订阅">
     <label id="surlLabel">地址</label>
     <input id="surl" placeholder="https://..." inputmode="url" autocapitalize="off">
+    <div id="uaFields">
+      <label>自定义 User-Agent（可选）</label>
+      <input id="sua" placeholder="例如：AptvPlayer/1.4.10（留空使用默认）" autocapitalize="off">
+    </div>
     <div id="diskFields" hidden>
       <label>网盘类型</label>
       <select id="dtype"><option value="openlist">OpenList / AList</option><option value="webdav">WebDAV</option></select>
@@ -288,6 +292,7 @@ textarea{min-height:96px;resize:vertical}
   function syncKind(){
     var k = $('kind').value;
     $('diskFields').hidden = k !== 'disk';
+    $('uaFields').hidden = k !== 'sub' && k !== 'live';
     $('surlLabel').textContent = k === 'tmdb' ? 'API Key' : '地址';
     $('surl').placeholder = k === 'tmdb' ? 'TMDB v3 API Key' : 'https://...';
   }
@@ -295,8 +300,9 @@ textarea{min-height:96px;resize:vertical}
   $('doSource').onclick = function(){
     var body = {kind:$('kind').value, name:$('sname').value.trim(), url:$('surl').value.trim()};
     if (!body.url) { toast('先填写地址', true); return; }
+    if (body.kind === 'sub' || body.kind === 'live') { var ua = $('sua').value.trim(); if (ua) body.userAgent = ua; }
     if (body.kind === 'disk') { body.type = $('dtype').value; body.username = $('duser').value; body.password = $('dpass').value; body.token = $('dtoken').value.trim(); }
-    post('source', body, function(j){ return '已添加：' + (j.name || body.url); }).then(function(){ $('surl').value = ''; $('dpass').value = ''; });
+    post('source', body, function(j){ return '已添加：' + (j.name || body.url); }).then(function(){ $('surl').value = ''; $('sua').value = ''; $('dpass').value = ''; });
   };
   // proxy
   $('doProxy').onclick = function(){

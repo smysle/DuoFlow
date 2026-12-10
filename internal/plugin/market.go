@@ -72,6 +72,18 @@ func SeedMarketItems() []MarketItem {
 			}
 		}
 	}
+	var radioPNG []byte
+	var radioCaps []string
+	radioVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/radio"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			radioPNG = m.PNGBytes
+			radioCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				radioVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
 	return []MarketItem{
 		{
 			ID:            "dongpian",
@@ -90,6 +102,24 @@ func SeedMarketItems() []MarketItem {
 			DownloadURL:   "https://dl.imclawd.tech/mydouyin/plugins/dongpian.mdp",
 			Official:      true,
 			IconPNG:       dpPNG,
+		},
+		{
+			ID:            "radio",
+			Name:          "MyRadio",
+			Label:         "网络电台",
+			LabelEn:       "Radio",
+			Version:       radioVer,
+			Author:        "MyDouyin Official",
+			Description:   "聚合全球网络电台与直播广播（Radio Browser），支持华语电台、音乐流派、新闻资讯与全球广播按地区筛选收听",
+			DescriptionEn: "Global live internet radio directory powered by Radio Browser with Chinese, music, news, and country channels",
+			Group:         GroupReadListen,
+			AccentColor:   "#0EA5E9",
+			Capabilities:  radioCaps,
+			Tags:          []string{"官方精选", "网络电台", "全球广播", "音乐电台", "直播音频"},
+			TagsEn:        []string{"Official", "Internet Radio", "Global FM", "Music", "Live Audio"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/radio-" + radioVer + ".mdp",
+			Official:      true,
+			IconPNG:       radioPNG,
 		},
 	}
 }

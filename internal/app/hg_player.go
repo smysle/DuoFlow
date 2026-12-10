@@ -133,10 +133,12 @@ type hgPlayer struct {
 	listGen     int
 	fromStart   bool // the list, once loaded, plays from its first episode, not where history left off
 
-	pb            hg.Playback
-	quality       string
-	pl            players
-	loading       bool
+	pb             hg.Playback
+	quality        string
+	pl             players
+	holdPl         players // outgoing episode kept paused during same-series seamless switch until next opens
+	seamlessSwitch bool    // suppress cover flash during same-series episode cut-over (#502)
+	loading        bool
 	cancel        context.CancelFunc
 	loadGen       int
 	errInfo       hg.ErrorInfo
@@ -220,6 +222,24 @@ func (hp *hgPlayer) episodeNumber(idx int) int {
 	return idx + 1
 }
 
+func (hp *hgPlayer) displayVP() videoPlayer {
+	if hp == nil {
+		return nil
+	}
+	if hp.pl.vp != nil {
+		return hp.pl.vp
+	}
+	return hp.holdPl.vp
+}
+
+func (hp *hgPlayer) releaseHold() {
+	if hp == nil {
+		return
+	}
+	hp.holdPl.close()
+	hp.holdPl = players{}
+}
+
 func (hp *hgPlayer) releasePlayer() {
 	if hp == nil {
 		return
@@ -232,6 +252,8 @@ func (hp *hgPlayer) releasePlayer() {
 	hp.loadGen++
 	hp.pl.close()
 	hp.pl = players{}
+	hp.releaseHold()
+	hp.seamlessSwitch = false
 	hp.seeking = false
 	hp.endStallSince = time.Time{}
 }
@@ -276,6 +298,28 @@ type hgPlaybackStart struct {
 
 func hgSourceReaderError(code uint32) bool {
 	return runtime.GOOS == "windows" && (code == 0xc00d5212 || code == 0xc00d36b4)
+}
+
+// hgClassifyPlaybackError classifies a playback error with stream codec context.
+// When every stream in pb uses an undecodable codec (such as bytevc2 / VVC),
+// a native decode/open error is reported as UnsupportedCodecError instead of
+// blaming Windows' HEVC extension (#486).
+func hgClassifyPlaybackError(pb hg.Playback, err error) hg.ErrorInfo {
+	if err == nil {
+		return hg.ErrorInfo{Kind: hg.ErrKindNone}
+	}
+	info := hg.ClassifyError(err)
+	if codec := hg.UnsupportedCodec(pb); codec != "" {
+		switch info.Kind {
+		case hg.ErrKindCodecUnsupported, hg.ErrKindOther:
+			return hg.ClassifyError(&hg.UnsupportedCodecError{
+				Codec: codec,
+				Code:  info.Code,
+				Cause: err,
+			})
+		}
+	}
+	return info
 }
 
 func hgCandidates(pb hg.Playback, quality string, key []byte) []hgCandidate {
@@ -345,13 +389,6 @@ func (hp *hgPlayer) clearDanmaku() {
 	hp.dmLoaded = false
 	hp.dmLoading = false
 	hp.dmList = ui.ListState{}
-}
-
-func (hp *hgPlayer) resetDanmakuLayout() {
-	if hp == nil {
-		return
-	}
-	hp.dm = dmField{}
 }
 
 func (hp *hgPlayer) isSeeking() bool {
@@ -616,6 +653,7 @@ func (a *app) hgApplySpeed(speed float64) {
 // (fetching episodes first when launched directly from a 追剧 card).
 func (a *app) hgOpenPlayer(series hg.Series, episodes []hg.Episode, epIndex int) {
 	h := a.ensureHG()
+	a.hgCheckAuth()
 	a.hgReleasePlayer()
 
 	var seasons []hg.Season
@@ -864,7 +902,26 @@ func (a *app) hgPlayEpisode(idx int) {
 	if hp.pl.vp != nil && !hp.finished {
 		a.hgCheckpoint(true)
 	}
-	hp.releasePlayer()
+	// On same-series seamless transitions (no vertical cover slide active), keep
+	// the outgoing player paused on its last frame until the next episode opens,
+	// avoiding cover flash and vertical bounce (#502).
+	if a.slide == nil && hp.pl.vp != nil {
+		if hp.cancel != nil {
+			hp.cancel()
+			hp.cancel = nil
+		}
+		hp.pauseMedia()
+		hp.releaseHold()
+		hp.holdPl = hp.pl
+		hp.pl = players{}
+		hp.loading = false
+		hp.loadGen++
+		hp.seeking = false
+		hp.endStallSince = time.Time{}
+		hp.seamlessSwitch = true
+	} else {
+		hp.releasePlayer()
+	}
 
 	hp.epIdx = idx
 	hp.epGroup = idx / hgEpisodeGroupSize
@@ -1239,6 +1296,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 		// engineBack: Media Engine played one Source Reader could not open.
 		var readerNeeded, engineBack bool
 		openFromPlayback := func(pb hg.Playback, start hgPlaybackStart) (players, error) {
+			onlyUnsupported := hg.UnsupportedCodec(pb) != ""
 			var key []byte
 			if pb.Protected {
 				var err error
@@ -1311,7 +1369,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 					engineBack = engineBack || err == nil && readerTried
 				}
 				rejected := !viaReader && hgSourceReaderError(hg.ClassifyError(err).Code)
-				if rejected && !readerTried {
+				if rejected && !readerTried && !onlyUnsupported {
 					log.Printf("hongguo: Media Engine rejected stream %d (%v), opening it with Source Reader", i, err)
 					openReader()
 					readerNeeded = readerNeeded || viaReader
@@ -1320,12 +1378,12 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 					if cand.nextRendition < len(candidates) {
 						nextRendition = cand.nextRendition
 					}
-					if runtime.GOOS == "windows" && !viaReader {
+					if runtime.GOOS == "windows" && !viaReader && !onlyUnsupported {
 						readerRetry = new(i)
 					}
 					return pl, nil
 				}
-				if rejected {
+				if rejected || onlyUnsupported {
 					i = cand.nextRendition - 1 // neither decoder plays this encode; its mirrors share it
 				}
 				lastErr = err
@@ -1356,7 +1414,8 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 			pl, err = openFromPlayback(pb, start)
 			// If opening every candidate failed (e.g. cached or signed URL expired),
 			// do one fresh ResolvePlayback retry before surfacing the error.
-			if err != nil && start.candidate == 0 && start.mediaEngineErr == nil && ctx.Err() == nil && !hgSourceReaderError(hg.ClassifyError(err).Code) {
+			if err != nil && start.candidate == 0 && start.mediaEngineErr == nil && ctx.Err() == nil &&
+				hg.UnsupportedCodec(pb) == "" && !hgSourceReaderError(hg.ClassifyError(err).Code) {
 				if freshPB, ferr := resolveFresh(); ferr == nil {
 					pb = freshPB
 					pl, err = openFromPlayback(pb, start)
@@ -1386,12 +1445,18 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 			cancel()
 			hp.pb, hp.nextRendition, hp.readerRetry = pb, nextRendition, readerRetry
 			if err != nil {
+				hp.releaseHold()
+				hp.seamlessSwitch = false
 				pl.close()
 				log.Printf("hongguo: play %s: %v", hp.series.ID, err)
-				hp.errInfo = hg.ClassifyError(err)
+				hp.errInfo = hgClassifyPlaybackError(pb, err)
 				return
 			}
+			hp.releaseHold()
 			hp.pl = pl
+			if videoPictureReady(pl.vp) {
+				hp.seamlessSwitch = false
+			}
 			hp.errInfo = hg.ErrorInfo{}
 			hp.finished = false
 
@@ -1503,6 +1568,7 @@ func (a *app) hgReleasePlayer() {
 	if a.hg != nil && a.hg.player != nil {
 		hp := a.hg.player
 		a.hgCheckpoint(true)
+		a.hgFlushDeferredUploads(a.hg, a.hg.auth.gen)
 		hp.releasePlayer()
 		hp.listGen++
 		hp.closePrefetch()
@@ -1540,6 +1606,21 @@ func (a *app) hgTogglePlay() {
 		hp.playMedia(a.sound(modeHongguo))
 	}
 	a.syncFollowAway()
+}
+
+// hgPlayEpisodeSeamless cuts directly to episodes[idx] in the same series
+// without a vertical slide animation (#502).
+func (a *app) hgPlayEpisodeSeamless(idx int) {
+	if a.hg == nil || a.hg.player == nil {
+		return
+	}
+	hp := a.hg.player
+	if idx < 0 || idx >= len(hp.episodes) {
+		return
+	}
+	a.slide = nil
+	hp.lastNav = time.Time{}
+	a.hgPlayEpisode(idx)
 }
 
 func (a *app) hgStepEpisode(delta int) {
@@ -1615,7 +1696,7 @@ func (a *app) hgPickerKeys(c *ui.Context) {
 	c.OnShortcut(0, ui.KeyEnter, func() {
 		hp.picking = false
 		if hp.movePick(0); hp.pick != hp.epIdx {
-			a.hgPlayEpisode(hp.pick)
+			a.hgPlayEpisodeSeamless(hp.pick)
 		}
 	})
 	c.OnShortcut(0, ui.KeyEscape, func() { hp.drawerOpen, hp.picking = false, false })
@@ -1671,7 +1752,7 @@ func (a *app) hgSeek(hp *hgPlayer, target time.Duration) {
 		target = max(0, target)
 	}
 	hp.jump(target)
-	hp.resetDanmakuLayout()
+	hp.dm.seek(target)
 	a.hgCheckpoint(true)
 }
 
@@ -1729,10 +1810,12 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 	// Media Engine can report a codec failure after opening the URL. Retry
 	// that encoding with Source Reader before trying a different rendition.
 	if perr := hp.pl.vp.Err(); !hp.loading && perr != nil && !errors.Is(perr, io.EOF) {
-		info := hg.ClassifyError(perr)
+		info := hgClassifyPlaybackError(hp.pb, perr)
 		var cached *hg.Playback
 		var start hgPlaybackStart
 		switch {
+		case info.UnsupportedCodec != "":
+			return
 		case hgSourceReaderError(info.Code) && hp.readerRetry != nil:
 			pb := hp.pb
 			cached = &pb
@@ -1796,8 +1879,7 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 			nextIdx := hp.epIdx + 1
 			a.post(func() {
 				if a.hg == h && h.player == hp && hp.epIdx+1 == nextIdx {
-					hp.lastNav = time.Time{}
-					a.hgStepEpisode(1)
+					a.hgPlayEpisodeSeamless(nextIdx)
 				}
 			})
 		} else {
@@ -2033,7 +2115,7 @@ func (a *app) hgPlayerView(c *ui.Context, h *hgApp, p *hgPage) {
 func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 	radius := onOff(a.theater, float32(0), 12)
 	box := ui.Box(c.Key("hg-stage")).Grow(1).Radius(radius).Clip().Background(ui.RGB(0, 0, 0))
-	if nativePlayer(hp.pl.vp) && !a.pipOn {
+	if nativePlayer(hp.displayVP()) && !a.pipOn {
 		box.Background(ui.Color{})
 	}
 	box.HandleInput(func(ev ui.InputEvent) bool {
@@ -2091,14 +2173,18 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 		}
 
 		picture.Children(func() {
-			if hp.pl.vp != nil && a.pipOn { // playing in 小窗 (#150): a player shows in one place at a time
+			displayVP := hp.displayVP()
+			if displayVP != nil && a.pipOn { // playing in 小窗 (#150): a player shows in one place at a time
 				a.inPip(c, h.img.get(hp.coverOf(hp.epIdx)))
 				return
 			}
-			if hp.pl.vp != nil {
-				a.mainVideo.video(c, hp.pl.vp, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
+			if displayVP != nil {
+				a.mainVideo.video(c, displayVP, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
 			}
-			if !videoPictureReady(hp.pl.vp) {
+			if videoPictureReady(hp.pl.vp) {
+				hp.seamlessSwitch = false
+			}
+			if !videoPictureReady(displayVP) && !hp.seamlessSwitch {
 				a.hgPlaybackCover(c, h, hp.coverOf(hp.epIdx))
 			}
 			a.slideIn(c, epKey, hp.coverOf(hp.epIdx), h.img, bounds.H)
@@ -2242,12 +2328,16 @@ func (a *app) hgStageStatusOverlay(c *ui.Context, hp *hgPlayer) {
 		onRetry = a.hgRetryPlayback
 	case hp.pl.vp != nil && hp.pl.vp.Err() != nil && !errors.Is(hp.pl.vp.Err(), io.EOF):
 		hp.pl.logShown("hongguo", hp.series.ID, hp.pl.vp.Err().Error())
-		errInfo = hg.ClassifyError(hp.pl.vp.Err())
+		errInfo = hgClassifyPlaybackError(hp.pb, hp.pl.vp.Err())
 		onRetry = a.hgRetryPlayback
 	}
 	if errInfo.Kind != hg.ErrKindNone {
 		ui.Column(c.Key("hg-player-err")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Padding(24).Children(func() {
-			a.hgErrorBanner(c, "player", errInfo, onRetry)
+			if errInfo.UnsupportedCodec != "" {
+				a.hgUnsupportedCodecBanner(c, errInfo, onRetry)
+			} else {
+				a.hgErrorBanner(c, "player", errInfo, onRetry)
+			}
 		})
 		return
 	}
@@ -2282,6 +2372,86 @@ func (a *app) hgStageStatusOverlay(c *ui.Context, hp *hgPlayer) {
 	}
 }
 
+func (a *app) hgUnsupportedCodecBanner(c *ui.Context, info hg.ErrorInfo, onRetry func()) {
+	ui.Column(c.Key("hg-err:unsupported-codec")).MaxWidth(540).Padding(16, 18).Gap(12).Radius(12).
+		Background(pal.raised).Border(1, pal.accent.Alpha(0.32)).Children(func() {
+		ui.Text(c, tl(info.Message)).FontSize(13).TextColor(pal.text).MaxLines(4)
+		ui.Row(c).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			if ui.Button(c.Key("hg-vvc-ext"), tl("用外部播放器打开")).Disabled(a.ext.handing).Clicked() {
+				a.hgHandoff()
+			}
+			if ui.Button(c.Key("hg-vvc-copy"), tl("复制播放地址")).Disabled(a.ext.handing).Clicked() {
+				a.hgCopyStreamURL()
+			}
+			if ui.Button(c.Key("retry:player"), tl("重试")).Clicked() && onRetry != nil {
+				onRetry()
+			}
+		})
+	})
+}
+
+// hgCopyStreamURL exposes the current episode through the local loopback proxy
+// (handling CENC decryption and headers) and copies the playable URL to the
+// clipboard so the user can paste it into any external player (#486).
+func (a *app) hgCopyStreamURL() {
+	h := a.hg
+	if h == nil || h.svc == nil || h.player == nil || a.ext.handing {
+		return
+	}
+	hp := h.player
+	var key []byte
+	if hp.pb.Protected {
+		var err error
+		if key, err = hg.DecodeKeyHex(hp.pb.KeyHex); err != nil {
+			a.toast = "这一集的密钥读不出来：" + err.Error()
+			return
+		}
+	}
+	cands := hgCandidates(hp.pb, hp.quality, key)
+	if len(cands) == 0 {
+		a.toast = "这一集还没有播放地址，请重试"
+		return
+	}
+	cand := cands[0]
+	opts := media.StreamOptions{Client: h.svc.MediaClient(), DASH: cand.dash}
+	if cand.dash == nil {
+		opts.DecryptKey = key
+	}
+	expose := a.exposeStream
+	if expose == nil {
+		expose = media.ExposeProxy
+	}
+	protected := hp.pb.Protected
+	a.ext.handing = true
+	a.toast = "正在准备播放地址…"
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), extHandoffTimeout)
+		u, release, err := expose(ctx, cand.url, opts, true)
+		cancel()
+		a.post(func() {
+			a.ext.handing = false
+			if err != nil {
+				a.toast = "生成播放地址失败：" + err.Error()
+				return
+			}
+			if err := copyText(u); err != nil {
+				release()
+				a.toast = "复制播放地址失败：" + err.Error()
+				return
+			}
+			if a.ext.release != nil {
+				a.ext.release()
+			}
+			a.ext.release = release
+			if protected {
+				a.toast = "已复制本地解密播放地址，可粘贴到 mpv / PotPlayer / VLC 播放"
+			} else {
+				a.toast = "已复制播放地址，可粘贴到 mpv / PotPlayer / VLC 播放"
+			}
+		})
+	}()
+}
+
 func (a *app) hgControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration, w, alpha float32, active bool) {
 	if alpha <= 0.01 && !active {
 		return
@@ -2309,15 +2479,13 @@ func (a *app) hgControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration, w, 
 				if hp.epIdx <= 0 {
 					prev.Disabled(true)
 				} else if prev.Clicked() {
-					hp.lastNav = time.Time{}
-					a.hgStepEpisode(-1)
+					a.hgPlayEpisodeSeamless(hp.epIdx - 1)
 				}
 				next := iconButton(c.Key("hg-next-ep"), iconNext, 15, onOff(hp.epIdx+1 < len(hp.episodes), white, vid.faint), "下一集")
 				if hp.epIdx+1 >= len(hp.episodes) {
 					next.Disabled(true)
 				} else if next.Clicked() {
-					hp.lastNav = time.Time{}
-					a.hgStepEpisode(1)
+					a.hgPlayEpisodeSeamless(hp.epIdx + 1)
 				}
 			}
 
@@ -2575,12 +2743,14 @@ func (a *app) hgSubtitleMenu(c *ui.Context, hp *hgPlayer) {
 // late as danmakuLayer gives it.
 func (a *app) hgFly(hp *hgPlayer, w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 	if hp.seeking && hp.isSeeking() {
-		return nil, seekPollEvery
+		flying, _ := flyDanmakuArea(a, &hp.dm, hp.danmaku, func(d hg.Danmaku) dy.Danmaku { return dy.Danmaku{At: d.At, Text: d.Text} }, hp.seekTarget, w, h, dmPointer{})
+		return flying, seekPollEvery
 	}
-	at := hp.at() - time.Duration(float64(late)*a.rateOf(modeHongguo))
+	rate := a.rateOf(modeHongguo)
+	at := hp.at() - time.Duration(float64(late)*rate)
 	flying, next := flyDanmakuArea(a, &hp.dm, hp.danmaku, func(d hg.Danmaku) dy.Danmaku { return dy.Danmaku{At: d.At, Text: d.Text} }, at, w, h, pt)
 	if next > 0 {
-		next = time.Duration(float64(next) / a.rateOf(modeHongguo))
+		next = time.Duration(float64(next) / rate)
 	}
 	return flying, next
 }
@@ -2930,7 +3100,7 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 						ui.Text(c, tl(epLabel)).FontSize(13).FontWeight(onOff(active || watched, 700, 500)).TextColor(tc).SingleLine()
 					})
 					if eb.Clicked() {
-						a.hgPlayEpisode(i)
+						a.hgPlayEpisodeSeamless(i)
 					}
 				}
 			})

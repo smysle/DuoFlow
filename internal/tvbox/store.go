@@ -61,13 +61,26 @@ func (s *Store) SaveState(st State) error {
 }
 
 // AddSubscription adds rawURL (or renames/refreshes it when already present)
-// and makes it active when nothing is active yet.
+// and makes it active when nothing is active yet. Existing UserAgent is kept
+// when updating an existing subscription by URL.
 func (s *Store) AddSubscription(name, rawURL string) (Subscription, State, error) {
+	return s.addSubscription(name, rawURL, "", false)
+}
+
+// AddSubscriptionWithUA adds rawURL with an optional custom User-Agent (or
+// updates the existing subscription's name and User-Agent when rawURL is
+// already present).
+func (s *Store) AddSubscriptionWithUA(name, rawURL, userAgent string) (Subscription, State, error) {
+	return s.addSubscription(name, rawURL, userAgent, true)
+}
+
+func (s *Store) addSubscription(name, rawURL, userAgent string, setUA bool) (Subscription, State, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return Subscription{}, s.LoadState(), ErrEmptySubscription
 	}
 	name = strings.TrimSpace(name)
+	userAgent = strings.TrimSpace(userAgent)
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,19 +91,46 @@ func (s *Store) AddSubscription(name, rawURL string) (Subscription, State, error
 			if name != "" {
 				s.state.Subscriptions[i].Name = name
 			}
+			if setUA {
+				s.state.Subscriptions[i].UserAgent = userAgent
+			}
 			s.state.Subscriptions[i].UpdatedAt = now
 			sub, found = s.state.Subscriptions[i], true
 			break
 		}
 	}
 	if !found {
-		sub = Subscription{ID: newID(), Name: firstNonEmpty(name, subscriptionName(rawURL)), URL: rawURL, AddedAt: now}
+		sub = Subscription{
+			ID:        newID(),
+			Name:      firstNonEmpty(name, subscriptionName(rawURL)),
+			URL:       rawURL,
+			UserAgent: userAgent,
+			AddedAt:   now,
+		}
 		s.state.Subscriptions = append(s.state.Subscriptions, sub)
 	}
 	if s.state.ActiveSubID == "" {
 		s.state.ActiveSubID = sub.ID
 	}
 	return sub, cloneState(s.state), s.write(stateFile, s.state)
+}
+
+// SetSubscriptionUserAgent updates (or clears when empty) the custom User-Agent
+// stored on subscription id.
+func (s *Store) SetSubscriptionUserAgent(id, userAgent string) (Subscription, State, error) {
+	userAgent = strings.TrimSpace(userAgent)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Subscriptions {
+		if s.state.Subscriptions[i].ID == id {
+			s.state.Subscriptions[i].UserAgent = userAgent
+			s.state.Subscriptions[i].UpdatedAt = now
+			sub := s.state.Subscriptions[i]
+			return sub, cloneState(s.state), s.write(stateFile, s.state)
+		}
+	}
+	return Subscription{}, cloneState(s.state), ErrEmptySubscription
 }
 
 // RemoveSubscription deletes id; removing the active one activates the first

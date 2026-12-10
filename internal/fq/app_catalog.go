@@ -19,8 +19,9 @@ import (
 // are plain entries here. Paid books are marked from book_info instead.
 
 const (
-	appSearchTabBook      = 3
-	maxAppSearchCellDepth = 16
+	appSearchTabBook        = 3
+	maxAppSearchCellDepth   = 16
+	appMultiDetailBatchSize = 30
 )
 
 type appDirectoryRaw struct {
@@ -98,7 +99,7 @@ func (b *appDirectoryBook) toSummary(fallbackBookID string) BookSummary {
 		CreationStatus: strings.TrimSpace(b.CreationStatus.String()),
 		Genre:          strings.TrimSpace(b.Genre.String()),
 		CoverURL:       strings.TrimSpace(firstNonEmpty(b.ThumbURL, b.ExpandThumbURL)),
-		Score:          strings.TrimSpace(b.Score.String()),
+		Score:          NormalizeBookScore(b.Score.String()),
 		WordCount:      b.WordNumber.Int64(),
 		ReadCount:      firstNonEmpty(strings.TrimSpace(b.ReadCntText), strings.TrimSpace(b.ReadCount.String())),
 		ShelfCount:     strings.TrimSpace(b.AddBookshelfCount.String()),
@@ -351,4 +352,83 @@ func (c *appClient) Search(ctx context.Context, query string, offset, count int)
 		HasMore:    bool(selected.HasMore),
 		SourceName: SourceApp,
 	}, nil
+}
+
+// FetchBookScores batch-fetches normalized Fanqie ratings for built-in numeric
+// book IDs via the anonymous /reading/bookapi/multi-detail/v endpoint. Returned
+// books with no valid rating are mapped to "" so callers can negative-cache
+// them without repeated roundtrips.
+func (c *appClient) FetchBookScores(ctx context.Context, bookIDs []string) (map[string]string, error) {
+	if c == nil || len(bookIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(bookIDs))
+	valid := make([]string, 0, len(bookIDs))
+	for _, raw := range bookIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || !isCommentNumericID(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		valid = append(valid, id)
+	}
+	if len(valid) == 0 {
+		return nil, nil
+	}
+
+	out := make(map[string]string, len(valid))
+	var firstErr error
+	for start := 0; start < len(valid); start += appMultiDetailBatchSize {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		end := min(start+appMultiDetailBatchSize, len(valid))
+		chunk := valid[start:end]
+		data, err := c.get(ctx, "/reading/bookapi/multi-detail/v", [][2]string{
+			{"book_id", strings.Join(chunk, ",")},
+		})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		var rows []struct {
+			BookID flexString `json:"book_id"`
+			Score  flexString `json:"score"`
+		}
+		if err := json.Unmarshal(data, &rows); err != nil {
+			// Some responses wrap the array inside an object.
+			var wrapped struct {
+				Data []struct {
+					BookID flexString `json:"book_id"`
+					Score  flexString `json:"score"`
+				} `json:"data"`
+			}
+			if werr := json.Unmarshal(data, &wrapped); werr != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("fq: parse multi-detail: %w", err)
+				}
+				continue
+			}
+			rows = wrapped.Data
+		}
+		for _, r := range rows {
+			id := strings.TrimSpace(r.BookID.String())
+			if id == "" {
+				continue
+			}
+			out[id] = NormalizeBookScore(r.Score.String())
+		}
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
 }

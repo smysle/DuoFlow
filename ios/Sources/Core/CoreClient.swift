@@ -289,6 +289,12 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         try await requestJSON(method: "POST", segments: ["play"], body: request)
     }
 
+    public func closePlay(sessionId: String) async throws {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await requestVoid(method: "DELETE", segments: ["play", trimmed])
+    }
+
     public func reportProgress(_ report: ProgressReport) async throws {
         try await requestVoid(method: "POST", segments: ["play", "progress"], body: report)
     }
@@ -616,6 +622,21 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
 
     public func unpair() async throws {
         try await requestVoid(method: "DELETE", segments: ["companion", "pair"])
+    }
+
+    public func activateCompanion(peerId: String) async throws -> ActivateCompanionResult {
+        let trimmed = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await requestJSON(
+            method: "POST",
+            segments: ["companion", "activate"],
+            body: ActivateCompanionRequest(peerId: trimmed)
+        )
+    }
+
+    public func removeSavedCompanion(peerId: String) async throws {
+        let trimmed = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await requestVoid(method: "DELETE", segments: ["companion", "saved", trimmed])
     }
 
     // MARK: - Live Event Stream (WS /api/v1/events)

@@ -44,7 +44,10 @@ object TvColors {
      * Selected (a tab, the current episode) keeps the accent tint and never gets the ring.
      */
     val focusRing = Color.White
-    val focusFill = Color(0xFF3A3A44)
+    val focusFill = Color(0xFF4E4E5E)
+    val focusPillFill = Color(0xFFF5F5F7)
+    val focusPillText = Color(0xFF0B0B0E)
+    val focusInnerScrim = Color(0xCC000000)
 }
 
 val LocalAccent = staticCompositionLocalOf { Color(Mode.TVBOX.fallbackAccent) }

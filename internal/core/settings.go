@@ -13,6 +13,7 @@ import (
 type Settings struct {
 	Theme             string   `json:"theme"` // dark oled
 	ProxyURL          string   `json:"proxyUrl"`
+	TVBoxUseProxy     bool     `json:"tvboxUseProxy"`
 	SkipLive          bool     `json:"skipLive"`
 	AutoNext          bool     `json:"autoNext"`
 	Danmaku           bool     `json:"danmaku"`

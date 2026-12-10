@@ -81,10 +81,19 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "读取插件包失败："+err.Error())
 		return
 	}
-	bundle, err := decodeAdminPluginBundle(raw)
-	if err != nil {
-		writeAdminError(w, http.StatusBadRequest, err.Error())
-		return
+	var bundle plugin.Bundle
+	if rawURL := extractPluginInstallURL(raw); rawURL != "" {
+		bundle, err = plugin.PullBundleFromURL(r.Context(), s.httpClient, rawURL)
+		if err != nil {
+			writeAdminError(w, http.StatusBadGateway, "下载或解析插件包失败："+err.Error())
+			return
+		}
+	} else {
+		bundle, err = decodeAdminPluginBundle(raw)
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	m, err := s.plugins.Install(bundle)
 	if err != nil {
@@ -96,6 +105,21 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"plugin": toPluginView(m),
 	})
+}
+
+func extractPluginInstallURL(raw []byte) string {
+	var body struct {
+		URL          string          `json:"url"`
+		ManifestJSON json.RawMessage `json:"manifestJson"`
+		Manifest     json.RawMessage `json:"manifest"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	if len(bytes.TrimSpace(body.ManifestJSON)) > 0 || len(bytes.TrimSpace(body.Manifest)) > 0 {
+		return ""
+	}
+	return strings.TrimSpace(body.URL)
 }
 
 func (s *Server) handleDeletePlugin(w http.ResponseWriter, r *http.Request) {

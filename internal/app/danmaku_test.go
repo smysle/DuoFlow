@@ -282,7 +282,7 @@ func TestLongVideoReplayResetsDanmakuLanes(t *testing.T) {
 			vp.completeSeek()
 			tt.Frame()
 			vp.setPos(2 * time.Second)
-			tt.Frame()
+			tt.Advance(2 * time.Second)
 
 			lane, placed := dm.lane[opening]
 			withDanmaku := tt.Image()
@@ -615,5 +615,574 @@ func TestLiveChatDrawerHeadless(t *testing.T) {
 	}
 	if !closed {
 		t.Fatal("expected close button to invoke OnClose")
+	}
+}
+
+// #476 / #512: seeking by >= 2s (+12s or -12s) releases held state, carries
+// visibly flying bullets across the seek at their exact lanes and X positions
+// instead of wiping the screen, and avoids plastering [target - flightDur, target)
+// mid-screen; < 2s micro-deltas stay smooth without flashing and never resurrect
+// already-expired items.
+func TestDanmakuSeekRebuildAndMicroDelta(t *testing.T) {
+	t.Parallel()
+	const (
+		w         float32 = 1280
+		h         float32 = 720
+		flightDur         = 8 * time.Second
+	)
+	a := &app{}
+	var f dmField
+
+	list := []dmBullet{
+		{At: 2 * time.Second, Text: "片头老弹幕", Seq: 1},
+		{At: 6 * time.Second, Text: "悬停弹幕", Seq: 2},
+		{At: 6100 * time.Millisecond, Text: "重复刷屏", Seq: 3},
+		{At: 6300 * time.Millisecond, Text: "重复刷屏", Seq: 4},
+		{At: 6500 * time.Millisecond, Text: "旧置顶", Mode: dmModeTop, Seq: 5},
+		{At: 10 * time.Second, Text: "旧窗尾弹幕", Seq: 6},
+		{At: 17 * time.Second, Text: "新段左半屏", Seq: 7},
+		{At: 18 * time.Second, Text: "新段正中间", Seq: 8},
+		{At: 18100 * time.Millisecond, Text: "新段正中间", Seq: 9},
+		{At: 20 * time.Second, Text: "新段右半屏", Seq: 10},
+		{At: 21 * time.Second, Text: "新段刚进场", Seq: 11},
+		{At: 22500 * time.Millisecond, Text: "新段后续一", Seq: 12},
+		{At: 25 * time.Second, Text: "新段后续二", Seq: 13},
+	}
+
+	byText := func(flying []dmFlying) map[string]dmFlying {
+		m := make(map[string]dmFlying, len(flying))
+		for _, fl := range flying {
+			m[fl.bullet.Text] = fl
+		}
+		return m
+	}
+
+	// Play at 10s and hover "悬停弹幕" so f has active lanes, fold groups, and a held item.
+	at10, _ := flyDanmakuBulletsIn(a, &f, list, 10*time.Second, w, h, flightDur, dmPointer{})
+	m10 := byText(at10)
+	heldItem, ok := m10["悬停弹幕"]
+	if !ok {
+		t.Fatalf("at 10s: missing 悬停弹幕 in %+v", m10)
+	}
+	flyDanmakuBulletsIn(a, &f, list, 10*time.Second, w, h, flightDur, dmPointer{x: heldItem.x + 10, y: heldItem.y + 5, over: true})
+	if len(f.held) != 1 || len(f.group) == 0 {
+		t.Fatalf("expected held and folded state before seek: held=%d group=%d", len(f.held), len(f.group))
+	}
+
+	// 1. Seek +12s (10s -> 22s): clears held/fold maps, carries active bullets
+	// at exact pre-seek lanes & X positions, and does not plaster [14s, 22s).
+	if !f.seek(22 * time.Second) {
+		t.Fatal("seek +12s did not trigger seek transition")
+	}
+	if len(f.held) != 0 || len(f.lane) != 0 || len(f.group) != 0 || len(f.repeat) != 0 {
+		t.Fatalf("seek +12s left stale state: held=%d lane=%d group=%d repeat=%d", len(f.held), len(f.lane), len(f.group), len(f.repeat))
+	}
+	at22, _ := flyDanmakuBulletsIn(a, &f, list, 22*time.Second, w, h, flightDur, dmPointer{})
+	m22 := byText(at22)
+	if _, leaked := m22["片头老弹幕"]; leaked {
+		t.Fatalf("seek +12s resurrected already-exited 片头老弹幕: %+v", m22["片头老弹幕"])
+	}
+	for _, carried := range []string{"悬停弹幕", "重复刷屏", "旧置顶", "旧窗尾弹幕"} {
+		got, exists := m22[carried]
+		if !exists {
+			t.Fatalf("seek +12s dropped in-flight comment %q: %+v", carried, m22)
+		}
+		if got.y != m10[carried].y {
+			t.Fatalf("seek +12s changed lane of %q: %.1f -> %.1f", carried, m10[carried].y, got.y)
+		}
+		if d := got.x - m10[carried].x; d < -0.5 || d > 0.5 {
+			t.Fatalf("seek +12s jumped %q: x=%.2f want %.2f", carried, got.x, m10[carried].x)
+		}
+	}
+	if m22["重复刷屏"].n != 2 {
+		t.Fatalf("seek +12s lost repeat count of carried 重复刷屏: %+v", m22["重复刷屏"])
+	}
+	for _, hist := range []string{"新段左半屏", "新段正中间", "新段右半屏", "新段刚进场"} {
+		if _, plastered := m22[hist]; plastered {
+			t.Fatalf("seek +12s plastered historical comment %q mid-screen: %+v", hist, m22[hist])
+		}
+	}
+
+	// 2. Micro-deltas (< 2s) do NOT flush existing lanes or resurrect expired items.
+	// Advance past 22.5s so "新段后续一" spawns, then to 31s so it exits while "新段后续二" (At=25s) flies.
+	flyDanmakuBulletsIn(a, &f, list, 23*time.Second, w, h, flightDur, dmPointer{})
+	at31, _ := flyDanmakuBulletsIn(a, &f, list, 31*time.Second, w, h, flightDur, dmPointer{})
+	m31 := byText(at31)
+	if _, exists := m31["新段后续一"]; exists {
+		t.Fatalf("at 31s: 新段后续一 should have exited, got %+v", m31["新段后续一"])
+	}
+	keepY := m31["新段后续二"].y
+	if f.seek(30 * time.Second) {
+		t.Fatal("seek -1s micro-delta should not trigger seek transition")
+	}
+	at30, _ := flyDanmakuBulletsIn(a, &f, list, 30*time.Second, w, h, flightDur, dmPointer{})
+	m30 := byText(at30)
+	if _, resurrected := m30["新段后续一"]; resurrected {
+		t.Fatalf("-1s micro-delta resurrected expired 新段后续一: %+v", m30["新段后续一"])
+	}
+	if m30["新段后续二"].y != keepY {
+		t.Fatalf("-1s micro-delta changed lane of 新段后续二: %.0f -> %.0f", keepY, m30["新段后续二"].y)
+	}
+	// Forward micro-delta +1.2s (30s -> 31.2s) also stays un-flashed.
+	if f.seek(31200 * time.Millisecond) {
+		t.Fatal("seek +1.2s micro-delta should not trigger seek transition")
+	}
+	at312, _ := flyDanmakuBulletsIn(a, &f, list, 31200*time.Millisecond, w, h, flightDur, dmPointer{})
+	m312 := byText(at312)
+	if m312["新段后续二"].y != keepY {
+		t.Fatalf("+1.2s micro-delta changed lane of 新段后续二")
+	}
+
+	// 3. Seek -12s (31.2s -> 19s via backward jump in flyDanmakuBulletsIn):
+	// clears held state, carries "新段后续二" smoothly at its exact X & lane,
+	// and does not plaster [11s, 19s) mid-screen.
+	flyDanmakuBulletsIn(a, &f, list, 31200*time.Millisecond, w, h, flightDur, dmPointer{x: m312["新段后续二"].x + 5, y: keepY + 5, over: true})
+	back19, _ := flyDanmakuBulletsIn(a, &f, list, 19*time.Second, w, h, flightDur, dmPointer{})
+	mBack := byText(back19)
+	if len(f.held) != 0 {
+		t.Fatalf("seek -12s kept stale held state: %+v", f.held)
+	}
+	carried, ok := mBack["新段后续二"]
+	if !ok {
+		t.Fatalf("seek -12s dropped in-flight 新段后续二: %+v", mBack)
+	}
+	if carried.y != keepY {
+		t.Fatalf("seek -12s changed lane of 新段后续二: %.1f -> %.1f", keepY, carried.y)
+	}
+	if d := carried.x - m312["新段后续二"].x; d < -0.5 || d > 0.5 {
+		t.Fatalf("seek -12s jumped 新段后续二: x=%.2f want %.2f", carried.x, m312["新段后续二"].x)
+	}
+	for _, hist := range []string{"新段左半屏", "新段正中间"} {
+		if _, plastered := mBack[hist]; plastered {
+			t.Fatalf("seek -12s plastered historical comment %q mid-screen", hist)
+		}
+	}
+}
+
+// #476 / #512: inside danmakuLayer, a sudden +14s clock jump within one frame
+// releases held state and carries active comments smoothly instead of wiping
+// the screen or plastering [target - flightDur, target) mid-screen.
+func TestDanmakuLayerSeekJumpRebuildsInPlace(t *testing.T) {
+	t.Parallel()
+	a := &app{}
+	var f dmField
+	list := []dy.Danmaku{
+		{At: 2 * time.Second, Text: "早段弹幕"},
+		{At: 16 * time.Second, Text: "跳转后中屏弹幕"},
+		{At: 20500 * time.Millisecond, Text: "跳转后进场弹幕"},
+	}
+	curAt := 6 * time.Second
+	var lastFlying []dmFlying
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	tt := ui.NewTesterWith(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.danmakuLayer(c, "dm-seek-jump", true, func(w, h float32, _ time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+				flying, next := flyDanmakuArea(a, &f, list, sameDanmaku, curAt, w, h, pt)
+				lastFlying = flying
+				return flying, next
+			})
+		})
+	}, 1280, 400, ui.TesterOptions{Now: now})
+	a.now = tt.Now
+	_ = tt.Image()
+	if len(lastFlying) != 1 || lastFlying[0].d.Text != "早段弹幕" {
+		t.Fatalf("initial frame: got %+v", lastFlying)
+	}
+	beforeX, beforeY := lastFlying[0].x, lastFlying[0].y
+	// Hold 早段弹幕, then jump +14s (6s -> 20s) in a single animation frame.
+	f.held = map[any]*dmHeld{list[0]: {since: curAt, still: true}}
+	curAt = 20 * time.Second
+	tt.Advance(time.Second / 30)
+	_ = tt.Image()
+	if len(f.held) != 0 {
+		t.Fatalf("wall-clock +14s jump did not clear held comment: %+v", f.held)
+	}
+	if len(lastFlying) != 1 || lastFlying[0].d.Text != "早段弹幕" {
+		t.Fatalf("after +14s jump: expected carried 早段弹幕 without mid-screen plastering, got %+v", lastFlying)
+	}
+	if lastFlying[0].y != beforeY {
+		t.Fatalf("after +14s jump: lane y=%.1f, want %.1f", lastFlying[0].y, beforeY)
+	}
+	if d := lastFlying[0].x - beforeX; d < -0.5 || d > 0.5 {
+		t.Fatalf("after +14s jump: x=%.2f, want carried %.2f", lastFlying[0].x, beforeX)
+	}
+	// Advance 1s in playback: carried 早段弹幕 moves left and new >=20s comment enters from right edge.
+	curAt = 21 * time.Second
+	tt.Advance(time.Second)
+	_ = tt.Image()
+	got := map[string]dmFlying{}
+	for _, fl := range lastFlying {
+		got[fl.d.Text] = fl
+	}
+	if _, plastered := got["跳转后中屏弹幕"]; plastered {
+		t.Fatalf("historical comment plastered after jump: %+v", got)
+	}
+	if got["早段弹幕"].x >= beforeX {
+		t.Fatalf("carried 早段弹幕 did not keep flying left: %.2f -> %.2f", beforeX, got["早段弹幕"].x)
+	}
+	if _, ok := got["跳转后进场弹幕"]; !ok {
+		t.Fatalf("new comment at >=20s did not enter from right edge: %+v", got)
+	}
+}
+
+// #476 / #512: during an in-flight Bilibili seek (bp.seeking && bp.isSeeking()),
+// biliFly keeps currently flying danmaku smoothly on screen without blanking or
+// plastering historical [target - flightDur, target) comments, and continues
+// seamlessly once the seek completes.
+func TestBiliMidSeekDanmakuRendersTargetWithoutBlankFlash(t *testing.T) {
+	t.Parallel()
+	vp := &delayedSeekPlayer{fakeHGVideoPlayer: fakeHGVideoPlayer{dur: 2 * time.Minute, pos: 5 * time.Second}}
+	bp := &biliPlayer{
+		video: bili.Video{BVID: "BV1seek"},
+		pl:    players{vp: vp},
+		danmaku: []bili.Danmaku{
+			{At: 1 * time.Second, Text: "起播弹幕"},
+			{At: 26 * time.Second, Text: "目标中屏弹幕"},
+			{At: 30500 * time.Millisecond, Text: "目标新进场弹幕"},
+		},
+	}
+	a := withRoots(&app{mode: modeBili, pages: []*page{stub("推荐", 1)}, bili: &biliApp{player: bp}})
+
+	before, _ := a.biliFly(bp, 1280, 720, 0, dmPointer{})
+	if len(before) != 1 || before[0].d.Text != "起播弹幕" {
+		t.Fatalf("before seek: got %+v", before)
+	}
+
+	// Start async seek from 5s to 30s; vp.Seeking() is true while vp.Position() still reports 5s.
+	a.biliSeek(bp, 30*time.Second)
+	if !bp.seeking || !bp.isSeeking() {
+		t.Fatal("expected pending async seek")
+	}
+	midSeek, poll := a.biliFly(bp, 1280, 720, 0, dmPointer{})
+	if poll != seekPollEvery {
+		t.Fatalf("mid-seek poll=%v, want %v", poll, seekPollEvery)
+	}
+	if len(midSeek) != 1 || midSeek[0].d.Text != "起播弹幕" {
+		t.Fatalf("mid-seek blanked or plastered wrong danmaku: %+v", midSeek)
+	}
+	if midSeek[0].y != before[0].y || midSeek[0].x != before[0].x {
+		t.Fatalf("mid-seek jumped carried bullet: before=%+v mid=%+v", before[0], midSeek[0])
+	}
+
+	// Complete seek at 30s: carried bullet stays at exact x & lane; advancing to 31s moves it left and spawns >=30s bullets.
+	vp.completeSeek()
+	bp.seeking = false
+	after, _ := a.biliFly(bp, 1280, 720, 0, dmPointer{})
+	if len(after) != 1 || after[0].d.Text != "起播弹幕" || after[0].y != before[0].y || after[0].x != before[0].x {
+		t.Fatalf("post-seek transition jumped: mid=%+v after=%+v", midSeek, after)
+	}
+	vp.setPos(31 * time.Second)
+	later, _ := a.biliFly(bp, 1280, 720, 0, dmPointer{})
+	mLater := map[string]dmFlying{}
+	for _, fl := range later {
+		mLater[fl.d.Text] = fl
+	}
+	if _, plastered := mLater["目标中屏弹幕"]; plastered {
+		t.Fatalf("historical target-window bullet plastered mid-screen: %+v", mLater)
+	}
+	if mLater["起播弹幕"].x >= before[0].x {
+		t.Fatalf("carried 起播弹幕 failed to continue left: %.2f -> %.2f", before[0].x, mLater["起播弹幕"].x)
+	}
+	if _, ok := mLater["目标新进场弹幕"]; !ok {
+		t.Fatalf("new >=30s bullet did not enter after seek: %+v", mLater)
+	}
+}
+
+// #476: a small backward micro-delta (< 2s) must not resurrect an expired
+// pinned bullet onto a lane now occupied by a newer pinned bullet.
+func TestDanmakuBackwardMicroDeltaDoesNotResurrectPinned(t *testing.T) {
+	t.Parallel()
+	a := &app{dmMergeOff: true}
+	var f dmField
+	bullets := []dmBullet{
+		{At: 2 * time.Second, Text: "已过期顶置", Mode: dmModeTop, Seq: 1},
+		{At: 6100 * time.Millisecond, Text: "新顶置", Mode: dmModeTop, Seq: 2},
+	}
+	// At 6.5s, seq 1 (dwell 4s -> ends at 6s) has expired and seq 2 holds lane 0.
+	at65, _ := flyDanmakuBulletsIn(a, &f, bullets, 6500*time.Millisecond, 1280, 720, 8*time.Second, dmPointer{})
+	if len(at65) != 1 || at65[0].bullet.Seq != 2 {
+		t.Fatalf("at 6.5s: got %+v, want only seq 2", at65)
+	}
+	// Step back by -0.8s to 5.7s (< 2s micro-delta): seq 1 must NOT resurrect.
+	at57, _ := flyDanmakuBulletsIn(a, &f, bullets, 5700*time.Millisecond, 1280, 720, 8*time.Second, dmPointer{})
+	if len(at57) != 0 {
+		t.Fatalf("at 5.7s (-0.8s micro-delta): resurrected expired pinned bullet %+v", at57)
+	}
+}
+
+func makeHighDensityDanmaku(n int, step time.Duration) []dy.Danmaku {
+	out := make([]dy.Danmaku, n)
+	for i := range n {
+		out[i] = dy.Danmaku{
+			At:   time.Duration(i) * step,
+			Text: fmt.Sprintf("高能#%03d", i),
+		}
+	}
+	return out
+}
+
+// #495: fullscreen high-density playback (140+ simultaneous unique flying
+// bullets) must not evict active sprites mid-frame or re-bake canvases across
+// consecutive frames.
+func TestDanmakuHighDensityFullscreenNoRedundantBakes(t *testing.T) {
+	t.Parallel()
+	const (
+		bulletCount = 160
+		step        = 25 * time.Millisecond
+		refresh     = time.Second / 60
+	)
+	list := makeHighDensityDanmaku(bulletCount, step)
+	a := &app{dmMergeOff: true}
+	a.setDanmakuStyle(danmakuStyle{Speed: 1, Size: 18, Weight: 700, Stroke: dmStrokeThick, Opacity: 1, Area: 1})
+	var f dmField
+	at := 5 * time.Second
+	var lastFlying []dmFlying
+	start := time.Unix(1700000000, 0)
+	a.now = func() time.Time { return start }
+	tt := ui.NewTesterWith(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.danmakuLayer(c, "dm-hd", true, func(w, h float32, _ time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+				flying, next := flyDanmakuArea(a, &f, list, sameDanmaku, at, w, h, pt)
+				lastFlying = flying
+				return flying, next
+			})
+		})
+	}, 2560, 1440, ui.TesterOptions{Now: start})
+	a.now = tt.Now
+
+	if len(lastFlying) < 140 {
+		t.Fatalf("frame 1 flying=%d, want >= 140 simultaneous unique bullets", len(lastFlying))
+	}
+	// Snapshot frame-1 shapes, canvases, and bake count for every flying bullet.
+	frame1Shapes := make(map[string]*dmShaped, len(lastFlying))
+	frame1Canvases := make(map[string]*ui.Canvas, len(lastFlying))
+	for _, fl := range lastFlying {
+		sh := a.danmakuText(fl.d.Text)
+		sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+		if sp == nil || sp.cv == nil {
+			t.Fatalf("frame 1 missing cached sprite for %q (cache len=%d)", fl.d.Text, len(a.dmSprites.m))
+		}
+		frame1Shapes[fl.d.Text] = sh
+		frame1Canvases[fl.d.Text] = sp.cv
+	}
+	bakesAfterFrame1 := a.dmSprites.bakes
+
+	const followFrames = 10
+	for i := 1; i <= followFrames; i++ {
+		at += refresh
+		tt.Advance(refresh)
+		if len(lastFlying) < 140 {
+			t.Fatalf("frame %d flying=%d, want >= 140", i+1, len(lastFlying))
+		}
+		for _, fl := range lastFlying {
+			sh := a.danmakuText(fl.d.Text)
+			if prev := frame1Shapes[fl.d.Text]; prev != nil && sh != prev {
+				t.Fatalf("frame %d reshaped active bullet %q", i+1, fl.d.Text)
+			}
+			sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+			if sp == nil || sp.cv == nil {
+				t.Fatalf("frame %d evicted active sprite for %q", i+1, fl.d.Text)
+			}
+			if prev := frame1Canvases[fl.d.Text]; prev != nil && sp.cv != prev {
+				t.Fatalf("frame %d re-baked active sprite canvas for %q", i+1, fl.d.Text)
+			}
+		}
+	}
+	if extra := a.dmSprites.bakes - bakesAfterFrame1; extra != 0 {
+		t.Fatalf("observed %d redundant NewCanvas bakes across %d consecutive frames (%d simultaneous bullets)", extra, followFrames, len(lastFlying))
+	}
+}
+
+// #495: even when simultaneous unique bullets briefly exceed dmMaxSprites,
+// active-frame sprites are never evicted mid-frame and the cache trims back
+// once the flying count drops.
+func TestDanmakuSpriteCacheWorkingSetAboveCapAndTrim(t *testing.T) {
+	t.Parallel()
+	const (
+		burstCount = dmMaxSprites + 44
+		keepCount  = 10
+		refresh    = time.Second / 60
+	)
+	a := &app{dmMergeOff: true}
+	burst := make([]dmFlying, burstCount)
+	for i := range burstCount {
+		text := fmt.Sprintf("全屏弹幕#%03d", i)
+		burst[i] = dmFlying{
+			d:      dy.Danmaku{At: time.Second, Text: text},
+			bullet: dmBullet{At: time.Second, Text: text, Seq: uint64(i + 1)},
+			x:      float32(10 + (i%12)*100),
+			y:      float32(dmTop + (i%20)*30),
+			n:      1,
+		}
+	}
+	active := burst
+	start := time.Unix(1700000000, 0)
+	a.now = func() time.Time { return start }
+	tt := ui.NewTesterWith(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.danmakuLayer(c, "dm-burst", true, func(w, h float32, _ time.Duration, _ dmPointer) ([]dmFlying, time.Duration) {
+				return active, -1
+			})
+		})
+	}, 1280, 720, ui.TesterOptions{Now: start})
+	a.now = tt.Now
+
+	if len(a.dmSprites.m) < burstCount {
+		t.Fatalf("frame 1 retained %d sprites, want >= %d to hold active burst", len(a.dmSprites.m), burstCount)
+	}
+	frame1Canvases := make(map[string]*ui.Canvas, burstCount)
+	for _, fl := range burst {
+		sh := a.danmakuText(fl.d.Text)
+		sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+		if sp == nil || sp.cv == nil {
+			t.Fatalf("frame 1 evicted active burst bullet %q", fl.d.Text)
+		}
+		frame1Canvases[fl.d.Text] = sp.cv
+	}
+	bakesAfterFrame1 := a.dmSprites.bakes
+
+	for frame := 2; frame <= 4; frame++ {
+		tt.Advance(refresh)
+		if extra := a.dmSprites.bakes - bakesAfterFrame1; extra != 0 {
+			t.Fatalf("frame %d triggered %d redundant bakes during %d-bullet burst", frame, extra, burstCount)
+		}
+	}
+
+	// Drop flying count to keepCount: the completed low-density frame lets the
+	// next frame trim evicted off-screen sprites back down to dmMaxSprites
+	// without disturbing the still-flying bullets.
+	active = burst[:keepCount]
+	tt.Advance(refresh) // paints only the 10 active bullets
+	tt.Advance(refresh) // trims sprites unused in the previous completed frame
+	if len(a.dmSprites.m) > dmMaxSprites {
+		t.Fatalf("cache did not trim after burst subsided: len=%d, want <= %d", len(a.dmSprites.m), dmMaxSprites)
+	}
+	if extra := a.dmSprites.bakes - bakesAfterFrame1; extra != 0 {
+		t.Fatalf("trimming after burst caused %d redundant bakes for remaining bullets", extra)
+	}
+	for _, fl := range active {
+		sh := a.danmakuText(fl.d.Text)
+		sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+		if sp == nil || sp.cv != frame1Canvases[fl.d.Text] {
+			t.Fatalf("remaining active bullet %q lost its cached canvas during trim", fl.d.Text)
+		}
+	}
+}
+
+// #495: LRU eviction in danmakuShapeCache keeps active on-screen bullets from
+// losing their *dmShaped identity (and GPU sprite cache entry) when high-volume
+// background texts overflow the cache capacity.
+func TestDanmakuShapeCacheLRUProtectsActiveBullets(t *testing.T) {
+	t.Parallel()
+	const (
+		activeCount  = 40
+		churnPerStep = 300
+		steps        = 5 // 1500 churned texts > dmShapeCacheCap (1024)
+		refresh      = time.Second / 60
+	)
+	a := &app{dmMergeOff: true}
+	active := make([]dmFlying, activeCount)
+	for i := range activeCount {
+		text := fmt.Sprintf("常驻弹幕#%02d", i)
+		active[i] = dmFlying{
+			d:      dy.Danmaku{At: time.Second, Text: text},
+			bullet: dmBullet{At: time.Second, Text: text, Seq: uint64(i + 1)},
+			x:      float32(20 + (i%4)*180),
+			y:      float32(dmTop + (i/4)*30),
+			n:      1,
+		}
+	}
+	start := time.Unix(1700000000, 0)
+	a.now = func() time.Time { return start }
+	tt := ui.NewTesterWith(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.danmakuLayer(c, "dm-lru", true, func(w, h float32, _ time.Duration, _ dmPointer) ([]dmFlying, time.Duration) {
+				return active, -1
+			})
+		})
+	}, 960, 400, ui.TesterOptions{Now: start})
+	a.now = tt.Now
+
+	frame1Shapes := make([]*dmShaped, activeCount)
+	frame1Canvases := make([]*ui.Canvas, activeCount)
+	for i, fl := range active {
+		sh := a.danmakuText(fl.d.Text)
+		sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+		if sp == nil || sp.cv == nil {
+			t.Fatalf("frame 1 missing sprite for %q", fl.d.Text)
+		}
+		frame1Shapes[i] = sh
+		frame1Canvases[i] = sp.cv
+	}
+	bakesAfterFrame1 := a.dmSprites.bakes
+
+	churnSeq := 0
+	for step := range steps {
+		for range churnPerStep {
+			a.danmakuText(fmt.Sprintf("背景刷屏弹幕-%d", churnSeq))
+			churnSeq++
+		}
+		tt.Advance(refresh)
+		if len(a.dmShapes.items) > dmShapeCacheCap {
+			t.Fatalf("step %d: shape cache grew to %d, want <= %d", step, len(a.dmShapes.items), dmShapeCacheCap)
+		}
+	}
+	if extra := a.dmSprites.bakes - bakesAfterFrame1; extra != 0 {
+		t.Fatalf("LRU shape churn caused %d redundant sprite bakes for active bullets", extra)
+	}
+	for i, fl := range active {
+		sh := a.danmakuText(fl.d.Text)
+		if sh != frame1Shapes[i] {
+			t.Fatalf("active bullet %q was evicted from danmakuShapeCache after %d churned texts", fl.d.Text, churnSeq)
+		}
+		sp := a.dmSprites.m[danmakuSpriteCacheKey(sh, fl.bullet.Color)]
+		if sp == nil || sp.cv != frame1Canvases[i] {
+			t.Fatalf("active bullet %q lost its cached GPU canvas after shape churn", fl.d.Text)
+		}
+	}
+}
+
+func BenchmarkDanmakuFullscreenHighDensity(b *testing.B) {
+	const (
+		bulletCount = 160
+		step        = 25 * time.Millisecond
+		refresh     = time.Second / 60
+	)
+	list := makeHighDensityDanmaku(bulletCount, step)
+	a := &app{dmMergeOff: true}
+	a.setDanmakuStyle(danmakuStyle{Speed: 1, Size: 18, Weight: 700, Stroke: dmStrokeThick, Opacity: 1, Area: 1})
+	var f dmField
+	at := 5 * time.Second
+	var lastFlying []dmFlying
+	start := time.Unix(1700000000, 0)
+	a.now = func() time.Time { return start }
+	tt := ui.NewTesterWith(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.danmakuLayer(c, "dm-hd-bench", true, func(w, h float32, _ time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+				flying, next := flyDanmakuArea(a, &f, list, sameDanmaku, at, w, h, pt)
+				lastFlying = flying
+				return flying, next
+			})
+		})
+	}, 1920, 800, ui.TesterOptions{Now: start})
+	a.now = tt.Now
+	if len(lastFlying) < 140 {
+		b.Fatalf("expected >= 140 simultaneous bullets, got %d", len(lastFlying))
+	}
+
+	bakesBefore := a.dmSprites.bakes
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := range b.N {
+		at = 5*time.Second + time.Duration(i%30)*refresh
+		tt.Advance(refresh)
+	}
+	b.StopTimer()
+	extraBakes := a.dmSprites.bakes - bakesBefore
+	b.ReportMetric(float64(len(lastFlying)), "flying/op")
+	b.ReportMetric(float64(extraBakes)/float64(b.N), "bakes/op")
+	if extraBakes != 0 {
+		b.Fatalf("steady-state benchmark performed %d redundant sprite bakes over %d frames", extraBakes, b.N)
 	}
 }

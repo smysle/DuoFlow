@@ -590,7 +590,7 @@ func (a *app) fqTTSHandleState(f *fqApp, st tts.State) {
 		if f.tts.lastFollowedKey != st.ItemID || f.tts.lastFollowedPara != st.ParaIdx {
 			f.tts.lastFollowedKey = st.ItemID
 			f.tts.lastFollowedPara = st.ParaIdx
-			rd.jumpToParagraph(st.ParaIdx, true, a.fqPageModeValue() == "paged")
+			rd.jumpToParagraph(st.ParaIdx, true, a.fqIsPagedMode())
 		}
 	}
 
@@ -1043,7 +1043,7 @@ func (a *app) fqTTSFloatingBar(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 			})
 
 			speedText := fqTTSSpeedLabel(a.fqTTSSpeedValue())
-			spd := ui.ButtonBase(c.Key("fq-tts-speed")).Height(26).MinWidth(46).PaddingX(8).Radius(13).
+			spd := ui.ButtonBase(c.Key("fq-tts-speed")).Size(54, 26).Radius(13).
 				Center().FocusRing(false).Border(1, rp.hairline).Background(rp.chrome).
 				Label(tl("切换语速")).Tooltip(tl("切换语速"))
 			if spd.Hovered() {

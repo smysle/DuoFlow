@@ -24,7 +24,7 @@ func TestRecoverSourcePeakKeepsLevelStable(t *testing.T) {
 	}
 	for _, c := range []struct{ observed, vol, want float64 }{
 		{0.25, 0.5, 0.5},
-		{0.9, 0.3, 2},        // held at the leveler's ceiling
+		{0.9, 0.3, 1},        // held at 0 dBFS so transition lag never creates phantom > 0 dBFS peaks (#464)
 		{0.001, 0.005, 0},    // the volume too low to tell
 		{math.NaN(), 0.5, 0}, // a meter's garbage
 	} {

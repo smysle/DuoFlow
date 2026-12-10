@@ -47,7 +47,9 @@ private final class BackgroundTaskHandle {
 @MainActor
 public final class AppStore: ObservableObject {
     @Published public private(set) var bootState: AppBootState = .booting
-    @Published public private(set) var modeInfos: [ModeInfo] = []
+    @Published public private(set) var modeInfos: [ModeInfo] = [] {
+        didSet { playbackController?.modeInfos = modeInfos }
+    }
     @Published public var settings: CoreSettings = CoreSettings()
     @Published public private(set) var authStatus: AuthStatus = AuthStatus()
     @Published public private(set) var companionStatus: CompanionStatus = CompanionStatus()
@@ -170,6 +172,7 @@ public final class AppStore: ObservableObject {
                 let coreClient = CoreClient(endpoint: endpoint)
                 let loader = CoverImageLoader(client: coreClient)
                 let controller = PlaybackController(client: coreClient, imageLoader: loader)
+                controller.modeInfos = self.modeInfos
                 let bridge = NativeReverseBridge(client: coreClient)
 
                 controller.onToast = { [weak self] msg in
@@ -351,6 +354,8 @@ public final class AppStore: ObservableObject {
             || previous.tiktokRegion != newSettings.tiktokRegion
             || previous.skipLive != newSettings.skipLive {
             feedCache.invalidateAll()
+        } else if previous.tvboxUseProxy != newSettings.tvboxUseProxy {
+            feedCache.invalidate(mode: .tvbox)
         }
         showToast("设置已保存")
     }
@@ -530,6 +535,12 @@ public final class AppStore: ObservableObject {
             return .audioPlayer(card: card, initialRequest: req, startAtSec: startSec)
         }
 
+        // Built-in or dynamic live radio / live audio modes tune in directly on AudioPlayerStage with background audio.
+        if card.isRadioCard || (card.source.isAudioMode(modeInfos: modeInfos) && card.isLive) {
+            let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
+            return .audioPlayer(card: card, initialRequest: req, startAtSec: nil)
+        }
+
         // Live rooms (ModeLive / Douyin Live / Bili Live / YouTube Live / IPTV):
         if card.isLive || card.source == .live {
             let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
@@ -637,8 +648,9 @@ public final class AppStore: ObservableObject {
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
         if card.source.isReaderMode {
             pushDestination(.reader(book: card, initialItemId: ""))
-        } else if card.source.isAudioMode || (card.id.hasPrefix("remote:") && card.isAudioFile) {
-            pushDestination(.audioPlayer(card: card, initialRequest: request, startAtSec: startAtSec))
+        } else if card.isRadioCard || card.source.isAudioMode(modeInfos: modeInfos) || (card.id.hasPrefix("remote:") && card.isAudioFile) {
+            let effectiveStart = (card.isRadioCard || card.isLive) ? nil : startAtSec
+            pushDestination(.audioPlayer(card: card, initialRequest: request, startAtSec: effectiveStart))
         } else if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo) && !card.isLive {
             pushDestination(.shortFeed(cards: [card], startIndex: 0, initialRequest: request, startAtSec: startAtSec))
         } else {
@@ -788,7 +800,7 @@ public final class AppStore: ObservableObject {
             return
         }
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
-        if card.source.isAudioMode || (card.id.hasPrefix("remote:") && card.isAudioFile) {
+        if card.isRadioCard || card.source.isAudioMode(modeInfos: modeInfos) || (card.id.hasPrefix("remote:") && card.isAudioFile) {
             pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
         } else if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo)
             && !(controller.session?.isLive ?? card.isLive) {
@@ -1065,7 +1077,9 @@ public final class AppStore: ObservableObject {
                     episodeIndex: max(0, handoff.episode),
                     extra: handoff.card.extra
                 )
-                let startSec: Double? = handoff.positionSec > 0 ? Double(handoff.positionSec) : nil
+                let startSec: Double? = (handoff.card.isRadioCard || handoff.card.isLive)
+                    ? nil
+                    : (handoff.positionSec > 0 ? Double(handoff.positionSec) : nil)
                 playFromDetail(card: handoff.card, request: req, startAtSec: startSec)
             }
             showToast("已接力播放：\(handoff.card.title)")

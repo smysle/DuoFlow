@@ -14,6 +14,14 @@ func init() {
 		"中文":      "Chinese",
 		"国语":      "Mandarin",
 		"粤语":      "Cantonese",
+		"自定义 User-Agent（可选，直播源需要时填写）": "Custom User-Agent (optional, for live sources)",
+		"自定义 User-Agent（留空使用默认）":      "Custom User-Agent (leave blank for default)",
+		"设置 UA":               "Set UA",
+		"编辑 UA":               "Edit UA",
+		"UA":                  "UA",
+		"User-Agent 已更新":      "User-Agent updated",
+		"已清除自定义 User-Agent":   "Custom User-Agent cleared",
+		"更新 User-Agent 失败：%s": "Failed to update User-Agent: %s",
 	}
 	for zh, en := range entries {
 		if _, exists := enText[zh]; !exists {

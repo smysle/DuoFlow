@@ -207,7 +207,7 @@ func (a *app) biliPGCFollowsBody(c *ui.Context, b *biliApp, inset float32) {
 	a.biliPGCGrid(c, b, fmt.Sprintf("pgcf:%d", list), l, empty, func() {
 		a.biliLoadPGCFollows(list, false)
 	}, func() {
-		a.biliLoadPGCFollows(list, true)
+		a.biliLoadPGCFollows(list, len(l.items) == 0)
 	})
 }
 
@@ -750,9 +750,10 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 	inset := biliFeedInset(w)
 	inner := max(480, w-contentLeft-inset*2-barGutter)
 	cols := max(4, min(6, int((inner+18)/(178+18))))
+	items := l.items
 	nRows := 0
-	if len(l.items) > 0 {
-		nRows = (len(l.items) + cols - 1) / cols
+	if len(items) > 0 {
+		nRows = (len(items) + cols - 1) / cols
 	}
 	totalRows := nRows + 1
 	l.list.KeepOffset = true
@@ -777,7 +778,7 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 				switch {
 				case l.loading:
 					txt = "载入中…"
-				case l.loaded && len(l.items) == 0:
+				case l.loaded && len(items) == 0:
 					txt = emptyText
 				case l.loaded && !l.hasMore:
 					txt = "没有更多了"
@@ -792,8 +793,8 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 		ui.Row(c).Padding(0, barGutter+inset, 22, inset).Gap(18).AlignItems(ui.Start).Children(func() {
 			for j := range cols {
 				idx := start + j
-				if idx < len(l.items) {
-					a.biliPGCCard(c.Key(fmt.Sprintf("pgcc:%d:%d", idx, l.items[idx].SeasonID)), b, l.items[idx]).Grow(1).Basis(0).MinWidth(0)
+				if idx < len(items) {
+					a.biliPGCCard(c.Key(fmt.Sprintf("pgcc:%d:%d", idx, items[idx].SeasonID)), b, items[idx]).Grow(1).Basis(0).MinWidth(0)
 				} else {
 					ui.Box(c).Grow(1).Basis(0).MinWidth(0)
 				}

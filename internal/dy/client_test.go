@@ -717,35 +717,59 @@ func TestSearchGeneral(t *testing.T) {
 	}
 }
 
-// Held back on 综合's first page, those that cannot show the verification
-// get 视频's results; held back on a later page, 综合 is held back.
+// Held back on 综合's first page, SearchGeneralElseVideos falls back to 视频
+// and puts 综合 on cooldown so consecutive searches go straight to 视频 without
+// poking the throttled endpoint again. Held back on a later page, it seamlessly
+// continues on 视频 without duplicating already-returned videos (#459).
 func TestSearchGeneralElseVideos(t *testing.T) {
-	video := `{"status_code":0,"has_more":0,"cursor":10,"data":[{"aweme_info":{"aweme_id":"7","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}]}`
+	video := `{"status_code":0,"has_more":0,"cursor":10,"data":[
+		{"aweme_info":{"aweme_id":"1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+		{"aweme_info":{"aweme_id":"7","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}]}`
 	generalHeld := true
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	var paths []string
-	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
-		paths = append(paths, r.URL.Path)
-		body := video
-		if r.URL.Path == generalSearchPath {
-			body = generalReply
-			if generalHeld || r.URL.Query().Get("offset") != "0" {
-				body = searchHeld
+	c := &Client{
+		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			body := video
+			if r.URL.Path == generalSearchPath {
+				body = generalReply
+				if generalHeld || r.URL.Query().Get("offset") != "0" {
+					body = searchHeld
+				}
 			}
-		}
-		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}, signer: sign.New(ua)}
+			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+		signer:        sign.New(ua),
+		replyCooldown: 5 * time.Minute,
+		nowFunc:       func() time.Time { return now },
+	}
 	c.login.Store(&login{cookie: "sessionid=s"})
+
+	// First search: general held back -> falls back to search/item.
 	vs, err := c.SearchGeneralElseVideos("猫")()
-	if err != nil || len(vs) != 1 || vs[0].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, searchPath}) {
+	if err != nil || len(vs) != 2 || vs[1].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, searchPath}) {
 		t.Fatalf("held back at first: %v %v, asked %v", vs, err, paths)
 	}
+
+	// Second search during cooldown: skips general/search/single completely and goes straight to search/item.
+	paths = nil
+	vs, err = c.SearchGeneralElseVideos("狗")()
+	if err != nil || len(vs) != 2 || fmt.Sprint(paths) != fmt.Sprint([]string{searchPath}) {
+		t.Fatalf("during cooldown: %v %v, asked %v", vs, err, paths)
+	}
+
+	// After cooldown expires, general succeeds on page 1 (4 items including ID "1")
+	// and hits verify on page 2 -> seamlessly falls back to search/item, deduplicating ID "1".
+	now = now.Add(6 * time.Minute)
 	generalHeld, paths = false, nil
 	next := c.SearchGeneralElseVideos("猫")
 	if vs, err := next(); err != nil || len(vs) != 4 {
-		t.Fatalf("综合: %v %v", vs, err)
+		t.Fatalf("综合 page 1: %v %v", vs, err)
 	}
-	if _, err := next(); !errors.Is(err, ErrVerify) || slices.Contains(paths, searchPath) {
-		t.Fatalf("held back later: %v, asked %v", err, paths)
+	vs, err = next()
+	if err != nil || len(vs) != 1 || vs[0].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, generalSearchPath, searchPath}) {
+		t.Fatalf("held back on page 2: vs=%v err=%v asked=%v", vs, err, paths)
 	}
 }
 
@@ -1276,5 +1300,192 @@ func TestNewestFirst(t *testing.T) {
 	}
 	if s := fmt.Sprint(got); s != "[9 8 7 6 5 4 3 2 1]" {
 		t.Fatalf("gave %s", s)
+	}
+}
+
+// #459: SearchGeneral extracts videos from aweme_list and sub_card_list cards
+// and stops sending page-1-only flags on subsequent pages; SearchGeneralElseVideos
+// tops up from search/item when general ends early with few videos; SearchLive
+// bounds consecutive empty pages; SearchUsers maps verify_check and need_login.
+func TestSearchRobustnessAndTopUp(t *testing.T) {
+	t.Run("sub_card_list and aweme_list extracted and pagination flags updated", func(t *testing.T) {
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Query().Get("offset") == "0" {
+				return `{"status_code":0,"has_more":1,"cursor":10,"extra":{"logid":"L9"},"data":[
+					{"aweme_info":{"aweme_id":"a1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+					{"aweme_list":[{"aweme_id":"a2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}]},
+					{"sub_card_list":[{"card_info":{"aweme_info":{"aweme_id":"a3","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}}}]}
+				]}`
+			}
+			return `{"status_code":0,"has_more":0,"cursor":20,"data":[{"aweme_info":{"aweme_id":"a4","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?4"]}}}}]}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		next := c.SearchGeneral("测试")
+		p1, err := next()
+		if err != nil || len(p1) != 3 {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 1 || p2[0].ID != "a4" {
+			t.Fatalf("p2 = %v, %v", p2, err)
+		}
+		q1, q2 := (*reqs)[0].URL.Query(), (*reqs)[1].URL.Query()
+		if q1.Get("enable_history") != "1" || q1.Get("need_filter_settings") != "1" {
+			t.Fatalf("page 1 flags: %s", (*reqs)[0].URL)
+		}
+		if q2.Get("enable_history") != "0" || q2.Get("need_filter_settings") != "0" {
+			t.Fatalf("page 2 flags: %s", (*reqs)[1].URL)
+		}
+	})
+
+	t.Run("thin general result tops up from search/item without duplicates", func(t *testing.T) {
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Path == generalSearchPath {
+				return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+					{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+					{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}}
+				]}`
+			}
+			return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+				{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}},
+				{"aweme_info":{"aweme_id":"v3","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}},
+				{"aweme_info":{"aweme_id":"v4","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?4"]}}}}
+			]}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		next := c.SearchGeneralElseVideos("稀缺词")
+		p1, err := next()
+		if err != nil || len(p1) != 2 {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 2 || p2[0].ID != "v3" || p2[1].ID != "v4" {
+			t.Fatalf("p2 top-up = %v, %v", p2, err)
+		}
+		if len(*reqs) != 2 || (*reqs)[0].URL.Path != generalSearchPath || (*reqs)[1].URL.Path != searchPath {
+			t.Fatalf("unexpected request sequence: %d", len(*reqs))
+		}
+	})
+
+	t.Run("duplicate general page followed by verify still falls back and starts cooldown", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		c, reqs := fakeDouyin(func(r *http.Request) string {
+			if r.URL.Path == generalSearchPath {
+				switch r.URL.Query().Get("offset") {
+				case "0":
+					return `{"status_code":0,"has_more":1,"cursor":10,"data":[
+						{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}}
+					]}`
+				case "10":
+					return `{"status_code":0,"has_more":1,"cursor":20,"data":[
+						{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}}
+					]}`
+				default:
+					return searchHeld
+				}
+			}
+			return `{"status_code":0,"has_more":0,"cursor":10,"data":[
+				{"aweme_info":{"aweme_id":"v1","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+				{"aweme_info":{"aweme_id":"v2","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}}}
+			]}`
+		})
+		c.configDir = t.TempDir()
+		c.replyCooldown = 5 * time.Minute
+		c.nowFunc = func() time.Time { return now }
+		c.login.Store(&login{cookie: "sessionid=s"})
+
+		next := c.SearchGeneralElseVideos("猫")
+		p1, err := next()
+		if err != nil || len(p1) != 1 || p1[0].ID != "v1" {
+			t.Fatalf("p1 = %v, %v", p1, err)
+		}
+		p2, err := next()
+		if err != nil || len(p2) != 1 || p2[0].ID != "v2" {
+			t.Fatalf("p2 fallback after duplicate page = %v, %v", p2, err)
+		}
+		if !c.generalBlocked() {
+			t.Fatal("expected general endpoint to enter cooldown after verify_check")
+		}
+		// Saving new cookies clears cooldown so a newly logged-in account can use general search again.
+		if err := c.SaveCookies([]Cookie{{Name: "sessionid", Value: "new-s"}}); err != nil {
+			t.Fatal(err)
+		}
+		if c.generalBlocked() {
+			t.Fatal("SaveCookies should clear general verify cooldown")
+		}
+		if len(*reqs) != 4 || (*reqs)[3].URL.Path != searchPath {
+			t.Fatalf("unexpected request count/path: %d", len(*reqs))
+		}
+	})
+
+	t.Run("SearchLive stops after bounded empty pages", func(t *testing.T) {
+		calls := 0
+		c, _ := fakeDouyin(func(r *http.Request) string {
+			calls++
+			// Ended room every page with has_more=1 would loop forever without an empty-page bound.
+			return fmt.Sprintf(`{"status_code":0,"has_more":1,"cursor":%d,"data":[{"type":1,"lives":{"rawdata":"{\"id_str\":\"1\",\"status\":4}"}}]}`, calls*15)
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		vs, err := c.SearchLive("无直播关键词")()
+		if err != nil || len(vs) != 0 || calls != maxEmptySearchPages {
+			t.Fatalf("empty live search: vs=%v err=%v calls=%d (want %d)", vs, err, calls, maxEmptySearchPages)
+		}
+	})
+
+	t.Run("SearchUsers detects verify_check and need_login", func(t *testing.T) {
+		c, _ := fakeDouyin(func(r *http.Request) string {
+			return `{"status_code":0,"has_more":0,"user_list":[],"search_nil_info":{"search_nil_type":"verify_check"}}`
+		})
+		c.login.Store(&login{cookie: "sessionid=s"})
+		if _, err := c.SearchUsers("猫"); !errors.Is(err, ErrVerify) {
+			t.Fatalf("verify_check: got %v, want ErrVerify", err)
+		}
+		c2, _ := fakeDouyin(func(r *http.Request) string {
+			return `{"status_code":2483,"user_list":[]}`
+		})
+		c2.login.Store(&login{cookie: "ttwid=t"})
+		if _, err := c2.SearchUsers("猫"); !errors.Is(err, ErrNeedLogin) {
+			t.Fatalf("status 2483: got %v, want ErrNeedLogin", err)
+		}
+	})
+}
+
+// #461: Notices keeps is_mark_read=0 while NoticesRead sends is_mark_read=1
+// only on the first page and populates Notice.ID from nid_str / nid.
+func TestNoticesReadMarksFirstPageOnlyAndDecodesID(t *testing.T) {
+	c, reqs := fakeDouyin(func(r *http.Request) string {
+		if r.URL.Query().Get("max_time") == "0" {
+			return `{"status_code":0,"has_more":1,"max_time":1700000100,"notice_list_v2":[
+				{"nid_str":"n-2","type":41,"create_time":1700000200,"aweme_id":"v2","digg":{"digg_type":1,"from_user":[{"sec_uid":"u1","nickname":"甲"}],"aweme":{"desc":"作品二"}}}
+			]}`
+		}
+		return `{"status_code":0,"has_more":0,"max_time":1700000000,"notice_list_v2":[
+			{"nid":101,"type":33,"create_time":1700000050,"follow":{"from_user":{"sec_uid":"u2","nickname":"乙"}}}
+		]}`
+	})
+	c.login.Store(&login{cookie: "sessionid=s"})
+
+	// Read-only Notices() always keeps is_mark_read=0.
+	ns, err := c.Notices()()
+	if err != nil || len(ns) != 1 || ns[0].ID != "n-2" {
+		t.Fatalf("Notices: %+v, %v", ns, err)
+	}
+	if (*reqs)[0].URL.Query().Get("is_mark_read") != "0" {
+		t.Fatalf("Notices sent is_mark_read=%q, want 0", (*reqs)[0].URL.Query().Get("is_mark_read"))
+	}
+
+	// NoticesRead() sends is_mark_read=1 on page 1 and is_mark_read=0 on page 2.
+	*reqs = nil
+	next := c.NoticesRead()
+	p1, err := next()
+	if err != nil || len(p1) != 1 || p1[0].ID != "n-2" {
+		t.Fatalf("NoticesRead page 1: %+v, %v", p1, err)
+	}
+	p2, err := next()
+	if err != nil || len(p2) != 1 || p2[0].ID != "101" {
+		t.Fatalf("NoticesRead page 2: %+v, %v", p2, err)
+	}
+	if len(*reqs) != 2 || (*reqs)[0].URL.Query().Get("is_mark_read") != "1" || (*reqs)[1].URL.Query().Get("is_mark_read") != "0" {
+		t.Fatalf("NoticesRead flags: p1=%q p2=%q", (*reqs)[0].URL.Query().Get("is_mark_read"), (*reqs)[1].URL.Query().Get("is_mark_read"))
 	}
 }

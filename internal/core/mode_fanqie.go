@@ -238,8 +238,10 @@ func (f *fanqieMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	switch q.Channel {
 	case fqChShelf:
 		f.syncCloudShelf(ctx, false)
+		f.svc.EnrichShelfScores(ctx)
 		return FeedPage{Items: f.shelfCards(f.svc.ListShelf())}, nil
 	case fqChRecent:
+		f.svc.EnrichShelfScores(ctx)
 		return FeedPage{Items: f.shelfCards(f.svc.ListRecent(60))}, nil
 	case fqChDiscover, "":
 		res, err := f.svc.Discover(ctx, q.Cursor)
@@ -291,7 +293,7 @@ func (f *fanqieMode) bookCards(bs []fq.BookSummary) []MediaCard {
 		}
 		out = append(out, MediaCard{
 			Source: ModeFanqie, ID: b.BookID, Title: b.Title, Author: b.Author,
-			Subtitle: joinNonEmpty(" · ", b.Category, fqStatus(b.CreationStatus, "")), Score: b.Score,
+			Subtitle: joinNonEmpty(" · ", b.Category, fqStatus(b.CreationStatus, "")), Score: fq.NormalizeBookScore(b.Score),
 			Cover: f.e.ImageURL(ModeFanqie, b.CoverURL), Aspect: Aspect3x4, TotalEpisodes: b.ChapterCount,
 		})
 	}
@@ -307,6 +309,7 @@ func (f *fanqieMode) shelfCards(items []fq.ShelfItem) []MediaCard {
 		}
 		c := MediaCard{
 			Source: ModeFanqie, ID: it.BookID, Title: it.Title, Author: it.Author,
+			Score: fq.NormalizeBookScore(it.Score),
 			Cover: f.e.ImageURL(ModeFanqie, it.CoverURL), Aspect: Aspect3x4,
 			Episode: it.LastOrder, TotalEpisodes: it.ChapterTotal, Subtitle: "未开始",
 		}
@@ -385,6 +388,9 @@ func (f *fanqieMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	}
 	if it, ok := f.svc.GetShelfItem(fq.BuiltinSourceID, q.ID); ok {
 		det.Collected = it.InShelf
+		if det.Card.Score == "" && it.Score != "" {
+			det.Card.Score = fq.NormalizeBookScore(it.Score)
+		}
 		if i := chapterIndex(d, it.LastItemID); i >= 0 {
 			det.ResumeRouteID, det.ResumeEpisodeIndex = fqTOCRoute, i
 		}
@@ -463,7 +469,7 @@ func (f *fanqieMode) shelfMeta(b fq.BookDetail) fq.ShelfItem {
 	}
 	return fq.ShelfItem{
 		BookID: b.BookID, SourceID: fq.BuiltinSourceID, Title: b.Title, Author: b.Author,
-		CoverURL: b.CoverURL, Category: b.Category, ChapterTotal: n,
+		CoverURL: b.CoverURL, Category: b.Category, Score: fq.NormalizeBookScore(b.Score), ChapterTotal: n,
 	}
 }
 
@@ -556,7 +562,7 @@ func (f *fanqieMode) SaveProgress(ctx context.Context, p ReadProgress) error {
 	item := fq.ShelfItem{BookID: p.BookID, SourceID: fq.BuiltinSourceID, ParagraphIndex: max(p.Paragraph, 0), LastItemID: p.ItemID}
 	if b, err := f.book(ctx, p.BookID); err == nil {
 		meta := f.shelfMeta(b)
-		item.Title, item.Author, item.CoverURL, item.Category, item.ChapterTotal = meta.Title, meta.Author, meta.CoverURL, meta.Category, meta.ChapterTotal
+		item.Title, item.Author, item.CoverURL, item.Category, item.Score, item.ChapterTotal = meta.Title, meta.Author, meta.CoverURL, meta.Category, meta.Score, meta.ChapterTotal
 	}
 	if d, ok := f.dirs.get(p.BookID); ok {
 		if i := chapterIndex(d, p.ItemID); i >= 0 {

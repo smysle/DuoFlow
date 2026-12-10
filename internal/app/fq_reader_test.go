@@ -1115,3 +1115,37 @@ func TestFQReaderRecoversFromStaleShelfItemIDAndFormatsDelistedBook(t *testing.T
 		t.Fatalf("delisted reader err = %q, want clean localized message", a.fq.reader.err)
 	}
 }
+
+func TestFQReaderCurrentParagraphIndexBinarySearch(t *testing.T) {
+	paras := make([]string, 200)
+	paraY := make([]float32, 200)
+	for i := range paras {
+		paras[i] = "正文段落"
+		paraY[i] = float32(100 + i*48)
+	}
+	rd := &fqReaderState{
+		chapter:        &fq.ChapterContent{Paragraphs: paras},
+		paraY:          paraY,
+		paraMeasured:   true,
+		paraYMonotonic: true,
+	}
+	rd.scroll.MaxY = float32(100 + 199*48)
+
+	cases := []struct {
+		scrollY float32
+		want    int
+	}{
+		{0, 0},           // probe 24 < paraY[0]=100 -> falls back to ratio 0
+		{76, 0},          // probe 100 == paraY[0]
+		{123, 0},         // probe 147 < paraY[1]=148
+		{124, 1},         // probe 148 == paraY[1]
+		{100 + 99*48, 99},
+		{rd.scroll.MaxY, 199},
+	}
+	for _, tc := range cases {
+		rd.scroll.Y = tc.scrollY
+		if got := rd.currentParagraphIndex(); got != tc.want {
+			t.Errorf("scrollY=%.1f: currentParagraphIndex() = %d, want %d", tc.scrollY, got, tc.want)
+		}
+	}
+}

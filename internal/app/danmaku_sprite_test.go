@@ -161,12 +161,16 @@ func TestDanmakuSpriteCacheBounded(t *testing.T) {
 			})
 		})
 	}, 800, 400)
-	for step := range 25 {
+	steps := (dmMaxSprites+40)/7 + 10
+	for step := range steps {
 		at = time.Duration(step+1) * 700 * time.Millisecond
 		tt.Frame()
 		if len(a.dmSprites.m) > dmMaxSprites {
 			t.Fatalf("sprite cache grew to %d, limit %d", len(a.dmSprites.m), dmMaxSprites)
 		}
+	}
+	if a.dmSprites.bakes <= dmMaxSprites {
+		t.Fatalf("stream only baked %d sprites; expected > %d to exercise eviction", a.dmSprites.bakes, dmMaxSprites)
 	}
 }
 

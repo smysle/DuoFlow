@@ -444,3 +444,21 @@ func TestLocalKeysYieldToEarlierBindings(t *testing.T) {
 		t.Fatalf("read back as %v", got)
 	}
 }
+
+func TestLocalCategoryDeleteFirstDoesNotPanic(t *testing.T) {
+	a, _ := localApp(t)
+	a.addLocalCategory("动漫")
+	a.addLocalCategory("电影")
+	a.addLocalCategory("纪录片")
+	a.lv.manageOpen = true
+
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click("删除分类「动漫」"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := a.lv.store.Categories; !slices.Equal(got, []string{"电影", "纪录片"}) {
+		t.Fatalf("categories after deleting first = %q, want [电影 纪录片]", got)
+	}
+}

@@ -121,6 +121,7 @@ type Server struct {
 	log            *log.Logger
 
 	proxy       *netproxy.Resolver
+	httpClient  *http.Client
 	settings    *settingsStore
 	hubLog      *hub.Log
 	plugins     *plugin.Registry
@@ -220,6 +221,7 @@ func New(cfg Config) (*Server, error) {
 		tokenGenerated: generated,
 		log:            logger,
 		proxy:          proxyResolver,
+		httpClient:     outboundHTTP,
 		settings:       settings,
 		hubLog:         hubLog,
 		plugins:        reg,

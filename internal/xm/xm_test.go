@@ -535,6 +535,43 @@ func TestQRLoginStateMachineAndSessionPersistence(t *testing.T) {
 	}
 }
 
+func TestRankBoardsV3(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/revision/rank/v3/cluster":
+			io.WriteString(w, `{"ret":200,"data":{"clusterType":[
+				{"rankClusterTypeId":0,"rankClusterTypeTitle":"推荐","rankClusterCategories":[]},
+				{"rankClusterTypeId":14,"rankClusterTypeTitle":"新品榜","rankType":2,"rankClusterCategories":[
+					{"rankClusterId":70,"rankClusterTitle":"有声书","rankId":71}
+				]},
+				{"rankClusterTypeId":17,"rankClusterTypeTitle":"实力主播","rankType":3,"rankClusterCategories":[
+					{"rankClusterId":74,"rankClusterTitle":"有声书主播"}
+				]}
+			]}}`)
+		case "/revision/rank/v3/element":
+			if r.URL.Query().Get("typeId") != "14" || r.URL.Query().Get("clusterId") != "70" {
+				t.Errorf("unexpected rank query %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"ret":200,"data":{"rankList":[{"albums":[
+				{"id":123,"albumTitle":"测试专辑","cover":"storages/cover.jpg"}
+			]}]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := xm.New(xm.Config{Client: srv.Client(), BaseURLs: allHostsMap(srv.URL)})
+	boards, err := c.RankBoards(t.Context())
+	want := xm.RankBoard{ID: "14:70", TypeID: 14, ClusterID: 70, Title: "新品榜 · 有声书"}
+	if err != nil || len(boards) != 1 || boards[0] != want {
+		t.Fatalf("RankBoards = %+v, err=%v, want [%+v]", boards, err, want)
+	}
+	albums, err := c.RankAlbums(t.Context(), boards[0].TypeID, boards[0].ClusterID)
+	if err != nil || len(albums) != 1 || albums[0].ID != "123" || albums[0].CoverURL != "https://imagev2.xmcdn.com/storages/cover.jpg" {
+		t.Fatalf("RankAlbums = %+v, err=%v", albums, err)
+	}
+}
+
 func TestLocalSubscriptionsHomeFallbackAndHistorySignature(t *testing.T) {
 	var gotHistorySig, gotHistoryMerge, gotHistoryUA string
 	var gotCloudSubPost string

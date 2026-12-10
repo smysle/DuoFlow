@@ -865,14 +865,22 @@ func (p *flvPlan) follow(cut liveCutter, d frameReader, pending []flvFrame, body
 		ok = feed(pending[i])
 	}
 	for {
+		curBody := body
+		var closeOnce sync.Once
+		closeBody := func() { closeOnce.Do(func() { _ = curBody.Close() }) }
+		stopClose := context.AfterFunc(p.ctx, closeBody)
 		for ok {
+			if p.ctx.Err() != nil {
+				break
+			}
 			var f flvFrame
 			if f, err = d.next(); err != nil {
 				break
 			}
 			ok = feed(f)
 		}
-		body.Close()
+		stopClose()
+		closeBody()
 		if p.ctx.Err() != nil {
 			return
 		}
@@ -892,11 +900,17 @@ func (p *flvPlan) follow(cut liveCutter, d frameReader, pending []flvFrame, body
 			}
 			var b io.ReadCloser
 			if b, err = p.open(-1); err != nil {
+				if p.ctx.Err() != nil {
+					return
+				}
 				continue
 			}
 			nd, rerr := p.reader(bufio.NewReaderSize(b, 64<<10))
 			if err = rerr; err != nil {
 				b.Close()
+				if p.ctx.Err() != nil {
+					return
+				}
 				continue
 			}
 			d, body = nd, b

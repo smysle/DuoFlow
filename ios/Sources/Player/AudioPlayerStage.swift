@@ -28,6 +28,7 @@ public struct AudioPlayerStage: View {
         case route
         case sleepTimer
         case chapters
+        case externalPlayer
 
         var id: Int {
             switch self {
@@ -36,6 +37,7 @@ public struct AudioPlayerStage: View {
             case .route: return 2
             case .sleepTimer: return 3
             case .chapters: return 4
+            case .externalPlayer: return 5
             }
         }
     }
@@ -82,6 +84,19 @@ public struct AudioPlayerStage: View {
         DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos)
     }
 
+    private var isLiveAudio: Bool {
+        controller.session?.isLive == true || card.isLive || card.isRadioCard
+    }
+
+    private var sourceLabel: String {
+        let label = modeInfos.first(where: { $0.id == card.source })?.label ?? ""
+        return label.isEmpty ? card.source.fallbackLabel : label
+    }
+
+    private var hasMultipleEpisodes: Bool {
+        (controller.session?.episodes.count ?? 0) > 1
+    }
+
     private var sessionTaskKey: String {
         let startKey = startAtSec.map { String(Int($0.rounded())) } ?? "resume"
         return "\(initialRequest.source.id)|\(initialRequest.id)|\(initialRequest.routeId)|\(initialRequest.episodeIndex)|\(initialRequest.episodeId)|\(startKey)"
@@ -99,6 +114,8 @@ public struct AudioPlayerStage: View {
             } secondary: {
                 if metrics.isTabletop {
                     tabletopControlsDeck
+                } else if isLiveAudio && !hasMultipleEpisodes {
+                    liveRadioSecondaryPanel
                 } else {
                     chapterPlaylistPanel(showHeader: true)
                 }
@@ -109,6 +126,9 @@ public struct AudioPlayerStage: View {
         .preferredColorScheme(.dark)
         .duoChromePreferences(.default)
         .task(id: sessionTaskKey) {
+            if controller.modeInfos.isEmpty && !modeInfos.isEmpty {
+                controller.modeInfos = modeInfos
+            }
             let alreadyPlayingSameAudio = startAtSec == nil
                 && controller.isSameActiveSession(
                     card: card,
@@ -246,22 +266,28 @@ public struct AudioPlayerStage: View {
                             message: errorMessage,
                             action: controller.errorAction,
                             accent: accent,
+                            needsExternalPlayer: controller.needsExternalPlayer,
                             compact: true,
                             onRetry: { Task { await retryPlayback() } },
                             onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
-                            onOpenSettings: onOpenSettings
+                            onOpenSettings: onOpenSettings,
+                            onOpenExternalPlayer: { activeSheet = .externalPlayer }
                         )
                     }
 
-                    PlayerLiveScrubBar(
-                        progressState: controller.progressState,
-                        accent: accent,
-                        compact: false,
-                        onSeek: { controller.seek(to: $0) }
-                    )
+                    if isLiveAudio {
+                        liveAudioStatusBar
+                    } else {
+                        PlayerLiveScrubBar(
+                            progressState: controller.progressState,
+                            accent: accent,
+                            compact: false,
+                            onSeek: { controller.seek(to: $0) }
+                        )
+                    }
 
                     transportControls(compact: geo.size.width < 600)
-                    utilityControlsStrip(showChaptersButton: true)
+                    utilityControlsStrip(showChaptersButton: !isLiveAudio || hasMultipleEpisodes)
                 }
 
                 VStack(spacing: 8) {
@@ -307,23 +333,31 @@ public struct AudioPlayerStage: View {
                                 message: errorMessage,
                                 action: controller.errorAction,
                                 accent: accent,
+                                needsExternalPlayer: controller.needsExternalPlayer,
                                 onRetry: { Task { await retryPlayback() } },
                                 onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
-                                onOpenSettings: onOpenSettings
+                                onOpenSettings: onOpenSettings,
+                                onOpenExternalPlayer: { activeSheet = .externalPlayer }
                             )
                         }
 
-                        PlayerLiveScrubBar(
-                            progressState: controller.progressState,
-                            accent: accent,
-                            compact: false,
-                            onSeek: { controller.seek(to: $0) }
-                        )
+                        if isLiveAudio {
+                            liveAudioStatusBar
+                        } else {
+                            PlayerLiveScrubBar(
+                                progressState: controller.progressState,
+                                accent: accent,
+                                compact: false,
+                                onSeek: { controller.seek(to: $0) }
+                            )
+                        }
 
                         transportControls()
-                        utilityControlsStrip(showChaptersButton: !hasSplitSecondary)
+                        utilityControlsStrip(showChaptersButton: !hasSplitSecondary && (!isLiveAudio || hasMultipleEpisodes))
 
-                        if !hasSplitSecondary, let episodes = controller.session?.episodes, !episodes.isEmpty {
+                        if !hasSplitSecondary,
+                           let episodes = controller.session?.episodes,
+                           (!isLiveAudio && !episodes.isEmpty) || episodes.count > 1 {
                             foldedChapterPreview(episodes: episodes)
                         }
 
@@ -383,19 +417,25 @@ public struct AudioPlayerStage: View {
                         message: errorMessage,
                         action: controller.errorAction,
                         accent: accent,
+                        needsExternalPlayer: controller.needsExternalPlayer,
                         onRetry: { Task { await retryPlayback() } },
                         onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
-                        onOpenSettings: onOpenSettings
+                        onOpenSettings: onOpenSettings,
+                        onOpenExternalPlayer: { activeSheet = .externalPlayer }
                     )
                 }
-                PlayerLiveScrubBar(
-                    progressState: controller.progressState,
-                    accent: accent,
-                    compact: false,
-                    onSeek: { controller.seek(to: $0) }
-                )
+                if isLiveAudio {
+                    liveAudioStatusBar
+                } else {
+                    PlayerLiveScrubBar(
+                        progressState: controller.progressState,
+                        accent: accent,
+                        compact: false,
+                        onSeek: { controller.seek(to: $0) }
+                    )
+                }
                 transportControls()
-                utilityControlsStrip(showChaptersButton: true)
+                utilityControlsStrip(showChaptersButton: !isLiveAudio || hasMultipleEpisodes)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -416,10 +456,14 @@ public struct AudioPlayerStage: View {
             )
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(card.source.fallbackLabel)
+                Text(sourceLabel)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accent)
-                if let episodes = controller.session?.episodes, !episodes.isEmpty {
+                if isLiveAudio && !hasMultipleEpisodes {
+                    Text("实时广播")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                } else if let episodes = controller.session?.episodes, !episodes.isEmpty {
                     let pos = episodes.firstIndex(where: { $0.index == controller.session?.currentEpisodeIndex }) ?? 0
                     Text("第 \(pos + 1) / \(episodes.count) 集")
                         .font(.caption2.monospacedDigit())
@@ -491,11 +535,33 @@ public struct AudioPlayerStage: View {
     }
 
     private var backgroundPlaybackPill: some View {
-        HStack(spacing: 6) {
-            Image(systemName: controller.isAudioBackgroundActive ? "lock.open.rotation" : "headphones")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(controller.isPlaying ? accent : DuoTheme.textSecondary)
-            Text(controller.isAudioBackgroundActive ? "已启用后台与锁屏播放" : "音频模式")
+        let liveDotColor: Color = {
+            if controller.errorMessage != nil {
+                return DuoTheme.danger
+            }
+            if controller.isPlaying {
+                return DuoTheme.ok
+            }
+            return DuoTheme.warning
+        }()
+
+        return HStack(spacing: 6) {
+            if isLiveAudio {
+                Circle()
+                    .fill(liveDotColor)
+                    .frame(width: 7, height: 7)
+            } else {
+                Image(systemName: controller.isAudioBackgroundActive ? "lock.open.rotation" : "headphones")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(controller.isPlaying ? accent : DuoTheme.textSecondary)
+            }
+            Text(
+                isLiveAudio
+                    ? (controller.isPlaying
+                        ? "实时广播 · 后台播放中"
+                        : (controller.isAudioBackgroundActive ? "实时广播 · 支持后台" : "实时广播"))
+                    : (controller.isAudioBackgroundActive ? "已启用后台与锁屏播放" : "音频模式")
+            )
                 .font(.caption2.weight(.medium))
         }
         .foregroundStyle(DuoTheme.textSecondary)
@@ -513,29 +579,78 @@ public struct AudioPlayerStage: View {
         )
     }
 
+    private var liveAudioStatusBar: some View {
+        let hasError = controller.errorMessage != nil
+        let dotColor: Color = hasError
+            ? DuoTheme.danger
+            : (controller.isPlaying ? DuoTheme.ok : (controller.isBuffering ? accent : DuoTheme.textTertiary))
+        let statusText: String = hasError
+            ? "LIVE · 连接失败"
+            : (controller.isBuffering ? "正在连接广播流…" : (controller.isPlaying ? "LIVE · 实时收听中" : "LIVE · 已暂停"))
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                Text(statusText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textPrimary)
+            }
+
+            Spacer(minLength: 8)
+
+            if let activeQuality = controller.session?.qualities.first(where: \.active), !activeQuality.label.isEmpty {
+                Text(activeQuality.label)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+            } else if !card.badge.isEmpty {
+                Text(card.badge)
+                    .font(.caption2)
+                    .foregroundStyle(DuoTheme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(DuoTheme.surfaceElevated.opacity(0.75))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(DuoTheme.stroke, lineWidth: 1)
+                )
+        )
+    }
+
     private func transportControls(compact: Bool = false) -> some View {
         HStack(spacing: compact ? 14 : 20) {
-            Button {
-                controller.seekBy(-15)
-            } label: {
-                Image(systemName: "gobackward.15")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(DuoTheme.surfaceElevated))
+            if !isLiveAudio {
+                Button {
+                    controller.seekBy(-15)
+                } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(DuoTheme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
-            Button {
-                playAdjacentEpisode(delta: -1)
-            } label: {
-                Image(systemName: "backward.end.fill")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(DuoTheme.surfaceElevated))
+            if !isLiveAudio || hasMultipleEpisodes {
+                Button {
+                    playAdjacentEpisode(delta: -1)
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(DuoTheme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canStepEpisode(delta: -1))
+                .opacity(canStepEpisode(delta: -1) ? 1 : 0.35)
             }
-            .buttonStyle(.plain)
-            .disabled(!canStepEpisode(delta: -1))
-            .opacity(canStepEpisode(delta: -1) ? 1 : 0.35)
 
             Button {
                 controller.togglePlayPause()
@@ -549,27 +664,31 @@ public struct AudioPlayerStage: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                playAdjacentEpisode(delta: 1)
-            } label: {
-                Image(systemName: "forward.end.fill")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(DuoTheme.surfaceElevated))
+            if !isLiveAudio || hasMultipleEpisodes {
+                Button {
+                    playAdjacentEpisode(delta: 1)
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(DuoTheme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canStepEpisode(delta: 1))
+                .opacity(canStepEpisode(delta: 1) ? 1 : 0.35)
             }
-            .buttonStyle(.plain)
-            .disabled(!canStepEpisode(delta: 1))
-            .opacity(canStepEpisode(delta: 1) ? 1 : 0.35)
 
-            Button {
-                controller.seekBy(15)
-            } label: {
-                Image(systemName: "goforward.15")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(DuoTheme.surfaceElevated))
+            if !isLiveAudio {
+                Button {
+                    controller.seekBy(15)
+                } label: {
+                    Image(systemName: "goforward.15")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(DuoTheme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .foregroundStyle(DuoTheme.textPrimary)
     }
@@ -577,12 +696,14 @@ public struct AudioPlayerStage: View {
     private func utilityControlsStrip(showChaptersButton: Bool) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                Button {
-                    activeSheet = .speed
-                } label: {
-                    Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                if !isLiveAudio {
+                    Button {
+                        activeSheet = .speed
+                    } label: {
+                        Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: abs(controller.playbackRate - 1.0) > 0.01, accent: accent))
                 }
-                .buttonStyle(DuoPillButtonStyle(active: abs(controller.playbackRate - 1.0) > 0.01, accent: accent))
 
                 if let qualities = controller.session?.qualities, qualities.count > 1 {
                     Button {
@@ -623,15 +744,17 @@ public struct AudioPlayerStage: View {
                     .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
                 }
 
-                Button {
-                    var copy = settings
-                    copy.autoNext.toggle()
-                    controller.applySettings(copy)
-                    onSettingsChange(copy)
-                } label: {
-                    Label(settings.autoNext ? "自动连播" : "单集停止", systemImage: "repeat")
+                if !isLiveAudio {
+                    Button {
+                        var copy = settings
+                        copy.autoNext.toggle()
+                        controller.applySettings(copy)
+                        onSettingsChange(copy)
+                    } label: {
+                        Label(settings.autoNext ? "自动连播" : "单集停止", systemImage: "repeat")
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: settings.autoNext, accent: accent))
                 }
-                .buttonStyle(DuoPillButtonStyle(active: settings.autoNext, accent: accent))
 
                 if showChaptersButton {
                     Button {
@@ -659,6 +782,188 @@ public struct AudioPlayerStage: View {
                 }
             }
         }
+    }
+
+    private var liveRadioSecondaryPanel: some View {
+        let hasError = controller.errorMessage != nil
+        let statusDotColor: Color = hasError
+            ? DuoTheme.danger
+            : (controller.isPlaying ? DuoTheme.ok : (controller.isBuffering ? accent : DuoTheme.textTertiary))
+        let statusLabel: String = hasError
+            ? "连接失败"
+            : (controller.isBuffering ? "连接中…" : (controller.isPlaying ? "LIVE 直播中" : "已暂停"))
+        let stationSubtitle: String = {
+            let candidates = [controller.session?.subtitle ?? "", card.subtitle]
+            return candidates.first(where: { !$0.isEmpty && $0 != displayTitle }) ?? ""
+        }()
+        let activeQuality = controller.session?.qualities.first(where: \.active)
+        let streamFormat = controller.session?.streamType
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("电台信息")
+                    .font(.headline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hasError ? DuoTheme.danger : DuoTheme.textSecondary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            Divider().overlay(DuoTheme.stroke)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Station metadata card
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(displayTitle)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(DuoTheme.textPrimary)
+                            .lineLimit(2)
+
+                        if !stationSubtitle.isEmpty {
+                            Text(stationSubtitle)
+                                .font(.subheadline)
+                                .foregroundStyle(DuoTheme.textSecondary)
+                                .lineLimit(3)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                DuoTagBadge(
+                                    sourceLabel,
+                                    foreground: accent,
+                                    background: accent.opacity(0.16)
+                                )
+                                if !displayAuthor.isEmpty {
+                                    DuoTagBadge(displayAuthor)
+                                }
+                                if !card.badge.isEmpty {
+                                    DuoTagBadge(card.badge)
+                                }
+                                if let activeQuality, !activeQuality.label.isEmpty {
+                                    DuoTagBadge(
+                                        activeQuality.label,
+                                        foreground: accent,
+                                        background: accent.opacity(0.14)
+                                    )
+                                }
+                                if !streamFormat.isEmpty {
+                                    DuoTagBadge(streamFormat)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(DuoTheme.surfaceElevated.opacity(0.82))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(DuoTheme.stroke, lineWidth: 1)
+                            )
+                    )
+
+                    // Route picker (when multiple routes exist)
+                    if let routes = controller.session?.routes, routes.count > 1 {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("切换线路")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textSecondary)
+                            routeStrip(routes: routes)
+                        }
+                    }
+
+                    // Broadcast line / quality picker
+                    if let qualities = controller.session?.qualities, !qualities.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(qualities.count > 1 ? "广播线路 / 音质" : "当前广播流")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DuoTheme.textSecondary)
+                                Spacer()
+                                if qualities.count > 1 {
+                                    Text("共 \(qualities.count) 条")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(DuoTheme.textTertiary)
+                                }
+                            }
+
+                            PlayerOptionPicker(
+                                items: qualities,
+                                accent: accent,
+                                style: .list,
+                                title: \.label,
+                                isActive: \.active
+                            ) { quality in
+                                Task { await controller.selectQuality(quality.id) }
+                            }
+                        }
+                    }
+
+                    // Quick sleep-timer presets
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("睡眠定时", systemImage: "moon.zzz")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textSecondary)
+                            Spacer()
+                            if let rem = controller.sleepTimerRemainingSec, rem > 0 {
+                                Text("剩余 \(DuoFormatters.duration(rem))")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(accent)
+                            }
+                        }
+
+                        let activePreset = activeSleepPresetMinutes
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 84), spacing: 8)],
+                            spacing: 8
+                        ) {
+                            Button {
+                                selectedSleepPresetMinutes = nil
+                                controller.setSleepTimer(minutes: nil, stopAfterCurrent: false)
+                            } label: {
+                                Text("不开启")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(DuoPillButtonStyle(
+                                active: activeSleepTimerLabel == nil,
+                                accent: accent,
+                                compact: true
+                            ))
+
+                            ForEach(Self.sleepPresetMinutes, id: \.self) { mins in
+                                Button {
+                                    selectedSleepPresetMinutes = mins
+                                    controller.setSleepTimer(minutes: mins, stopAfterCurrent: false)
+                                } label: {
+                                    Text("\(mins) 分钟")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(DuoPillButtonStyle(
+                                    active: activePreset == mins,
+                                    accent: accent,
+                                    compact: true
+                                ))
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .background(DuoTheme.surface)
     }
 
     private func chapterPlaylistPanel(showHeader: Bool) -> some View {
@@ -849,37 +1154,27 @@ public struct AudioPlayerStage: View {
                         }
                         .buttonStyle(DuoPillButtonStyle(active: activeSleepTimerLabel == nil, accent: accent))
 
-                        Button {
-                            selectedSleepPresetMinutes = nil
-                            controller.setSleepTimer(minutes: nil, stopAfterCurrent: true)
-                            activeSheet = nil
-                        } label: {
-                            HStack {
-                                Text("播完当前集后暂停")
-                                Spacer()
-                                if controller.sleepAfterCurrentTrack {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(accent)
+                        if !isLiveAudio {
+                            Button {
+                                selectedSleepPresetMinutes = nil
+                                controller.setSleepTimer(minutes: nil, stopAfterCurrent: true)
+                                activeSheet = nil
+                            } label: {
+                                HStack {
+                                    Text("播完当前集后暂停")
+                                    Spacer()
+                                    if controller.sleepAfterCurrentTrack {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(accent)
+                                    }
                                 }
+                                .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
+                            .buttonStyle(DuoPillButtonStyle(active: controller.sleepAfterCurrentTrack, accent: accent))
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: controller.sleepAfterCurrentTrack, accent: accent))
 
                         ForEach(Self.sleepPresetMinutes, id: \.self) { mins in
-                            let activeRem: Int? = {
-                                guard !controller.sleepAfterCurrentTrack,
-                                      let rem = controller.sleepTimerRemainingSec,
-                                      rem > 0
-                                else {
-                                    return nil
-                                }
-                                if let selected = selectedSleepPresetMinutes {
-                                    return selected == mins ? rem : nil
-                                }
-                                let matched = Self.sleepPresetMinutes.first(where: { $0 * 60 >= rem })
-                                return matched == mins ? rem : nil
-                            }()
+                            let activeRem: Int? = (activeSleepPresetMinutes == mins) ? controller.sleepTimerRemainingSec : nil
                             let isActive = activeRem != nil
                             Button {
                                 selectedSleepPresetMinutes = mins
@@ -906,6 +1201,13 @@ public struct AudioPlayerStage: View {
                 }
             case .chapters:
                 chapterPlaylistPanel(showHeader: false)
+            case .externalPlayer:
+                ScrollView {
+                    PlayerExternalPlayerPicker(controller: controller, accent: accent) {
+                        activeSheet = nil
+                    }
+                    .padding(16)
+                }
             }
         }
         .presentationDetents([.medium, .large])
@@ -918,6 +1220,7 @@ public struct AudioPlayerStage: View {
         case .route: return "选集区间 / 线路"
         case .sleepTimer: return "睡眠定时"
         case .chapters: return "章节目录"
+        case .externalPlayer: return "外部播放器"
         }
     }
 
@@ -925,7 +1228,8 @@ public struct AudioPlayerStage: View {
 
     private var displayTitle: String {
         if let s = controller.session, !s.title.isEmpty { return s.title }
-        return card.title.isEmpty ? "听书播放" : card.title
+        if !card.title.isEmpty { return card.title }
+        return isLiveAudio ? "网络电台" : "听书播放"
     }
 
     private var displayEpisodeTitle: String {
@@ -954,6 +1258,19 @@ public struct AudioPlayerStage: View {
         controller.session?.routes.first(where: \.active)?.name ?? "选集区间"
     }
 
+    private var activeSleepPresetMinutes: Int? {
+        guard !controller.sleepAfterCurrentTrack,
+              let rem = controller.sleepTimerRemainingSec,
+              rem > 0
+        else {
+            return nil
+        }
+        if let selected = selectedSleepPresetMinutes {
+            return selected
+        }
+        return Self.sleepPresetMinutes.first(where: { $0 * 60 >= rem })
+    }
+
     private var activeSleepTimerLabel: String? {
         if controller.sleepAfterCurrentTrack {
             return "本集后停"
@@ -979,7 +1296,9 @@ public struct AudioPlayerStage: View {
 
     private func retryPlayback() async {
         let req = controller.lastRequest ?? initialRequest
-        let resumePos = controller.currentTimeSec > 0 ? controller.currentTimeSec : startAtSec
+        let resumePos: Double? = isLiveAudio
+            ? nil
+            : (controller.currentTimeSec > 0 ? controller.currentTimeSec : startAtSec)
         await controller.play(
             card: card,
             request: req,

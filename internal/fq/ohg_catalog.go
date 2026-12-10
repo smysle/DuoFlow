@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/beilunyang/openhongguo/adapters/filestore"
@@ -31,6 +32,9 @@ const (
 type OHGCatalog struct {
 	client  *sdk.Client
 	closeFn func()
+
+	scoreMu sync.RWMutex
+	scores  map[string]string
 }
 
 // OHGOptions configures OHGCatalog.
@@ -62,6 +66,11 @@ func NewOHGCatalog(opts OHGOptions) (*OHGCatalog, error) {
 	} else {
 		store = memstore.New()
 	}
+	cat := &OHGCatalog{
+		closeFn: closeFn,
+		scores:  make(map[string]string),
+	}
+	transport = &ohgScoreSnifferTransport{base: transport, onScores: cat.recordScores}
 	sc, err := sdk.NewClient(sdk.Options{
 		Transport:          transport,
 		ProfileStore:       store,
@@ -76,7 +85,8 @@ func NewOHGCatalog(opts OHGOptions) (*OHGCatalog, error) {
 		}
 		return nil, err
 	}
-	return &OHGCatalog{client: sc, closeFn: closeFn}, nil
+	cat.client = sc
+	return cat, nil
 }
 
 func (o *OHGCatalog) closeIdleConnections() {
@@ -99,6 +109,54 @@ func (t *rateLimitedOHGTransport) Do(ctx context.Context, req *sdk.Request) (*sd
 		}
 	}
 	return t.base.Do(ctx, req)
+}
+
+type ohgScoreSnifferTransport struct {
+	base     sdk.Transport
+	onScores func(map[string]string)
+}
+
+func (t *ohgScoreSnifferTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Response, error) {
+	resp, err := t.base.Do(ctx, req)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusOK || len(resp.Body) == 0 || t.onScores == nil {
+		return resp, err
+	}
+	if bytes.Contains(resp.Body, []byte(`"score"`)) {
+		extracted := make(map[string]string)
+		extractRawBookScores(resp.Body, extracted)
+		if len(extracted) > 0 {
+			t.onScores(extracted)
+		}
+	}
+	return resp, nil
+}
+
+func (o *OHGCatalog) recordScores(found map[string]string) {
+	if o == nil || len(found) == 0 {
+		return
+	}
+	o.scoreMu.Lock()
+	defer o.scoreMu.Unlock()
+	if o.scores == nil {
+		o.scores = make(map[string]string, len(found))
+	}
+	if len(o.scores)+len(found) > scoreCacheMaxEntries {
+		clear(o.scores)
+	}
+	for id, score := range found {
+		if id != "" && score != "" {
+			o.scores[id] = score
+		}
+	}
+}
+
+func (o *OHGCatalog) lookupScore(bookID string) string {
+	if o == nil || bookID == "" {
+		return ""
+	}
+	o.scoreMu.RLock()
+	defer o.scoreMu.RUnlock()
+	return o.scores[bookID]
 }
 
 type ohgHTTPTransport struct {
@@ -190,7 +248,7 @@ func (o *OHGCatalog) Discover(ctx context.Context, cursor string) (*SearchResult
 	if err != nil {
 		return nil, err
 	}
-	return mapOHGPage(page), nil
+	return o.mapOHGPage(page), nil
 }
 
 // Search queries openhongguo's "小说" search tab.
@@ -206,7 +264,7 @@ func (o *OHGCatalog) Search(ctx context.Context, query, cursor string, pageSize 
 	if err != nil {
 		return nil, err
 	}
-	return mapOHGPage(page), nil
+	return o.mapOHGPage(page), nil
 }
 
 // RankGroups returns available ranking channels from openhongguo.
@@ -241,16 +299,21 @@ func (o *OHGCatalog) RankRows(ctx context.Context, cellID string, offset int) (*
 	}
 	items := make([]BookSummary, 0, len(r.Items))
 	for _, it := range r.Items {
-		if strings.TrimSpace(it.SeriesID) == "" && strings.TrimSpace(it.Title) == "" {
+		bookID := strings.TrimSpace(it.SeriesID)
+		if bookID == "" && strings.TrimSpace(it.Title) == "" {
 			continue
 		}
+		score := NormalizeBookScore(it.Score)
+		if score == "" {
+			score = o.lookupScore(bookID)
+		}
 		items = append(items, BookSummary{
-			BookID:       strings.TrimSpace(it.SeriesID),
+			BookID:       bookID,
 			SourceID:     BuiltinSourceID,
 			Title:        StripHTMLText(it.Title),
 			Author:       StripHTMLText(it.Actor),
 			CoverURL:     strings.TrimSpace(it.CoverURL),
-			Score:        strings.TrimSpace(it.Score),
+			Score:        score,
 			ChapterCount: it.EpisodeCount,
 		})
 	}
@@ -273,7 +336,7 @@ func (o *OHGCatalog) Categories(ctx context.Context, categoryID string) (*Catego
 	if err != nil {
 		return nil, err
 	}
-	return mapOHGCategoryPage(cp), nil
+	return o.mapOHGCategoryPage(cp), nil
 }
 
 // CategoryLanding queries a filtered novel category page.
@@ -289,16 +352,16 @@ func (o *OHGCatalog) CategoryLanding(ctx context.Context, categoryID, tab string
 	if err != nil {
 		return nil, err
 	}
-	return mapOHGCategoryPage(cp), nil
+	return o.mapOHGCategoryPage(cp), nil
 }
 
-func mapOHGPage(page *sdk.Page[model.SeriesSummary]) *SearchResult {
+func (o *OHGCatalog) mapOHGPage(page *sdk.Page[model.SeriesSummary]) *SearchResult {
 	if page == nil {
 		return &SearchResult{SourceName: SourceOHG}
 	}
 	items := make([]BookSummary, 0, len(page.Items))
 	for _, it := range page.Items {
-		items = append(items, mapOHGSummary(it))
+		items = append(items, o.mapOHGSummary(it))
 	}
 	return &SearchResult{
 		Items:      items,
@@ -308,9 +371,10 @@ func mapOHGPage(page *sdk.Page[model.SeriesSummary]) *SearchResult {
 	}
 }
 
-func mapOHGSummary(s model.SeriesSummary) BookSummary {
+func (o *OHGCatalog) mapOHGSummary(s model.SeriesSummary) BookSummary {
+	bookID := strings.TrimSpace(s.ID)
 	return BookSummary{
-		BookID:         strings.TrimSpace(s.ID),
+		BookID:         bookID,
 		SourceID:       BuiltinSourceID,
 		Title:          StripHTMLText(s.Title),
 		Author:         StripHTMLText(s.Author),
@@ -318,12 +382,13 @@ func mapOHGSummary(s model.SeriesSummary) BookSummary {
 		Category:       StripHTMLText(s.Category),
 		CoverURL:       strings.TrimSpace(s.CoverURL),
 		CoverExpiresAt: s.CoverExpiresAt,
+		Score:          o.lookupScore(bookID),
 		WordCount:      s.Words,
 		ChapterCount:   s.EpisodeCount,
 	}
 }
 
-func mapOHGCategoryPage(cp *model.CategoryPage) *CategoryPage {
+func (o *OHGCatalog) mapOHGCategoryPage(cp *model.CategoryPage) *CategoryPage {
 	if cp == nil {
 		return &CategoryPage{SourceName: SourceOHG}
 	}
@@ -341,7 +406,7 @@ func mapOHGCategoryPage(cp *model.CategoryPage) *CategoryPage {
 	}
 	items := make([]BookSummary, 0, len(cp.Items))
 	for _, it := range cp.Items {
-		items = append(items, mapOHGSummary(it))
+		items = append(items, o.mapOHGSummary(it))
 	}
 	return &CategoryPage{
 		CategoryID:   strings.TrimSpace(cp.CategoryID),

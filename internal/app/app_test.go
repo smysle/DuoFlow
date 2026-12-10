@@ -1618,12 +1618,24 @@ func TestRootsKeepWhatWasOpen(t *testing.T) {
 
 // A live room shows as one: its badge and viewers on its card, and playing,
 // "直播中" with no time, speed or next, no counts or comments in the rail, a
-// share that copies the room's link, and nothing to download.
+// share panel for Douyin (#497), and nothing to download.
 func TestLiveRoomUI(t *testing.T) {
+	oldCopy := copyText
+	defer func() { copyText = oldCopy }()
 	var copied []string
 	copyText = func(s string) error { copied = append(copied, s); return nil }
 	room := dy.Video{ID: "live:1", Desc: "房间标题", Author: "主播", Live: &dy.Live{RoomID: "1", WebRID: "777", Viewers: "41"}}
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8), signedIn: true})
+	a.friendsToShare = func() ([]dy.Sharee, error) {
+		return []dy.Sharee{{ID: "u1", Name: "甲"}}, nil
+	}
+	prepared := make(chan dy.Video, 1)
+	a.prepareShare = func(v dy.Video) error { prepared <- v; return nil }
+	var sent []string
+	a.sendShare = func(v dy.Video, u dy.Sharee) error {
+		sent = append(sent, v.PageURL()+" "+u.Name)
+		return nil
+	}
 	grid := stub("搜索：x", 2)
 	grid.grid = true
 	grid.list[1].v = room
@@ -1640,8 +1652,38 @@ func TestLiveRoomUI(t *testing.T) {
 	if !tt.HasText("直播中 · 41 人在看") || tt.HasText("倍速") || tt.HasText("连播") || tt.HasText("00:00 / 00:00") || tt.HasText("评论") {
 		t.Fatalf("playing: %q", tt.Texts())
 	}
-	if err := tt.Click("分享：复制链接"); err != nil {
+	if canSave(p.list[0]) {
+		t.Fatal("canSave(live room) = true, want false")
+	}
+	if err := tt.Click("分享"); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case v := <-prepared:
+		if v.PageURL() != "https://live.douyin.com/777" {
+			t.Fatalf("prepared live URL = %q", v.PageURL())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("opening live 分享 did not prepare live page")
+	}
+	waitFor(t, a, tt, func() bool { return len(a.shareFriends) == 1 })
+	tt.Frame()
+	if !tt.HasText("分享给朋友") || !tt.HasText("甲") {
+		t.Fatalf("live share panel: %q", tt.Texts())
+	}
+	if err := tt.Click("分享给甲"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return tt.HasText("已分享") })
+	if len(sent) != 1 || sent[0] != "https://live.douyin.com/777 甲" {
+		t.Fatalf("live share sent = %q", sent)
+	}
+	if err := tt.Click("复制链接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("已复制直播间链接") {
+		t.Fatalf("live copy toast missing: %q", tt.Texts())
 	}
 	tt.Click("更多")
 	tt.Frame()
@@ -1650,6 +1692,17 @@ func TestLiveRoomUI(t *testing.T) {
 	}
 	if len(copied) != 1 || copied[0] != "https://live.douyin.com/777" {
 		t.Fatalf("copied %q", copied)
+	}
+
+	// TikTok live rooms keep direct copy-link on the rail share button.
+	a.mode = modeTikTok
+	a.shareOpen, a.moreOpen = false, false
+	tt.Frame()
+	if err := tt.Click("分享：复制链接"); err != nil {
+		t.Fatalf("tiktok live share button: %v", err)
+	}
+	if len(copied) != 2 || copied[1] != "https://www.tiktok.com/@777/live" {
+		t.Fatalf("tiktok live copied = %q", copied)
 	}
 }
 

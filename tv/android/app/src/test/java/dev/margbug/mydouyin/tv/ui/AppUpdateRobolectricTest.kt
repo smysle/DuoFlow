@@ -66,6 +66,34 @@ class AppUpdateRobolectricTest {
 
     @Test
     @Config(sdk = [26])
+    fun openPermissionSettingsWalksXiaomiFallbackChainToRootSettings() {
+        val base = RuntimeEnvironment.getApplication()
+        val attempted = mutableListOf<Pair<String?, String?>>()
+        val xiaomiRom = object : ContextWrapper(base) {
+            override fun startActivity(intent: Intent) {
+                attempted += intent.action to intent.dataString
+                if (intent.action != Settings.ACTION_SETTINGS) {
+                    throw android.content.ActivityNotFoundException("Stripped MIUI TV settings: ${intent.action}")
+                }
+            }
+        }
+
+        assertTrue(ApkInstall.openPermissionSettings(xiaomiRom))
+        assertEquals(
+            listOf(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES to "package:${base.packageName}",
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES to null,
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS to "package:${base.packageName}",
+                Settings.ACTION_SECURITY_SETTINGS to null,
+                Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS to null,
+                Settings.ACTION_SETTINGS to null,
+            ),
+            attempted,
+        )
+    }
+
+    @Test
+    @Config(sdk = [26])
     fun allowedDoesNotCrashWhenPackageManagerThrowsOnStrippedAndroid8TvRom() {
         val base = RuntimeEnvironment.getApplication()
         val brokenPm = object : PackageManagerWrapper(base.packageManager) {

@@ -630,7 +630,7 @@ func (a *app) rrSeek(rp *rrPlayer, target time.Duration) {
 		target = max(0, target)
 	}
 	rp.jump(target)
-	rp.dm = dmField{}
+	rp.dm.seek(target)
 }
 
 func (a *app) rrSeekRelative(d time.Duration) {
@@ -1879,6 +1879,7 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		}
 
 		a.rrStageStatusOverlay(c, rp)
+		a.boostBadge(c)
 		a.stageIndicator(c)
 		subBottom := onOff(wantControls, float32(78), 28)
 		a.syncAndDrawAISubtitle(c, "rr", rp.aiSubSource(), at, rp.paused, false, subBottom, bounds.H)
@@ -2232,14 +2233,18 @@ func (a *app) rrSubtitleMenu(c *ui.Context, rp *rrPlayer) {
 // late as danmakuLayer gives it.
 func (a *app) rrFly(rp *rrPlayer, w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 	if rp.seeking && rp.isSeeking() {
-		return nil, seekPollEvery
+		flying, _ := flyDanmakuArea(a, &rp.dm, rp.danmaku, func(d rr.Danmaku) dy.Danmaku {
+			return dy.Danmaku{At: d.At, Text: d.Text}
+		}, rp.seekTo, w, h, dmPointer{})
+		return flying, seekPollEvery
 	}
-	t := rp.at() - time.Duration(float64(late)*a.speedOf(modeRenren))
+	rate := a.rateOf(modeRenren)
+	t := rp.at() - time.Duration(float64(late)*rate)
 	flying, next := flyDanmakuArea(a, &rp.dm, rp.danmaku, func(d rr.Danmaku) dy.Danmaku {
 		return dy.Danmaku{At: d.At, Text: d.Text}
 	}, t, w, h, pt)
 	if next > 0 {
-		next = time.Duration(float64(next) / a.speedOf(modeRenren))
+		next = time.Duration(float64(next) / rate)
 	}
 	return flying, next
 }

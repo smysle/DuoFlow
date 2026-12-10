@@ -191,46 +191,41 @@ internal fun SleepTimerModal(vm: AppViewModel) {
         SleepTimerState.EndOfEpisode -> "当前已开启：播完本集后暂停"
         is SleepTimerState.Countdown -> "当前剩余：${formatTime(state.remainingSeconds.toLong())}"
     }
-    Box(Modifier.fillMaxSize().background(Color(0xEB000000)), contentAlignment = Alignment.Center) {
-        val backdrop = Modifier.matchParentSize()
-        if (isTv) Box(backdrop.tvPointerClick(onClick = vm::closeModal))
-        else Box(backdrop.pointerInput(vm) { detectTapGestures { vm.closeModal() } })
-        Box(if (isTv) Modifier else Modifier.safeDrawingPadding().padding(16.dp), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier
-                    .widthIn(min = 300.dp, max = 560.dp)
-                    .background(TvColors.surface, RoundedCornerShape(20.dp))
-                    .pointerInput(Unit) { detectTapGestures {} }
-                    .verticalScroll(rememberScrollState())
-                    .padding(if (isTv) 28.dp else 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+    OverlayFrame(Color(0xEB000000), vm::closeModal) {
+        Column(
+            Modifier
+                .widthIn(min = 300.dp, max = 560.dp)
+                .background(TvColors.surface, RoundedCornerShape(20.dp))
+                .pointerInput(Unit) { detectTapGestures {} }
+                .verticalScroll(rememberScrollState())
+                .padding(if (isTv) 28.dp else 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text("定时关闭", style = MaterialTheme.typography.headlineSmall, color = TvColors.text)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.isActive) LocalAccent.current else TvColors.textDim,
+                textAlign = TextAlign.Center,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("定时关闭", style = MaterialTheme.typography.headlineSmall, color = TvColors.text)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (state.isActive) LocalAccent.current else TvColors.textDim,
-                    textAlign = TextAlign.Center,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    SleepTimerPreset.entries.forEach { preset ->
-                        PillButton(
-                            text = preset.label,
-                            onClick = {
-                                vm.selectSleepTimer(preset)
-                                vm.closeModal()
-                            },
-                            modifier = if (isTv) Modifier.focusRequester(requesters.getValue(preset)) else Modifier,
-                            selected = preset == currentPreset,
-                        )
-                    }
+                SleepTimerPreset.entries.forEach { preset ->
+                    PillButton(
+                        text = preset.label,
+                        onClick = {
+                            vm.selectSleepTimer(preset)
+                            vm.closeModal()
+                        },
+                        modifier = if (isTv) Modifier.focusRequester(requesters.getValue(preset)) else Modifier,
+                        selected = preset == currentPreset,
+                    )
                 }
-                PillButton("返回", vm::closeModal)
             }
+            PillButton("返回", vm::closeModal)
         }
     }
     if (isTv) LaunchedEffect(Unit) {
@@ -253,16 +248,9 @@ internal fun SleepExpiredOverlay(
     val isTv = LocalIsTv.current
     val continueFocus = remember { FocusRequester() }
     val exitFocus = remember { FocusRequester() }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color(0xF2060608))
-            .pointerInput(Unit) { detectTapGestures {} },
-        contentAlignment = Alignment.Center,
-    ) {
+    OverlayFrame(Color(0xF2060608), onContinue, dismissOnBackdropClick = false) {
         Column(
             Modifier
-                .then(if (isTv) Modifier else Modifier.safeDrawingPadding().padding(16.dp))
                 .widthIn(min = 280.dp, max = 500.dp)
                 .background(Color(0xFF141418), RoundedCornerShape(20.dp))
                 .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(20.dp))

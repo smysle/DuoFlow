@@ -476,3 +476,84 @@ func TestFanqieShelfFeedLargeMultiBatchSync(t *testing.T) {
 		t.Fatalf("calls = (multi=%d simple=%d), want (3, 0)", multiCalls.Load(), simpleCalls.Load())
 	}
 }
+
+func TestFanqieTVScoresAcrossFeedSearchDetailAndShelf(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const bookID = "7200000000000000099"
+	const chID = "7200000000000000901"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/service/2/device_register/":
+			_, _ = io.WriteString(w, `{"device_id_str":"7100000000000001","install_id_str":"7100000000000002"}`)
+		case "/api/rank/recommend/list":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"code":0,"message":"success","data":{"book_list":[{"book_id":%q,"book_name":"山海纪","author":"阿甲","category":"玄幻","thumb_url":"https://img.example.com/1.jpg","rank_score":"2550万热度"}]}}`, bookID))
+		case "/api/novel/channel/homepage/search/search/v1/":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"code":0,"message":"success","data":{"has_more":false,"offset":1,"ret_data":[{"book_id":%q,"title":"山海纪","author":"阿甲","category":"玄幻","genre":"0","thumb_url":"https://img.example.com/1.jpg","score":""}]}}`, bookID))
+		case "/page/" + bookID:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, fmt.Sprintf(`<html><script>window.__INITIAL_STATE__={"page":{"bookId":%q,"bookName":"山海纪","author":"阿甲","abstract":"简介","category":"玄幻","wordNumber":80000,"chapterTotal":1}};</script></html>`, bookID))
+		case "/reading/bookapi/directory/all_items/v":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"code":0,"data":{"book_info":{"book_id":%q,"book_name":"山海纪","author":"阿甲","score":"9.7"},"item_data_list":[{"item_id":%q,"title":"第一章","volume_name":"正文"}]}}`, bookID, chID))
+		case "/reading/bookapi/multi-detail/v":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"code":0,"message":"SUCCESS","data":[{"book_id":%q,"score":"9.7"}]}`, bookID))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	old := newFQService
+	newFQService = func(cfg fq.Config) (*fq.Service, error) {
+		cfg.DisableOHG = true
+		cfg.QPS, cfg.Burst = 1000, 1000
+		cfg.WebBaseURL, cfg.SearchBaseURL, cfg.AppAPIOrigin, cfg.AppRegisterOrigin = srv.URL, srv.URL, srv.URL, srv.URL
+		cfg.HTTPClient = srv.Client()
+		return fq.NewService(cfg)
+	}
+	t.Cleanup(func() { newFQService = old })
+
+	c := startCore(t, Config{})
+
+	// 1. Discover feed replaces heat rank_score with real 9.7 rating via multi-detail.
+	var disc FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/fanqie/feed?channel=discover", nil, &disc); st != http.StatusOK {
+		t.Fatalf("discover feed: HTTP %d", st)
+	}
+	if len(disc.Items) != 1 || disc.Items[0].Score != "9.7" {
+		t.Fatalf("discover card = %+v, want score 9.7", disc.Items)
+	}
+
+	// 2. Search returns 9.7 on MediaCard.
+	var sr struct {
+		Sections []SearchSection `json:"sections"`
+	}
+	if st := call(t, c, "GET", "/api/v1/search?mode=fanqie&q=%E5%B1%B1%E6%B5%B7", nil, &sr); st != http.StatusOK {
+		t.Fatalf("search: HTTP %d", st)
+	}
+	if len(sr.Sections) == 0 || len(sr.Sections[0].Items) != 1 || sr.Sections[0].Items[0].Score != "9.7" {
+		t.Fatalf("search sections = %+v, want score 9.7", sr.Sections)
+	}
+
+	// 3. Detail returns Card.Score = "9.7".
+	var det Detail
+	if st := call(t, c, "GET", "/api/v1/modes/fanqie/detail?id="+bookID, nil, &det); st != http.StatusOK {
+		t.Fatalf("detail: HTTP %d", st)
+	}
+	if det.Card.Score != "9.7" {
+		t.Fatalf("detail Card.Score = %q, want 9.7", det.Card.Score)
+	}
+
+	// 4. Collecting book persists score onto bookshelf feed.
+	if st := call(t, c, "POST", "/api/v1/play/interact", Interaction{Source: ModeFanqie, ID: bookID, Action: "collect", On: true}, nil); st != http.StatusOK {
+		t.Fatalf("collect: HTTP %d", st)
+	}
+	var shelf FeedPage
+	if st := call(t, c, "GET", "/api/v1/modes/fanqie/feed?channel=shelf", nil, &shelf); st != http.StatusOK {
+		t.Fatalf("shelf feed: HTTP %d", st)
+	}
+	if len(shelf.Items) != 1 || shelf.Items[0].Score != "9.7" {
+		t.Fatalf("shelf card = %+v, want score 9.7", shelf.Items)
+	}
+}

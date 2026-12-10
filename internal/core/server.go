@@ -70,6 +70,7 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
 	mode("POST /api/v1/play", c.play)
+	h("DELETE /api/v1/play/{id}", c.closePlay)
 	h("POST /api/v1/play/progress", c.progress)
 	mode("POST /api/v1/play/interact", c.interact)
 	mode("GET /api/v1/danmaku", c.danmaku)
@@ -98,6 +99,8 @@ func (c *Core) routes() http.Handler {
 	h("DELETE /api/v1/companion/pair", c.compUnpair)
 	h("GET /api/v1/companion/status", c.compStatus)
 	h("POST /api/v1/companion/sync", c.compSync)
+	h("POST /api/v1/companion/activate", c.compActivate)
+	h("DELETE /api/v1/companion/saved/{id}", c.compRemoveSaved)
 	mux.HandleFunc("GET /api/v1/events", c.ws(c.env.events.serve))
 	mux.HandleFunc("GET /api/v1/native/bridge", c.ws(c.env.bridge.serve))
 	return c.auth(mux)
@@ -451,10 +454,14 @@ func (c *Core) play(r *http.Request) (any, error) {
 		scope.release()
 		return nil, err
 	}
-	s.SessionID, s.Source = scope.id, req.Source
+	if r.Context().Err() != nil {
+		scope.release()
+		return nil, r.Context().Err()
+	}
 	if s.IsLive {
 		scope.markLive()
 	}
+	s.SessionID, s.Source = scope.id, req.Source
 	if s.ID == "" {
 		s.ID = req.ID
 	}
@@ -463,6 +470,15 @@ func (c *Core) play(r *http.Request) (any, error) {
 	}
 	c.addSession(scope)
 	return s, nil
+}
+
+func (c *Core) closePlay(r *http.Request) (any, error) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		return nil, errBadRequest("缺少 session id")
+	}
+	c.closeSession(id)
+	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) progress(r *http.Request) (any, error) {
@@ -838,6 +854,16 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 			if a := l.loaded(); a != nil {
 				if _, isPlugin := a.(*pluginMode); !isPlugin {
 					_ = a.SetProxy(cur.ProxyURL)
+				}
+			}
+		}
+	}
+	if old.ProxyURL != cur.ProxyURL || old.TVBoxUseProxy != cur.TVBoxUseProxy {
+		if l := c.lazyModeOf(ModeTVBox); l != nil {
+			if tv, ok := l.loaded().(*tvboxMode); ok {
+				_ = tv.applyProxySettings(cur)
+				if old.TVBoxUseProxy != cur.TVBoxUseProxy {
+					tv.Trim()
 				}
 			}
 		}

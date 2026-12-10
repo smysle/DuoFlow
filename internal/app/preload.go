@@ -160,13 +160,16 @@ func (a *app) preloadNextVideo(p *page) {
 		a.preload.close()
 		return
 	}
-	url := videoQuality(next.v, a.quality).URL
+	vq := videoQuality(next.v, a.quality)
+	url := vq.URL
 	if a.preload.slot == next && a.preload.url == url {
 		return
 	}
 	a.preload.close()
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
-		a.preload = nextVideo{slot: next, url: url, asset: media.PreloadStream(context.Background(), url, a.vodOptions(next.v))}
+		opts := a.vodOptions(next.v)
+		opts.FallbackSources = vq.BackupURLs
+		a.preload = nextVideo{slot: next, url: url, asset: media.PreloadStream(context.Background(), url, opts)}
 	}
 }
 

@@ -810,7 +810,9 @@ func (a *app) albumControls(c *ui.Context, s *slot, w, alpha float32, active boo
 		a.albumProgress(c, s)
 		ui.Row(c).Height(44).PaddingX(10).Gap(6).AlignItems(ui.Center).Children(func() {
 			if iconButton(c.Key("toggle"), onOff(a.paused, iconPlay, iconPause), 16, white, onOff(a.paused, "播放", "暂停")).Clicked() {
-				a.toggle()
+				if !a.blurClick.consumeClick(a.clockNow()) {
+					a.toggle()
+				}
 			}
 			ui.Text(c, tl(albumCount(s))).FontSize(12).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 2).
 				SingleLine().Shrink(1).MinWidth(0)

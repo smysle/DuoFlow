@@ -42,18 +42,22 @@ type release struct {
 
 // updates is where updating is at, on the main thread like the rest of app.
 type updates struct {
-	check      func(context.Context) (*release, error) // nil while the build cannot update; a nil release when up to date
-	auto       bool                                    // checking by itself (the settings)
-	checking   bool
-	latest     bool   // the last check found nothing newer
-	checkErr   string // why the last check asked for in the settings failed
-	found      *release
-	dialogOpen bool // the release notes & install dialog is open
-	dismissed  bool // user clicked 稍后再说 for the current found version
-	busy       bool // downloading and installing found
-	ready      bool // found is installed, and runs once the app relaunches
-	progress   float64
-	err        string // why installing failed
+	check            func(context.Context) (*release, error) // nil while the build cannot update; a nil release when up to date
+	auto             bool                                    // checking by itself (the settings)
+	checking         bool
+	latest           bool   // the last check found nothing newer
+	checkErr         string // why the last check asked for in the settings failed
+	found            *release
+	dialogOpen       bool // the release notes & install dialog is open
+	dismissed        bool // user clicked 稍后再说 for the current found version
+	busy             bool // downloading and installing found
+	ready            bool // found is installed, and runs once the app relaunches
+	progress         float64
+	err              string // why installing failed
+	changelogOpen    bool   // historical changelog viewer open inside Settings (#474)
+	changelogQuery   string
+	changelogBox     ui.Handle
+	changelogVersion string
 }
 
 // watchUpdates checks for a newer version now and every updateEvery, when
@@ -326,6 +330,16 @@ func (a *app) updateDialog(c *ui.Context) {
 		}
 
 		ui.Row(c).Gap(8).Justify(ui.End).AlignItems(ui.Center).Margin(4, 0, 0, 0).Children(func() {
+			if len(embeddedChangelogReleases()) > 0 {
+				histBtn := ui.ButtonBase(c.Key("update-changelog")).Height(32).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("历史更新日志"))
+				histBtn.Background(onOff(histBtn.Hovered(), pal.hover, ui.Color{})).Children(func() {
+					ui.Text(c, tl("历史日志")).FontSize(12.5).TextColor(pal.muted)
+				})
+				if histBtn.Clicked() {
+					a.openChangelog()
+				}
+				ui.Spacer(c)
+			}
 			// The second button: put off, or sent behind the video while it downloads.
 			laterText := "稍后再说"
 			switch {

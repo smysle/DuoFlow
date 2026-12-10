@@ -1,0 +1,272 @@
+{
+  "id": "radio",
+  "version": "0.1.1",
+  "name": "MyRadio",
+  "label": "网络电台",
+  "aliases": ["fm", "myradio", "电台", "广播", "收音机"],
+  "group": "read_listen",
+  "accentColor": "#0EA5E9",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "searchHint": "搜索全球电台名称、城市或音乐流派（如 中国之声、BBC、Jazz）…",
+  "network": {
+    "baseUrl": "https://de1.api.radio-browser.info",
+    "proxyPolicy": "system",
+    "allowedHosts": ["*.api.radio-browser.info", "all.api.radio-browser.info", "*"]
+  },
+  "capabilities": [
+    "home",
+    "catalog",
+    "detail",
+    "search",
+    "suggest"
+  ],
+  "channels": [
+    { "id": "home", "title": "推荐", "kind": "shelves" },
+    {
+      "id": "cn",
+      "title": "华语电台",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "area",
+          "label": "地区",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "CN", "label": "中国大陆" },
+            { "value": "HK", "label": "中国香港" },
+            { "value": "TW", "label": "中国台湾" },
+            { "value": "SG", "label": "新加坡" },
+            { "value": "chinese", "label": "海外华语" }
+          ]
+        },
+        {
+          "key": "genre",
+          "label": "类型",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "news", "label": "新闻" },
+            { "value": "music", "label": "音乐" },
+            { "value": "traffic", "label": "交通" },
+            { "value": "classic", "label": "经典" },
+            { "value": "opera", "label": "戏曲曲艺" },
+            { "value": "english", "label": "英语学习" }
+          ]
+        },
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            { "value": "votes", "label": "热门投票" },
+            { "value": "clickcount", "label": "收听人数" },
+            { "value": "clicktrend", "label": "近期飙升" },
+            { "value": "bitrate", "label": "高音质" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "music",
+      "title": "音乐电台",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "genre",
+          "label": "流派",
+          "options": [
+            { "value": "music", "label": "全部" },
+            { "value": "pop", "label": "流行" },
+            { "value": "classical", "label": "古典" },
+            { "value": "jazz", "label": "爵士" },
+            { "value": "lofi", "label": "Lo-Fi" },
+            { "value": "rock", "label": "摇滚" },
+            { "value": "electronic", "label": "电子" },
+            { "value": "ambient", "label": "氛围" },
+            { "value": "anime", "label": "动漫" },
+            { "value": "hiphop", "label": "嘻哈" },
+            { "value": "country", "label": "乡村" }
+          ]
+        },
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            { "value": "votes", "label": "热门投票" },
+            { "value": "clickcount", "label": "收听人数" },
+            { "value": "clicktrend", "label": "近期飙升" },
+            { "value": "bitrate", "label": "高音质" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "news",
+      "title": "新闻资讯",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "genre",
+          "label": "频道",
+          "options": [
+            { "value": "news", "label": "全部新闻" },
+            { "value": "talk", "label": "谈话" },
+            { "value": "public radio", "label": "公共广播" },
+            { "value": "sports", "label": "体育" },
+            { "value": "business", "label": "财经" },
+            { "value": "culture", "label": "文化" }
+          ]
+        },
+        {
+          "key": "area",
+          "label": "语言 / 地区",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "chinese", "label": "华语" },
+            { "value": "english", "label": "英语" },
+            { "value": "japanese", "label": "日语" },
+            { "value": "french", "label": "法语" },
+            { "value": "german", "label": "德语" }
+          ]
+        },
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            { "value": "clickcount", "label": "收听人数" },
+            { "value": "votes", "label": "热门投票" },
+            { "value": "clicktrend", "label": "近期飙升" },
+            { "value": "bitrate", "label": "高音质" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "world",
+      "title": "全球广播",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "area",
+          "label": "国家 / 地区",
+          "options": [
+            { "value": "", "label": "全球" },
+            { "value": "US", "label": "美国" },
+            { "value": "GB", "label": "英国" },
+            { "value": "JP", "label": "日本" },
+            { "value": "KR", "label": "韩国" },
+            { "value": "DE", "label": "德国" },
+            { "value": "FR", "label": "法国" },
+            { "value": "CA", "label": "加拿大" },
+            { "value": "AU", "label": "澳大利亚" },
+            { "value": "RU", "label": "俄罗斯" },
+            { "value": "CN", "label": "中国大陆" }
+          ]
+        },
+        {
+          "key": "language",
+          "label": "语言",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "english", "label": "英语" },
+            { "value": "chinese", "label": "中文" },
+            { "value": "japanese", "label": "日语" },
+            { "value": "korean", "label": "韩语" },
+            { "value": "german", "label": "德语" },
+            { "value": "french", "label": "法语" },
+            { "value": "spanish", "label": "西班牙语" }
+          ]
+        },
+        {
+          "key": "codec",
+          "label": "编码",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "MP3", "label": "MP3" },
+            { "value": "AAC", "label": "AAC" },
+            { "value": "OGG", "label": "OGG" },
+            { "value": "FLAC", "label": "FLAC" }
+          ]
+        },
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            { "value": "votes", "label": "热门投票" },
+            { "value": "clickcount", "label": "收听人数" },
+            { "value": "clicktrend", "label": "近期飙升" },
+            { "value": "bitrate", "label": "高音质" }
+          ]
+        }
+      ]
+    }
+  ],
+  "routes": [
+    { "id": "auto", "name": "智能优选", "providerId": "" },
+    { "id": "primary", "name": "主线路", "providerId": "primary" },
+    { "id": "fallback", "name": "备用线路", "providerId": "fallback" }
+  ],
+  "catalogFilters": [
+    {
+      "key": "kind",
+      "label": "频道",
+      "options": [
+        { "value": "", "label": "全部" },
+        { "value": "cn", "label": "华语电台" },
+        { "value": "music", "label": "音乐电台" },
+        { "value": "news", "label": "新闻资讯" },
+        { "value": "world", "label": "全球广播" }
+      ]
+    },
+    {
+      "key": "area",
+      "label": "地区",
+      "options": [
+        { "value": "", "label": "全部地区" },
+        { "value": "CN", "label": "中国大陆" },
+        { "value": "HK", "label": "中国香港" },
+        { "value": "TW", "label": "中国台湾" },
+        { "value": "SG", "label": "新加坡" },
+        { "value": "US", "label": "美国" },
+        { "value": "GB", "label": "英国" },
+        { "value": "JP", "label": "日本" },
+        { "value": "KR", "label": "韩国" },
+        { "value": "DE", "label": "德国" },
+        { "value": "FR", "label": "法国" }
+      ]
+    },
+    {
+      "key": "genre",
+      "label": "流派",
+      "options": [
+        { "value": "", "label": "全部" },
+        { "value": "pop", "label": "流行" },
+        { "value": "classical", "label": "古典" },
+        { "value": "jazz", "label": "爵士" },
+        { "value": "lofi", "label": "Lo-Fi" },
+        { "value": "rock", "label": "摇滚" },
+        { "value": "electronic", "label": "电子" },
+        { "value": "news", "label": "新闻" },
+        { "value": "talk", "label": "谈话" },
+        { "value": "ambient", "label": "氛围" },
+        { "value": "anime", "label": "动漫" }
+      ]
+    },
+    {
+      "key": "sort",
+      "label": "排序",
+      "options": [
+        { "value": "votes", "label": "热门投票" },
+        { "value": "clickcount", "label": "收听人数" },
+        { "value": "clicktrend", "label": "近期飙升" },
+        { "value": "bitrate", "label": "高音质" }
+      ]
+    }
+  ],
+  "open": {
+    "urlHosts": ["radio-browser.info"],
+    "idPattern": "\\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\b",
+    "idQueryParams": ["uuid", "stationuuid", "id"],
+    "searchQueryParams": ["q", "query", "name"]
+  }
+}

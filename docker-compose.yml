@@ -1,7 +1,15 @@
 services:
   mydouyin-companion:
-    build: .
-    image: mydouyin-companion:latest
+    # Pre-built multi-arch image (linux/amd64 & linux/arm64), kept in sync on releases:
+    image: ghcr.io/margbug01/mydouyin-companion:latest
+    # Mainland China GHCR mirror (comment out the image above and uncomment this line):
+    # image: ghcr.nju.edu.cn/margbug01/mydouyin-companion:latest
+    # Optional local source build (with Mainland China Go & APT mirrors):
+    # build:
+    #   context: .
+    #   args:
+    #     GOPROXY: https://goproxy.cn,direct
+    #     APT_MIRROR: mirrors.tuna.tsinghua.edu.cn
     container_name: mydouyin-companion
     restart: unless-stopped
     # Linux NAS zero-config LAN mDNS + UDP broadcast discovery option:

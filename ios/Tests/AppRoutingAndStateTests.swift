@@ -5,9 +5,34 @@ import UIKit
 import XCTest
 @testable import DuoFlow
 
+fileprivate struct SendableExpectation: @unchecked Sendable {
+    let expectation: XCTestExpectation
+    func fulfill() { expectation.fulfill() }
+}
+
 fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable {
     var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
     var playCallCount: Int = 0
+    private let closedLock = NSLock()
+    private var _closedSessionIds: [String] = []
+    private var _onClosePlay: (@Sendable (String) -> Void)?
+    var closedSessionIds: [String] {
+        closedLock.lock()
+        defer { closedLock.unlock() }
+        return _closedSessionIds
+    }
+    var onClosePlay: (@Sendable (String) -> Void)? {
+        get {
+            closedLock.lock()
+            defer { closedLock.unlock() }
+            return _onClosePlay
+        }
+        set {
+            closedLock.lock()
+            _onClosePlay = newValue
+            closedLock.unlock()
+        }
+    }
     var nextPlayResult: Result<PlaySession, Error>
 
     init(
@@ -41,6 +66,18 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func play(request: PlayRequest) async throws -> PlaySession {
         playCallCount += 1
         return try nextPlayResult.get()
+    }
+    private func recordClosedSession(_ sessionId: String) {
+        let handler: (@Sendable (String) -> Void)?
+        closedLock.lock()
+        _closedSessionIds.append(sessionId)
+        handler = _onClosePlay
+        closedLock.unlock()
+        handler?(sessionId)
+    }
+
+    func closePlay(sessionId: String) async throws {
+        recordClosedSession(sessionId)
     }
     func reportProgress(_ report: ProgressReport) async throws {}
     func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
@@ -76,6 +113,10 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
     func companionSync() async throws {}
     func unpair() async throws {}
+    func activateCompanion(peerId: String) async throws -> ActivateCompanionResult {
+        ActivateCompanionResult(ok: true, peerId: peerId, peerName: "Stub", online: true)
+    }
+    func removeSavedCompanion(peerId: String) async throws {}
     func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
 }
 
@@ -1129,5 +1170,196 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertEqual(forced.desiredOrientation(isFolded: false), .automatic)
         forced.reset()
         XCTAssertEqual(forced, PlayerLandscapeOrientationState())
+    }
+
+    @MainActor
+    func testBuiltInRadioRoutesDirectlyToAudioPlayerAndResetsLiveSpeed() async {
+        // `.radio` is an optional built-in plugin (not preinstalled): omitted from default built-ins
+        // until installed via `/api/v1/modes`, while static grouping/icon/audio metadata stays intact.
+        XCTAssertFalse(CoreMode.allBuiltins.contains(.radio))
+        XCTAssertFalse(ModeGroup.readListen.defaultModes.contains(.radio))
+        let baseReadListenInfos = [
+            ModeInfo(id: .fanqie, group: "read_listen"),
+            ModeInfo(id: .ximalaya, group: "read_listen"),
+        ]
+        XCTAssertFalse(ModeGroup.readListen.modes(modeInfos: []).contains(.radio))
+        XCTAssertFalse(ModeGroup.readListen.modes(modeInfos: baseReadListenInfos).contains(.radio))
+        XCTAssertFalse(ModeGroup.allModes(modeInfos: baseReadListenInfos).contains(.radio))
+
+        let installedRadioInfo = ModeInfo(id: .radio, name: "Radio", label: "网络电台", group: "read_listen")
+        let installedInfos = baseReadListenInfos + [installedRadioInfo]
+        XCTAssertTrue(ModeGroup.readListen.modes(modeInfos: installedInfos).contains(.radio))
+        XCTAssertTrue(ModeGroup.allModes(modeInfos: installedInfos).contains(.radio))
+
+        let radioCard = MediaCard(
+            source: .radio,
+            id: "station-bbc-1",
+            title: "BBC Radio 1",
+            aspect: "1:1",
+            isLive: true
+        )
+        XCTAssertTrue(CoreMode.radio.isAudioMode)
+        XCTAssertEqual(ModeGroup.of(.radio), .readListen)
+        XCTAssertEqual(ModeGroup.of(.radio, modeInfos: installedInfos), .readListen)
+        XCTAssertEqual(ModeGroup.symbolName(for: .radio), "radio.fill")
+
+        let dest = AppStore.resolveCardDestination(radioCard, queue: [radioCard], modeInfos: [])
+        if case .audioPlayer(let card, let req, let startAt)? = dest {
+            XCTAssertEqual(card.id, "station-bbc-1")
+            XCTAssertEqual(req.source, .radio)
+            XCTAssertNil(startAt)
+        } else {
+            XCTFail("Expected .radio card to route directly to .audioPlayer, got \(String(describing: dest))")
+        }
+
+        let client = StubCoreClient(
+            session: PlaySession(
+                sessionId: "sess-radio-1",
+                source: .radio,
+                id: "station-bbc-1",
+                title: "BBC Radio 1",
+                isLive: true,
+                streamUrl: "http://127.0.0.1:1/live.mp3",
+                streamType: "mp3"
+            )
+        )
+        let closeExp = expectation(description: "closePlay called for both radio sessions")
+        closeExp.expectedFulfillmentCount = 2
+        closeExp.assertForOverFulfill = true
+        let sendableCloseExp = SendableExpectation(expectation: closeExp)
+        client.onClosePlay = { _ in
+            sendableCloseExp.fulfill()
+        }
+
+        let controller = PlaybackController(client: client)
+        controller.setRate(1.5)
+        await controller.play(
+            card: radioCard,
+            request: PlayRequest(source: .radio, id: "station-bbc-1"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        XCTAssertTrue(controller.isAudioBackgroundActive)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        XCTAssertFalse(controller.needsExternalPlayer)
+
+        // Switching to a second session closes the outgoing server-side PlayScope (#468).
+        client.nextPlaySession = PlaySession(
+            sessionId: "sess-radio-2",
+            source: .radio,
+            id: "station-cnr-1",
+            title: "中国之声",
+            isLive: true,
+            streamUrl: "http://127.0.0.1:1/cnr.aac",
+            streamType: "aac"
+        )
+        await controller.play(
+            card: MediaCard(source: .radio, id: "station-cnr-1", title: "中国之声", isLive: true),
+            request: PlayRequest(source: .radio, id: "station-cnr-1"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        controller.stop()
+        await fulfillment(of: [closeExp], timeout: 2.0)
+        XCTAssertEqual(client.closedSessionIds.count, 2)
+        XCTAssertEqual(Set(client.closedSessionIds), ["sess-radio-1", "sess-radio-2"])
+    }
+
+    @MainActor
+    func testApplySavedSettingsInvalidatesTVBoxFeedCacheOnTVBoxUseProxyChange() async {
+        let store = AppStore()
+        let client = StubCoreClient()
+
+        await store.feedCache.ensureFeed(mode: .tvbox, channelId: "discover", client: client)
+        await store.feedCache.ensureFeed(mode: .bili, channelId: "discover", client: client)
+        XCTAssertNotNil(store.feedCache.feeds["tvbox/discover"])
+        XCTAssertNotNil(store.feedCache.feeds["bili/discover"])
+        let epochBefore = store.feedCache.invalidationEpoch
+
+        // Simulate SettingsView mutating `$store.settings` via `@Binding` before calling `applySavedSettings`.
+        var updated = store.settings
+        updated.tvboxUseProxy = true
+        store.settings = updated
+        store.applySavedSettings(updated)
+
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+        XCTAssertNil(store.feedCache.feeds["tvbox/discover"])
+        XCTAssertNotNil(store.feedCache.feeds["bili/discover"])
+
+        // Unrelated setting changes must not invalidate remaining feeds.
+        var unrelated = store.settings
+        unrelated.oledBlack = true
+        store.settings = unrelated
+        store.applySavedSettings(unrelated)
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+        XCTAssertNotNil(store.feedCache.feeds["bili/discover"])
+    }
+
+    @MainActor
+    func testLiveRadioDisablesSeekSkipAndFailedAudioSwitchClearsMiniBarAndClosesOutgoingSession() async {
+        let liveRadioSession = PlaySession(
+            sessionId: "sess-radio-live",
+            source: .radio,
+            id: "station-live-1",
+            title: "BBC World Service",
+            isLive: true,
+            streamUrl: "http://127.0.0.1:1/world.mp3",
+            streamType: "mp3",
+            episodes: [Episode(index: 0, id: "live-0", title: "正在直播", url: "")]
+        )
+        let client = StubCoreClient(session: liveRadioSession)
+        let closeExp = expectation(description: "closePlay called for outgoing audio session on failed switch")
+        closeExp.expectedFulfillmentCount = 1
+        closeExp.assertForOverFulfill = true
+        let sendableCloseExp = SendableExpectation(expectation: closeExp)
+        client.onClosePlay = { _ in
+            sendableCloseExp.fulfill()
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        let center = MPRemoteCommandCenter.shared()
+
+        let radioCard = MediaCard(source: .radio, id: "station-live-1", title: "BBC World Service", isLive: true)
+        await controller.play(
+            card: radioCard,
+            request: PlayRequest(source: .radio, id: "station-live-1"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+
+        XCTAssertTrue(controller.isAudioBackgroundActive)
+        XCTAssertFalse(controller.miniBarState.hasEpisodeQueue)
+        XCTAssertTrue(center.playCommand.isEnabled)
+        XCTAssertTrue(center.pauseCommand.isEnabled)
+        XCTAssertTrue(center.togglePlayPauseCommand.isEnabled)
+        XCTAssertFalse(center.changePlaybackPositionCommand.isEnabled)
+        XCTAssertFalse(center.skipForwardCommand.isEnabled)
+        XCTAssertFalse(center.skipBackwardCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+        XCTAssertFalse(center.previousTrackCommand.isEnabled)
+
+        // Switching to another audio stream whose /play fails must close the outgoing session
+        // and clear MiniBar state so no zombie GlobalAudioMiniBar remains.
+        client.nextPlayResult = .failure(
+            CoreAPIError(status: 502, detail: ErrorDetail(code: "upstream", message: "station offline"))
+        )
+        await controller.play(
+            card: MediaCard(source: .radio, id: "station-fail-2", title: "离线电台", isLive: true),
+            request: PlayRequest(source: .radio, id: "station-fail-2"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+
+        XCTAssertFalse(controller.isAudioBackgroundActive)
+        XCTAssertNil(controller.miniPlayerCard)
+        XCTAssertNil(controller.miniPlayerRequest)
+        XCTAssertFalse(controller.miniBarState.hasEpisodeQueue)
+        XCTAssertNotNil(controller.errorMessage)
+
+        await fulfillment(of: [closeExp], timeout: 2.0)
+        XCTAssertEqual(client.closedSessionIds, ["sess-radio-live"])
+
+        controller.stop()
+        XCTAssertEqual(client.closedSessionIds, ["sess-radio-live"])
     }
 }

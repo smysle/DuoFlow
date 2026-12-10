@@ -402,8 +402,15 @@ func (a *app) splitClose() {
 func (a *app) splitSearch() {
 	p := &a.split.picker
 	if _, playing := a.sidePlayback(); playing && p.open {
+		if a.split.side == modeTVBox && p.tvTab != splitTVVod {
+			p.tvTab, a.split.search = splitTVVod, true
+			return
+		}
 		p.open = false
 		return
+	}
+	if a.split.side == modeTVBox {
+		p.tvTab = splitTVVod
 	}
 	p.open, a.split.search = true, true
 }
@@ -566,7 +573,7 @@ func (a *app) playback(m appMode) (sidePlay, bool) {
 			seek = func(t time.Duration) { a.tvSeek(tp, t) }
 		}
 		sp := sidePlay{
-			vp: tp.pl.vp, title: tp.vod.Title, err: errText(tp.pl.vp, tp.errMsg, tp.detailErr), paused: tp.paused,
+			vp: tp.pl.vp, title: tp.title(), err: errText(tp.pl.vp, tp.errMsg, tp.detailErr), paused: tp.paused,
 			loading: tp.loading || tp.detailLoading,
 			at:      tp.at(), dur: tp.duration(), toggle: a.tvTogglePlay, step: a.tvStepEpisode, seek: seek,
 			canPrev: !tp.live && tp.epIdx > 0, canNext: !tp.live && tp.epIdx+1 < eps,
@@ -749,39 +756,55 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 			ui.Column(c.Key("split-side-book")).Grow(1).MinHeight(0).Clip().Children(func() { a.fqView(c) })
 			return
 		}
-		stage := ui.ButtonBase(c.Key("split-side-stage")).Grow(1).Clip().FocusRing(false).Label(tl("副栏画面"))
-		if !picking {
-			stage.HandleInput(func(ev ui.InputEvent) bool {
-				if d, ok := wheelVolume(ev); ok {
-					a.nudgeSideVolume(d)
-					return true
-				}
-				return false
-			})
+		hasTVDock := side == modeTVBox
+		content := ui.Box(c.Key("split-side-content")).Grow(1).MinHeight(0).Clip()
+		_, sideH := a.sideRoom(c)
+		stageH := content.Bounds().H
+		if stageH <= 0 {
+			barH := onOff(detached, float32(52), 44)
+			extraTop := onOff(hasTopBar, topH+1, 0)
+			extraBot := onOff(playing, float32(58), 0)
+			stageH = max(160, sideH-barH-extraTop-extraBot)
 		}
-		stageBg := pal.bg
-		if !picking && playing && sp.vp != nil {
-			stageBg = ui.RGB(0, 0, 0)
-		}
-		stage.Children(func() {
-			surface.background(c, stageBg)
-			switch {
-			case picking:
-				a.sidePicker(c, playing, sideW)
-				return
-			case playing && sp.vp != nil:
-				surface.video(c, sp.vp, a.split.sideCover, ui.Element{}, 0).Fill().Fit(onOff(a.split.sideCover, ui.Cover, ui.Contain))
-				a.sideDanmaku(c, sp, stage.Bounds())
-				if sp.paused && sp.err == "" {
-					ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
-						ui.Icon(c, iconPlay).Size(48, 48).TextColor(white).Opacity(0.85)
-					})
-				}
-			default:
-				a.sideEmpty(c, sp, playing)
+		var stage ui.Element
+		content.Children(func() {
+			stage = ui.ButtonBase(c.Key("split-side-stage")).Fill().Clip().FocusRing(false).Label(tl("副栏画面"))
+			if !picking {
+				stage.HandleInput(func(ev ui.InputEvent) bool {
+					if d, ok := wheelVolume(ev); ok {
+						a.nudgeSideVolume(d)
+						return true
+					}
+					return false
+				})
 			}
-			if sp.err != "" && sp.vp != nil { // without a picture, sideEmpty shows it centred
-				ui.Text(c, tl("播放出错："+sp.err)).FontSize(12).TextColor(white).Absolute().Left(12).Right(12).Bottom(12)
+			stageBg := pal.bg
+			if !picking && playing && sp.vp != nil {
+				stageBg = ui.RGB(0, 0, 0)
+			}
+			stage.Children(func() {
+				surface.background(c, stageBg)
+				switch {
+				case picking:
+					a.sidePicker(c, playing, sideW)
+					return
+				case playing && sp.vp != nil:
+					surface.video(c, sp.vp, a.split.sideCover, ui.Element{}, 0).Fill().Fit(onOff(a.split.sideCover, ui.Cover, ui.Contain))
+					a.sideDanmaku(c, sp, stage.Bounds())
+					if sp.paused && sp.err == "" {
+						ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
+							ui.Icon(c, iconPlay).Size(48, 48).TextColor(white).Opacity(0.85)
+						})
+					}
+				default:
+					a.sideEmpty(c, sp, playing)
+				}
+				if sp.err != "" && sp.vp != nil { // without a picture, sideEmpty shows it centred
+					ui.Text(c, tl("播放出错："+sp.err)).FontSize(12).TextColor(white).Absolute().Left(12).Right(12).Bottom(12)
+				}
+			})
+			if hasTVDock {
+				a.sideTVDock(c, stageH, playing && !picking)
 			}
 		})
 		if stage.Clicked() && !picking && sp.toggle != nil && sp.vp != nil {

@@ -63,8 +63,16 @@ type hongguoMode struct {
 	episodes *adaptCache[[]hg.Episode]
 	seasons  *adaptCache[[]hg.Season]
 
-	mu         sync.Mutex
-	lastUpload map[string]time.Time
+	mu            sync.Mutex
+	lastUpload    map[string]time.Time
+	pendingUpload map[string]hg.CloudProgress
+	uploadTimer   *time.Timer
+	uploadBusy    bool
+	uploadRetries int
+	closed        bool
+	cloudSyncedAt time.Time
+	cloudSyncDone chan struct{}
+	cloudFavs     map[string]bool
 }
 
 func newHongguoMode(e *env) (adapter, error) {
@@ -82,14 +90,73 @@ func newHongguoMode(e *env) (adapter, error) {
 	}
 	return &hongguoMode{
 		e: e, svc: svc, hist: hist, acct: newHGAccount(svc, e.profileDir),
-		series:     newAdaptCache[hg.Series](64),
-		episodes:   newAdaptCache[[]hg.Episode](16),
-		seasons:    newAdaptCache[[]hg.Season](32),
-		lastUpload: map[string]time.Time{},
+		series:        newAdaptCache[hg.Series](64),
+		episodes:      newAdaptCache[[]hg.Episode](16),
+		seasons:       newAdaptCache[[]hg.Season](32),
+		lastUpload:    map[string]time.Time{},
+		pendingUpload: map[string]hg.CloudProgress{},
+		cloudFavs:     map[string]bool{},
 	}, nil
 }
 
 func (h *hongguoMode) signedIn() bool { return h.acct != nil && h.acct.LoggedIn() }
+
+func (h *hongguoMode) isFavorited(seriesID string) bool {
+	if h.hist.IsFavorited(seriesID) {
+		return true
+	}
+	if !h.signedIn() {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cloudFavs[seriesID]
+}
+
+// syncCloudHistory pulls the signed-in account's watch history at most once
+// per hgCloudSyncTTL (unless force is true), coalesces concurrent callers, and
+// merges newer/further-ahead cloud records into h.hist on disk (#505).
+func (h *hongguoMode) syncCloudHistory(ctx context.Context, force bool) error {
+	if !h.signedIn() {
+		return nil
+	}
+	h.mu.Lock()
+	if !force && !h.cloudSyncedAt.IsZero() && time.Since(h.cloudSyncedAt) < hgCloudSyncTTL {
+		h.mu.Unlock()
+		return nil
+	}
+	if done := h.cloudSyncDone; done != nil {
+		h.mu.Unlock()
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := make(chan struct{})
+	h.cloudSyncDone = done
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		h.cloudSyncDone = nil
+		h.mu.Unlock()
+		close(done)
+	}()
+
+	cloud, err := hg.ReadCloudHistory(ctx, h.acct)
+	if err != nil {
+		return err
+	}
+	if h.hist.MergeCloudHistory(cloud) > 0 {
+		_ = h.hist.Flush()
+	}
+	h.mu.Lock()
+	h.cloudSyncedAt = time.Now()
+	h.mu.Unlock()
+	return nil
+}
 
 func (h *hongguoMode) Info(context.Context) ModeInfo {
 	return ModeInfo{Ready: true, SignedIn: h.signedIn()}
@@ -216,6 +283,15 @@ func (h *hongguoMode) trackFavorites(ctx context.Context, signedIn bool) ([]Medi
 		if err != nil && len(local) == 0 {
 			return nil, err
 		}
+		if err == nil {
+			favSet := make(map[string]bool, len(cloud))
+			for _, f := range cloud {
+				favSet[f.Series.ID] = true
+			}
+			h.mu.Lock()
+			h.cloudFavs = favSet
+			h.mu.Unlock()
+		}
 		for _, f := range cloud {
 			e, _ := h.hist.Get(f.Series.ID)
 			if f.CollectedAt.After(e.UpdatedAt) {
@@ -228,25 +304,17 @@ func (h *hongguoMode) trackFavorites(ctx context.Context, signedIn bool) ([]Medi
 }
 
 func (h *hongguoMode) trackRecent(ctx context.Context, signedIn bool) ([]MediaCard, error) {
+	var cloudErr error
+	if signedIn {
+		cloudErr = h.syncCloudHistory(ctx, true)
+	}
 	local := h.hist.Recent()
+	if cloudErr != nil && len(local) == 0 {
+		return nil, cloudErr
+	}
 	entries := make(map[string]hg.WatchEntry, len(local))
 	for _, e := range local {
 		entries[e.SeriesID] = e
-	}
-	if signedIn {
-		cloud, err := hg.ReadCloudHistory(ctx, h.acct)
-		if err != nil && len(local) == 0 {
-			return nil, err
-		}
-		for _, p := range cloud {
-			e := entries[p.Series.ID]
-			if e.SeriesID == "" || p.UpdatedAt.After(e.UpdatedAt) {
-				e.EpisodeID, e.EpisodeIndex, e.Position, e.UpdatedAt = p.EpisodeID, p.EpisodeIndex, p.Position, p.UpdatedAt
-			}
-			e = hgTrackMetadata(e, p.Series)
-			e.EpisodeCount = cmp.Or(e.EpisodeCount, p.EpisodeCount)
-			entries[p.Series.ID] = e
-		}
 	}
 	return h.trackCards(entries), nil
 }
@@ -430,14 +498,30 @@ func hgEpisodes(eps []hg.Episode) []Episode {
 const hgRoute = "route-0"
 
 func (h *hongguoMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
-	s, eps, err := h.seriesAndEpisodes(ctx, q.ID)
+	var (
+		s    hg.Series
+		eps  []hg.Episode
+		err  error
+		wg   sync.WaitGroup
+	)
+	if h.signedIn() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hctx, cancel := context.WithTimeout(ctx, hgCloudHydrateBudget)
+			defer cancel()
+			_ = h.syncCloudHistory(hctx, false)
+		}()
+	}
+	s, eps, err = h.seriesAndEpisodes(ctx, q.ID)
+	wg.Wait()
 	if err != nil {
 		return Detail{}, err
 	}
 	d := Detail{
 		Card: h.card(s), Description: s.Abstract, Tags: s.Tags, Actors: s.Actors,
 		Routes:        []Route{{ID: hgRoute, Name: "选集", Episodes: hgEpisodes(eps)}},
-		ResumeRouteID: hgRoute, CanCollect: true, Collected: h.hist.IsFavorited(s.ID),
+		ResumeRouteID: hgRoute, CanCollect: true, Collected: h.isFavorited(s.ID),
 	}
 	if !s.PublishAt.IsZero() {
 		d.Year = strconv.Itoa(s.PublishAt.Year())
@@ -445,7 +529,7 @@ func (h *hongguoMode) Detail(ctx context.Context, q DetailQuery) (Detail, error)
 	if e, ok := h.hist.Get(s.ID); ok {
 		if i := slices.IndexFunc(eps, func(ep hg.Episode) bool { return ep.ID == e.EpisodeID }); i >= 0 {
 			d.ResumeEpisodeIndex = i
-		} else if e.EpisodeIndex > 0 {
+		} else if e.EpisodeIndex > 0 && e.EpisodeIndex <= len(eps) {
 			d.ResumeEpisodeIndex = e.EpisodeIndex - 1
 		}
 		d.ResumePositionSec = int(e.Position.Seconds())
@@ -569,10 +653,22 @@ const hgAttemptTimeout = 12 * time.Second
 const hgPreferH264 = true
 
 func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
+	var syncWG sync.WaitGroup
+	if h.signedIn() {
+		syncWG.Add(1)
+		go func() {
+			defer syncWG.Done()
+			hctx, cancel := context.WithTimeout(ctx, hgCloudHydrateBudget)
+			defer cancel()
+			_ = h.syncCloudHistory(hctx, false)
+		}()
+	}
 	s, eps, err := h.seriesAndEpisodes(ctx, req.ID)
 	if err != nil {
+		syncWG.Wait()
 		return PlaySession{}, err
 	}
+	syncWG.Wait()
 	if len(eps) == 0 {
 		if s.IsUpcoming() {
 			return PlaySession{}, ErrUnsupported("这部剧还没上线")
@@ -590,6 +686,9 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 	if err != nil {
 		return PlaySession{}, hgError(err)
 	}
+	if codec := hg.UnsupportedCodec(pb); codec != "" {
+		return PlaySession{}, hgError(&hg.UnsupportedCodecError{Codec: codec})
+	}
 	var key []byte
 	if pb.Protected {
 		if key, err = hg.DecodeKeyHex(pb.KeyHex); err != nil {
@@ -604,7 +703,7 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		Episodes:    hgEpisodes(eps), CurrentEpisodeIndex: idx,
 		Danmaku: DanmakuInfo{Supported: true, Mode: "vod",
 			Endpoint: "/api/v1/danmaku?" + url.Values{"source": {string(ModeHongguo)}, "id": {s.ID}, "ep": {strconv.Itoa(idx)}}.Encode()},
-		Actions: PlayActions{CanCollect: true, Collected: h.hist.IsFavorited(s.ID)},
+		Actions: PlayActions{CanCollect: true, Collected: h.isFavorited(s.ID)},
 	}
 	out.Subtitle = out.Episodes[idx].Title
 	chosen, err := h.openStream(ctx, scope, pb, req.Quality, key, &out)
@@ -625,9 +724,10 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		out.Qualities = append(out.Qualities, Quality{ID: def, Label: def, Active: def == adaptFirst(chosen.Definition, chosen.Quality)})
 	}
 	if e, ok := h.hist.Get(s.ID); ok {
+		epNum := max(ep.Index, idx+1)
 		if pos, ok := e.Positions[ep.ID]; ok {
 			out.ResumePositionSec = int(pos.Seconds())
-		} else if e.EpisodeID == ep.ID {
+		} else if e.EpisodeID == ep.ID || (e.EpisodeID == "" && e.EpisodeIndex == epNum) {
 			out.ResumePositionSec = int(e.Position.Seconds())
 		}
 	}
@@ -890,15 +990,128 @@ func (h *hongguoMode) Interact(ctx context.Context, in Interaction) (PlayActions
 	}
 	if h.signedIn() {
 		_, _ = h.acct.SetCloudFavorite(ctx, s.ID, in.On)
+		h.mu.Lock()
+		if in.On {
+			h.cloudFavs[s.ID] = true
+		} else {
+			delete(h.cloudFavs, s.ID)
+		}
+		h.mu.Unlock()
 	}
-	return PlayActions{CanCollect: true, Collected: h.hist.IsFavorited(s.ID)}, nil
+	return PlayActions{CanCollect: true, Collected: h.isFavorited(s.ID)}, nil
 }
 
-// hgUploadEvery is how often an episode's progress goes to the account.
-const hgUploadEvery = 15 * time.Second
+// Progress upload and cloud-sync timing bounds (vars so tests can shorten them).
+var (
+	hgUploadEvery        = 15 * time.Second
+	hgUploadRetryDelay   = 15 * time.Second
+	hgCloudSyncTTL       = 45 * time.Second
+	hgCloudHydrateBudget = 3 * time.Second
+)
 
-// Report keeps the progress in the local history the desktop shares, and
-// sends it to the account when signed in.
+const hgUploadMaxRetries = 5
+
+func hgCooldownWait(acct hgAccount) time.Duration {
+	type cooldownReporter interface {
+		ReportCooldownRemaining() time.Duration
+	}
+	if cr, ok := acct.(cooldownReporter); ok {
+		if rem := cr.ReportCooldownRemaining(); rem > 0 {
+			return rem + time.Second
+		}
+	}
+	return hgUploadRetryDelay
+}
+
+func (h *hongguoMode) schedulePendingUploadLocked(delay time.Duration) {
+	if h.closed || len(h.pendingUpload) == 0 {
+		return
+	}
+	if delay < 10*time.Millisecond {
+		delay = 10 * time.Millisecond
+	}
+	if h.uploadTimer != nil {
+		h.uploadTimer.Stop()
+	}
+	h.uploadTimer = time.AfterFunc(delay, func() {
+		h.drainPendingUploads()
+	})
+}
+
+func (h *hongguoMode) drainPendingUploads() {
+	for {
+		if !h.signedIn() {
+			return
+		}
+		now := time.Now()
+		var (
+			picked   hg.CloudProgress
+			hasPick  bool
+			nextWait time.Duration
+		)
+		h.mu.Lock()
+		if h.closed || h.uploadBusy || len(h.pendingUpload) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		for id, p := range h.pendingUpload {
+			key := id + "/" + p.EpisodeID
+			last := h.lastUpload[key]
+			if !last.IsZero() && now.Sub(last) < hgUploadEvery {
+				rem := hgUploadEvery - now.Sub(last)
+				if nextWait == 0 || rem < nextWait {
+					nextWait = rem
+				}
+				continue
+			}
+			picked = p
+			hasPick = true
+			delete(h.pendingUpload, id)
+			h.lastUpload[key] = now
+			h.uploadBusy = true
+			break
+		}
+		if !hasPick {
+			if nextWait > 0 {
+				h.schedulePendingUploadLocked(nextWait)
+			}
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := h.acct.UploadCloudProgress(ctx, picked)
+		cancel()
+
+		h.mu.Lock()
+		h.uploadBusy = false
+		if err != nil {
+			if _, newer := h.pendingUpload[picked.Series.ID]; !newer {
+				h.pendingUpload[picked.Series.ID] = picked
+			}
+			if errors.Is(err, hg.ErrReportCooling) {
+				h.schedulePendingUploadLocked(hgCooldownWait(h.acct))
+			} else if h.uploadRetries < hgUploadMaxRetries {
+				delay := min(hgUploadRetryDelay<<min(h.uploadRetries, 3), 5*time.Minute)
+				h.uploadRetries++
+				h.schedulePendingUploadLocked(delay)
+			}
+			h.mu.Unlock()
+			return
+		}
+		h.uploadRetries = 0
+		more := len(h.pendingUpload) > 0
+		h.mu.Unlock()
+		if !more {
+			return
+		}
+	}
+}
+
+// Report keeps the progress in the local history on disk immediately, and
+// uploads it to the account when signed in, retaining and retrying any
+// progress skipped by throttle or cooldown (#505).
 func (h *hongguoMode) Report(ctx context.Context, r ProgressReport) error {
 	s, eps, err := h.seriesAndEpisodes(ctx, r.ID)
 	if err != nil {
@@ -912,30 +1125,65 @@ func (h *hongguoMode) Report(ctx context.Context, r ProgressReport) error {
 		ep.Index = r.EpisodeIndex + 1
 	}
 	pos := time.Duration(r.PositionSec) * time.Second
-	if err := h.hist.RecordProgressAsync(s, ep, pos); err != nil {
+	if err := h.hist.RecordProgress(s, ep, pos); err != nil {
 		return err
 	}
 	if !h.signedIn() || pos <= 0 {
 		return nil
 	}
 	now := time.Now()
-	h.mu.Lock()
-	last := h.lastUpload[s.ID+"/"+ep.ID]
-	if !r.Finished && now.Sub(last) < hgUploadEvery {
-		h.mu.Unlock()
-		return nil
-	}
-	h.lastUpload[s.ID+"/"+ep.ID] = now
-	h.mu.Unlock()
 	bookType := hg.BookTypeForContent(ep.ContentType)
 	if bookType == 0 {
 		bookType = hg.BookTypeForContent(s.ContentType)
 	}
-	return h.acct.UploadCloudProgress(ctx, hg.CloudProgress{
+	p := hg.CloudProgress{
 		Series: s, EpisodeID: ep.ID, EpisodeIndex: ep.Index, Position: pos,
 		Duration: time.Duration(r.DurationSec) * time.Second, UpdatedAt: now,
 		EpisodeCount: s.EpisodeCount, BookType: bookType,
-	})
+	}
+	key := s.ID + "/" + ep.ID
+	h.mu.Lock()
+	h.uploadRetries = 0
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
+	last := h.lastUpload[key]
+	throttled := !r.Finished && !last.IsZero() && now.Sub(last) < hgUploadEvery
+	if throttled || h.uploadBusy {
+		h.pendingUpload[s.ID] = p
+		wait := hgUploadRetryDelay
+		if throttled {
+			wait = hgUploadEvery - now.Sub(last)
+		}
+		h.schedulePendingUploadLocked(wait)
+		h.mu.Unlock()
+		return nil
+	}
+	delete(h.pendingUpload, s.ID)
+	h.lastUpload[key] = now
+	h.uploadBusy = true
+	h.mu.Unlock()
+
+	err = h.acct.UploadCloudProgress(ctx, p)
+
+	h.mu.Lock()
+	h.uploadBusy = false
+	if err != nil {
+		if _, newer := h.pendingUpload[s.ID]; !newer {
+			h.pendingUpload[s.ID] = p
+		}
+		if errors.Is(err, hg.ErrReportCooling) {
+			h.schedulePendingUploadLocked(hgCooldownWait(h.acct))
+		} else {
+			h.uploadRetries = 1
+			h.schedulePendingUploadLocked(hgUploadRetryDelay)
+		}
+	} else if len(h.pendingUpload) > 0 {
+		h.schedulePendingUploadLocked(10 * time.Millisecond)
+	}
+	h.mu.Unlock()
+	return err
 }
 
 func (h *hongguoMode) Image(ctx context.Context, raw string) ([]byte, string, bool, error) {
@@ -1023,19 +1271,38 @@ func (h *hongguoMode) QRPoll(ctx context.Context, id string) (QRPoll, error) {
 		if err != nil {
 			return QRPoll{Status: QRFailed, Message: err.Error()}, nil
 		}
+		go func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = h.syncCloudHistory(sctx, true)
+		}()
 		return QRPoll{Status: QRConfirmed, Account: acc.Name}, nil
 	}
 	return QRPoll{Status: QRWaiting, Message: "请使用红果短剧 App 扫码登录"}, nil
 }
 
 func (h *hongguoMode) Logout(context.Context) error {
+	h.mu.Lock()
+	h.cloudSyncedAt = time.Time{}
+	clear(h.cloudFavs)
+	clear(h.pendingUpload)
+	if h.uploadTimer != nil {
+		h.uploadTimer.Stop()
+		h.uploadTimer = nil
+	}
+	h.mu.Unlock()
 	if h.acct == nil {
 		return nil
 	}
 	return h.acct.Logout()
 }
 
-func (h *hongguoMode) Recent(context.Context) ([]hub.Item, error) {
+func (h *hongguoMode) Recent(ctx context.Context) ([]hub.Item, error) {
+	if h.signedIn() {
+		hctx, cancel := context.WithTimeout(ctx, hgCloudHydrateBudget)
+		_ = h.syncCloudHistory(hctx, false)
+		cancel()
+	}
 	entries := h.hist.Recent()
 	out := make([]hub.Item, 0, len(entries))
 	for _, e := range entries {
@@ -1053,4 +1320,26 @@ func (h *hongguoMode) Trim() {
 	h.seasons.clear()
 }
 
-func (h *hongguoMode) Close() { _ = h.hist.Flush() }
+func (h *hongguoMode) Close() {
+	h.mu.Lock()
+	h.closed = true
+	if h.uploadTimer != nil {
+		h.uploadTimer.Stop()
+		h.uploadTimer = nil
+	}
+	pending := make([]hg.CloudProgress, 0, len(h.pendingUpload))
+	for _, p := range h.pendingUpload {
+		pending = append(pending, p)
+	}
+	clear(h.pendingUpload)
+	h.mu.Unlock()
+
+	if len(pending) > 0 && h.signedIn() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		for _, p := range pending {
+			_ = h.acct.UploadCloudProgress(ctx, p)
+		}
+		cancel()
+	}
+	_ = h.hist.Flush()
+}

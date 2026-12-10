@@ -10,13 +10,14 @@ import (
 // pushes: a subscription, a disk (OpenList or WebDAV), a live playlist, or
 // the TMDB key.
 type TVSourceInput struct {
-	Kind     string `json:"kind"` // sub disk live tmdb
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Type     string `json:"type"` // disk: openlist webdav
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Token    string `json:"token"`
+	Kind      string `json:"kind"` // sub disk live tmdb
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	UserAgent string `json:"userAgent,omitempty"`
+	Type      string `json:"type"` // disk: openlist webdav
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	Token     string `json:"token"`
 }
 
 type TVSourceAdded struct {
@@ -69,7 +70,7 @@ func (c *Core) tvAddSource(r *http.Request) (any, error) {
 
 // addTVSource adds in and tells the TV's screens.
 func (c *Core) addTVSource(ctx context.Context, in TVSourceInput) (TVSourceAdded, error) {
-	in.Kind, in.URL = strings.TrimSpace(in.Kind), strings.TrimSpace(in.URL)
+	in.Kind, in.URL, in.UserAgent = strings.TrimSpace(in.Kind), strings.TrimSpace(in.URL), strings.TrimSpace(in.UserAgent)
 	switch in.Kind {
 	case "sub", "disk", "live", "tmdb":
 	default:

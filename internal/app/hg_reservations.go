@@ -342,7 +342,7 @@ func (a *app) hgReleaseTick() {
 // hgReservationsView is 追剧's 我的预约, this device's and the signed-in
 // account's, split under 全部 / 待上线 / 已上线 pills (#344): what is out
 // first, to watch, then what is to come, with 检查上线 to ask now.
-func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservation) {
+func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservation, groupSplit [3][]hgSeasonGroup[hgReservation]) {
 	au := &h.auth
 	cloud := au.api != nil && au.signedIn
 	upcoming := len(split[1])
@@ -366,6 +366,7 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 			status = ago(h.resCheckedAt, time.Now()) + "检查过"
 		}
 		ui.Text(c, tl(status)).FontSize(12.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0).PaddingX(4)
+		a.hgTrackLayoutToggle(c, h)
 		check := ui.Button(c.Key("hg-res-check"), tl(onOff(checking, "检查中…", "检查上线")))
 		if checking || upcoming == 0 {
 			check.Disabled(true)
@@ -376,8 +377,8 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 			a.hgRefreshCloud()
 		}
 	})
-	items := split[h.resFilter]
-	if len(items) == 0 {
+	groups := groupSplit[h.resFilter]
+	if len(groups) == 0 {
 		empty := "还没有预约，在待上线剧集的详情页点「预约上线提醒」即可加入"
 		if len(split[0]) > 0 {
 			empty = onOff(h.resFilter == 1, "没有待上线的预约", "还没有已上线的预约")
@@ -388,14 +389,24 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 		})
 		return
 	}
+	if a.hgTrackWaterfallValue() {
+		a.hgResWaterfallView(c, h, groups)
+		return
+	}
 	h.resList.Key = func(row int) any {
-		if row < len(items) {
-			return items[row].Series.ID
+		if row < len(groups) {
+			g := groups[row]
+			return fmt.Sprintf("%s:%t", g.Key, h.isTrackGroupExpanded(2, g.Key))
 		}
 		return row
 	}
-	ui.List(c.Key(fmt.Sprintf("hg-res-list:%d", h.resFilter)), &h.resList, len(items), func(row int) {
-		it := items[row]
+	ui.List(c.Key(fmt.Sprintf("hg-res-list:%d", h.resFilter)), &h.resList, len(groups), func(row int) {
+		g := groups[row]
+		if g.MultiSeason() {
+			a.hgResGroupListCard(c, h, g)
+			return
+		}
+		it := g.Primary.Item
 		s := it.Series
 		title := s.Title
 		if it.SeasonLabel != "" {

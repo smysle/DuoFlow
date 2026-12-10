@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -85,7 +86,8 @@ fun CreatorScreen(vm: AppViewModel, blocked: Boolean) {
 
     Box(
         Modifier.fillMaxSize().background(TvColors.ground)
-            .focusProperties { onEnter = { if (blocked) cancelFocusChange() } },
+            .focusProperties { onEnter = { if (blocked) cancelFocusChange() } }
+            .focusGroup(),
     ) {
         BoxWithConstraints(
             if (isTv) Modifier.fillMaxSize().padding(horizontal = TvDims.overscanH, vertical = TvDims.overscanV)
@@ -164,7 +166,7 @@ fun CreatorScreen(vm: AppViewModel, blocked: Boolean) {
                                         modifier = if (isTv && i == 0) Modifier.focusRequester(firstFocus) else Modifier,
                                         onClick = { vm.openCard(card, items, key) },
                                         onFocused = {
-                                            vm.onCardFocused(card, focusKey)
+                                            vm.onCardFocused(card, focusKey, items, key)
                                             if (isTv && nearGridEnd(i, items.size, columns)) vm.loadMore(ui.source, ui.channel)
                                         },
                                         restoreFocus = vm.restoreFocusKey == focusKey,

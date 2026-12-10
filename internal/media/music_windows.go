@@ -73,11 +73,21 @@ func OpenMusic(ctx context.Context, source string, opts StreamOptions, start, en
 }
 
 func OpenAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
+	return openAudio(ctx, source, opts, true)
+}
+
+// OpenLiveAudio opens a live audio stream using vod=false so the loopback proxy
+// skips VOD head preflight buffering.
+func OpenLiveAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
+	return openAudio(ctx, source, opts, false)
+}
+
+func openAudio(ctx context.Context, source string, opts StreamOptions, vod bool) (*Music, error) {
 	if source == "" {
 		return nil, errors.New("media: empty music address")
 	}
 	ensureMTAAnchor()
-	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, true)
+	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, vod)
 	if err != nil {
 		return nil, err
 	}

@@ -255,6 +255,8 @@ public final class PlaybackController: ObservableObject {
     public private(set) var lastRequest: PlayRequest?
     /// Latest settings snapshot exposed for callers; internal `lastAppliedSettings` tracks what was actually applied.
     public var currentSettings: CoreSettings = CoreSettings()
+    /// Loaded mode descriptors synced from `AppStore` so dynamic `read_listen` audio/radio plugins resolve audio mode & labels.
+    public var modeInfos: [ModeInfo] = []
 
     // MARK: - Private Internals
 
@@ -284,6 +286,7 @@ public final class PlaybackController: ObservableObject {
     private var lastAudioSessionMode: AVAudioSession.Mode?
     private var hasActivatedAudioSession: Bool = false
     private let audioSessionTokenBox = AudioSessionTokenBox()
+    private let activeCoreSessionIdBox = CoreSessionIdBox()
     @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
     private var isRestoringFromPiP: Bool = false
 
@@ -333,6 +336,12 @@ public final class PlaybackController: ObservableObject {
 
     deinit {
         observerBag.teardown()
+        if let id = activeCoreSessionIdBox.take() {
+            let coreClient = client
+            Task.detached {
+                try? await coreClient.closePlay(sessionId: id)
+            }
+        }
     }
 
     private func setMiniBarSession(isAudioActive: Bool, card: MediaCard?, request: PlayRequest?) {
@@ -349,7 +358,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func syncMiniBarMetadata() {
-        let nextHasQueue = !backgroundEpisodeQueue.isEmpty
+        let nextHasQueue = backgroundEpisodeQueue.count > 1
         if miniBarState.hasEpisodeQueue != nextHasQueue {
             miniBarState.hasEpisodeQueue = nextHasQueue
         }
@@ -375,7 +384,9 @@ public final class PlaybackController: ObservableObject {
         }
 
         let nextSubtitle: String
-        if let sub = session?.subtitle, !sub.isEmpty {
+        if session?.isLive == true && !nextShowsPause {
+            nextSubtitle = "实时广播 · 已暂停"
+        } else if let sub = session?.subtitle, !sub.isEmpty {
             nextSubtitle = sub
         } else if !card.author.isEmpty {
             nextSubtitle = card.author
@@ -544,10 +555,11 @@ public final class PlaybackController: ObservableObject {
         autoPlay: Bool,
         resetRetryCount: Bool
     ) async {
-        // Persist progress of the outgoing stream before clearing state.
+        // Persist progress & release server-side PlayScope of the outgoing stream before clearing state (#468).
         if session != nil {
             reportProgress(finished: false)
         }
+        closeCoreSession(activeCoreSessionIdBox.take())
 
         playGeneration &+= 1
         let generation = playGeneration
@@ -560,9 +572,14 @@ public final class PlaybackController: ObservableObject {
 
         // Immediately clear stale state & detach previous AVPlayerItem + secondary audio BEFORE awaiting network I/O
         // so old video/audio/subtitles/comments never bleed into the incoming item.
-        let targetIsAudio = request.source.isAudioMode || (request.id.hasPrefix("remote:") && card.isAudioFile)
+        let isSwitchingItem = currentCard?.source != card.source || currentCard?.id != card.id
+        let targetIsAudio = card.isRadioCard
+            || request.source.isAudioMode(modeInfos: modeInfos)
+            || (request.id.hasPrefix("remote:") && card.isAudioFile)
         if !targetIsAudio {
             setMiniBarSession(isAudioActive: false, card: nil, request: nil)
+            backgroundEpisodeQueue = []
+        } else if isSwitchingItem {
             backgroundEpisodeQueue = []
         }
         player.pause()
@@ -616,8 +633,24 @@ public final class PlaybackController: ObservableObject {
         }
 
         do {
-            let resolved = try await fetchTask.value
-            guard !Task.isCancelled, generation == playGeneration else { return }
+            let resolved = try await withTaskCancellationHandler {
+                try await fetchTask.value
+            } onCancel: {
+                fetchTask.cancel()
+            }
+            guard !Task.isCancelled, generation == playGeneration else {
+                closeCoreSession(resolved.sessionId)
+                if generation == playGeneration && session == nil {
+                    isLoading = false
+                    isBuffering = false
+                    isPlaying = false
+                    shouldAutoPlayWhenReady = false
+                    setMiniBarSession(isAudioActive: false, card: nil, request: nil)
+                    backgroundEpisodeQueue = []
+                    clearNowPlayingAndDeactivateAudioSession()
+                }
+                return
+            }
 
             applyResolvedSession(
                 resolved,
@@ -629,17 +662,23 @@ public final class PlaybackController: ObservableObject {
                 generation: generation
             )
         } catch {
-            guard !Task.isCancelled, generation == playGeneration else { return }
+            guard generation == playGeneration else { return }
             isLoading = false
             isBuffering = false
             isPlaying = false
             shouldAutoPlayWhenReady = false
-            if let apiError = error as? CoreAPIError {
-                errorMessage = apiError.errorDescription ?? "加载播放地址失败"
-                errorAction = apiError.detail.action
-            } else if !(error is CancellationError) {
-                errorMessage = error.localizedDescription
-                errorAction = .retry
+            if session == nil {
+                setMiniBarSession(isAudioActive: false, card: nil, request: nil)
+                backgroundEpisodeQueue = []
+            }
+            if !Task.isCancelled {
+                if let apiError = error as? CoreAPIError {
+                    errorMessage = apiError.errorDescription ?? "加载播放地址失败"
+                    errorAction = apiError.detail.action
+                } else if !(error is CancellationError) {
+                    errorMessage = error.localizedDescription
+                    errorAction = .retry
+                }
             }
             clearNowPlayingAndDeactivateAudioSession()
         }
@@ -716,11 +755,12 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
-    /// Stops playback, reports final progress, clears overlays, resets speed & mini-player, and clears Now Playing.
+    /// Stops playback, reports final progress, closes server-side PlayScope, clears overlays, resets speed & mini-player, and clears Now Playing.
     public func stop() {
         if session != nil {
             reportProgress(finished: false)
         }
+        closeCoreSession(activeCoreSessionIdBox.take())
         playGeneration &+= 1
         cancelPlaybackTasks()
         clearExternalPlayerHandoff()
@@ -800,6 +840,28 @@ public final class PlaybackController: ObservableObject {
             reportProgress(finished: false)
             updateNowPlayingInfo()
         } else {
+            if session?.isLive == true,
+               endedFired
+                || player.currentItem == nil
+                || player.currentItem?.status == .failed
+                || player.currentItem?.error != nil,
+               let card = currentCard,
+               let req = lastRequest
+            {
+                let settings = currentSettings
+                shouldAutoPlayWhenReady = true
+                isBuffering = true
+                Task { [weak self] in
+                    await self?.play(
+                        card: card,
+                        request: req,
+                        settings: settings,
+                        startAtSec: nil,
+                        autoPlay: true
+                    )
+                }
+                return
+            }
             guard let item = player.currentItem else { return }
             configureAudioSession(isAudioMode: isAudioBackgroundActive)
             shouldAutoPlayWhenReady = true
@@ -917,6 +979,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     public func setRate(_ rate: Float) {
+        guard session?.isLive != true else { return }
         let maxRate: Float = isAudioBackgroundActive ? 2.5 : 2.0
         let clamped = min(max(rate, 0.5), maxRate)
         playbackRate = clamped
@@ -925,6 +988,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     public func setBoost2x(_ active: Bool) {
+        guard session?.isLive != true else { return }
         guard isBoosted2x != active else { return }
         isBoosted2x = active
         applyEffectiveRate(startPlaying: false)
@@ -1472,18 +1536,27 @@ public final class PlaybackController: ObservableObject {
         autoPlay: Bool,
         generation: UInt64
     ) {
+        if let leaked = activeCoreSessionIdBox.set(resolved.sessionId), leaked != resolved.sessionId {
+            closeCoreSession(leaked)
+        }
         session = resolved
         durationSec = Double(max(0, resolved.durationSec))
 
-        let isAudioMode = card.source.isAudioMode || resolved.source.isAudioMode || card.isAudioFile
+        let isAudioMode = card.isRadioCard
+            || card.source.isAudioMode(modeInfos: modeInfos)
+            || resolved.source.isAudioMode(modeInfos: modeInfos)
+            || card.isAudioFile
         player.preventsDisplaySleepDuringVideoPlayback = !isAudioMode
 
-        if isAudioMode {
-            if !resolved.episodes.isEmpty {
-                backgroundEpisodeQueue = resolved.episodes
+        if resolved.isLive {
+            sleepAfterCurrentTrack = false
+            if abs(playbackRate - 1.0) > 0.01 {
+                playbackRate = 1.0
+                player.defaultRate = 1.0
             }
-            setMiniBarSession(isAudioActive: true, card: card, request: request)
-        } else {
+        }
+
+        if !isAudioMode {
             backgroundEpisodeQueue = []
             setMiniBarSession(isAudioActive: false, card: nil, request: nil)
             // Reset audio-only (> 2.0×) playback rate back to 1.0× when switching to video/HLS.
@@ -1497,6 +1570,8 @@ public final class PlaybackController: ObservableObject {
             isLoading = false
             isBuffering = false
             shouldAutoPlayWhenReady = false
+            setMiniBarSession(isAudioActive: false, card: nil, request: nil)
+            backgroundEpisodeQueue = []
             errorMessage = "未获取到有效的播放地址"
             errorAction = .retry
             clearNowPlayingAndDeactivateAudioSession()
@@ -1509,10 +1584,21 @@ public final class PlaybackController: ObservableObject {
             isPlaying = false
             shouldAutoPlayWhenReady = false
             needsExternalPlayer = true
+            setMiniBarSession(isAudioActive: false, card: nil, request: nil)
+            backgroundEpisodeQueue = []
             errorMessage = "当前流格式暂不支持内置播放器，请点击使用 Infuse / VLC 等外部播放器打开"
             errorAction = .none
             clearNowPlayingAndDeactivateAudioSession()
             return
+        }
+
+        if isAudioMode {
+            if resolved.isLive && resolved.episodes.count <= 1 {
+                backgroundEpisodeQueue = []
+            } else if !resolved.episodes.isEmpty {
+                backgroundEpisodeQueue = resolved.episodes
+            }
+            setMiniBarSession(isAudioActive: true, card: card, request: request)
         }
 
         configureAudioSession(isAudioMode: isAudioMode)
@@ -1588,6 +1674,7 @@ public final class PlaybackController: ObservableObject {
         pendingSeekSec = startSec > 0 ? startSec : nil
         shouldAutoPlayWhenReady = autoPlay
         hasRenderedFirstFrame = false
+        endedFired = false
 
         // Set up synchronized secondary audio track when Go returns split video + audio URLs.
         setupSecondaryAudioPlayerIfNeeded(
@@ -1794,6 +1881,18 @@ public final class PlaybackController: ObservableObject {
         return false
     }
 
+    private func closeCoreSession(_ sessionId: String?) {
+        guard let trimmed = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return
+        }
+        let coreClient = client
+        Task {
+            try? await coreClient.closePlay(sessionId: trimmed)
+        }
+    }
+
     private func startDanmaku(for resolved: PlaySession, startSec: Double) {
         switch resolved.danmaku.mode.lowercased() {
         case "vod":
@@ -1838,6 +1937,30 @@ public final class PlaybackController: ObservableObject {
             lock.lock()
             defer { lock.unlock() }
             return token == candidate
+        }
+    }
+
+    private final class CoreSessionIdBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sessionId: String?
+
+        @discardableResult
+        func set(_ newValue: String?) -> String? {
+            let normalized = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = (normalized?.isEmpty == false) ? normalized : nil
+            lock.lock()
+            defer { lock.unlock() }
+            let previous = sessionId
+            sessionId = cleaned
+            return previous
+        }
+
+        func take() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = sessionId
+            sessionId = nil
+            return current
         }
     }
 
@@ -2118,16 +2241,25 @@ public final class PlaybackController: ObservableObject {
 
     private func updateNowPlayingInfo() {
         guard let currentSession = session, !needsExternalPlayer, errorMessage == nil else { return }
+        let sourceLabel = modeInfos.first(where: { $0.id == currentSession.source })?.label ?? currentSession.source.fallbackLabel
+        let resolvedArtist = [
+            currentSession.author,
+            currentCard?.author ?? "",
+            sourceLabel,
+            currentSession.source.fallbackLabel,
+        ].first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? currentSession.source.fallbackLabel
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentSession.title.isEmpty ? (currentCard?.title ?? "正在播放") : currentSession.title,
-            MPMediaItemPropertyArtist: currentSession.author.isEmpty ? (currentCard?.author ?? currentSession.source.fallbackLabel) : currentSession.author,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTimeSec,
+            MPMediaItemPropertyArtist: resolvedArtist,
             MPNowPlayingInfoPropertyPlaybackRate: isActivelyAdvancing ? Double(effectiveRate) : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(effectiveRate),
             MPNowPlayingInfoPropertyIsLiveStream: currentSession.isLive
         ]
-        if !currentSession.isLive && durationSec > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = durationSec
+        if !currentSession.isLive {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTimeSec
+            if durationSec > 0 {
+                info[MPMediaItemPropertyPlaybackDuration] = durationSec
+            }
         }
         if !currentSession.subtitle.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = currentSession.subtitle
@@ -2636,6 +2768,18 @@ public final class PlaybackController: ObservableObject {
     private func handlePlaybackEnded(triggeredBySkipOutro: Bool = false) {
         guard !endedFired else { return }
         endedFired = true
+        if let currentSession = session, currentSession.isLive {
+            audioPlayer?.pause()
+            if shouldAutoPlayWhenReady {
+                handleTransientPlaybackFailure(
+                    error: player.currentItem?.error,
+                    fallbackMessage: "直播流连接中断，可尝试重试或使用外部播放器打开",
+                    sessionId: currentSession.sessionId,
+                    generation: playGeneration
+                )
+            }
+            return
+        }
         if triggeredBySkipOutro {
             shouldAutoPlayWhenReady = false
             player.pause()

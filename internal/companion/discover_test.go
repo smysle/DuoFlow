@@ -159,3 +159,72 @@ func TestSubnetUnicastTargetsAndRankLANIPs(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtualInterfaceClassificationAndMultiNICRanking(t *testing.T) {
+	virtualNames := []string{
+		"docker0", "br-a1b2c3d4e5f6", "veth9f8e7d", "cni0", "flannel.1",
+		"virbr0", "vboxnet0", "vmnet8", "podman0", "kube-ipvs0",
+		"cali1234", "zt3j9abc", "tailscale0", "wg0", "tun0", "tap0",
+		"utun3", "bridge100",
+	}
+	for _, name := range virtualNames {
+		if !isVirtualInterfaceName(name) {
+			t.Errorf("isVirtualInterfaceName(%q) = false, want true", name)
+		}
+	}
+
+	physicalNames := []string{
+		"eth0", "en0", "eno1", "enp3s0", "ens18", "wlan0", "wlp2s0", "bond0",
+	}
+	for _, name := range physicalNames {
+		if isVirtualInterfaceName(name) {
+			t.Errorf("isVirtualInterfaceName(%q) = true, want false", name)
+		}
+	}
+
+	details := rankLANAddrDetails([]LANAddr{
+		{Addr: "172.17.0.1", Interface: "docker0"},
+		{Addr: "172.18.0.1", Interface: "br-1234567890ab"},
+		{Addr: "192.168.122.1", Interface: "virbr0"},
+		{Addr: "192.168.99.1", Interface: "veth0a1b2c"},
+		{Addr: "10.0.0.50", Interface: "en0"},
+		{Addr: "192.168.1.10", Interface: "eth0"},
+		{Addr: "192.168.1.10", Interface: "br-dup"}, // duplicate IP on virtual NIC ignored
+		{Addr: "127.0.0.1", Interface: "lo"},        // loopback ignored
+		{Addr: "8.8.8.8", Interface: "eth1"},        // public IP ignored
+	})
+
+	if len(details) != 6 {
+		t.Fatalf("len(details) = %d, want 6: %+v", len(details), details)
+	}
+	// Physical NICs come first (192.168 before 10.x), then virtual NICs.
+	if details[0].Addr != "192.168.1.10" || details[0].Interface != "eth0" || details[0].Virtual {
+		t.Fatalf("details[0] = %+v, want physical eth0 192.168.1.10", details[0])
+	}
+	if details[1].Addr != "10.0.0.50" || details[1].Interface != "en0" || details[1].Virtual {
+		t.Fatalf("details[1] = %+v, want physical en0 10.0.0.50", details[1])
+	}
+	for i := 2; i < len(details); i++ {
+		if !details[i].Virtual {
+			t.Fatalf("details[%d] = %+v, want virtual=true", i, details[i])
+		}
+	}
+
+	// selectLANAddrs returns physical-only when physical NICs exist.
+	gotPhys := selectLANAddrs(details)
+	wantPhys := []string{"192.168.1.10", "10.0.0.50"}
+	if len(gotPhys) != len(wantPhys) || gotPhys[0] != wantPhys[0] || gotPhys[1] != wantPhys[1] {
+		t.Fatalf("selectLANAddrs(mixed) = %v, want %v", gotPhys, wantPhys)
+	}
+
+	// When only virtual NICs exist (e.g. Docker bridge container), fallback to virtual.
+	onlyVirt := rankLANAddrDetails([]LANAddr{
+		{Addr: "172.17.0.2", Interface: "docker0"},
+		{Addr: "192.168.100.2", Interface: "br-9876"},
+	})
+	gotVirt := selectLANAddrs(onlyVirt)
+	wantVirt := []string{"192.168.100.2", "172.17.0.2"}
+	if len(gotVirt) != len(wantVirt) || gotVirt[0] != wantVirt[0] || gotVirt[1] != wantVirt[1] {
+		t.Fatalf("selectLANAddrs(virtual-only) = %v, want %v", gotVirt, wantVirt)
+	}
+}

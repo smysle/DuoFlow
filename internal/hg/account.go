@@ -458,6 +458,20 @@ func (s *AccountService) startCooldown(obj map[string]any, message string) {
 	s.mu.Unlock()
 }
 
+// ReportCooldownRemaining returns how long UploadCloudProgress remains in
+// rate-limit cooldown, or 0 when uploads may proceed.
+func (s *AccountService) ReportCooldownRemaining() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rem := s.cooldownUntil.Sub(s.now()); rem > 0 {
+		return rem
+	}
+	return 0
+}
+
 // CloudFavorites reads the account's video shelf.
 func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, error) {
 	obj, err := s.call(ctx, http.MethodGet, "/reading/bookapi/bookshelf/video/info/v1/", nil, nil)

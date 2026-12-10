@@ -3,7 +3,12 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -395,5 +400,276 @@ func TestHongguoPlayLastEpisodeGuardsUnplayableAndCyclicSeasons(t *testing.T) {
 				t.Fatalf("NextCard = %+v, want nil", sess.NextCard)
 			}
 		})
+	}
+}
+
+type fakeHGByteVC2Service struct {
+	hg.Service
+	series   hg.Series
+	episodes []hg.Episode
+}
+
+func (f *fakeHGByteVC2Service) MediaClient() *http.Client { return nil }
+func (f *fakeHGByteVC2Service) GetSeries(context.Context, string) (hg.Series, error) {
+	return f.series, nil
+}
+func (f *fakeHGByteVC2Service) ListEpisodes(context.Context, string) ([]hg.Episode, error) {
+	return f.episodes, nil
+}
+func (f *fakeHGByteVC2Service) ResolvePlayback(_ context.Context, epID string) (hg.Playback, error) {
+	return hg.Playback{
+		EpisodeID: epID,
+		Duration:  51 * time.Second,
+		Streams: []hg.Stream{
+			{Definition: "1080p", Codec: "bytevc2", URL: "https://cdn.example/ep83-vvc.mp4", Width: 1922, Height: 1080},
+		},
+	}, nil
+}
+
+func TestHongguoPlayRejectsByteVC2OnlyAsUnsupported(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	svc := &fakeHGByteVC2Service{
+		series:   hg.Series{ID: "7703172063460084798", Title: "末世星主：一切从零开始", EpisodeCount: 1, ReleaseStatus: hg.ReleaseFinished},
+		episodes: []hg.Episode{{ID: "7703172116828408856", Index: 83, Title: "第83集", Duration: 51 * time.Second}},
+	}
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	c := startCore(t, Config{})
+
+	var errBody struct {
+		Error Error `json:"error"`
+	}
+	status := call(t, c, "POST", "/api/v1/play", PlayRequest{Source: ModeHongguo, ID: svc.series.ID, EpisodeIndex: 0}, &errBody)
+	if status != http.StatusNotImplemented || errBody.Error.Code != "unsupported" {
+		t.Fatalf("POST /api/v1/play = HTTP %d (%+v), want 501 unsupported", status, errBody.Error)
+	}
+	if !strings.Contains(errBody.Error.Message, "ByteVC2") || strings.Contains(errBody.Error.Message, "HEVC") {
+		t.Fatalf("POST /api/v1/play message = %q, want ByteVC2 and no HEVC", errBody.Error.Message)
+	}
+}
+
+type fakeHGSyncAccount struct {
+	hgAccount
+
+	mu            sync.Mutex
+	signedIn      atomic.Bool
+	cloudHistory  []hg.CloudProgress
+	historyCalls  int
+	uploads       []hg.CloudProgress
+	uploadErrFn   func(hg.CloudProgress) error
+	cooldownRem   time.Duration
+}
+
+func (a *fakeHGSyncAccount) LoggedIn() bool { return a.signedIn.Load() }
+func (a *fakeHGSyncAccount) CurrentAccount() hg.Account {
+	return hg.Account{BizUserID: "1", Name: "同步测试号"}
+}
+func (a *fakeHGSyncAccount) Logout() error {
+	a.signedIn.Store(false)
+	return nil
+}
+func (a *fakeHGSyncAccount) CloudHistory(_ context.Context, bookType, offset, _ int) (hg.CloudHistoryPage, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if bookType != hg.BookTypeSeries || offset > 0 {
+		return hg.CloudHistoryPage{}, nil
+	}
+	a.historyCalls++
+	items := append([]hg.CloudProgress(nil), a.cloudHistory...)
+	return hg.CloudHistoryPage{Items: items}, nil
+}
+func (a *fakeHGSyncAccount) UploadCloudProgress(_ context.Context, p hg.CloudProgress) error {
+	a.mu.Lock()
+	errFn := a.uploadErrFn
+	if errFn != nil {
+		a.mu.Unlock()
+		if err := errFn(p); err != nil {
+			return err
+		}
+		a.mu.Lock()
+	}
+	a.uploads = append(a.uploads, p)
+	a.mu.Unlock()
+	return nil
+}
+func (a *fakeHGSyncAccount) ReportCooldownRemaining() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cooldownRem
+}
+func (a *fakeHGSyncAccount) uploadList() []hg.CloudProgress {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]hg.CloudProgress(nil), a.uploads...)
+}
+
+// #505 D-1, D-2, D-5: cloud history hydrates Detail/Play resume point (ep 30
+// instead of ep 1), writes back to hongguo-history.json on disk, and surfaces
+// in unified /api/v1/hub/history.
+func TestHongguoCloudSyncHydratesDetailPlayHubHistoryAndPersists(t *testing.T) {
+	cdn := fakeCDN(t)
+	eps := make([]hg.Episode, 30)
+	for i := range eps {
+		eps[i] = hg.Episode{ID: fmt.Sprintf("ep-%d", i+1), Index: i + 1, Duration: 90 * time.Second}
+	}
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300001": {ID: "7300001", Title: "跨设备续播剧", EpisodeCount: 30},
+		},
+		episodesByID: map[string][]hg.Episode{"7300001": eps},
+	}
+	acct := &fakeHGSyncAccount{
+		cloudHistory: []hg.CloudProgress{{
+			Series:       hg.Series{ID: "7300001", Title: "跨设备续播剧", EpisodeCount: 30},
+			EpisodeID:    "ep-30",
+			EpisodeIndex: 30,
+			Position:     47 * time.Second,
+			Duration:     90 * time.Second,
+			UpdatedAt:    time.Now().Add(-5 * time.Minute),
+			EpisodeCount: 30,
+		}},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{})
+
+	// Entering Detail while signed in hydrates ep 30 @ 47s from cloud into local history.
+	var d Detail
+	if code := call(t, c, "GET", "/api/v1/modes/hongguo/detail?id=7300001", nil, &d); code != http.StatusOK {
+		t.Fatalf("detail HTTP %d", code)
+	}
+	if d.ResumeEpisodeIndex != 29 || d.ResumePositionSec != 47 {
+		t.Fatalf("detail resume = ep %d @ %ds, want ep 29 (第30集) @ 47s", d.ResumeEpisodeIndex, d.ResumePositionSec)
+	}
+
+	// Play on ep 30 also picks up the hydrated 47s resume position.
+	sess, _ := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: "7300001", EpisodeIndex: 29})
+	if sess.ResumePositionSec != 47 {
+		t.Fatalf("play ResumePositionSec = %d, want 47", sess.ResumePositionSec)
+	}
+
+	// Unified /api/v1/hub/history includes the cloud-synced Hongguo series.
+	var hubHist struct {
+		Items []MediaCard `json:"items"`
+	}
+	if code := call(t, c, "GET", "/api/v1/hub/history?limit=10", nil, &hubHist); code != http.StatusOK {
+		t.Fatalf("hub/history HTTP %d", code)
+	}
+	found := false
+	for _, it := range hubHist.Items {
+		if it.Source == ModeHongguo && it.ID == "7300001" && it.Episode == 30 && it.ProgressSec == 47 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("hub/history missing cloud-synced Hongguo series: %+v", hubHist.Items)
+	}
+
+	// Local hongguo-history.json on disk now contains the merged record.
+	reopened, err := hg.NewHistoryStore(filepath.Join(c.env.profileDir, "hongguo-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := reopened.Get("7300001")
+	if !ok || entry.EpisodeIndex != 30 || entry.Position != 47*time.Second {
+		t.Fatalf("persisted hongguo-history.json entry = %+v, ok=%v", entry, ok)
+	}
+}
+
+// #505 U-1 & U-2: Report persists to disk promptly and never silently drops
+// latest progress across throttle or ErrReportCooling cooldown windows.
+func TestHongguoReportRetriesThrottledAndCoolingUploadsAndPersistsDisk(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300002": {ID: "7300002", Title: "上报重试剧", EpisodeCount: 10},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300002": {{ID: "ep-1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+	var failCooling atomic.Bool
+	acct := &fakeHGSyncAccount{
+		cooldownRem: 25 * time.Millisecond,
+		uploadErrFn: func(hg.CloudProgress) error {
+			if failCooling.Load() {
+				return hg.ErrReportCooling
+			}
+			return nil
+		},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &hgUploadEvery, 40*time.Millisecond)
+	swap(t, &hgUploadRetryDelay, 25*time.Millisecond)
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	// 1. First report uploads immediately; second report inside throttle window
+	// is retained and flushed after hgUploadEvery expires.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300002", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300002", EpisodeIndex: 0, PositionSec: 25, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disk already has 25s synchronously before Close().
+	reopened, err := hg.NewHistoryStore(filepath.Join(c.env.profileDir, "hongguo-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := reopened.Get("7300002"); !ok || e.Position != 25*time.Second {
+		t.Fatalf("disk entry immediately after Report = %+v, ok=%v; want 25s", e, ok)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ups := acct.uploadList()
+		if len(ups) >= 2 && ups[len(ups)-1].Position == 25*time.Second {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ups := acct.uploadList()
+	if len(ups) < 2 || ups[len(ups)-1].Position != 25*time.Second {
+		t.Fatalf("throttled progress 25s was never uploaded: %+v", ups)
+	}
+
+	// 2. Next report hits ErrReportCooling, then succeeds once cooldown clears.
+	time.Sleep(50 * time.Millisecond)
+	failCooling.Store(true)
+	err = h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300002", EpisodeIndex: 0, PositionSec: 60, DurationSec: 90})
+	if !errors.Is(err, hg.ErrReportCooling) {
+		t.Fatalf("expected ErrReportCooling, got %v", err)
+	}
+	// Clear cooldown failure before retry timer fires.
+	failCooling.Store(false)
+	acct.mu.Lock()
+	acct.cooldownRem = 0
+	acct.mu.Unlock()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ups = acct.uploadList()
+		if ups[len(ups)-1].Position == 60*time.Second {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ups = acct.uploadList()
+	if ups[len(ups)-1].Position != 60*time.Second {
+		t.Fatalf("cooling progress 60s was never retried: %+v", ups)
 	}
 }

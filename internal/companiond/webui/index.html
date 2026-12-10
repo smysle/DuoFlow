@@ -28,11 +28,20 @@
   --gold: #fbbf24;
   --gold-bg: rgba(251, 191, 36, 0.16);
   --radius: 14px;
+  --target-size: 36px;
   --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+}
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
 }
 *, *::before, *::after {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;
+}
+html {
+  scroll-padding-top: 76px;
 }
 html, body {
   margin: 0;
@@ -44,6 +53,16 @@ html, body {
 }
 body {
   padding-bottom: calc(32px + env(safe-area-inset-bottom));
+  overflow-wrap: break-word;
+}
+:where(a, code) {
+  overflow-wrap: anywhere;
+}
+h1, h2, h3 {
+  text-wrap: balance;
+}
+p {
+  text-wrap: pretty;
 }
 [hidden] {
   display: none !important;
@@ -166,6 +185,14 @@ main {
   grid-template-columns: 1fr;
   gap: 14px;
   margin-bottom: 14px;
+}
+.grid-2 > * {
+  min-inline-size: 0;
+}
+@media (max-width: 779px) {
+  .status-hero > .pair-card {
+    order: -1;
+  }
 }
 @media (min-width: 780px) {
   .grid-2 {
@@ -369,9 +396,15 @@ textarea.mono, input.mono {
   color: #fff;
 }
 .btn.sm {
-  min-height: 40px;
+  min-height: var(--target-size);
   padding: 7px 12px;
   font-size: 13px;
+}
+.btn.xs {
+  min-height: max(32px, var(--target-size));
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 8px;
 }
 .btn-row {
   display: flex;
@@ -426,24 +459,84 @@ textarea.mono, input.mono {
 .addr-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 .addr-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  border-radius: 10px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
   background: var(--input-bg);
   border: 1px solid var(--line);
+  min-inline-size: 0;
+}
+.addr-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
 }
 .addr-code {
   font-family: var(--mono);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--accent-hi);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+.nic-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.nic-badge.virt {
+  background: var(--warn-bg);
+  border-color: rgba(245, 158, 11, 0.34);
+  color: #fbbf24;
+}
+.lan-more {
+  margin-top: 8px;
+}
+.lan-more > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--target-size);
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+.lan-more > summary::-webkit-details-marker {
+  display: none;
+}
+.lan-more > summary:hover {
+  color: var(--text);
+  border-color: #3b4a6b;
+}
+.lan-more-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .pair-box {
   background: var(--input-bg);
@@ -454,7 +547,7 @@ textarea.mono, input.mono {
 }
 .pair-digits {
   font-family: var(--mono);
-  font-size: clamp(30px, 7vw, 42px);
+  font-size: clamp(1.85rem, 1.2rem + 4vw, 2.6rem);
   font-weight: 800;
   letter-spacing: 0.18em;
   padding-left: 0.18em;
@@ -715,6 +808,98 @@ dialog[open] {
   background: #2b131c;
   color: #fecdd3;
 }
+.inline-form {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+.inline-form > input {
+  flex: 1 1 220px;
+  min-inline-size: 0;
+}
+.probe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 12px 0 10px;
+}
+.probe-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.probe-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--input-bg);
+  border: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+.probe-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plugin-verify-box {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.divider-line {
+  height: 1px;
+  background: var(--line-soft);
+  margin: 16px 0;
+}
+@media (max-width: 639px) {
+  .shell {
+    padding: 0 12px;
+  }
+  .topbar-inner {
+    padding: 10px 12px;
+  }
+  .brand-title {
+    font-size: 15px;
+  }
+  .brand-sub {
+    font-size: 11.5px;
+  }
+  nav.tabs {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  nav.tabs button {
+    min-height: var(--target-size);
+    padding: 7px 13px;
+    font-size: 13.5px;
+  }
+  .card {
+    padding: 14px;
+  }
+  .inline-form > .btn {
+    width: 100%;
+  }
+  .list-actions {
+    width: 100%;
+  }
+  .list-actions > .btn {
+    flex: 1 1 auto;
+  }
+}
 </style>
 </head>
 <body>
@@ -757,7 +942,7 @@ dialog[open] {
   <div class="nav-wrap">
     <nav class="tabs" id="mainTabs" aria-label="管理台导航">
       <button type="button" data-tab="status" class="on">伴侣配对</button>
-      <button type="button" data-tab="tvbox">订阅源与引擎</button>
+      <button type="button" data-tab="tvbox">片源与扩展</button>
       <button type="button" data-tab="accounts">平台账号</button>
       <button type="button" data-tab="settings">网络与 TTS</button>
     </nav>
@@ -766,8 +951,8 @@ dialog[open] {
   <main class="shell">
     <!-- Tab 1: 伴侣配对 -->
     <section id="tab-status" class="tab-panel on">
-      <div class="grid-2">
-        <div class="card">
+      <div class="grid-2 status-hero">
+        <div class="card lan-card">
           <div class="card-head">
             <div>
               <h2 class="card-title">局域网伴侣地址</h2>
@@ -779,7 +964,7 @@ dialog[open] {
           <div class="alert tip">在 Android TV 端「设置 → 客厅伴侣 → 手动输入地址」填写上方 IP:端口 与 6 位配对码即可跨网段连接</div>
         </div>
 
-        <div class="card">
+        <div class="card pair-card">
           <div class="card-head">
             <div>
               <h2 class="card-title">6 位电视配对码</h2>
@@ -919,6 +1104,53 @@ dialog[open] {
         <div id="sourceList" class="list-rows"></div>
       </div>
 
+      <div class="card" id="probeCard">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">订阅源存活测速 / 关键词检索测试</h2>
+            <p class="card-desc" id="probeTargetDesc">默认检测当前激活订阅源；也可在上方任一订阅源点击「测速」</p>
+          </div>
+          <button type="button" class="btn alt sm" id="btnClearProbe" hidden>清空结果</button>
+        </div>
+        <form id="probeForm">
+          <div class="grid-2" style="margin-bottom:8px">
+            <div>
+              <label for="probeUrlInput">目标订阅源 URL（留空使用当前激活源）</label>
+              <input id="probeUrlInput" type="text" inputmode="url" autocapitalize="off" class="mono" placeholder="留空自动使用当前激活订阅源">
+            </div>
+            <div>
+              <label for="probeKeywordInput">测试关键词（可选）</label>
+              <input id="probeKeywordInput" type="text" placeholder="留空测站点存活延迟；输入片名如「流浪地球」测跨站命中">
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:4px">
+            <button type="submit" class="btn" id="btnRunProbe">一键检测</button>
+          </div>
+        </form>
+        <div id="probeResultWrap" hidden>
+          <div id="probeSummary" class="probe-summary"></div>
+          <div id="probeSiteList" class="probe-list"></div>
+        </div>
+      </div>
+
+      <div class="card" id="pluginsCard">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">动态插件管理</h2>
+            <p class="card-desc">安装或更新 <code>.mdp</code> / <code>.zip</code> / GitHub 插件扩展，并同步至已配对的 Android TV</p>
+          </div>
+          <span class="pill accent" id="pluginsCountPill">0 个</span>
+        </div>
+        <form id="pluginInstallForm">
+          <label for="pluginUrlInput">插件包 URL（支持 .mdp / .zip / GitHub 仓库或 manifest.json 地址）</label>
+          <div class="inline-form">
+            <input id="pluginUrlInput" type="text" inputmode="url" autocapitalize="off" class="mono" placeholder="https://dl.imclawd.tech/mydouyin/plugins/example.mdp" required>
+            <button type="submit" class="btn" id="btnInstallPlugin">安装 / 更新插件</button>
+          </div>
+        </form>
+        <div id="pluginList" class="list-rows" style="margin-top:12px"></div>
+      </div>
+
       <div class="card" id="livesCard" hidden>
         <div class="card-head">
           <div>
@@ -1003,6 +1235,7 @@ dialog[open] {
 
             <label for="setTtsVoice">朗读音色 (voice)</label>
             <input id="setTtsVoice" type="text" class="mono" placeholder="alloy / nova / shimmer">
+            <div class="alert tip">支持接入自建开源 OpenAI 兼容 TTS 服务（如 NAS / Docker 部署的 <code>edge-tts</code> OpenAI 代理、<code>kokoro-fastapi</code> 等）：将 API 基础地址填写为 <code>http://&lt;NAS-IP&gt;:&lt;端口&gt;/v1</code>，若本地服务未开启鉴权可将密钥留空或填任意占位值。</div>
           </div>
         </div>
 
@@ -1012,6 +1245,53 @@ dialog[open] {
           </div>
         </div>
       </form>
+
+      <div class="card" id="backupCard">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">配置备份与 WebDAV 同步</h2>
+            <p class="card-desc">支持本地 JSON 打包迁移，以及与 PC 桌面端共用同一 WebDAV 文件夹双向同步（合并还原，不覆盖本机管理口令与端口）</p>
+          </div>
+          <span id="davPassPill" class="pill">未设置密码</span>
+        </div>
+
+        <div class="btn-row" style="margin-top:0">
+          <button type="button" class="btn alt" id="btnExportBackup">导出备份 JSON</button>
+          <button type="button" class="btn alt" id="btnImportBackup">导入还原备份</button>
+          <input id="backupFileInput" type="file" accept=".json,application/json" hidden>
+        </div>
+
+        <div class="divider-line"></div>
+
+        <form id="webdavForm">
+          <div class="grid-2" style="margin-bottom:8px">
+            <div>
+              <label for="davUrl">WebDAV 地址</label>
+              <input id="davUrl" type="text" inputmode="url" autocapitalize="off" class="mono" placeholder="https://dav.jianguoyun.com/dav/MyDouyin/">
+            </div>
+            <div>
+              <label for="davDir">子目录（可选，留空直接存在上方地址）</label>
+              <input id="davDir" type="text" class="mono" placeholder="如 home 或留空">
+            </div>
+            <div>
+              <label for="davUser">用户名</label>
+              <input id="davUser" type="text" autocomplete="username" placeholder="WebDAV 账号">
+            </div>
+            <div>
+              <label for="davPass">密码 / 第三方应用密码</label>
+              <input id="davPass" type="password" class="mono" autocomplete="new-password" placeholder="留空保持已保存密码不变">
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn alt" id="btnDavSave">保存 WebDAV 配置</button>
+            <button type="button" class="btn alt" id="btnDavTest">测试连接</button>
+            <button type="button" class="btn" id="btnDavPush">上传到云端</button>
+            <button type="button" class="btn ok" id="btnDavPull">从云端同步还原</button>
+            <button type="button" class="btn danger sm" id="btnClearDavPass" hidden>清除密码</button>
+          </div>
+        </form>
+        <div id="backupSyncResult" class="alert tip" hidden></div>
+      </div>
     </section>
   </main>
 </div>
@@ -1099,7 +1379,22 @@ dialog[open] {
     qrInFlight: false,
     cookiePlatform: '',
     ttsKeySet: false,
+    davPassSet: false,
     confirmAction: null
+  };
+
+  var PLUGIN_GROUP_LABELS = {
+    'vod_drama': '影视短剧',
+    'read_listen': '听书阅读',
+    'live': '直播',
+    'short_video': '短视频'
+  };
+
+  var SITE_TYPE_LABELS = {
+    0: 'XML',
+    1: 'JSON',
+    3: 'T3',
+    4: 'T4'
   };
 
   // Light-dismiss fallback for browsers without native HTMLDialogElement.prototype.closedBy (e.g. iOS Safari).
@@ -1331,9 +1626,9 @@ dialog[open] {
     if (!state.authenticated) return;
     var p;
     if (state.activeTab === 'status') p = loadStatus();
-    else if (state.activeTab === 'tvbox') p = loadTvbox();
+    else if (state.activeTab === 'tvbox') p = Promise.all([loadTvbox(), loadPlugins()]);
     else if (state.activeTab === 'accounts') p = loadAccounts();
-    else if (state.activeTab === 'settings') p = loadSettings();
+    else if (state.activeTab === 'settings') p = Promise.all([loadSettings(), loadWebDAV()]);
     if (manual && p) {
       p.then(function() { toast('已刷新最新状态'); }).catch(function() {});
     }
@@ -1400,33 +1695,108 @@ dialog[open] {
     }
   }
 
+  function createAddrRow(item) {
+    var row = document.createElement('div');
+    row.className = 'addr-item';
+
+    var main = document.createElement('div');
+    main.className = 'addr-main';
+
+    var code = document.createElement('span');
+    code.className = 'addr-code';
+    code.textContent = item.hostPort;
+    main.appendChild(code);
+
+    if (item.iface || item.virtual) {
+      var badge = document.createElement('span');
+      badge.className = item.virtual ? 'nic-badge virt' : 'nic-badge';
+      if (item.virtual) {
+        badge.textContent = item.iface ? (item.iface + ' · 虚拟网卡') : '虚拟网卡';
+      } else {
+        badge.textContent = item.iface;
+      }
+      main.appendChild(badge);
+    }
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn alt xs';
+    btn.textContent = '复制';
+    btn.addEventListener('click', function() {
+      copyText(item.hostPort, item.hostPort);
+    });
+
+    row.appendChild(main);
+    row.appendChild(btn);
+    return row;
+  }
+
   function renderStatus(data) {
     setHeaderMeta(data.serverName, data.version);
     var port = data.companionPort || 43220;
     $('stPort').textContent = String(port);
 
-    var addrs = Array.isArray(data.lanAddrs) && data.lanAddrs.length > 0
-      ? data.lanAddrs
-      : [(location.hostname || '127.0.0.1') + ':' + port];
+    var items = [];
+    if (Array.isArray(data.lanAddrDetails) && data.lanAddrDetails.length > 0) {
+      items = data.lanAddrDetails.map(function(d) {
+        var hp = d.hostPort || (d.addr ? (d.addr + ':' + port) : '');
+        return { hostPort: hp, iface: d.interface || '', virtual: Boolean(d.virtual) };
+      }).filter(function(d) { return Boolean(d.hostPort); });
+    } else if (Array.isArray(data.lanAddrs) && data.lanAddrs.length > 0) {
+      items = data.lanAddrs.map(function(a) {
+        return { hostPort: a, iface: '', virtual: false };
+      });
+    }
+    if (items.length === 0) {
+      items = [{ hostPort: (location.hostname || '127.0.0.1') + ':' + port, iface: '', virtual: false }];
+    }
+
+    var primary = [];
+    var extra = [];
+    var hasPhysical = items.some(function(it) { return !it.virtual; });
+    if (hasPhysical) {
+      items.forEach(function(it) {
+        if (!it.virtual && primary.length < 3) {
+          primary.push(it);
+        } else {
+          extra.push(it);
+        }
+      });
+    } else {
+      items.forEach(function(it) {
+        if (primary.length < 3) primary.push(it);
+        else extra.push(it);
+      });
+    }
+
     var lanBox = $('stLanList');
     lanBox.textContent = '';
-    addrs.forEach(function(addr) {
-      var row = document.createElement('div');
-      row.className = 'addr-item';
-      var code = document.createElement('span');
-      code.className = 'addr-code';
-      code.textContent = addr;
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn alt sm';
-      btn.textContent = '复制地址';
-      btn.addEventListener('click', function() {
-        copyText(addr, addr);
-      });
-      row.appendChild(code);
-      row.appendChild(btn);
-      lanBox.appendChild(row);
+    primary.forEach(function(it) {
+      lanBox.appendChild(createAddrRow(it));
     });
+
+    if (extra.length > 0) {
+      var virtCount = extra.filter(function(it) { return it.virtual; }).length;
+      var closedLabel = '展开其余 ' + extra.length + ' 个地址' + (virtCount > 0 ? ('（含 ' + virtCount + ' 个虚拟网卡）') : '');
+      var details = document.createElement('details');
+      details.className = 'lan-more';
+
+      var summary = document.createElement('summary');
+      summary.textContent = closedLabel;
+      details.appendChild(summary);
+
+      var moreList = document.createElement('div');
+      moreList.className = 'addr-list lan-more-list';
+      extra.forEach(function(it) {
+        moreList.appendChild(createAddrRow(it));
+      });
+      details.appendChild(moreList);
+
+      details.addEventListener('toggle', function() {
+        summary.textContent = details.open ? '收起' : closedLabel;
+      });
+      lanBox.appendChild(details);
+    }
 
     setPairState(data.pairCode, data.pairExpiresAt);
 
@@ -1625,6 +1995,18 @@ dialog[open] {
 
         var actions = document.createElement('div');
         actions.className = 'list-actions';
+
+        var probeBtn = document.createElement('button');
+        probeBtn.type = 'button';
+        probeBtn.className = 'btn alt sm';
+        probeBtn.textContent = '测速';
+        probeBtn.addEventListener('click', function() {
+          $('probeUrlInput').value = src.url;
+          $('probeCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          runTvboxProbe(src.url, $('probeKeywordInput').value.trim());
+        });
+        actions.appendChild(probeBtn);
+
         if (!isActive) {
           var actBtn = document.createElement('button');
           actBtn.type = 'button';
@@ -1785,6 +2167,289 @@ dialog[open] {
   $('btnEngInstall').addEventListener('click', function() { runEngineAction('install', 'TVBox 引擎安装完成'); });
   $('btnEngStart').addEventListener('click', function() { runEngineAction('start', 'TVBox 引擎已启动'); });
   $('btnEngStop').addEventListener('click', function() { runEngineAction('stop', 'TVBox 引擎已停止'); });
+
+  // Tab 2B: TVBox Subscription Liveness & Keyword Search Probe
+  function renderProbeResult(res) {
+    res = res || {};
+    $('probeResultWrap').hidden = false;
+    $('btnClearProbe').hidden = false;
+
+    var sum = $('probeSummary');
+    sum.textContent = '';
+    var addPill = function(cls, txt) {
+      var sp = document.createElement('span');
+      sp.className = 'pill ' + cls;
+      sp.textContent = txt;
+      sum.appendChild(sp);
+    };
+    addPill('accent', '配置加载 ' + (res.configLatencyMs || 0) + ' ms');
+    addPill('', '总站点 ' + (res.totalSites || 0));
+    addPill('', '已测 ' + (res.testedSites || 0));
+    addPill('ok', '可用 ' + (res.okSites || 0));
+    if (res.failedSites > 0) {
+      addPill('err', '失败 ' + res.failedSites);
+    }
+    if (res.keyword) {
+      addPill('accent', '关键词：' + res.keyword);
+    }
+
+    var list = $('probeSiteList');
+    list.textContent = '';
+    var sites = Array.isArray(res.sites) ? res.sites : [];
+    if (sites.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '未检测到可测试的站点（如全部为 T3 爬虫源，请先启动上方 JVM 引擎）。';
+      list.appendChild(empty);
+      return;
+    }
+
+    sites.forEach(function(st) {
+      var row = document.createElement('div');
+      row.className = 'probe-row';
+
+      var main = document.createElement('div');
+      main.className = 'list-main';
+
+      var title = document.createElement('div');
+      title.className = 'list-title';
+      title.appendChild(document.createTextNode(st.name || st.key || '未命名站点'));
+
+      var typeBadge = document.createElement('span');
+      typeBadge.className = 'nic-badge';
+      typeBadge.textContent = SITE_TYPE_LABELS[st.type] || ('T' + st.type);
+      title.appendChild(typeBadge);
+
+      var sub = document.createElement('div');
+      sub.className = 'list-sub';
+      if (st.error) {
+        sub.style.color = '#fda4af';
+        sub.textContent = st.error;
+      } else if (res.keyword) {
+        var hitsText = '命中 ' + (st.hitCount || 0) + ' 条';
+        if (Array.isArray(st.sampleHits) && st.sampleHits.length > 0) {
+          hitsText += ' · ' + st.sampleHits.join(' / ');
+        }
+        sub.textContent = hitsText;
+      } else {
+        sub.textContent = 'Key: ' + (st.key || '-') + ' · 分类数 ' + (st.categoryCount || 0);
+      }
+
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      var meta = document.createElement('div');
+      meta.className = 'probe-meta';
+      var statusPill = document.createElement('span');
+      statusPill.className = st.ok ? 'pill ok' : 'pill err';
+      statusPill.textContent = st.ok ? '可用' : '失败';
+      meta.appendChild(statusPill);
+
+      var latPill = document.createElement('span');
+      latPill.className = 'pill';
+      latPill.textContent = (st.latencyMs || 0) + ' ms';
+      meta.appendChild(latPill);
+
+      row.appendChild(main);
+      row.appendChild(meta);
+      list.appendChild(row);
+    });
+  }
+
+  function runTvboxProbe(url, keyword) {
+    var btn = $('btnRunProbe');
+    btn.disabled = true;
+    btn.textContent = keyword ? '检索测试中…' : '测速检测中…';
+    $('probeTargetDesc').textContent = url ? ('正在检测：' + url) : '正在检测当前激活订阅源…';
+    api('POST', '/admin/api/tvbox/probe', {
+      url: url || '',
+      keyword: keyword || ''
+    }).then(function(res) {
+      $('probeTargetDesc').textContent = '已完成检测：' + (res.url || url || '当前激活订阅源');
+      renderProbeResult(res);
+      toast('检测完成：可用 ' + (res.okSites || 0) + ' / ' + (res.testedSites || 0));
+    }).catch(function(err) {
+      $('probeTargetDesc').textContent = '默认检测当前激活订阅源；也可在上方任一订阅源点击「测速」';
+      toast(err.message || '订阅源检测失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+      btn.textContent = '一键检测';
+    });
+  }
+
+  $('probeForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    runTvboxProbe($('probeUrlInput').value.trim(), $('probeKeywordInput').value.trim());
+  });
+
+  $('btnClearProbe').addEventListener('click', function() {
+    $('probeResultWrap').hidden = true;
+    $('btnClearProbe').hidden = true;
+    $('probeSummary').textContent = '';
+    $('probeSiteList').textContent = '';
+    $('probeTargetDesc').textContent = '默认检测当前激活订阅源；也可在上方任一订阅源点击「测速」';
+  });
+
+  // Tab 2C: Dynamic Plugins Management
+  function renderPlugins(data) {
+    var plugins = (data && Array.isArray(data.plugins)) ? data.plugins : [];
+    $('pluginsCountPill').textContent = plugins.length + ' 个';
+    var box = $('pluginList');
+    box.textContent = '';
+    if (plugins.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂未安装任何动态插件。请在上方输入 .mdp / .zip / GitHub 插件地址安装。';
+      box.appendChild(empty);
+      return;
+    }
+
+    plugins.forEach(function(p) {
+      var row = document.createElement('div');
+      row.className = 'list-item';
+
+      var main = document.createElement('div');
+      main.className = 'list-main';
+
+      var title = document.createElement('div');
+      title.className = 'list-title';
+      title.appendChild(document.createTextNode(p.label || p.name || p.id));
+
+      var idBadge = document.createElement('span');
+      idBadge.className = 'nic-badge';
+      idBadge.textContent = p.id;
+      title.appendChild(idBadge);
+
+      if (p.version) {
+        var verBadge = document.createElement('span');
+        verBadge.className = 'pill accent';
+        verBadge.textContent = 'v' + p.version;
+        title.appendChild(verBadge);
+      }
+
+      if (p.group) {
+        var grpBadge = document.createElement('span');
+        grpBadge.className = 'pill';
+        grpBadge.textContent = PLUGIN_GROUP_LABELS[p.group] || p.group;
+        title.appendChild(grpBadge);
+      }
+
+      if (p.builtin) {
+        var biBadge = document.createElement('span');
+        biBadge.className = 'pill ok';
+        biBadge.textContent = '内置';
+        title.appendChild(biBadge);
+      }
+
+      var sub = document.createElement('div');
+      sub.className = 'list-sub';
+      var caps = Array.isArray(p.capabilities) && p.capabilities.length > 0 ? p.capabilities.join(' · ') : '标准插件';
+      sub.textContent = (p.name && p.name !== p.label ? (p.name + ' · ') : '') + '能力：' + caps;
+
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      var verifyBox = document.createElement('div');
+      verifyBox.className = 'plugin-verify-box';
+      verifyBox.hidden = true;
+
+      var actions = document.createElement('div');
+      actions.className = 'list-actions';
+
+      var verifyBtn = document.createElement('button');
+      verifyBtn.type = 'button';
+      verifyBtn.className = 'btn alt sm';
+      verifyBtn.textContent = '测试可用性';
+      verifyBtn.addEventListener('click', function() {
+        verifyBtn.disabled = true;
+        verifyBtn.textContent = '检测中…';
+        api('POST', '/admin/api/plugins/' + encodeURIComponent(p.id) + '/verify', { probeNetwork: true }).then(function(rep) {
+          var checks = Array.isArray(rep.checks) ? rep.checks : [];
+          var summary = rep.ok ? '检测通过' : '检测异常';
+          if (checks.length > 0) {
+            var details = checks.map(function(c) {
+              var mark = c.ok ? '✓' : '✗';
+              return mark + ' ' + (c.name || '') + (c.detail ? ('：' + c.detail) : '');
+            });
+            verifyBox.textContent = summary + ' · ' + details.join(' | ');
+          } else {
+            verifyBox.textContent = summary + (rep.error ? ('：' + rep.error) : '');
+          }
+          verifyBox.style.color = rep.ok ? '#86efac' : '#fda4af';
+          verifyBox.hidden = false;
+          toast((p.label || p.id) + ' ' + summary, !rep.ok);
+        }).catch(function(err) {
+          verifyBox.textContent = '检测失败：' + (err.message || '未知错误');
+          verifyBox.style.color = '#fda4af';
+          verifyBox.hidden = false;
+          toast(err.message || '插件检测失败', true);
+        }).finally(function() {
+          verifyBtn.disabled = false;
+          verifyBtn.textContent = '测试可用性';
+        });
+      });
+      actions.appendChild(verifyBtn);
+
+      if (!p.builtin) {
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn danger sm';
+        delBtn.textContent = '卸载';
+        delBtn.addEventListener('click', function() {
+          openConfirm(
+            '卸载动态插件',
+            '确定要卸载插件「' + (p.label || p.id) + '」吗？',
+            '卸载',
+            function() {
+              delBtn.disabled = true;
+              api('DELETE', '/admin/api/plugins/' + encodeURIComponent(p.id), {}).then(function() {
+                toast('已卸载插件 ' + (p.label || p.id));
+                loadPlugins();
+              }).catch(function(err) {
+                toast(err.message || '卸载插件失败', true);
+                delBtn.disabled = false;
+              });
+            }
+          );
+        });
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(main);
+      row.appendChild(actions);
+      row.appendChild(verifyBox);
+      box.appendChild(row);
+    });
+  }
+
+  function loadPlugins() {
+    return api('GET', '/admin/api/plugins').then(renderPlugins).catch(function(err) {
+      toast(err.message || '读取插件列表失败', true);
+    });
+  }
+
+  $('pluginInstallForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var rawUrl = $('pluginUrlInput').value.trim();
+    if (!rawUrl) {
+      toast('请填写插件包 URL', true);
+      return;
+    }
+    var btn = $('btnInstallPlugin');
+    btn.disabled = true;
+    btn.textContent = '安装中…';
+    api('POST', '/admin/api/plugins', { url: rawUrl }).then(function(res) {
+      $('pluginUrlInput').value = '';
+      var label = (res && res.plugin && (res.plugin.label || res.plugin.id)) || '插件';
+      toast('已安装 / 更新 ' + label);
+      loadPlugins();
+    }).catch(function(err) {
+      toast(err.message || '安装插件失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+      btn.textContent = '安装 / 更新插件';
+    });
+  });
 
   // Tab 3: Platform Accounts, QR Modal & Cookie Modal
   function renderAccounts(data) {
@@ -2155,6 +2820,219 @@ dialog[open] {
     }).finally(function() {
       btn.disabled = false;
     });
+  });
+
+  // Tab 4B: Local Backup Export/Import & WebDAV Cloud Sync
+  function showBackupResult(msg, isErr) {
+    var el = $('backupSyncResult');
+    el.textContent = msg;
+    el.className = isErr ? 'alert err' : 'alert tip';
+    el.hidden = false;
+  }
+
+  function renderWebDAV(data) {
+    data = data || {};
+    $('davUrl').value = data.url || '';
+    $('davDir').value = data.dir || '';
+    $('davUser').value = data.user || '';
+    $('davPass').value = '';
+    state.davPassSet = Boolean(data.passwordSet);
+    $('davPassPill').className = state.davPassSet ? 'pill ok' : 'pill';
+    $('davPassPill').textContent = state.davPassSet ? '已保存密码' : '未设置密码';
+    $('davPass').placeholder = state.davPassSet ? '已保存密码（留空保持不变，输入新值则覆盖）' : '输入 WebDAV 密码或第三方应用密码';
+    $('btnClearDavPass').hidden = !state.davPassSet;
+  }
+
+  function loadWebDAV() {
+    return api('GET', '/admin/api/webdav').then(renderWebDAV).catch(function(err) {
+      toast(err.message || '读取 WebDAV 配置失败', true);
+    });
+  }
+
+  function buildWebDAVPayload(passOverride) {
+    var payload = {
+      url: $('davUrl').value.trim(),
+      dir: $('davDir').value.trim(),
+      user: $('davUser').value.trim()
+    };
+    var p = passOverride !== undefined ? passOverride : $('davPass').value;
+    if (p !== '') {
+      payload.password = p;
+    }
+    return payload;
+  }
+
+  $('btnExportBackup').addEventListener('click', function() {
+    var btn = $('btnExportBackup');
+    btn.disabled = true;
+    fetch('/admin/api/backup/export', { method: 'GET', credentials: 'same-origin' }).then(function(res) {
+      if (res.status === 401) {
+        enterLoggedOut();
+        throw new Error('登录状态已失效，请重新验证管理口令');
+      }
+      if (!res.ok) {
+        return res.json().catch(function() { return {}; }).then(function(d) {
+          throw new Error((d && d.error) || ('导出失败 (' + res.status + ')'));
+        });
+      }
+      var cd = res.headers.get('Content-Disposition') || '';
+      var match = /filename="([^"]+)"/.exec(cd);
+      var filename = (match && match[1]) || 'mydouyin-companion-backup.json';
+      return res.blob().then(function(blob) {
+        var dlUrl = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function() { URL.revokeObjectURL(dlUrl); }, 1000);
+        toast('已导出备份文件 ' + filename);
+        showBackupResult('已导出本地备份：' + filename, false);
+      });
+    }).catch(function(err) {
+      toast(err.message || '导出备份失败', true);
+      showBackupResult('导出失败：' + (err.message || '未知错误'), true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnImportBackup').addEventListener('click', function() {
+    $('backupFileInput').value = '';
+    $('backupFileInput').click();
+  });
+
+  $('backupFileInput').addEventListener('change', function() {
+    var file = $('backupFileInput').files && $('backupFileInput').files[0];
+    if (!file) return;
+    file.text().then(function(text) {
+      var parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (err) {
+        toast('所选文件不是有效的 JSON 备份', true);
+        return;
+      }
+      openConfirm(
+        '导入还原备份',
+        '确定从「' + file.name + '」合并还原配置吗？书架、关注、订阅源与插件历史将按合并方式恢复，不会清空本地记录，也不会更改本机管理口令与端口。',
+        '确认导入',
+        function() {
+          var btn = $('btnImportBackup');
+          btn.disabled = true;
+          api('POST', '/admin/api/backup/import', parsed).then(function(res) {
+            var parts = (res && Array.isArray(res.restored) && res.restored.length > 0) ? res.restored.join('、') : 'settings';
+            toast('备份导入成功');
+            showBackupResult('已合并还原：' + parts + (res && res.exportedAt ? ('（备份时间 ' + formatTime(res.exportedAt) + '）') : ''), false);
+            loadSettings();
+          }).catch(function(err) {
+            toast(err.message || '导入备份失败', true);
+            showBackupResult('导入失败：' + (err.message || '未知错误'), true);
+          }).finally(function() {
+            btn.disabled = false;
+          });
+        }
+      );
+    }).catch(function() {
+      toast('读取备份文件失败', true);
+    });
+  });
+
+  $('webdavForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var btn = $('btnDavSave');
+    btn.disabled = true;
+    api('PUT', '/admin/api/webdav', buildWebDAVPayload()).then(function(res) {
+      renderWebDAV(res);
+      toast('WebDAV 配置已保存');
+      showBackupResult('WebDAV 配置已保存。', false);
+    }).catch(function(err) {
+      toast(err.message || '保存 WebDAV 配置失败', true);
+      showBackupResult('保存失败：' + (err.message || '未知错误'), true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnClearDavPass').addEventListener('click', function() {
+    var btn = $('btnClearDavPass');
+    btn.disabled = true;
+    api('PUT', '/admin/api/webdav', buildWebDAVPayload('__clear__')).then(function(res) {
+      renderWebDAV(res);
+      toast('已清除 WebDAV 密码');
+    }).catch(function(err) {
+      toast(err.message || '清除密码失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  $('btnDavTest').addEventListener('click', function() {
+    var btn = $('btnDavTest');
+    btn.disabled = true;
+    btn.textContent = '测试中…';
+    api('POST', '/admin/api/webdav/test', buildWebDAVPayload()).then(function(res) {
+      var msg = (res && res.message) || 'WebDAV 连接正常';
+      toast(msg);
+      showBackupResult(msg, false);
+    }).catch(function(err) {
+      toast(err.message || 'WebDAV 连接失败', true);
+      showBackupResult('连接失败：' + (err.message || '未知错误'), true);
+    }).finally(function() {
+      btn.disabled = false;
+      btn.textContent = '测试连接';
+    });
+  });
+
+  $('btnDavPush').addEventListener('click', function() {
+    var btn = $('btnDavPush');
+    btn.disabled = true;
+    btn.textContent = '上传中…';
+    var payload = buildWebDAVPayload();
+    api('PUT', '/admin/api/webdav', payload).then(function(saved) {
+      renderWebDAV(saved);
+      return api('POST', '/admin/api/webdav/push', {});
+    }).then(function(res) {
+      var files = (res && Array.isArray(res.files)) ? res.files : [];
+      toast('已上传备份到 WebDAV（' + files.length + ' 个文件）');
+      showBackupResult('已上传到云端：' + files.join('、'), false);
+    }).catch(function(err) {
+      toast(err.message || '上传到云端失败', true);
+      showBackupResult('上传失败：' + (err.message || '未知错误'), true);
+    }).finally(function() {
+      btn.disabled = false;
+      btn.textContent = '上传到云端';
+    });
+  });
+
+  $('btnDavPull').addEventListener('click', function() {
+    openConfirm(
+      '从 WebDAV 云端同步还原',
+      '确定从云端 WebDAV 文件夹拉取备份并合并到本机吗？本机管理口令、监听端口与代理配置保持不变，收藏与订阅列表按合并方式恢复。',
+      '确认同步还原',
+      function() {
+        var btn = $('btnDavPull');
+        btn.disabled = true;
+        btn.textContent = '还原中…';
+        var payload = buildWebDAVPayload();
+        api('PUT', '/admin/api/webdav', payload).then(function(saved) {
+          renderWebDAV(saved);
+          return api('POST', '/admin/api/webdav/pull', {});
+        }).then(function(res) {
+          var parts = (res && Array.isArray(res.restored) && res.restored.length > 0) ? res.restored.join('、') : 'settings';
+          toast('已从云端同步还原');
+          showBackupResult('已从云端合并还原：' + parts + (res && res.exportedAt ? ('（云端备份于 ' + formatTime(res.exportedAt) + '）') : ''), false);
+          loadSettings();
+        }).catch(function(err) {
+          toast(err.message || '从云端同步还原失败', true);
+          showBackupResult('还原失败：' + (err.message || '未知错误'), true);
+        }).finally(function() {
+          btn.disabled = false;
+          btn.textContent = '从云端同步还原';
+        });
+      }
+    );
   });
 
   document.addEventListener('visibilitychange', function() {

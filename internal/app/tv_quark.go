@@ -46,6 +46,7 @@ func tvDetectPanProvider(msg string) string {
 		strings.Contains(msg, "迅雷") || strings.Contains(lower, "thunder") ||
 		strings.Contains(msg, "123") || strings.Contains(lower, "pan123") ||
 		strings.Contains(msg, "天翼") || strings.Contains(lower, "pan189") ||
+		strings.Contains(msg, "阿里") || strings.Contains(msg, "阿狸") || strings.Contains(lower, "alipan") || strings.Contains(lower, "aliyundrive") ||
 		strings.Contains(msg, "光鸭") || strings.Contains(lower, "guangya"):
 		return "config"
 	case strings.Contains(msg, "夸克") || strings.Contains(msg, "夸父") || strings.Contains(lower, "quark"):
@@ -71,6 +72,69 @@ func tvNeedsPanRelogin(msg string) bool {
 		}
 	}
 	return false
+}
+
+// tvDetectPanApp returns the Chinese netdisk name referenced in msg (for
+// auto-selecting that provider inside an interactive config center like
+// FishConfig's 登录导入 or MDrive's login list).
+func tvDetectPanApp(msg string) string {
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "夸克") || strings.Contains(msg, "夸父") || strings.Contains(lower, "quark"):
+		return "夸克"
+	case strings.Contains(msg, "优汐") || strings.Contains(lower, "uc"):
+		return "UC"
+	case strings.Contains(msg, "百度") || strings.Contains(msg, "嘟嘟") || strings.Contains(lower, "baidu"):
+		return "百度"
+	case strings.Contains(msg, "阿里") || strings.Contains(msg, "阿狸") || strings.Contains(lower, "alipan") || strings.Contains(lower, "aliyundrive"):
+		return "阿里"
+	case strings.Contains(lower, "115"):
+		return "115"
+	case strings.Contains(msg, "天翼") || strings.Contains(lower, "pan189") || strings.Contains(lower, "tianyi"):
+		return "天翼"
+	case strings.Contains(msg, "移动") || strings.Contains(lower, "pan139") || strings.Contains(lower, "yidong"):
+		return "移动"
+	case strings.Contains(msg, "迅雷") || strings.Contains(lower, "thunder") || strings.Contains(lower, "xunlei"):
+		return "迅雷"
+	case strings.Contains(msg, "123") || strings.Contains(lower, "pan123"):
+		return "123"
+	case strings.Contains(msg, "光鸭") || strings.Contains(lower, "guangya"):
+		return "光鸭"
+	}
+	return ""
+}
+
+func (a *app) tvPanConfigURL() string {
+	if a.tv != nil && a.tv.svc != nil {
+		if p, ok := a.tv.svc.(tvbox.CompanionPanConfigURLProvider); ok {
+			if u := strings.TrimSpace(p.CompanionPanConfigURL()); u != "" {
+				return u
+			}
+		}
+	}
+	return "http://127.0.0.1:9978/proxy?do=pan&action=config"
+}
+
+// tvOpenPanConfigOrInteractive opens the active subscription's interactive
+// netdisk config center (e.g. csp_FishConfig / MDrive) when it uses
+// Spider.action() dialogs instead of port-9978 /proxy?do=pan&action=config,
+// falling back to the embedded WebView config page otherwise.
+func (a *app) tvOpenPanConfigOrInteractive(want string, from *tvPlayer) {
+	t := a.ensureTV()
+	if site, ok := tvConfigCenterSite(t); ok && tvIsInteractiveConfigCenter(site) && t.companionUI() != nil {
+		a.tvClosePanLogin()
+		a.tvOpenNetdiskLogin(want, from)
+		return
+	}
+	a.tvOpenPanLogin("config")
+}
+
+func (t *tvApp) spiderPanCookie() tvbox.SpiderPanCookieService {
+	if t == nil || t.svc == nil {
+		return nil
+	}
+	s, _ := t.svc.(tvbox.SpiderPanCookieService)
+	return s
 }
 
 func (t *tvApp) quarkAuth() tvbox.QuarkAuthService {
@@ -128,6 +192,11 @@ func (a *app) tvResetAndOpenPanLogin(providerID string) {
 		return
 	}
 	qa := t.quarkAuth()
+	sp := t.spiderPanCookie()
+	fishSite, hasFish := tvConfigCenterSite(t)
+	if hasFish && !tvIsFishConfigSite(fishSite) {
+		hasFish = false
+	}
 	if t.store != nil {
 		if st, err := t.store.SetPanCookie(p.id, ""); err == nil {
 			t.state = st
@@ -143,6 +212,11 @@ func (a *app) tvResetAndOpenPanLogin(providerID string) {
 		if qa != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = qa.ClearCompanionPanCookie(ctx, p.id)
+			cancel()
+		}
+		if sp != nil && hasFish {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			_ = sp.ClearSpiderPanCookie(ctx, fishSite, p.id)
 			cancel()
 		}
 		a.post(func() {
@@ -169,6 +243,17 @@ func (a *app) tvOpenPanLogin(providerID string) {
 		return
 	}
 	p := tvPanProviderByID(providerID)
+	if p.id == "config" {
+		if site, ok := tvConfigCenterSite(t); ok && tvIsInteractiveConfigCenter(site) && t.companionUI() != nil {
+			a.tvClosePanLogin()
+			a.tvOpenNetdiskLogin("", t.player)
+			return
+		}
+	}
+	targetURL := p.loginURL
+	if p.id == "config" {
+		targetURL = a.tvPanConfigURL()
+	}
 	t.panProvider = p.id
 	t.panLoginOpen = true
 	t.panSaving = false
@@ -176,7 +261,7 @@ func (a *app) tvOpenPanLogin(providerID string) {
 
 	if t.panWV == nil {
 		wv, err := a.win.NewWebView(mygo.WebViewOptions{
-			URL:  p.loginURL,
+			URL:  targetURL,
 			Page: mygo.PageOptions{UserAgentSuffix: safariUA},
 		})
 		if err != nil {
@@ -186,7 +271,7 @@ func (a *app) tvOpenPanLogin(providerID string) {
 		}
 		t.panWV = wv
 	} else {
-		_ = t.panWV.Page().LoadURL(p.loginURL)
+		_ = t.panWV.Page().LoadURL(targetURL)
 	}
 
 	if t.panCancel != nil {
@@ -286,6 +371,11 @@ func (a *app) tvPushPanCookie(p tvPanProvider, cookie string) {
 	if qa == nil {
 		return
 	}
+	sp := t.spiderPanCookie()
+	fishSite, hasFish := tvConfigCenterSite(t)
+	if hasFish && !tvIsFishConfigSite(fishSite) {
+		hasFish = false
+	}
 	t.panSaving = true
 	t.panErr = ""
 	if t.store != nil {
@@ -294,9 +384,16 @@ func (a *app) tvPushPanCookie(p tvPanProvider, cookie string) {
 		}
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		err := qa.PushCompanionPanCookie(ctx, p.id, cookie)
+		if sp != nil && hasFish {
+			if serr := sp.PushSpiderPanCookie(ctx, fishSite, p.id, cookie); serr == nil {
+				err = nil
+			} else if err != nil {
+				err = serr
+			}
+		}
 		a.post(func() {
 			if a.tv != t {
 				return

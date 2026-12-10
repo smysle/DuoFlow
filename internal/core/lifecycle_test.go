@@ -406,11 +406,79 @@ func TestHistoryMetadataAndCommentAvatarNormalization(t *testing.T) {
 		t.Fatalf("Hongguo history card = %+v, want IsVertical=true TotalEpisodes=80 Episode=5", hgCard)
 	}
 
-	// Verify pluginStreamType always derives from final proxied URL and uses "progressive".
+	// Verify pluginStreamType always derives remuxed HLS from final proxied URL and preserves mp4.
 	if got := pluginStreamType("mp4", "http://127.0.0.1:1234/s/tok/stream.m3u8"); got != "hls" {
 		t.Fatalf("pluginStreamType remuxed HLS = %q, want hls", got)
 	}
-	if got := pluginStreamType("mp4", "http://127.0.0.1:1234/s/tok/video.mp4"); got != "progressive" {
-		t.Fatalf("pluginStreamType mp4 = %q, want progressive", got)
+	if got := pluginStreamType("mp4", "http://127.0.0.1:1234/s/tok/video.mp4"); got != "mp4" {
+		t.Fatalf("pluginStreamType mp4 = %q, want mp4", got)
+	}
+}
+
+func TestResolvePluginSessionStreamType(t *testing.T) {
+	cases := []struct {
+		name       string
+		urlKind    string
+		proxiedURL string
+		rawURL     string
+		want       string
+	}{
+		{
+			name:       "remuxed dash to hls",
+			urlKind:    "dash",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream.m3u8",
+			rawURL:     "https://cdn.example/manifest.mpd",
+			want:       "hls",
+		},
+		{
+			name:       "remuxed flv to hls",
+			urlKind:    "flv",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream.m3u8",
+			rawURL:     "https://cdn.example/live.flv",
+			want:       "hls",
+		},
+		{
+			name:       "proxied mp4 preserves mp4",
+			urlKind:    "mp4",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream.mp4",
+			rawURL:     "https://cdn.example/video.mp4",
+			want:       "mp4",
+		},
+		{
+			name:       "extensionless live audio falls back to progressive",
+			urlKind:    "live_audio",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream",
+			rawURL:     "https://radio.example/live",
+			want:       "progressive",
+		},
+		{
+			name:       "mp3 live audio preserves mp3",
+			urlKind:    "live_audio",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream.mp3",
+			rawURL:     "https://radio.example/live.mp3",
+			want:       "mp3",
+		},
+		{
+			name:       "live_hls kind without extension",
+			urlKind:    "live_hls",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream",
+			rawURL:     "https://radio.example/stream",
+			want:       "hls",
+		},
+		{
+			name:       "dash without remux stays dash",
+			urlKind:    "dash",
+			proxiedURL: "http://127.0.0.1:1234/s/tok/stream.mpd",
+			rawURL:     "https://cdn.example/manifest.mpd",
+			want:       "dash",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolvePluginSessionStreamType(tc.urlKind, tc.proxiedURL, tc.rawURL); got != tc.want {
+				t.Fatalf("resolvePluginSessionStreamType(%q, %q, %q) = %q, want %q",
+					tc.urlKind, tc.proxiedURL, tc.rawURL, got, tc.want)
+			}
+		})
 	}
 }

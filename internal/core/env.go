@@ -155,9 +155,8 @@ func (s *PlayScope) markLive() {
 
 func (s *PlayScope) isLive() bool {
 	s.mu.Lock()
-	live := s.live
-	s.mu.Unlock()
-	return live
+	defer s.mu.Unlock()
+	return s.live
 }
 
 // invalidated reports whether the scope is live or has any loopback proxy

@@ -288,6 +288,7 @@ func cloneResolvedStream(rs ResolvedStream) ResolvedStream {
 	return ResolvedStream{
 		StreamURL:           strings.Clone(rs.StreamURL),
 		URLKind:             strings.Clone(rs.URLKind),
+		IsLive:              rs.IsLive,
 		ProviderID:          strings.Clone(rs.ProviderID),
 		Label:               strings.Clone(rs.Label),
 		Headers:             cloneStringMap(rs.Headers),

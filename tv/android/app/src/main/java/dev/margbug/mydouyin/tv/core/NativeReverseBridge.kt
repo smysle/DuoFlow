@@ -236,8 +236,7 @@ class NativeReverseBridge(
     private suspend fun page(url: String, blank: Boolean): WebView {
         val view = webView ?: try {
             WebView(context).also { v ->
-                v.settings.javaScriptEnabled = true
-                v.settings.domStorageEnabled = true
+                configureReverseWebView(v)
                 v.addJavascriptInterface(object {
                     @JavascriptInterface fun done(id: String, value: String?) { pending.remove(id)?.resume(value.orEmpty()) }
                     @JavascriptInterface fun fail(id: String, message: String?) {
@@ -330,5 +329,24 @@ class NativeReverseBridge(
                 "function(v){ $JS_CALLBACK.done($key, typeof v === 'string' ? v : JSON.stringify(v === undefined ? null : v)); }," +
                 "function(e){ $JS_CALLBACK.fail($key, String(e && e.message || e)); });"
         }
+    }
+}
+
+/**
+ * Configures the hidden reverse-bridge WebView with storage and third-party cookie support so
+ * cross-origin QR sessions (e.g. creator.douyin.com <-> sso.douyin.com) work on Android 9 TV (#477).
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Suppress("DEPRECATION")
+internal fun configureReverseWebView(
+    view: WebView,
+    cookieManager: CookieManager? = runCatching { CookieManager.getInstance() }.getOrNull(),
+) {
+    view.settings.javaScriptEnabled = true
+    view.settings.domStorageEnabled = true
+    view.settings.databaseEnabled = true
+    runCatching {
+        cookieManager?.setAcceptCookie(true)
+        cookieManager?.setAcceptThirdPartyCookies(view, true)
     }
 }

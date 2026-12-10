@@ -1,4 +1,15 @@
 {
+  "activateCompanionRequest": {
+    "peerId": "peer-2"
+  },
+  "activateCompanionResult": {
+    "ok": true,
+    "peerId": "peer-2",
+    "peerName": "MyDouyin NAS",
+    "online": false,
+    "appliedSnapshot": true,
+    "lastSyncAt": "2026-12-02T10:00:00Z"
+  },
   "authStatus": {
     "modes": {
       "bili": {
@@ -84,7 +95,41 @@
     "paired": true,
     "peerId": "peer-1",
     "peerName": "书房电脑",
-    "port": 43220
+    "port": 43220,
+    "saved": [
+      {
+        "peerId": "peer-1",
+        "peerName": "书房电脑",
+        "host": "192.168.1.10",
+        "port": 43220,
+        "version": "1",
+        "active": true,
+        "online": true,
+        "capabilities": [
+          "handoff",
+          "history"
+        ],
+        "lastSyncAt": "2026-12-03T18:00:00Z",
+        "hasSnapshot": true,
+        "snapshotFiles": 3
+      },
+      {
+        "peerId": "peer-2",
+        "peerName": "MyDouyin NAS",
+        "host": "192.168.1.20",
+        "port": 43220,
+        "version": "1",
+        "active": false,
+        "online": false,
+        "capabilities": [
+          "export",
+          "tvbox-engine"
+        ],
+        "lastSyncAt": "2026-12-02T10:00:00Z",
+        "hasSnapshot": true,
+        "snapshotFiles": 2
+      }
+    ]
   },
   "danmakuPage": {
     "items": [
@@ -532,6 +577,7 @@
   "settings": {
     "theme": "dark",
     "proxyUrl": "",
+    "tvboxUseProxy": false,
     "skipLive": false,
     "autoNext": true,
     "danmaku": true,

@@ -228,3 +228,267 @@ func TestHGDownloadDecryptsEncryptedEpisode(t *testing.T) {
 		}
 	}
 }
+
+type hgRichDownloadService struct {
+	fakeHGService
+	pb      func(id string) (hg.Playback, error)
+	eps     func(seriesID string) ([]hg.Episode, error)
+	series  func(seriesID string) (hg.Series, error)
+	seasons func(seriesID string) ([]hg.Season, error)
+	danmaku func(seriesID, epID string, startMs int64, cursor string) (hg.DanmakuPage, error)
+	image   func(rawURL string) ([]byte, error)
+}
+
+func (s *hgRichDownloadService) ResolvePlayback(_ context.Context, id string) (hg.Playback, error) {
+	return s.pb(id)
+}
+func (s *hgRichDownloadService) ListEpisodes(_ context.Context, seriesID string) ([]hg.Episode, error) {
+	if s.eps != nil {
+		return s.eps(seriesID)
+	}
+	return nil, nil
+}
+func (s *hgRichDownloadService) GetSeries(_ context.Context, seriesID string) (hg.Series, error) {
+	if s.series != nil {
+		return s.series(seriesID)
+	}
+	return hg.Series{ID: seriesID}, nil
+}
+func (s *hgRichDownloadService) Seasons(_ context.Context, seriesID string) ([]hg.Season, error) {
+	if s.seasons != nil {
+		return s.seasons(seriesID)
+	}
+	return nil, nil
+}
+func (s *hgRichDownloadService) ListDanmaku(_ context.Context, seriesID, epID string, startMs int64, cursor string) (hg.DanmakuPage, error) {
+	if s.danmaku != nil {
+		return s.danmaku(seriesID, epID, startMs, cursor)
+	}
+	return hg.DanmakuPage{}, nil
+}
+func (s *hgRichDownloadService) Image(_ context.Context, rawURL string) ([]byte, error) {
+	if s.image != nil {
+		return s.image(rawURL)
+	}
+	return nil, nil
+}
+func (s *hgRichDownloadService) MediaClient() *http.Client { return http.DefaultClient }
+
+// TestHGDetailSingleSeasonAndWholeSeriesDownloadWithSidecars exercises Hongguo
+// series detail page single-episode, current-season, and multi-season whole-
+// series downloads with media-library cover posters and XML danmaku sidecars,
+// plus clean skipping when toggles are disabled and best-effort resilience.
+func TestHGDetailSingleSeasonAndWholeSeriesDownloadWithSidecars(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	downloads := t.TempDir()
+	useDownloads(t, downloads)
+
+	cover1 := []byte("JPEG-SEASON-1-POSTER")
+	cover2 := []byte("JPEG-SEASON-2-POSTER")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cover-s1.jpg":
+			_, _ = w.Write(cover1)
+		case "/cover-s2.jpg":
+			_, _ = w.Write(cover2)
+		default:
+			http.ServeContent(w, r, "ep.mp4", time.Time{}, strings.NewReader("mp4:"+r.URL.Path))
+		}
+	}))
+	defer cdn.Close()
+
+	var coverFetches atomic.Int32
+	svc := &hgRichDownloadService{
+		pb: func(id string) (hg.Playback, error) {
+			return hg.Playback{Streams: []hg.Stream{{URL: cdn.URL + "/" + id + ".mp4"}}}, nil
+		},
+		eps: func(seriesID string) ([]hg.Episode, error) {
+			switch seriesID {
+			case "s1":
+				return []hg.Episode{
+					{ID: "s1e1", Index: 1, Title: "第1集"},
+					{ID: "s1e2", Index: 2, Title: "第2集"},
+				}, nil
+			case "s2":
+				return []hg.Episode{
+					{ID: "s2e1", Index: 1, Title: "第1集"},
+					{ID: "s2e2", Index: 2, Title: "第2集"},
+				}, nil
+			default:
+				return nil, nil
+			}
+		},
+		series: func(seriesID string) (hg.Series, error) {
+			if seriesID == "s2" {
+				return hg.Series{ID: "s2", Title: "权宠天下 第2季", CoverURL: cdn.URL + "/cover-s2.jpg"}, nil
+			}
+			return hg.Series{ID: "s1", Title: "权宠天下 第1季", CoverURL: cdn.URL + "/cover-s1.jpg"}, nil
+		},
+		seasons: func(string) ([]hg.Season, error) {
+			return []hg.Season{
+				{SeriesID: "s1", Title: "权宠天下 第1季", Label: "第1季", CoverURL: cdn.URL + "/cover-s1.jpg", ReleaseStatus: hg.ReleaseFinished, Current: true},
+				{SeriesID: "s2", Title: "权宠天下 第2季", Label: "第2季", CoverURL: cdn.URL + "/cover-s2.jpg", ReleaseStatus: hg.ReleaseFinished},
+				{SeriesID: "s3", Title: "权宠天下 第3季", Label: "第3季", ReleaseStatus: hg.ReleaseUpcoming},
+			}, nil
+		},
+		danmaku: func(_ string, epID string, _ int64, cursor string) (hg.DanmakuPage, error) {
+			if epID == "s2e2" {
+				// Simulate sidecar fetch error: must not fail the video download.
+				return hg.DanmakuPage{}, http.ErrHandlerTimeout
+			}
+			if cursor == "" {
+				return hg.DanmakuPage{
+					Items: []hg.Danmaku{
+						{ID: "d1", At: 3500 * time.Millisecond, Text: "前方高能 & <精彩>"},
+					},
+					Cursor:  "p2",
+					HasMore: true,
+				}, nil
+			}
+			return hg.DanmakuPage{
+				Items: []hg.Danmaku{
+					{ID: "d2", At: 12 * time.Second, Text: "二刷打卡"},
+				},
+				HasMore: false,
+			}, nil
+		},
+		image: func(rawURL string) ([]byte, error) {
+			coverFetches.Add(1)
+			resp, err := http.Get(rawURL)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			var buf bytes.Buffer
+			_, err = buf.ReadFrom(resp.Body)
+			return buf.Bytes(), err
+		},
+	}
+
+	a := withRoots(&app{
+		pages:        []*page{stub("推荐", 1)},
+		posted:       make(chan func(), 256),
+		settingsFile: filepath.Join(t.TempDir(), "settings.json"),
+		mode:         modeHongguo,
+	})
+	a.hg = &hgApp{svc: svc, img: newImages(func(string) ([]byte, error) { return nil, nil }, func(fn func()) { a.post(fn) })}
+	a.dl.gap = time.Millisecond
+	detailPage := &hgPage{
+		kind:     hgPageDetail,
+		seriesID: "s1",
+		series:   hg.Series{ID: "s1", Title: "权宠天下 第1季", CoverURL: cdn.URL + "/cover-s1.jpg"},
+		episodes: []hg.Episode{
+			{ID: "s1e1", Index: 1, Title: "第1集"},
+			{ID: "s1e2", Index: 2, Title: "第2集"},
+		},
+		seasons: []hg.Season{
+			{SeriesID: "s1", Title: "权宠天下 第1季", Label: "第1季", CoverURL: cdn.URL + "/cover-s1.jpg", ReleaseStatus: hg.ReleaseFinished, Current: true},
+			{SeriesID: "s2", Title: "权宠天下 第2季", Label: "第2季", CoverURL: cdn.URL + "/cover-s2.jpg", ReleaseStatus: hg.ReleaseFinished},
+			{SeriesID: "s3", Title: "权宠天下 第3季", Label: "第3季", ReleaseStatus: hg.ReleaseUpcoming},
+		},
+		epLoaded: true,
+	}
+	a.hg.stack = []*hgPage{detailPage}
+
+	tt := newTester(a)
+	tt.SetSize(1400, 900)
+	tt.Frame()
+
+	// Detail page exposes current-season download, whole-series download, and single-episode download toggle.
+	if !tt.HasText("下载本季") || !tt.HasText("下载整剧") || !tt.HasText("下载单集") {
+		t.Fatalf("detail page missing download actions: %q", tt.Texts())
+	}
+
+	// 1. Toggles OFF: pick single episode 1 -> writes only .mp4, no poster.jpg and no .xml.
+	if err := tt.Click("下载单集"); err != nil {
+		t.Fatalf("click 下载单集: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("下载第1集"); err != nil {
+		t.Fatalf("click 下载第1集: %v", err)
+	}
+	drainUntil(t, a, "s1e1 without sidecars", func() bool {
+		j := a.dl.find(platformHongguo, "s1e1")
+		return j != nil && j.cancel == nil && j.Completed
+	})
+	season1Dir := filepath.Join(downloads, "权宠天下 第1季")
+	if !onDiskFile(filepath.Join(season1Dir, "第001集.mp4")) {
+		t.Fatalf("missing s1e1 mp4")
+	}
+	if onDiskFile(filepath.Join(season1Dir, "poster.jpg")) || onDiskFile(filepath.Join(season1Dir, "第001集.xml")) {
+		t.Fatalf("sidecars should be skipped when toggles are off")
+	}
+
+	// 2. Turn both sidecar toggles ON -> download episode 2 via detail page single-episode mode.
+	a.dl.saveCover = true
+	a.dl.saveDanmakuSub = true
+	tt.Frame()
+	if err := tt.Click("下载第2集"); err != nil {
+		t.Fatalf("click 下载第2集: %v", err)
+	}
+	drainUntil(t, a, "s1e2 with sidecars", func() bool {
+		j := a.dl.find(platformHongguo, "s1e2")
+		return j != nil && j.cancel == nil && j.Completed
+	})
+	if gotPoster, err := os.ReadFile(filepath.Join(season1Dir, "poster.jpg")); err != nil || !bytes.Equal(gotPoster, cover1) {
+		t.Fatalf("season poster mismatch: err=%v got=%q", err, gotPoster)
+	}
+	gotXML, err := os.ReadFile(filepath.Join(season1Dir, "第002集.xml"))
+	if err != nil {
+		t.Fatalf("missing danmaku xml: %v", err)
+	}
+	xmlStr := string(gotXML)
+	if !strings.Contains(xmlStr, "前方高能 &amp; &lt;精彩&gt;") || !strings.Contains(xmlStr, "二刷打卡") || !strings.Contains(xmlStr, `p="3.500,1,25,16777215,`) {
+		t.Fatalf("unexpected danmaku xml: %s", xmlStr)
+	}
+
+	// 3. Click 下载整剧 -> downloads released seasons (Season 1 + Season 2, skipping upcoming Season 3)
+	// into <Downloads>/权宠天下/第1季/第001集.mp4 and <Downloads>/权宠天下/第2季/第001集.mp4
+	// with whole-series poster.jpg and per-season poster.jpg.
+	if err := tt.Click("下载整剧"); err != nil {
+		t.Fatalf("click 下载整剧: %v", err)
+	}
+	group := hgWholeSeriesGroupKey(detailPage.seasons, detailPage.seriesID)
+	drainUntil(t, a, "whole series batch queued", func() bool {
+		_, n, running := a.dl.hgGroupBatch(group)
+		return n == 4 && (running || !a.dl.hgWholeLoading[group])
+	})
+	drainUntil(t, a, "whole series batch finished", func() bool {
+		_, n, running := a.dl.hgGroupBatch(group)
+		return n == 4 && !running
+	})
+
+	wholeRoot := filepath.Join(downloads, "权宠天下")
+	if got, err := os.ReadFile(filepath.Join(wholeRoot, "poster.jpg")); err != nil || !bytes.Equal(got, cover1) {
+		t.Fatalf("whole-series poster.jpg mismatch: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(wholeRoot, "第1季", "poster.jpg")); err != nil || !bytes.Equal(got, cover1) {
+		t.Fatalf("season 1 poster.jpg mismatch: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(wholeRoot, "第2季", "poster.jpg")); err != nil || !bytes.Equal(got, cover2) {
+		t.Fatalf("season 2 poster.jpg mismatch: err=%v got=%q", err, got)
+	}
+	for _, rel := range []string{
+		filepath.Join("第1季", "第001集.mp4"),
+		filepath.Join("第1季", "第001集.xml"),
+		filepath.Join("第1季", "第002集.mp4"),
+		filepath.Join("第2季", "第001集.mp4"),
+		filepath.Join("第2季", "第001集.xml"),
+		filepath.Join("第2季", "第002集.mp4"),
+	} {
+		if !onDiskFile(filepath.Join(wholeRoot, rel)) {
+			t.Fatalf("expected file missing: %s", rel)
+		}
+	}
+	// s2e2 had danmaku error: .mp4 succeeded and no broken .xml or .part was created.
+	if onDiskFile(filepath.Join(wholeRoot, "第2季", "第002集.xml")) || onDiskFile(filepath.Join(wholeRoot, "第2季", "第002集.xml.part")) {
+		t.Fatalf("s2e2 should not create xml on danmaku fetch failure")
+	}
+	// Upcoming season 3 must not create a folder.
+	if _, err := os.Stat(filepath.Join(wholeRoot, "第3季")); !os.IsNotExist(err) {
+		t.Fatalf("upcoming season 3 should be skipped")
+	}
+	if coverFetches.Load() == 0 {
+		t.Fatalf("expected cover image fetches")
+	}
+}

@@ -396,6 +396,7 @@ type EpisodeResolve struct {
 type ResolvedStream struct {
 	StreamURL           string            `json:"stream_url"`
 	URLKind             string            `json:"url_kind"`
+	IsLive              bool              `json:"is_live,omitempty"`
 	ProviderID          string            `json:"provider_id,omitempty"`
 	Label               string            `json:"label,omitempty"`
 	Headers             map[string]string `json:"headers,omitempty"`
@@ -405,6 +406,42 @@ type ResolvedStream struct {
 	DisplayName         string            `json:"display_name,omitempty"`
 	NextEpisodeToken    string            `json:"next_episode_token,omitempty"`
 	Lines               []LineOption      `json:"lines,omitempty"`
+}
+
+// IsLiveURLKind reports whether urlKind identifies a continuous live stream.
+func IsLiveURLKind(urlKind string) bool {
+	switch strings.ToLower(strings.TrimSpace(urlKind)) {
+	case "live", "live_audio", "live_hls", "audio_live":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsAudioURLKind reports whether urlKind identifies a pure-audio stream.
+func IsAudioURLKind(urlKind string) bool {
+	switch strings.ToLower(strings.TrimSpace(urlKind)) {
+	case "live_audio", "audio_live", "audio", "mp3", "aac", "m4a", "ogg", "flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r ResolvedStream) IsLiveStream() bool {
+	return r.IsLive || IsLiveURLKind(r.URLKind)
+}
+
+func (r ResolvedStream) IsAudioOnly() bool {
+	return IsAudioURLKind(r.URLKind)
+}
+
+func (l LineOption) IsLiveStream() bool {
+	return IsLiveURLKind(l.URLKind)
+}
+
+func (l LineOption) IsAudioOnly() bool {
+	return IsAudioURLKind(l.URLKind)
 }
 
 type DanmakuItem struct {

@@ -52,6 +52,9 @@ public enum ModeGroup: String, CaseIterable, Identifiable, Sendable {
         if let info = modeInfos.first(where: { $0.id == mode }), !info.group.isEmpty {
             return fromGroupId(info.group)
         }
+        if mode == .radio {
+            return .readListen
+        }
         for group in ModeGroup.allCases where group.defaultModes.contains(mode) {
             return group
         }
@@ -101,6 +104,7 @@ public enum ModeGroup: String, CaseIterable, Identifiable, Sendable {
         case "live": return "antenna.radiowaves.left.and.right"
         case "fanqie": return "book.fill"
         case "ximalaya": return "headphones"
+        case "radio": return "radio.fill"
         default: return "puzzlepiece.extension.fill"
         }
     }

@@ -26,6 +26,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"douyin/internal/netproxy"
@@ -53,11 +54,13 @@ type Client struct {
 	media        *http.Client
 	liveMedia    *http.Client
 	proxy        atomic.Pointer[url.URL]
+	proxyMode    atomic.Int32
 
 	// Discovery endpoints; tests point them at httptest servers.
 	doubanBase    string
 	tmdbBase      string
 	tmdbImageBase string
+	panProxyBase  string // test override for port-9978 local proxy base URL
 
 	mu            sync.RWMutex
 	parses        []ParseRule          // from the most recent LoadConfig, used by Play
@@ -107,25 +110,43 @@ func overseasOnlyHost(host string) bool {
 	return false
 }
 
+func envProxyFor(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
+	return httpproxy.FromEnvironment().ProxyFunc()(req.URL)
+}
+
+func (c *Client) proxyModeValue() ProxyMode {
+	return ProxyMode(c.proxyMode.Load())
+}
+
 func (c *Client) proxyFor(req *http.Request) (*url.URL, error) {
+	mode := c.proxyModeValue()
+	if mode == ProxyDirect {
+		return nil, nil
+	}
 	if req != nil && req.URL != nil && isDirectHost(req.URL.Hostname()) {
 		return nil, nil
 	}
 	if u := c.proxy.Load(); u != nil {
 		return u, nil
 	}
-	if req != nil && req.URL != nil && overseasOnlyHost(req.URL.Hostname()) {
+	if req != nil && req.URL != nil && (mode == ProxyEnabled || overseasOnlyHost(req.URL.Hostname())) {
 		if u := netproxy.System(req.URL.Scheme); u != nil {
 			return u, nil
 		}
 	}
-	return http.ProxyFromEnvironment(req)
+	return envProxyFor(req)
 }
 
 // mediaProxyFor resolves the fallback proxy for direct-first media playback:
 // explicit setting, then OS system proxy (macOS scutil / Windows registry),
 // then HTTP(S)_PROXY environment variables.
 func (c *Client) mediaProxyFor(req *http.Request) (*url.URL, error) {
+	if c.proxyModeValue() == ProxyDirect {
+		return nil, nil
+	}
 	if req != nil && req.URL != nil && isDirectHost(req.URL.Hostname()) {
 		return nil, nil
 	}
@@ -137,7 +158,26 @@ func (c *Client) mediaProxyFor(req *http.Request) (*url.URL, error) {
 			return u, nil
 		}
 	}
-	return http.ProxyFromEnvironment(req)
+	return envProxyFor(req)
+}
+
+func (c *Client) resetProxyConnections() {
+	c.mu.Lock()
+	c.proxyHosts = nil
+	c.mu.Unlock()
+	if c.tr != nil {
+		c.tr.CloseIdleConnections()
+	}
+	if c.mediaProxyTr != nil {
+		c.mediaProxyTr.CloseIdleConnections()
+	}
+}
+
+// SetProxyMode updates how external requests use proxies and resets cached
+// proxy preferences and idle connections.
+func (c *Client) SetProxyMode(mode ProxyMode) {
+	c.proxyMode.Store(int32(mode))
+	c.resetProxyConnections()
 }
 
 // SetProxy updates the proxy for external requests while keeping local, LAN,
@@ -148,15 +188,7 @@ func (c *Client) SetProxy(raw string) error {
 		return err
 	}
 	c.proxy.Store(u)
-	c.mu.Lock()
-	c.proxyHosts = nil
-	c.mu.Unlock()
-	if c.tr != nil {
-		c.tr.CloseIdleConnections()
-	}
-	if c.mediaProxyTr != nil {
-		c.mediaProxyTr.CloseIdleConnections()
-	}
+	c.resetProxyConnections()
 	return nil
 }
 
@@ -173,6 +205,7 @@ func New(cfg Config) *Client {
 		tmdbBase:      "https://api.themoviedb.org/3",
 		tmdbImageBase: "https://image.tmdb.org/t/p/w500",
 	}
+	c.proxyMode.Store(int32(cfg.ProxyMode))
 	if u, err := netproxy.Parse(cfg.ProxyURL); err == nil && u != nil {
 		c.proxy.Store(u)
 	}
@@ -453,7 +486,7 @@ func (r *slowSwitchReader) Read(p []byte) (int, error) {
 }
 
 func (r *slowSwitchReader) trySwitchToProxy(offset int64) bool {
-	if r.req.Context().Err() != nil {
+	if r.c.proxyModeValue() == ProxyDirect || r.req.Context().Err() != nil {
 		r.mu.Lock()
 		r.settled = true
 		r.stopTimerLocked()
@@ -565,6 +598,16 @@ type statusError struct {
 }
 
 func (e *statusError) Error() string { return fmt.Sprintf("tvbox: HTTP %d from %s", e.Code, e.Host) }
+
+func responseHost(resp *http.Response, req *http.Request) string {
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != "" {
+		return resp.Request.URL.Host
+	}
+	if req != nil && req.URL != nil {
+		return req.URL.Host
+	}
+	return ""
+}
 
 // HTTPStatus is the status of the HTTP error response in err's chain, 0 when
 // err came from none.
@@ -732,14 +775,14 @@ func roundTrip(ctx context.Context, api *http.Client, method, target string, bod
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, "", &statusError{Code: resp.StatusCode, Host: req.URL.Host}
+		return nil, "", &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, "", err
 	}
 	if int64(len(data)) > limit {
-		return nil, "", fmt.Errorf("tvbox: response from %s exceeds %d bytes", req.URL.Host, limit)
+		return nil, "", fmt.Errorf("tvbox: response from %s exceeds %d bytes", responseHost(resp, req), limit)
 	}
 	return decodeCharset(data, resp.Header.Get("Content-Type")), resp.Request.URL.String(), nil
 }
@@ -1247,7 +1290,7 @@ func (c *Client) fetchDwnzControl(ctx context.Context, controlURL string, header
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, &statusError{Code: resp.StatusCode, Host: req.URL.Host}
+		return "", nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
@@ -1825,15 +1868,21 @@ func parseJSONResult(site Site, data []byte) (*result, error) {
 		}
 	}
 	for _, v := range rr.List {
+		id := strings.TrimSpace(string(v.ID))
+		tag := strings.TrimSpace(string(v.Tag))
+		action := strings.TrimSpace(string(v.Action))
+		if action == "" && (strings.EqualFold(tag, "action") || strings.HasPrefix(strings.ToLower(id), "action://")) {
+			action = id
+		}
 		r.items = append(r.items, Vod{
 			SiteKey: site.Key, SiteName: site.Name,
-			ID: strings.TrimSpace(string(v.ID)), Title: strings.TrimSpace(string(v.Name)),
+			ID: id, Title: strings.TrimSpace(string(v.Name)),
 			CoverURL: strings.TrimSpace(string(v.Pic)), Remarks: strings.TrimSpace(string(v.Remarks)),
 			TypeName: string(v.TypeName), Year: string(v.Year), Area: string(v.Area), Lang: string(v.Lang),
 			Score: firstNonEmpty(string(v.Score), string(v.Douban)), Actor: string(v.Actor),
 			Director: string(v.Director), Content: stripHTML(string(v.Content)),
-			Action: strings.TrimSpace(string(v.Action)),
-			Folder: strings.EqualFold(strings.TrimSpace(string(v.Tag)), "folder"),
+			Action: action,
+			Folder: strings.EqualFold(tag, "folder"),
 		})
 		r.routes = append(r.routes, parseRoutes(string(v.PlayFrom), string(v.PlayURL)))
 	}

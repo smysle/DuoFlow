@@ -80,6 +80,7 @@ func (c *Client) SaveCookies(cs []Cookie) error {
 	l := loginFromCookies(cs)
 	c.login.Store(&l)
 	c.needAnon.Store(false)
+	c.generalVerifyUntil.Store(0)
 	return nil
 }
 
@@ -97,6 +98,7 @@ func (c *Client) Logout() error {
 		}
 	}
 	c.login.Store(nil)
+	c.generalVerifyUntil.Store(0)
 	if !c.loadCachedDevice() {
 		c.needAnon.Store(true)
 	}
@@ -677,29 +679,38 @@ func (c *Client) PrepareShare(v Video) error {
 	if c.web == nil {
 		return errNoWeb
 	}
+	pageURL := v.PageURL()
+	if pageURL == "" {
+		return errors.New("直播间信息还没准备好")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return c.web.Load(ctx, v.PageURL(), false)
+	return c.web.Load(ctx, pageURL, false)
 }
 
-// ShareTo sends the video with the given ID to one of ShareFriends in a
-// direct message, as the web page's share panel does. With dry it goes as
-// far as the message leaving and stops it there, which tests the way
-// without sending anything. A 图文 post shares from its own page, /note/.
+// ShareTo sends the video or live room to one of ShareFriends in a direct
+// message, as the web page's share panel does. With dry it goes as far as
+// the message leaving and stops it there, which tests the way without
+// sending anything. A 图文 post shares from /note/, a live room from
+// live.douyin.com/{webRID}.
 func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 	writeGate.lock(true)
 	defer writeGate.unlock()
 	if c.web == nil {
 		return errNoWeb
 	}
+	pageURL := v.PageURL()
+	if pageURL == "" {
+		return errors.New("直播间信息还没准备好")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := c.web.Load(ctx, v.PageURL(), true); err != nil {
+	if err := c.web.Load(ctx, pageURL, true); err != nil {
 		return err
 	}
 	defer c.web.Load(context.Background(), "", false) // hidden again, where it is
-	args, _ := json.Marshal([]any{to.Name, to.Avatar, dry})
-	b, err := c.web.Eval(ctx, "const [name, avatar, dry] = "+string(args)+";\n"+shareJS)
+	args, _ := json.Marshal([]any{to.Name, to.Avatar, dry, v.Live != nil})
+	b, err := c.web.Eval(ctx, "const [name, avatar, dry, live] = "+string(args)+";\n"+shareJS)
 	if err != nil {
 		return err
 	}
@@ -793,12 +804,31 @@ if (!window.__mdHooked) {
 }
 window.__mdDecode = decode;
 // Looked for at once and then every 100 ms: the page is often up already (#134).
-let icon = document.querySelector('[data-e2e="video-share-icon-container"]');
-for (let i = 0; i < 200 && !icon; i++) { await sleep(100); icon = document.querySelector('[data-e2e="video-share-icon-container"]'); }
-if (!icon) return { reply: "视频页没载入分享按钮" };
+// On live.douyin.com, the share popover opens by hovering the circular icon in
+// RoomInfoBar's .__leftContainer beside [data-e2e="rooom-info-bar-anchor"] (#497).
+const findShareIcon = () => {
+  if (!live) return document.querySelector('[data-e2e="video-share-icon-container"]');
+  const explicit = document.querySelector('[data-e2e="video-share-icon-container"], [data-e2e="live-room-share"], [data-e2e="room-share"]');
+  if (explicit) return explicit;
+  const anchor = document.querySelector('[data-e2e="rooom-info-bar-anchor"]');
+  const bar = document.querySelector(".__leftContainer") || (anchor && anchor.parentElement && anchor.parentElement.parentElement);
+  if (bar) {
+    const spans = [...bar.children].filter(e => e.tagName === "SPAN" && e.querySelector("svg"));
+    const last = spans[spans.length - 1];
+    if (last) return last.querySelector("svg") || last;
+  }
+  return document.querySelector('[data-e2e*="share"]');
+};
+let icon = findShareIcon();
+for (let i = 0; i < 200 && !icon; i++) { await sleep(100); icon = findShareIcon(); }
+if (!icon) return { reply: live ? "直播间页没载入分享按钮" : "视频页没载入分享按钮" };
 document.querySelectorAll("video").forEach(v => { v.muted = true; v.pause(); });
 const hover = (e) => { for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) e.dispatchEvent(new MouseEvent(t, { bubbles: t !== "mouseenter" && t !== "pointerenter", cancelable: true, view: window })); };
-hover(icon);
+const trigger = (e) => {
+  hover(e);
+  if (live && e.parentElement && e.parentElement.tagName === "SPAN") hover(e.parentElement);
+};
+trigger(icon);
 // Douyin's panel comes 0.35–0.5 s after the hover, often only after a second
 // one; a row past the first screen after a scroll. Hovering again every
 // 200 ms, scrolling every 150 ms and looking every 50 ms found the 1st and
@@ -812,7 +842,11 @@ for (let i = 0; i < 400 && !(btn instanceof Element); i++) {
   seen = seen || btn !== "no panel";
   const now = performance.now() - t0;
   if (btn === "no panel" && now - hovered >= 200) { // open it, or again where it closed; clicked once at 2 s, as a press would
-    if (now >= 2000 && !clicked) { clicked = true; icon.click(); } else hover(icon);
+    if (now >= 2000 && !clicked) {
+      clicked = true;
+      if (typeof icon.click === "function") icon.click();
+      else icon.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+    } else trigger(icon);
     hovered = now;
   }
   if (btn === "not listed" && now - scrolled >= 150) {

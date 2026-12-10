@@ -488,7 +488,24 @@ data class SourceEntry(
     val name: String = "",
     val url: String = "",
     val kind: String = "",
+    val userAgent: String = "",
     val active: Boolean = false,
+    val fromSub: Boolean = false,
+)
+
+@Serializable
+data class AddSourceRequest(
+    val kind: String,
+    val name: String = "",
+    val url: String,
+    val userAgent: String = "",
+)
+
+@Serializable
+data class AddSourceResult(
+    val id: String = "",
+    val kind: String = "",
+    val name: String = "",
 )
 
 @Serializable
@@ -591,6 +608,7 @@ data class TvSettings(
     val theme: String = "dark",
     @SerialName("oledBlack") val oledPureBlack: Boolean = false,
     val proxyUrl: String = "",
+    val tvboxUseProxy: Boolean = false,
     val skipLive: Boolean = false,
     @SerialName("autoNext") val autoplayNext: Boolean = true,
     @SerialName("danmaku") val danmakuEnabled: Boolean = true,
@@ -664,12 +682,43 @@ data class PairRequest(val host: String, val port: Int, val code: String)
 data class PairResult(val paired: Boolean = false, val peerId: String = "", val peerName: String = "")
 
 @Serializable
+data class SavedCompanion(
+    val peerId: String = "",
+    val peerName: String = "",
+    val host: String = "",
+    val port: Int = 0,
+    val version: String = "",
+    val active: Boolean = false,
+    val online: Boolean = false,
+    val capabilities: List<String> = emptyList(),
+    val lastSyncAt: String = "",
+    val hasSnapshot: Boolean = false,
+    val snapshotFiles: Int = 0,
+)
+
+@Serializable
 data class CompanionStatus(
     val paired: Boolean = false,
     val online: Boolean = false,
     val peerId: String = "",
     val peerName: String = "",
+    val host: String = "",
+    val port: Int = 0,
     val capabilities: List<String> = emptyList(),
+    val lastSyncAt: String = "",
+    val saved: List<SavedCompanion> = emptyList(),
+)
+
+@Serializable
+data class ActivateCompanionRequest(val peerId: String)
+
+@Serializable
+data class ActivateCompanionResult(
+    val ok: Boolean = false,
+    val peerId: String = "",
+    val peerName: String = "",
+    val online: Boolean = false,
+    val appliedSnapshot: Boolean = false,
     val lastSyncAt: String = "",
 )
 

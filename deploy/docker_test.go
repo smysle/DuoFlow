@@ -1,11 +1,17 @@
 package deploy_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -88,8 +94,18 @@ func TestDockerfileInvariants(t *testing.T) {
 	if !strings.Contains(builder.from, "--platform=$BUILDPLATFORM") {
 		t.Errorf("builder stage FROM must pin --platform=$BUILDPLATFORM for multi-arch cross-builds: %s", builder.from)
 	}
-	var builtCompanion bool
+	var (
+		builtCompanion bool
+		hasGoProxyArg  bool
+		hasGoProxyEnv  bool
+	)
 	for _, inst := range builder.instructions {
+		if strings.HasPrefix(strings.ToUpper(inst), "ARG ") && strings.Contains(inst, "GOPROXY=") {
+			hasGoProxyArg = true
+		}
+		if strings.HasPrefix(strings.ToUpper(inst), "ENV ") && strings.Contains(inst, "GOPROXY=") {
+			hasGoProxyEnv = true
+		}
 		if strings.HasPrefix(strings.ToUpper(inst), "RUN ") && strings.Contains(inst, "go build") {
 			if !strings.Contains(inst, "CGO_ENABLED=0") {
 				t.Errorf("builder go build must enforce CGO_ENABLED=0: %s", inst)
@@ -106,10 +122,14 @@ func TestDockerfileInvariants(t *testing.T) {
 	if !builtCompanion {
 		t.Errorf("builder stage missing `go build` for ./cmd/mydouyin-companion")
 	}
+	if !hasGoProxyArg || !hasGoProxyEnv {
+		t.Errorf("builder stage must expose ARG GOPROXY and ENV GOPROXY for Mainland China mirror builds")
+	}
 
 	runtimeStage := stages[len(stages)-1]
 	var (
 		lastUser       string
+		hasAptMirror   bool
 		hasDataVolume  bool
 		hasHealthcheck bool
 		hasEntrypoint  bool
@@ -122,6 +142,10 @@ func TestDockerfileInvariants(t *testing.T) {
 			continue
 		}
 		switch strings.ToUpper(fields[0]) {
+		case "ARG":
+			if strings.Contains(inst, "APT_MIRROR=") {
+				hasAptMirror = true
+			}
 		case "USER":
 			if len(fields) >= 2 {
 				lastUser = fields[1]
@@ -147,6 +171,9 @@ func TestDockerfileInvariants(t *testing.T) {
 		}
 	}
 
+	if !hasAptMirror {
+		t.Errorf("runtime stage must expose ARG APT_MIRROR for Mainland China mirror builds")
+	}
 	if lastUser == "" {
 		t.Fatalf("runtime stage missing USER instruction")
 	}
@@ -244,6 +271,7 @@ func TestDockerComposeAndGuideInvariants(t *testing.T) {
 	active := strings.Join(activeLines, "\n")
 
 	for _, needle := range []string{
+		"image: ghcr.io/margbug01/mydouyin-companion:latest",
 		"43220:43220/tcp",
 		"43219:43219/udp",
 		"43221:43221/tcp",
@@ -257,6 +285,9 @@ func TestDockerComposeAndGuideInvariants(t *testing.T) {
 		}
 	}
 	for _, commentHint := range []string{
+		"ghcr.nju.edu.cn/margbug01/mydouyin-companion:latest",
+		"GOPROXY: https://goproxy.cn,direct",
+		"APT_MIRROR:",
 		"127.0.0.1:43221:43221",
 		"network_mode: host",
 	} {
@@ -267,8 +298,15 @@ func TestDockerComposeAndGuideInvariants(t *testing.T) {
 
 	guide := readRepoFile(t, "README.md")
 	for _, topic := range []string{
-		"docker compose",
+		"docker compose pull",
+		"docker compose up -d",
 		"docker run",
+		"ghcr.io/margbug01/mydouyin-companion:latest",
+		"ghcr.nju.edu.cn/margbug01/mydouyin-companion:latest",
+		"https://dl.imclawd.tech/mydouyin/install-companion.sh",
+		"openjdk-21-jre-headless",
+		"GOPROXY=https://goproxy.cn,direct",
+		"APT_MIRROR=mirrors.tuna.tsinghua.edu.cn",
 		"MYDOUYIN_ADMIN_TOKEN",
 		"/data/admin-token",
 		"43220",
@@ -280,6 +318,153 @@ func TestDockerComposeAndGuideInvariants(t *testing.T) {
 		if !strings.Contains(guide, topic) {
 			t.Errorf("deploy/README.md missing required operational guidance for %q", topic)
 		}
+	}
+}
+
+func TestCompanionDockerWorkflowInvariants(t *testing.T) {
+	wf := readRepoFile(t, filepath.Join("..", ".github", "workflows", "companion-docker.yml"))
+	for _, needle := range []string{
+		"packages: write",
+		`tags:`,
+		`"v*"`,
+		"cmd/mydouyin-companion/**",
+		"linux/amd64,linux/arm64",
+		"ghcr.io/margbug01/mydouyin-companion",
+		"org.opencontainers.image.source=https://github.com/margbug01/MyDouyin",
+		"docker/setup-qemu-action@",
+		"docker/setup-buildx-action@",
+		"docker/build-push-action@",
+	} {
+		if !strings.Contains(wf, needle) {
+			t.Errorf(".github/workflows/companion-docker.yml missing %q", needle)
+		}
+	}
+}
+
+func TestPublishCompanionLinuxDryRunAndInstaller(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh and bash")
+	}
+	goEnvVal := func(key string) string {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+		if b, err := exec.Command("go", "env", key).Output(); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+		return ""
+	}
+	gomodcache := goEnvVal("GOMODCACHE")
+	gocache := goEnvVal("GOCACHE")
+	gopath := goEnvVal("GOPATH")
+
+	t.Setenv("HOME", t.TempDir())
+	if gomodcache != "" {
+		t.Setenv("GOMODCACHE", gomodcache)
+	}
+	if gocache != "" {
+		t.Setenv("GOCACHE", gocache)
+	}
+	if gopath != "" {
+		t.Setenv("GOPATH", gopath)
+	}
+	outDir := t.TempDir()
+
+	cmd := exec.Command("bash", filepath.Join("..", "scripts", "publish-companion-linux.sh"),
+		"--version", "0.9.9-test",
+		"--dry-run",
+		"--out", outDir,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("publish-companion-linux.sh --dry-run failed: %v\n%s", err, out)
+	}
+	outText := string(out)
+	if !strings.Contains(outText, "[dry-run] R2 put") || !strings.Contains(outText, "[dry-run] GitHub Release v0.9.9-test") {
+		t.Fatalf("unexpected dry-run output:\n%s", outText)
+	}
+
+	var manifest struct {
+		Version  string `json:"version"`
+		Packages map[string]struct {
+			URL    string `json:"url"`
+			SHA256 string `json:"sha256"`
+		} `json:"packages"`
+	}
+	rawManifest, err := os.ReadFile(filepath.Join(outDir, "companion-latest.json"))
+	if err != nil {
+		t.Fatalf("read companion-latest.json: %v", err)
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatalf("parse companion-latest.json: %v", err)
+	}
+	if manifest.Version != "0.9.9-test" {
+		t.Fatalf("manifest version = %q, want 0.9.9-test", manifest.Version)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		key := "linux-" + arch
+		pkg, ok := manifest.Packages[key]
+		if !ok {
+			t.Fatalf("manifest missing %s", key)
+		}
+		tarPath := filepath.Join(outDir, "mydouyin-companion-0.9.9-test-"+key+".tar.gz")
+		rawTar, err := os.ReadFile(tarPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", tarPath, err)
+		}
+		sum := sha256.Sum256(rawTar)
+		if pkg.SHA256 != hex.EncodeToString(sum[:]) {
+			t.Fatalf("%s sha256 mismatch: manifest=%s actual=%x", key, pkg.SHA256, sum)
+		}
+	}
+
+	installerPath := filepath.Join(outDir, "install-companion.sh")
+	if synOut, err := exec.Command("sh", "-n", installerPath).CombinedOutput(); err != nil {
+		t.Fatalf("install-companion.sh POSIX sh syntax check failed: %v\n%s", err, synOut)
+	}
+
+	// Execute generated install-companion.sh end-to-end against a local mirror server
+	// (no systemd, isolated temp bin/data paths) to verify manifest parsing, SHA-256
+	// checking, extraction, and atomic installation.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/companion-latest.json":
+			rewritten := strings.ReplaceAll(string(rawManifest), "https://dl.imclawd.tech/mydouyin", "http://"+r.Host)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(rewritten))
+		default:
+			name := filepath.Base(r.URL.Path)
+			http.ServeFile(w, r, filepath.Join(outDir, name))
+		}
+	}))
+	defer srv.Close()
+
+	installRoot := t.TempDir()
+	binTarget := filepath.Join(installRoot, "bin", "mydouyin-companion")
+	dataTarget := filepath.Join(installRoot, "data")
+	instCmd := exec.Command("sh", installerPath)
+	instCmd.Env = append(os.Environ(),
+		"MYDOUYIN_OS=Linux",
+		"MYDOUYIN_ARCH=aarch64",
+		"MYDOUYIN_BASE_URL="+srv.URL,
+		"MYDOUYIN_FALLBACK_URL=",
+		"MYDOUYIN_INSTALL_BIN="+binTarget,
+		"MYDOUYIN_DATA_DIR="+dataTarget,
+		"MYDOUYIN_NO_SYSTEMD=1",
+	)
+	instOut, err := instCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install-companion.sh execution failed: %v\n%s", err, instOut)
+	}
+	fi, err := os.Stat(binTarget)
+	if err != nil || fi.Size() == 0 || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("installed binary invalid: stat=%v err=%v", fi, err)
+	}
+	if _, err := os.Stat(dataTarget); err != nil {
+		t.Fatalf("data dir not created: %v", err)
+	}
+	if !strings.Contains(string(instOut), "SHA-256 verified") || !strings.Contains(string(instOut), "admin-token") {
+		t.Fatalf("installer output missing expected status:\n%s", instOut)
 	}
 }
 

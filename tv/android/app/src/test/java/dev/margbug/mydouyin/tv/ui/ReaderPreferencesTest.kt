@@ -1,10 +1,15 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.content.SharedPreferences
+import dev.margbug.mydouyin.tv.core.Detail
+import dev.margbug.mydouyin.tv.core.Episode
+import dev.margbug.mydouyin.tv.core.Route
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Verifies #433 device-aware reader font bounds, column-width presets, and touch footer hint. */
+/** Verifies reader font bounds, column-width, mode, line-height, anti-mistouch, anchor persistence, and detail initial group (#433, #481). */
 class ReaderPreferencesTest {
     @Test
     fun touchFontDefaultsAndStepsPastTvFloor() {
@@ -77,9 +82,104 @@ class ReaderPreferencesTest {
     }
 
     @Test
-    fun footerHintAdaptsToTouchAndTv() {
-        assertEquals("点击左右翻页 · 点中间：排版 · 目录", readerFooterHint(isTv = false))
-        assertEquals("← → 翻页 · 长按 OK 或菜单键：字号 · 目录", readerFooterHint(isTv = true))
+    fun readerModeLineHeightTransitionAntiMistouchAndAutoScrollPersist() {
+        val prefs = InMemorySharedPreferences()
+
+        // Defaults.
+        assertEquals(ReaderMode.PAGED, loadReaderMode(prefs))
+        assertEquals(ReaderLineHeight.STANDARD, loadReaderLineHeight(prefs))
+        assertEquals(1.8f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+        assertEquals(ReaderPageTransition.SLIDE, loadReaderPageTransition(prefs))
+        assertTrue(loadReaderAntiMistouch(prefs))
+        assertEquals(ReaderAutoScrollSpeed.OFF, loadReaderAutoScrollSpeed(prefs))
+
+        // Persist and reload.
+        assertEquals(ReaderMode.SCROLL, saveReaderMode(prefs, ReaderMode.SCROLL))
+        assertEquals(ReaderMode.SCROLL, loadReaderMode(prefs))
+
+        assertEquals(ReaderLineHeight.COMPACT, saveReaderLineHeight(prefs, ReaderLineHeight.COMPACT))
+        assertEquals(1.4f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+        assertEquals(ReaderLineHeight.LOOSE, saveReaderLineHeight(prefs, ReaderLineHeight.LOOSE))
+        assertEquals(2.0f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+
+        assertEquals(ReaderPageTransition.NONE, saveReaderPageTransition(prefs, ReaderPageTransition.NONE))
+        assertEquals(ReaderPageTransition.NONE, loadReaderPageTransition(prefs))
+
+        assertFalse(saveReaderAntiMistouch(prefs, false))
+        assertFalse(loadReaderAntiMistouch(prefs))
+
+        assertEquals(ReaderAutoScrollSpeed.MEDIUM, saveReaderAutoScrollSpeed(prefs, ReaderAutoScrollSpeed.MEDIUM))
+        assertEquals(ReaderAutoScrollSpeed.MEDIUM, loadReaderAutoScrollSpeed(prefs))
+
+        // Unknown stored values fall back cleanly to defaults.
+        prefs.edit()
+            .putString(READER_PREF_MODE, "invalid")
+            .putString(READER_PREF_LINE_HEIGHT, "9.9")
+            .putString(READER_PREF_PAGE_TRANSITION, "curl3d")
+            .putString(READER_PREF_AUTO_SCROLL, "turbo")
+            .apply()
+        assertEquals(ReaderMode.PAGED, loadReaderMode(prefs))
+        assertEquals(ReaderLineHeight.STANDARD, loadReaderLineHeight(prefs))
+        assertEquals(ReaderPageTransition.SLIDE, loadReaderPageTransition(prefs))
+        assertEquals(ReaderAutoScrollSpeed.OFF, loadReaderAutoScrollSpeed(prefs))
+    }
+
+    @Test
+    fun readerAnchorRestoresCharOffsetOnlyForMatchingChapterAndParagraph() {
+        val prefs = InMemorySharedPreferences()
+
+        saveReaderAnchor(prefs, bookId = "book1", itemId = "ch5", anchor = ReaderAnchor(paragraphIndex = 12, charOffset = 48))
+
+        assertEquals(48, loadReaderCharOffset(prefs, "book1", "ch5", 12))
+        // Different paragraph (e.g. cloud sync moved position) resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book1", "ch5", 13))
+        // Different chapter resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book1", "ch6", 12))
+        // Different book resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book2", "ch5", 12))
+    }
+
+    @Test
+    fun initialDetailGroupOpensDirectlyOnResumedChapterGroup() {
+        val episodes = List(125) { idx -> Episode(index = idx, id = "ch$idx", title = "第${idx + 1}章") }
+        val route = Route(id = "default", name = "正文", episodes = episodes)
+
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 0)))
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 29)))
+        assertEquals(1, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 30)))
+        assertEquals(3, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 105)))
+        assertEquals(4, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 124)))
+        // Out-of-range resume indices clamp cleanly.
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = -5)))
+        assertEquals(4, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 999)))
+    }
+
+    @Test
+    fun footerHintAdaptsToTouchModeAntiMistouchAutoScrollAndTv() {
+        assertEquals(
+            "← → 翻页 · 长按 OK 或菜单键：字号 · 目录",
+            readerFooterHint(isTv = true),
+        )
+        assertEquals(
+            "点击上左/下右翻页 · 长按中央：设置与目录",
+            readerFooterHint(isTv = false, mode = ReaderMode.PAGED, antiMistouch = true),
+        )
+        assertEquals(
+            "点击上左/下右翻页 · 点中央：设置与目录",
+            readerFooterHint(isTv = false, mode = ReaderMode.PAGED, antiMistouch = false),
+        )
+        assertEquals(
+            "上下滑动阅读 · 长按中央：设置与目录",
+            readerFooterHint(isTv = false, mode = ReaderMode.SCROLL, antiMistouch = true),
+        )
+        assertEquals(
+            "自动滚动中 · 轻触暂停 · 长按中央：设置",
+            readerFooterHint(isTv = false, mode = ReaderMode.SCROLL, antiMistouch = true, autoScrollActive = true, autoScrollPaused = false),
+        )
+        assertEquals(
+            "自动滚动已暂停 · 轻触继续 · 长按中央：设置",
+            readerFooterHint(isTv = false, mode = ReaderMode.SCROLL, antiMistouch = true, autoScrollActive = true, autoScrollPaused = true),
+        )
     }
 }
 

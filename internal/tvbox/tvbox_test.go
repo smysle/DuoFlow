@@ -10,8 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"douyin/internal/netproxy"
 )
 
 func newTestClient() *Client { return New(Config{}) }
@@ -738,6 +743,128 @@ func TestProxyBypassLocalAndLAN(t *testing.T) {
 	cfg, err := c.LoadConfig(context.Background(), srv.URL, "")
 	if err != nil || len(cfg.Sites) != 1 {
 		t.Fatalf("local LoadConfig with dead proxy failed: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestProxyDirectBypassesAllProxiesAndProxyEnabledRoutesTraffic(t *testing.T) {
+	var directHits atomic.Int32
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		switch r.URL.Path {
+		case "/config.json":
+			io.WriteString(w, `{"sites":[{"key":"cn","name":"国内源","type":1,"api":"http://domestic.example/api"}]}`)
+		default:
+			io.WriteString(w, "direct-media")
+		}
+	}))
+	defer directSrv.Close()
+
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		switch r.URL.Path {
+		case "/config.json":
+			io.WriteString(w, `{"sites":[{"key":"px","name":"代理源","type":1,"api":"http://domestic.example/api"}]}`)
+		default:
+			io.WriteString(w, "proxied-media")
+		}
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	if err := netproxy.SetRuntimeSystemProxy(proxySrv.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netproxy.SetRuntimeSystemProxy("") })
+
+	directURL, err := url.Parse(directSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialDirect := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, directURL.Host)
+	}
+
+	c := New(Config{ProxyURL: proxySrv.URL, ProxyMode: ProxyDirect})
+	c.tr.DialContext = dialDirect
+	c.directTr.DialContext = dialDirect
+
+	// 1) ProxyDirect bypasses explicit ProxyURL, runtime system proxy, and env proxies.
+	for _, raw := range []string{"http://domestic.example/config.json", "https://api.themoviedb.org/3/movie/popular"} {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if got, err := c.proxyFor(req); err != nil || got != nil {
+			t.Fatalf("ProxyDirect proxyFor(%s) = (%v, %v), want (nil, nil)", raw, got, err)
+		}
+		if got, err := c.mediaProxyFor(req); err != nil || got != nil {
+			t.Fatalf("ProxyDirect mediaProxyFor(%s) = (%v, %v), want (nil, nil)", raw, got, err)
+		}
+	}
+	if got := c.fallbackProxyURL(); got != nil {
+		t.Fatalf("ProxyDirect fallbackProxyURL() = %v, want nil", got)
+	}
+
+	cfg, err := c.LoadConfig(context.Background(), "http://domestic.example/config.json", "")
+	if err != nil || len(cfg.Sites) != 1 || cfg.Sites[0].Key != "cn" {
+		t.Fatalf("ProxyDirect LoadConfig = (%+v, %v), want direct site cn", cfg, err)
+	}
+	liveReq, _ := http.NewRequest(http.MethodGet, "http://domestic.example/live.ts", nil)
+	resp, err := c.LiveMediaClient().Do(liveReq)
+	if err != nil {
+		t.Fatalf("ProxyDirect LiveMediaClient: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "direct-media" {
+		t.Fatalf("ProxyDirect LiveMediaClient body = %q, want direct-media", body)
+	}
+	if proxyHits.Load() != 0 || directHits.Load() != 2 {
+		t.Fatalf("ProxyDirect hits: direct=%d proxy=%d, want direct=2 proxy=0", directHits.Load(), proxyHits.Load())
+	}
+
+	// 2) Switching to ProxyEnabled routes API and LiveMediaClient through ProxyURL.
+	c.SetProxyMode(ProxyEnabled)
+	c.tr.DialContext = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	cfg, err = c.LoadConfig(context.Background(), "http://domestic.example/config.json", "")
+	if err != nil || len(cfg.Sites) != 1 || cfg.Sites[0].Key != "px" {
+		t.Fatalf("ProxyEnabled LoadConfig = (%+v, %v), want proxied site px", cfg, err)
+	}
+	resp, err = c.LiveMediaClient().Do(liveReq.Clone(context.Background()))
+	if err != nil {
+		t.Fatalf("ProxyEnabled LiveMediaClient: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "proxied-media" {
+		t.Fatalf("ProxyEnabled LiveMediaClient body = %q, want proxied-media", body)
+	}
+	if proxyHits.Load() != 2 {
+		t.Fatalf("ProxyEnabled proxyHits = %d, want 2", proxyHits.Load())
+	}
+
+	// 3) Clearing ProxyURL in ProxyEnabled falls back to runtime system proxy even for non-TMDB hosts.
+	if err := c.SetProxy(""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = c.LoadConfig(context.Background(), "http://domestic.example/config.json", "")
+	if err != nil || len(cfg.Sites) != 1 || cfg.Sites[0].Key != "px" {
+		t.Fatalf("ProxyEnabled runtime-proxy fallback LoadConfig = (%+v, %v), want proxied site px", cfg, err)
+	}
+	if proxyHits.Load() != 3 {
+		t.Fatalf("ProxyEnabled runtime-proxy fallback proxyHits = %d, want 3", proxyHits.Load())
+	}
+
+	// 4) Switching back to ProxyDirect stops using runtime/env proxies immediately.
+	c.SetProxyMode(ProxyDirect)
+	c.tr.DialContext = dialDirect
+	cfg, err = c.LoadConfig(context.Background(), "http://domestic.example/config.json", "")
+	if err != nil || len(cfg.Sites) != 1 || cfg.Sites[0].Key != "cn" {
+		t.Fatalf("reverted ProxyDirect LoadConfig = (%+v, %v), want direct site cn", cfg, err)
+	}
+	if proxyHits.Load() != 3 || directHits.Load() != 3 {
+		t.Fatalf("reverted ProxyDirect hits: direct=%d proxy=%d, want direct=3 proxy=3", directHits.Load(), proxyHits.Load())
 	}
 }
 

@@ -606,6 +606,7 @@ func (a *app) biliToggleLivePlay() {
 	if lp.pl.vp == nil {
 		return
 	}
+	a.blurClick.cancelArmed()
 	lp.paused = !lp.paused
 	if lp.paused {
 		lp.pl.vp.Pause()
@@ -1064,7 +1065,9 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 			})
 			bar.Children(func() {
 				if iconButton(c.Key("blive-toggle"), onOff(lp.paused, iconPlay, iconPause), 16, white, onOff(lp.paused, "继续", "暂停")).Clicked() {
-					a.biliToggleLivePlay()
+					if !a.blurClick.consumeClick(a.clockNow()) {
+						a.biliToggleLivePlay()
+					}
 				}
 				if show[biliLiveBarReload] && refreshIconButton(c.Key("blive-reload"), 15, white, "刷新直播流").Clicked() {
 					a.biliLoadLiveStream(lp)

@@ -39,18 +39,27 @@ type DeviceView struct {
 	PairedAt string `json:"pairedAt"`
 }
 
+// LANAddrDetailView describes one local LAN address with interface metadata.
+type LANAddrDetailView struct {
+	Addr      string `json:"addr"`
+	Interface string `json:"interface"`
+	Virtual   bool   `json:"virtual,omitempty"`
+	HostPort  string `json:"hostPort"`
+}
+
 // StatusView is the JSON payload returned by GET /admin/api/status.
 type StatusView struct {
-	ServerName    string       `json:"serverName"`
-	Version       string       `json:"version"`
-	CompanionPort int          `json:"companionPort"`
-	LANAddrs      []string     `json:"lanAddrs"`
-	Capabilities  []string     `json:"capabilities"`
-	PairCode      string       `json:"pairCode"`
-	PairExpiresAt string       `json:"pairExpiresAt"`
-	OnlineCount   int          `json:"onlineCount"`
-	HistoryCount  int          `json:"historyCount"`
-	Devices       []DeviceView `json:"devices"`
+	ServerName     string              `json:"serverName"`
+	Version        string              `json:"version"`
+	CompanionPort  int                 `json:"companionPort"`
+	LANAddrs       []string            `json:"lanAddrs"`
+	LANAddrDetails []LANAddrDetailView `json:"lanAddrDetails"`
+	Capabilities   []string            `json:"capabilities"`
+	PairCode       string              `json:"pairCode"`
+	PairExpiresAt  string              `json:"pairExpiresAt"`
+	OnlineCount    int                 `json:"onlineCount"`
+	HistoryCount   int                 `json:"historyCount"`
+	Devices        []DeviceView        `json:"devices"`
 }
 
 // AdminHandler builds the HTTP handler for the Admin WebUI, /healthz, and /admin/api/*.
@@ -78,6 +87,7 @@ func (s *Server) AdminHandler() http.Handler {
 	apiMux.HandleFunc("DELETE /admin/api/tvbox/sources", s.requireAdmin(s.handleDeleteTVBoxSource))
 	apiMux.HandleFunc("PUT /admin/api/tvbox/tmdb", s.requireAdmin(s.handlePutTVBoxTMDB))
 	apiMux.HandleFunc("POST /admin/api/tvbox/engine", s.requireAdmin(s.handleTVBoxEngine))
+	apiMux.HandleFunc("POST /admin/api/tvbox/probe", s.requireAdmin(s.handleProbeTVBox))
 
 	apiMux.HandleFunc("GET /admin/api/accounts", s.requireAdmin(s.handleListAccounts))
 	apiMux.HandleFunc("POST /admin/api/accounts/{platform}/qr/start", s.requireAdmin(s.handleAccountQRStart))
@@ -89,6 +99,15 @@ func (s *Server) AdminHandler() http.Handler {
 	apiMux.HandleFunc("POST /admin/api/plugins", s.requireAdmin(s.handleInstallPlugin))
 	apiMux.HandleFunc("DELETE /admin/api/plugins/{id}", s.requireAdmin(s.handleDeletePlugin))
 	apiMux.HandleFunc("POST /admin/api/plugins/{id}/verify", s.requireAdmin(s.handleVerifyPlugin))
+
+	apiMux.HandleFunc("GET /admin/api/backup/export", s.requireAdmin(s.handleBackupExport))
+	apiMux.HandleFunc("POST /admin/api/backup/import", s.requireAdmin(s.handleBackupImport))
+
+	apiMux.HandleFunc("GET /admin/api/webdav", s.requireAdmin(s.handleGetWebDAV))
+	apiMux.HandleFunc("PUT /admin/api/webdav", s.requireAdmin(s.handlePutWebDAV))
+	apiMux.HandleFunc("POST /admin/api/webdav/test", s.requireAdmin(s.handleWebDAVTest))
+	apiMux.HandleFunc("POST /admin/api/webdav/push", s.requireAdmin(s.handleWebDAVPush))
+	apiMux.HandleFunc("POST /admin/api/webdav/pull", s.requireAdmin(s.handleWebDAVPull))
 
 	webHandler := s.cfg.WebUI
 	if webHandler == nil {
@@ -244,13 +263,35 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	port := s.CompanionPort()
-	ips := companion.LocalLANAddrs()
-	lanAddrs := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		ip = strings.TrimSpace(ip)
-		if ip != "" && port > 0 {
-			lanAddrs = append(lanAddrs, fmt.Sprintf("%s:%d", ip, port))
+	details := companion.LocalLANAddrDetails()
+	lanDetails := make([]LANAddrDetailView, 0, len(details))
+	physicalAddrs := make([]string, 0, len(details))
+	allAddrs := make([]string, 0, len(details))
+	for _, d := range details {
+		ip := strings.TrimSpace(d.Addr)
+		if ip == "" {
+			continue
 		}
+		hp := ip
+		if port > 0 {
+			hp = fmt.Sprintf("%s:%d", ip, port)
+		}
+		lanDetails = append(lanDetails, LANAddrDetailView{
+			Addr:      ip,
+			Interface: d.Interface,
+			Virtual:   d.Virtual,
+			HostPort:  hp,
+		})
+		if port > 0 {
+			allAddrs = append(allAddrs, hp)
+			if !d.Virtual {
+				physicalAddrs = append(physicalAddrs, hp)
+			}
+		}
+	}
+	lanAddrs := physicalAddrs
+	if len(lanAddrs) == 0 {
+		lanAddrs = allAddrs
 	}
 
 	var devs []companion.Device
@@ -279,16 +320,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	code, expAt := s.activePairCode()
 
 	writeAdminJSON(w, http.StatusOK, StatusView{
-		ServerName:    s.settings.ServerName(),
-		Version:       s.version,
-		CompanionPort: port,
-		LANAddrs:      lanAddrs,
-		Capabilities:  s.capabilities(),
-		PairCode:      code,
-		PairExpiresAt: expAt,
-		OnlineCount:   online,
-		HistoryCount:  histCount,
-		Devices:       devViews,
+		ServerName:     s.settings.ServerName(),
+		Version:        s.version,
+		CompanionPort:  port,
+		LANAddrs:       lanAddrs,
+		LANAddrDetails: lanDetails,
+		Capabilities:   s.capabilities(),
+		PairCode:       code,
+		PairExpiresAt:  expAt,
+		OnlineCount:    online,
+		HistoryCount:   histCount,
+		Devices:        devViews,
 	})
 }
 
@@ -438,6 +480,23 @@ func (s *Server) handleTVBoxEngine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"engine": eng})
+}
+
+func (s *Server) handleProbeTVBox(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL     string `json:"url"`
+		Keyword string `json:"keyword"`
+	}
+	if err := decodeAdminJSONOptional(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	res, err := s.tvbox.Probe(r.Context(), body.URL, body.Keyword)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {

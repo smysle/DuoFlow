@@ -371,6 +371,9 @@ public struct CompanionPairView: View {
     @State private var isSyncing: Bool = false
     @State private var isUnpairing: Bool = false
     @State private var confirmUnpair: Bool = false
+    @State private var activatingPeerId: String?
+    @State private var removingPeerId: String?
+    @State private var pendingRemoveCompanion: SavedCompanion?
     @State private var feedbackMessage: String = ""
     @State private var feedbackIsError: Bool = false
 
@@ -402,6 +405,16 @@ public struct CompanionPairView: View {
 
     private var mergedPeers: [CompanionPeer] {
         Self.mergePeers(bonjour: bonjourScanner.peers, corePeers: goDiscoveredPeers)
+    }
+
+    private var isMutatingCompanion: Bool {
+        isPairing || isSyncing || isUnpairing || activatingPeerId != nil || removingPeerId != nil
+    }
+
+    private func displayName(for item: SavedCompanion) -> String {
+        if !item.peerName.isEmpty { return item.peerName }
+        if !item.host.isEmpty { return item.host }
+        return item.peerId.isEmpty ? "客厅伴侣" : item.peerId
     }
 
     public var body: some View {
@@ -443,13 +456,31 @@ public struct CompanionPairView: View {
         .onDisappear {
             stopDiscovery()
         }
-        .alert("确认解除配对？", isPresented: $confirmUnpair) {
+        .alert("确认断开连接？", isPresented: $confirmUnpair) {
             Button("取消", role: .cancel) {}
-            Button("解除配对", role: .destructive) {
+            Button("断开连接", role: .destructive) {
                 Task { await performUnpair() }
             }
         } message: {
-            Text("解除配对后将不再与「\(status.peerName.isEmpty ? "桌面伴侣" : status.peerName)」同步记录与签名能力，可随时重新配对。")
+            Text("断开与「\(status.peerName.isEmpty ? "桌面伴侣" : status.peerName)」的当前连接后，该设备与离线快照仍会保留在「已配对历史」中，随时可一键切换回来。")
+        }
+        .alert(
+            "确认移除已保存伴侣？",
+            isPresented: Binding(
+                get: { pendingRemoveCompanion != nil },
+                set: { if !$0 { pendingRemoveCompanion = nil } }
+            ),
+            presenting: pendingRemoveCompanion
+        ) { target in
+            Button("取消", role: .cancel) {
+                pendingRemoveCompanion = nil
+            }
+            Button("移除", role: .destructive) {
+                pendingRemoveCompanion = nil
+                Task { await performRemoveSaved(target) }
+            }
+        } message: { target in
+            Text("移除「\(displayName(for: target))」后将一并清除本机保存的配对凭证与离线配置快照，下次使用需重新 6 位码配对。")
         }
     }
 
@@ -460,6 +491,10 @@ public struct CompanionPairView: View {
                 .foregroundStyle(DuoTheme.textSecondary)
 
             pairedStatusCard
+
+            if !status.saved.isEmpty {
+                savedCompanionsSection
+            }
 
             if !feedbackMessage.isEmpty {
                 HStack(spacing: 8) {
@@ -572,7 +607,7 @@ public struct CompanionPairView: View {
                         }
                     }
                     .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-                    .disabled(isSyncing || isUnpairing)
+                    .disabled(isMutatingCompanion)
 
                     Button {
                         confirmUnpair = true
@@ -583,11 +618,11 @@ public struct CompanionPairView: View {
                             } else {
                                 Image(systemName: "link.badge.minus")
                             }
-                            Text("解除配对")
+                            Text("断开连接")
                         }
                     }
                     .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
-                    .disabled(isSyncing || isUnpairing)
+                    .disabled(isMutatingCompanion)
                 }
             }
         }
@@ -597,12 +632,137 @@ public struct CompanionPairView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
     }
 
+    private var savedCompanionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("已配对历史（支持多设备与离线快照切换）")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(DuoTheme.textSecondary)
+
+            VStack(spacing: 8) {
+                ForEach(status.saved) { item in
+                    savedCompanionRow(item)
+                }
+            }
+        }
+    }
+
+    private func savedCompanionRow(_ item: SavedCompanion) -> some View {
+        let name = displayName(for: item)
+        let showRePair = item.active && !item.online && !item.host.isEmpty
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(item.online ? DuoTheme.ok : (item.active ? DuoTheme.warning : DuoTheme.textTertiary))
+                    .frame(width: 10, height: 10)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .lineLimit(1)
+
+                    if !item.host.isEmpty {
+                        Text(Self.formatHostPort(host: item.host, port: item.port))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    if !item.lastSyncAt.isEmpty {
+                        Text("上次同步：\(Self.formatSyncTimestamp(item.lastSyncAt))")
+                            .font(.caption2)
+                            .foregroundStyle(DuoTheme.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if item.active {
+                    DuoTagBadge(
+                        "当前",
+                        foreground: accent,
+                        background: accent.opacity(0.18),
+                        horizontalPadding: 6
+                    )
+                }
+            }
+
+            HStack(spacing: 8) {
+                if item.hasSnapshot {
+                    DuoTagBadge(
+                        item.snapshotFiles > 0 ? "离线快照 · \(item.snapshotFiles)" : "离线快照",
+                        font: .caption2.weight(.medium),
+                        horizontalPadding: 6
+                    )
+                }
+
+                Spacer(minLength: 4)
+
+                if !item.active {
+                    Button {
+                        Task { await performActivateSaved(peerId: item.peerId, fallbackName: name) }
+                    } label: {
+                        if activatingPeerId == item.peerId {
+                            ProgressView().controlSize(.mini).tint(DuoTheme.textPrimary)
+                        } else {
+                            Text("切换")
+                        }
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent, compact: true))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(isMutatingCompanion)
+                } else if showRePair {
+                    Button {
+                        beginPairing(
+                            with: CompanionPeer(
+                                id: item.peerId,
+                                name: name,
+                                host: item.host,
+                                port: item.port,
+                                version: item.version
+                            )
+                        )
+                    } label: {
+                        Text("重配对")
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accent, compact: true))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(isMutatingCompanion)
+                }
+
+                Button {
+                    pendingRemoveCompanion = item
+                } label: {
+                    if removingPeerId == item.peerId {
+                        ProgressView().controlSize(.mini).tint(DuoTheme.danger)
+                    } else {
+                        Text("移除")
+                    }
+                }
+                .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, compact: true, destructive: true))
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(isMutatingCompanion)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(item.active ? accent.opacity(0.45) : DuoTheme.stroke, lineWidth: 1)
+        )
+    }
+
     private var statusHeadline: String {
         if status.online {
             return "已连接 \(status.peerName.isEmpty ? "客厅伴侣" : status.peerName)"
         }
         if status.paired {
             return "已配对 \(status.peerName.isEmpty ? "客厅伴侣" : status.peerName)"
+        }
+        if !status.saved.isEmpty {
+            return "当前未连接伴侣（已保存 \(status.saved.count) 台）"
         }
         return "未配对伴侣设备"
     }
@@ -692,14 +852,33 @@ public struct CompanionPairView: View {
             }
 
             if !mergedPeers.isEmpty {
-                Text("发现的伴侣设备（轻点开始 6 位码配对）")
+                Text("发现的伴侣设备（已保存可一键重连，新设备轻点配对）")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(DuoTheme.textSecondary)
 
                 VStack(spacing: 8) {
                     ForEach(mergedPeers) { peer in
+                        let savedMatch = status.saved.first(where: { !$0.peerId.isEmpty && $0.peerId == peer.id })
+                        let needsRePair = savedMatch.map { saved in
+                            (saved.host != peer.host || saved.port != peer.port) || (saved.active && !saved.online)
+                        } ?? false
+                        let isAlreadyActive = (savedMatch?.active == true) && !needsRePair
+                        let actionLabel: String = {
+                            if isAlreadyActive { return "当前" }
+                            if needsRePair { return "重配对" }
+                            return savedMatch != nil ? "重连" : "配对"
+                        }()
                         Button {
-                            beginPairing(with: peer)
+                            if needsRePair {
+                                beginPairing(with: peer)
+                            } else if let saved = savedMatch, !saved.active {
+                                let name = !saved.peerName.isEmpty
+                                    ? saved.peerName
+                                    : (!peer.name.isEmpty ? peer.name : displayName(for: saved))
+                                Task { await performActivateSaved(peerId: saved.peerId, fallbackName: name) }
+                            } else if !isAlreadyActive {
+                                beginPairing(with: peer)
+                            }
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "desktopcomputer")
@@ -722,19 +901,26 @@ public struct CompanionPairView: View {
 
                                 Spacer(minLength: 0)
 
-                                Text("配对")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(accent)
-                                    .fixedSize()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(DuoTheme.textTertiary)
+                                if activatingPeerId == peer.id {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text(actionLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isAlreadyActive ? DuoTheme.ok : accent)
+                                        .fixedSize()
+                                }
+                                if !isAlreadyActive {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(DuoTheme.textTertiary)
+                                }
                             }
                             .padding(12)
                             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isAlreadyActive || isMutatingCompanion)
                     }
                 }
             } else if hasSearchedOnce && !isGoDiscovering {
@@ -827,7 +1013,7 @@ public struct CompanionPairView: View {
                     .foregroundStyle(DuoTheme.danger)
             }
 
-            let confirmDisabled = isPairing || pinCode.count != 6
+            let confirmDisabled = isMutatingCompanion || pinCode.count != 6
             HStack(spacing: 10) {
                 Button {
                     Task { await submitPairing(peer: peer) }
@@ -861,7 +1047,7 @@ public struct CompanionPairView: View {
                         Task { await submitPairing(peer: peer) }
                     }
                     .fontWeight(.semibold)
-                    .disabled(isPairing || pinCode.count != 6)
+                    .disabled(isMutatingCompanion || pinCode.count != 6)
                 }
             }
         }
@@ -954,6 +1140,7 @@ public struct CompanionPairView: View {
     }
 
     private func beginPairing(with peer: CompanionPeer) {
+        showManualEntry = false
         pairingTarget = peer
         pinCode = ""
         pairingError = ""
@@ -962,7 +1149,7 @@ public struct CompanionPairView: View {
 
     @MainActor
     private func submitPairing(peer: CompanionPeer) async {
-        guard !isPairing, pinCode.count == 6 else { return }
+        guard !isMutatingCompanion, pinCode.count == 6 else { return }
         isPairing = true
         pairingError = ""
         defer { isPairing = false }
@@ -999,7 +1186,7 @@ public struct CompanionPairView: View {
 
     @MainActor
     private func performSync() async {
-        guard !isSyncing else { return }
+        guard !isMutatingCompanion else { return }
         isSyncing = true
         feedbackMessage = ""
         defer { isSyncing = false }
@@ -1015,17 +1202,62 @@ public struct CompanionPairView: View {
 
     @MainActor
     private func performUnpair() async {
-        guard !isUnpairing else { return }
+        guard !isMutatingCompanion else { return }
         isUnpairing = true
         feedbackMessage = ""
         defer { isUnpairing = false }
 
         do {
             try await client.unpair()
-            reportFeedback("已解除与客厅伴侣的配对。", isError: false)
+            reportFeedback("已断开当前客厅伴侣连接。", isError: false)
             onCompanionChanged()
         } catch {
-            reportFeedback("解除配对失败：\(error.localizedDescription)", isError: true)
+            reportFeedback("断开连接失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func performActivateSaved(peerId: String, fallbackName: String) async {
+        guard !isMutatingCompanion else { return }
+        activatingPeerId = peerId
+        feedbackMessage = ""
+        defer { activatingPeerId = nil }
+
+        do {
+            let result = try await client.activateCompanion(peerId: peerId)
+            stopDiscovery()
+            pairingTarget = nil
+            pinCode = ""
+            pairingError = ""
+            pinFieldFocused = false
+            let name = result.peerName.isEmpty ? fallbackName : result.peerName
+            if result.online {
+                reportFeedback("已切换至「\(name)」，正在同步…", isError: false)
+            } else if result.appliedSnapshot {
+                reportFeedback("已切换至「\(name)」并恢复离线配置快照。", isError: false)
+            } else {
+                reportFeedback("已切换至「\(name)」，正在重连…", isError: false)
+            }
+            onCompanionChanged()
+        } catch {
+            reportFeedback("切换伴侣失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func performRemoveSaved(_ item: SavedCompanion) async {
+        guard !isMutatingCompanion else { return }
+        removingPeerId = item.peerId
+        feedbackMessage = ""
+        defer { removingPeerId = nil }
+
+        do {
+            try await client.removeSavedCompanion(peerId: item.peerId)
+            let label = displayName(for: item)
+            reportFeedback("已移除伴侣「\(label)」。", isError: false)
+            onCompanionChanged()
+        } catch {
+            reportFeedback("移除伴侣失败：\(error.localizedDescription)", isError: true)
         }
     }
 

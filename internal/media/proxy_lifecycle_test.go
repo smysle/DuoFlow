@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestStreamProxySuspendResumePreservesRoutesAndPort(t *testing.T) {
@@ -431,5 +433,253 @@ func TestHasLoopbackRouteReportsDroppedRoutes(t *testing.T) {
 	}
 	if !HasLoopbackRoute(vodURL) {
 		t.Fatal("HasLoopbackRoute became false for surviving VOD route")
+	}
+}
+
+type trackCloseReader struct {
+	closed atomic.Bool
+}
+
+func (r *trackCloseReader) Read([]byte) (int, error) { return 0, io.EOF }
+func (r *trackCloseReader) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestLiveEndlessSuspendResumeAndAddRouteDropLiveRest(t *testing.T) {
+	stopSrv := make(chan struct{})
+	upstreamDone := make(chan struct{})
+	var closeOnce sync.Once
+	endlessSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		// Write >= 3*tsPacketSize (564 B) so preflight's TS sniff peek returns immediately.
+		_, _ = w.Write(bytes.Repeat([]byte("A"), 1024))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stopSrv:
+		}
+		closeOnce.Do(func() { close(upstreamDone) })
+	}))
+	t.Cleanup(endlessSrv.Close)
+	t.Cleanup(func() { close(stopSrv) })
+
+	liveURL, release, err := ExposeCoreProxy(context.Background(), endlessSrv.URL+"/radio", StreamOptions{}, false)
+	if err != nil {
+		t.Fatalf("ExposeCoreProxy liveEndless: %v", err)
+	}
+	defer release()
+
+	route := localProxy.routeOf(liveURL)
+	if route == nil || !route.liveEndless || !route.hasLiveRest() {
+		t.Fatalf("expected liveEndless route with liveRest before suspend, got route=%v", route)
+	}
+
+	// HEAD on liveEndless must set Accept-Ranges: none without consuming liveRest.
+	headResp, err := http.Head(liveURL)
+	if err != nil {
+		t.Fatalf("HEAD %s: %v", liveURL, err)
+	}
+	headResp.Body.Close()
+	if got := headResp.Header.Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("HEAD Accept-Ranges = %q, want none", got)
+	}
+	if !route.hasLiveRest() {
+		t.Fatal("HEAD unexpectedly consumed liveRest")
+	}
+
+	SuspendLoopback()
+	if route.hasLiveRest() {
+		t.Fatal("SuspendLoopback did not drop liveRest")
+	}
+	if route.ctx.Err() == nil {
+		t.Fatal("SuspendLoopback did not cancel liveEndless route context")
+	}
+	if HasLoopbackRoute(liveURL) {
+		t.Fatal("HasLoopbackRoute still true after SuspendLoopback for liveEndless route")
+	}
+	select {
+	case <-upstreamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream liveEndless connection was not closed on SuspendLoopback")
+	}
+
+	_, _, liveInvalidated, err := ResumeLoopback()
+	if err != nil {
+		t.Fatalf("ResumeLoopback: %v", err)
+	}
+	if !liveInvalidated {
+		t.Fatal("expected ResumeLoopback liveInvalidated=true after suspending liveEndless route")
+	}
+
+	// addRoute rejecting a stale pre-suspend route must synchronously drop liveRest.
+	p := &streamProxy{routes: make(map[string]*proxyRoute)}
+	p.suspend()
+	rc := &trackCloseReader{}
+	var canceled atomic.Bool
+	if err := p.addRoute("stale-live", &proxyRoute{
+		liveEndless: true,
+		liveRest:    rc,
+		cancel:      func() { canceled.Store(true) },
+	}, 0); !errors.Is(err, errProxySuspended) {
+		t.Fatalf("addRoute while suspended err = %v, want %v", err, errProxySuspended)
+	}
+	if !rc.closed.Load() {
+		t.Fatal("addRoute did not synchronously close liveRest when rejecting route")
+	}
+	if !canceled.Load() {
+		t.Fatal("addRoute did not cancel rejected route")
+	}
+}
+
+func TestLiveEndlessSkipsRewriteHEV1AndStreamsFlushing(t *testing.T) {
+	prevRewrite := rewriteHEV1
+	rewriteHEV1 = true
+	t.Cleanup(func() { rewriteHEV1 = prevRewrite })
+
+	stsd := testStsd("hev1", "dvhe")
+	tailChunk := []byte("tail-live-chunk")
+	stopSrv := make(chan struct{})
+	releaseChunk2 := make(chan struct{})
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "audio/mp4")
+		fl, _ := w.(http.Flusher)
+		if n == 1 {
+			// Write >= 3*tsPacketSize (564 B) so preflight's TS sniff peek returns immediately.
+			_, _ = w.Write(bytes.Repeat([]byte{0xFF, 0xF1}, 512))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-stopSrv:
+			}
+			return
+		}
+		_, _ = w.Write(stsd)
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-releaseChunk2:
+			_, _ = w.Write(tailChunk)
+			if fl != nil {
+				fl.Flush()
+			}
+		case <-r.Context().Done():
+		case <-stopSrv:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stopSrv) })
+
+	p := &streamProxy{
+		routes: make(map[string]*proxyRoute),
+		client: srv.Client(),
+	}
+	liveURL, release, err := p.registerOptions(context.Background(), srv.URL+"/radio", StreamOptions{passthrough: false}, false)
+	if err != nil {
+		t.Fatalf("registerOptions liveEndless: %v", err)
+	}
+	defer p.suspend()
+	defer release()
+
+	route := p.routeOf(liveURL)
+	if route == nil || !route.liveEndless || !route.hasLiveRest() {
+		t.Fatalf("expected liveEndless route with liveRest, got route=%v", route)
+	}
+
+	// Consume the preflight liveRest on the first GET.
+	resp1, err := http.Get(liveURL)
+	if err != nil {
+		t.Fatalf("first GET %s: %v", liveURL, err)
+	}
+	if got := resp1.Header.Get("Accept-Ranges"); got != "none" {
+		resp1.Body.Close()
+		t.Fatalf("first GET Accept-Ranges = %q, want none", got)
+	}
+	firstBuf := make([]byte, 1024)
+	if _, err := io.ReadFull(resp1.Body, firstBuf); err != nil {
+		resp1.Body.Close()
+		t.Fatalf("read first live GET: %v", err)
+	}
+	resp1.Body.Close()
+	if route.hasLiveRest() {
+		t.Fatal("first GET did not consume liveRest")
+	}
+
+	// Second GET (even with Range: bytes=0-1 after liveRest was consumed) must reconnect
+	// upstream, skip hev1PatchWriter, and flush chunks live before EOF.
+	req2, err := http.NewRequest(http.MethodGet, liveURL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req2.Header.Set("Range", "bytes=0-1")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("second GET %s: %v", liveURL, err)
+	}
+	defer resp2.Body.Close()
+	if got := resp2.Header.Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("second GET Accept-Ranges = %q, want none", got)
+	}
+
+	gotChunk1 := make([]byte, len(stsd))
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(resp2.Body, gotChunk1)
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		if err != nil {
+			t.Fatalf("read flushed chunk1: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flushed chunk1 on live endless stream")
+	}
+	if !bytes.Equal(gotChunk1, stsd) {
+		t.Fatalf("live endless chunk1 was mutated (hev1 rewrite ran?): got %q, want %q", gotChunk1, stsd)
+	}
+
+	close(releaseChunk2)
+	gotTail := make([]byte, len(tailChunk))
+	if _, err := io.ReadFull(resp2.Body, gotTail); err != nil {
+		t.Fatalf("read tail chunk: %v", err)
+	}
+	if !bytes.Equal(gotTail, tailChunk) {
+		t.Fatalf("tail chunk = %q, want %q", gotTail, tailChunk)
+	}
+}
+
+func TestRegisterAtRejectsHostlessURL(t *testing.T) {
+	p := &streamProxy{routes: make(map[string]*proxyRoute)}
+	cases := []struct {
+		name string
+		url  string
+		opts StreamOptions
+		vod  bool
+	}{
+		{name: "http vod", url: "http:///path", vod: true},
+		{name: "https live", url: "https:///path", vod: false},
+		{name: "cenc vod", url: "http:///path", opts: StreamOptions{DecryptKey: make([]byte, 16)}, vod: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, rel, err := p.registerOptions(context.Background(), tc.url, tc.opts, tc.vod)
+			if err == nil {
+				if rel != nil {
+					rel()
+				}
+				t.Fatalf("registerOptions(%q) succeeded with url=%q, want error", tc.url, u)
+			}
+			if u != "" || rel != nil {
+				t.Fatalf("registerOptions(%q) returned url=%q release=%v on error", tc.url, u, rel != nil)
+			}
+		})
 	}
 }

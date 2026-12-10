@@ -25,26 +25,44 @@ import (
 
 // Pairing is what the TV keeps of a pairing.
 type Pairing struct {
-	Peer     Peer   `json:"peer"`
-	DeviceID string `json:"deviceId"`
-	Key      string `json:"key"` // hex
+	Peer       Peer      `json:"peer"`
+	DeviceID   string    `json:"deviceId"`
+	Key        string    `json:"key"` // hex
+	PairedAt   time.Time `json:"pairedAt,omitzero"`
+	LastSeenAt time.Time `json:"lastSeenAt,omitzero"`
 }
 
-// Client is the TV's side: one paired desktop at a time.
+// SavedPeer is the public view of a saved companion without its secret key.
+type SavedPeer struct {
+	Peer       Peer      `json:"peer"`
+	Active     bool      `json:"active"`
+	PairedAt   time.Time `json:"pairedAt,omitzero"`
+	LastSeenAt time.Time `json:"lastSeenAt,omitzero"`
+}
+
+type clientStore struct {
+	ActivePeerID string    `json:"activePeerId,omitempty"`
+	Saved        []Pairing `json:"saved,omitempty"`
+}
+
+// Client is the TV's side: one active paired desktop at a time, with saved
+// pairings kept for quick switching.
 type Client struct {
-	path       string // where the pairing is kept
+	path       string // where the pairings are kept
 	deviceID   string
 	deviceName string
 	http       *http.Client
 
-	mu      sync.Mutex
-	pairing *Pairing
-	streams map[context.Context]context.CancelFunc
-	online  atomic.Bool
-	wake    chan struct{} // a pairing change wakes Run from its backoff
+	mu       sync.Mutex
+	activeID string
+	saved    []Pairing
+	streams  map[context.Context]context.CancelFunc
+	online   atomic.Bool
+	wake     chan struct{} // a pairing change wakes Run from its backoff
 }
 
-// NewClient loads the pairing kept at path.
+// NewClient loads the pairings kept at path, migrating a legacy single-pairing
+// companion.json seamlessly into the saved registry.
 func NewClient(path, deviceID, deviceName string) *Client {
 	c := &Client{
 		path: path, deviceID: deviceID, deviceName: deviceName,
@@ -53,22 +71,87 @@ func NewClient(path, deviceID, deviceName string) *Client {
 		wake:    make(chan struct{}, 1),
 	}
 	if b, err := os.ReadFile(path); err == nil {
-		var p Pairing
-		if json.Unmarshal(b, &p) == nil && p.Key != "" {
-			c.pairing = &p
-		}
+		c.load(b)
 	}
 	return c
 }
 
-// Paired is the desktop paired with, if any.
+func (c *Client) load(raw []byte) {
+	var st clientStore
+	if json.Unmarshal(raw, &st) == nil && (len(st.Saved) > 0 || st.ActivePeerID != "") {
+		seen := make(map[string]bool, len(st.Saved))
+		for _, p := range st.Saved {
+			if p.Key == "" {
+				continue
+			}
+			p.Peer.ID = normalizePeerID(p.Peer)
+			if seen[p.Peer.ID] {
+				continue
+			}
+			seen[p.Peer.ID] = true
+			c.saved = append(c.saved, p)
+		}
+		if st.ActivePeerID != "" && seen[st.ActivePeerID] {
+			c.activeID = st.ActivePeerID
+		}
+		return
+	}
+	var legacy Pairing
+	if json.Unmarshal(raw, &legacy) == nil && legacy.Key != "" {
+		legacy.Peer.ID = normalizePeerID(legacy.Peer)
+		c.saved = []Pairing{legacy}
+		c.activeID = legacy.Peer.ID
+	}
+}
+
+func normalizePeerID(p Peer) string {
+	if p.ID != "" {
+		return p.ID
+	}
+	if p.Host != "" {
+		return net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
+	}
+	return "legacy"
+}
+
+func (c *Client) activeIndexLocked() int {
+	if c.activeID == "" {
+		return -1
+	}
+	for i := range c.saved {
+		if c.saved[i].Peer.ID == c.activeID {
+			return i
+		}
+	}
+	return -1
+}
+
+// Paired is the active desktop paired with, if any.
 func (c *Client) Paired() (Peer, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pairing == nil {
+	idx := c.activeIndexLocked()
+	if idx < 0 {
 		return Peer{}, false
 	}
-	return c.pairing.Peer, true
+	return c.saved[idx].Peer, true
+}
+
+// Saved returns all saved companions ordered most-recently-used / paired first,
+// without exposing secret pairing keys.
+func (c *Client) Saved() []SavedPeer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]SavedPeer, 0, len(c.saved))
+	for _, p := range c.saved {
+		out = append(out, SavedPeer{
+			Peer:       p.Peer,
+			Active:     p.Peer.ID == c.activeID,
+			PairedAt:   p.PairedAt,
+			LastSeenAt: p.LastSeenAt,
+		})
+	}
+	return out
 }
 
 // Online tells whether the paired desktop's event stream is up: Run keeps
@@ -77,7 +160,8 @@ func (c *Client) Online() bool { return c.online.Load() }
 
 func (c *Client) setOnline(on bool) bool { return c.online.Swap(on) != on }
 
-// Pair pairs with the desktop at host:port by the code it shows.
+// Pair pairs with the desktop at host:port by the code it shows, upserting it
+// into the saved registry without discarding previously paired companions.
 func (c *Client) Pair(ctx context.Context, host string, port int, code string) (Peer, error) {
 	priv, err := newKeyPair()
 	if err != nil {
@@ -110,26 +194,138 @@ func (c *Client) Pair(ctx context.Context, host string, port int, code string) (
 	if err != nil {
 		return Peer{}, err
 	}
-	p := &Pairing{
-		Peer:     Peer{ID: pr.PeerID, Name: pr.PeerName, Version: pr.Version, Host: host, Port: port},
-		DeviceID: c.deviceID,
-		Key:      hex.EncodeToString(key),
+	now := time.Now().UTC()
+	peer := Peer{ID: pr.PeerID, Name: pr.PeerName, Version: pr.Version, Host: host, Port: port}
+	peer.ID = normalizePeerID(peer)
+	p := Pairing{
+		Peer:       peer,
+		DeviceID:   c.deviceID,
+		Key:        hex.EncodeToString(key),
+		PairedAt:   now,
+		LastSeenAt: now,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.saveLocked(p); err != nil {
+	prevSaved := append([]Pairing(nil), c.saved...)
+	prevActive := c.activeID
+	next := make([]Pairing, 0, len(c.saved)+1)
+	next = append(next, p)
+	for _, old := range c.saved {
+		if old.Peer.ID == p.Peer.ID {
+			continue
+		}
+		if host != "" && port > 0 && old.Peer.Host == host && old.Peer.Port == port {
+			continue
+		}
+		next = append(next, old)
+	}
+	c.saved = next
+	c.activeID = p.Peer.ID
+	if err := c.saveLocked(); err != nil {
+		c.saved = prevSaved
+		c.activeID = prevActive
 		return Peer{}, err
 	}
-	c.pairing = p
 	c.pairingChangedLocked()
 	return p.Peer, nil
 }
 
-// Unpair forgets the desktop.
+// Activate switches the active pairing to peerID from Saved, keeping its stored
+// key, cancelling active streams, persisting companion.json, and waking Run.
+func (c *Client) Activate(peerID string) (Peer, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := -1
+	for i := range c.saved {
+		if c.saved[i].Peer.ID == peerID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Peer{}, ErrPeerNotFound
+	}
+	prevSaved := append([]Pairing(nil), c.saved...)
+	prevActive := c.activeID
+	chosen := c.saved[idx]
+	next := make([]Pairing, 0, len(c.saved))
+	next = append(next, chosen)
+	next = append(next, c.saved[:idx]...)
+	next = append(next, c.saved[idx+1:]...)
+	c.saved = next
+	c.activeID = chosen.Peer.ID
+	if err := c.saveLocked(); err != nil {
+		c.saved = prevSaved
+		c.activeID = prevActive
+		return Peer{}, err
+	}
+	c.online.Store(false)
+	c.pairingChangedLocked()
+	return chosen.Peer, nil
+}
+
+// Disconnect detaches the active companion while keeping all saved pairings so
+// the user can switch back later without re-entering a pairing code.
+func (c *Client) Disconnect() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prevActive := c.activeID
+	c.activeID = ""
+	if err := c.saveLocked(); err != nil {
+		c.activeID = prevActive
+		return err
+	}
+	c.online.Store(false)
+	c.pairingChangedLocked()
+	return nil
+}
+
+// RemoveSaved permanently deletes peerID from Saved, disconnecting it first if
+// it is currently active.
+func (c *Client) RemoveSaved(peerID string) (wasActive bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := -1
+	for i := range c.saved {
+		if c.saved[i].Peer.ID == peerID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	prevSaved := append([]Pairing(nil), c.saved...)
+	prevActive := c.activeID
+	wasActive = c.activeID == peerID
+	c.saved = append(append([]Pairing(nil), c.saved[:idx]...), c.saved[idx+1:]...)
+	if wasActive {
+		c.activeID = ""
+	}
+	if len(c.saved) == 0 {
+		if err := os.Remove(c.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.saved = prevSaved
+			c.activeID = prevActive
+			return false, err
+		}
+	} else if err := c.saveLocked(); err != nil {
+		c.saved = prevSaved
+		c.activeID = prevActive
+		return false, err
+	}
+	if wasActive {
+		c.online.Store(false)
+		c.pairingChangedLocked()
+	}
+	return wasActive, nil
+}
+
+// Unpair forgets all paired desktops and removes companion.json.
 func (c *Client) Unpair() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pairing = nil
+	c.activeID = ""
+	c.saved = nil
 	c.pairingChangedLocked()
 	c.online.Store(false)
 	if err := os.Remove(c.path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -138,20 +334,42 @@ func (c *Client) Unpair() error {
 	return nil
 }
 
-// Rehost points the pairing at the desktop's new address, as discovery
-// found it after a DHCP change.
+// Rehost updates Host/Port for any matching Peer.ID in Saved as discovery finds
+// it after a DHCP change, waking Run if it is the active pairing.
 func (c *Client) Rehost(p Peer) {
+	if p.ID == "" {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pairing == nil || c.pairing.Peer.ID != p.ID {
+	changed := false
+	activeChanged := false
+	for i := range c.saved {
+		if c.saved[i].Peer.ID != p.ID {
+			continue
+		}
+		if c.saved[i].Peer.Host == p.Host && c.saved[i].Peer.Port == p.Port {
+			continue
+		}
+		c.saved[i].Peer.Host, c.saved[i].Peer.Port = p.Host, p.Port
+		if p.Name != "" {
+			c.saved[i].Peer.Name = p.Name
+		}
+		if p.Version != "" {
+			c.saved[i].Peer.Version = p.Version
+		}
+		changed = true
+		if c.activeID == p.ID {
+			activeChanged = true
+		}
+	}
+	if !changed {
 		return
 	}
-	if c.pairing.Peer.Host == p.Host && c.pairing.Peer.Port == p.Port {
-		return
+	if activeChanged {
+		c.pairingChangedLocked()
 	}
-	c.pairing.Peer.Host, c.pairing.Peer.Port = p.Host, p.Port
-	c.pairingChangedLocked()
-	_ = c.saveLocked(c.pairing)
+	_ = c.saveLocked()
 }
 
 func (c *Client) pairingChangedLocked() {
@@ -164,8 +382,14 @@ func (c *Client) pairingChangedLocked() {
 	}
 }
 
-func (c *Client) saveLocked(p *Pairing) error {
-	b, err := json.Marshal(p)
+func (c *Client) saveLocked() error {
+	if c.path == "" {
+		return nil
+	}
+	b, err := json.Marshal(clientStore{
+		ActivePeerID: c.activeID,
+		Saved:        c.saved,
+	})
 	if err != nil {
 		return err
 	}
@@ -179,7 +403,10 @@ func (c *Client) saveLocked(p *Pairing) error {
 	return os.Rename(tmp, c.path)
 }
 
-var ErrNotPaired = errors.New("还没有配对电脑")
+var (
+	ErrNotPaired    = errors.New("还没有配对电脑")
+	ErrPeerNotFound = errors.New("未找到已保存的客厅伴侣")
+)
 
 func (c *Client) current() (Pairing, []byte, error) {
 	c.mu.Lock()
@@ -188,11 +415,13 @@ func (c *Client) current() (Pairing, []byte, error) {
 }
 
 func (c *Client) currentLocked() (Pairing, []byte, error) {
-	if c.pairing == nil {
+	idx := c.activeIndexLocked()
+	if idx < 0 {
 		return Pairing{}, nil, ErrNotPaired
 	}
-	key, err := hex.DecodeString(c.pairing.Key)
-	return *c.pairing, key, err
+	p := c.saved[idx]
+	key, err := hex.DecodeString(p.Key)
+	return p, key, err
 }
 
 // call sends a signed request with in sealed (nil for none) and opens the
@@ -346,6 +575,11 @@ func (c *Client) stream(ctx context.Context, onEvent func(Event), onStatus func(
 	conn.SetReadLimit(4 << 20)
 	c.mu.Lock()
 	wentOnline := ctx.Err() == nil && c.setOnline(true)
+	if wentOnline {
+		if idx := c.activeIndexLocked(); idx >= 0 && c.saved[idx].Peer.ID == p.Peer.ID {
+			c.saved[idx].LastSeenAt = time.Now().UTC()
+		}
+	}
 	c.mu.Unlock()
 	if wentOnline && onStatus != nil {
 		onStatus(true)

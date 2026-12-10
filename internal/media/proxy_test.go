@@ -1595,3 +1595,126 @@ func TestStreamProxyFallbackToOriginSourceOnPinnedRedirectFailure(t *testing.T) 
 		t.Fatalf("route source after fallback = %q, want prefix %q", cur, healthyCDN.URL)
 	}
 }
+
+// Weak-network redirector: each redirect hop and response header arrives within
+// vodPreflightIdle even though total wall-clock time exceeds vodPreflightIdle.
+func TestStreamProxySlowRedirectorExtendsPreflightIdle(t *testing.T) {
+	oldIdle, oldMax := vodPreflightIdle, vodPreflightMax
+	vodPreflightIdle = 120 * time.Millisecond
+	vodPreflightMax = 3 * time.Second
+	t.Cleanup(func() {
+		vodPreflightIdle, vodPreflightMax = oldIdle, oldMax
+	})
+
+	payload := bytes.Repeat([]byte("redirect-ok-1234"), 2048)
+	finalCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(75 * time.Millisecond)
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer finalCDN.Close()
+
+	hop2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(75 * time.Millisecond)
+		http.Redirect(w, r, finalCDN.URL+"/video.mp4", http.StatusFound)
+	}))
+	defer hop2.Close()
+
+	hop1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(75 * time.Millisecond)
+		http.Redirect(w, r, hop2.URL+"/hop2", http.StatusFound)
+	}))
+	defer hop1.Close()
+
+	// Total hop latency is ~225 ms > 120 ms vodPreflightIdle, but every hop
+	// delivers headers within 75 ms so progress bumps must keep preflight alive.
+	pu, rel, err := localProxy.registerOptions(t.Context(), hop1.URL+"/aweme/v1/play/?video_id=slow", StreamOptions{
+		Client: hop1.Client(),
+	}, true)
+	if err != nil {
+		t.Fatalf("slow redirector preflight failed: %v", err)
+	}
+	defer rel()
+
+	resp, err := http.Get(pu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("read after slow redirect err=%v len=%d want=%d", err, len(got), len(payload))
+	}
+}
+
+// Primary CDN timeout or 403 falls back cleanly to StreamOptions.FallbackSources.
+func TestStreamProxyPreflightFallbackSources(t *testing.T) {
+	oldIdle, oldMax := vodPreflightIdle, vodPreflightMax
+	vodPreflightIdle = 120 * time.Millisecond
+	vodPreflightMax = 3 * time.Second
+	t.Cleanup(func() {
+		vodPreflightIdle, vodPreflightMax = oldIdle, oldMax
+	})
+
+	payload := bytes.Repeat([]byte("fallback-cdn-ok!"), 2048)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer healthy.Close()
+
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hanging.Close()
+
+	forbidden := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer forbidden.Close()
+
+	for _, tc := range []struct {
+		name      string
+		primary   string
+		fallbacks []string
+	}{
+		{
+			name:      "timeout primary falls back",
+			primary:   hanging.URL + "/aweme/v1/play/?video_id=1",
+			fallbacks: []string{forbidden.URL + "/dead.mp4", healthy.URL + "/good.mp4"},
+		},
+		{
+			name:      "403 primary falls back",
+			primary:   forbidden.URL + "/aweme/v1/play/?video_id=2",
+			fallbacks: []string{healthy.URL + "/good.mp4"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pu, rel, err := localProxy.registerOptions(t.Context(), tc.primary, StreamOptions{
+				FallbackSources: tc.fallbacks,
+				Client:          healthy.Client(),
+			}, true)
+			if err != nil {
+				t.Fatalf("registerOptions with fallback failed: %v", err)
+			}
+			defer rel()
+
+			route := localProxy.routeOf(pu)
+			if cur := route.currentSource(); !strings.HasPrefix(cur, healthy.URL) {
+				t.Fatalf("route source = %q, want prefix %q", cur, healthy.URL)
+			}
+			resp, err := http.Get(pu)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("read fallback stream err=%v len=%d want=%d", err, len(got), len(payload))
+			}
+		})
+	}
+}

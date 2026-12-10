@@ -5,6 +5,8 @@ FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src
 
@@ -12,12 +14,21 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+ARG COMPANION_VERSION=""
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-	go build -trimpath -ldflags="-s -w" -o /out/mydouyin-companion ./cmd/mydouyin-companion
+	go build -trimpath -ldflags="-s -w${COMPANION_VERSION:+ -X douyin/internal/companiond.Version=${COMPANION_VERSION}}" -o /out/mydouyin-companion ./cmd/mydouyin-companion
 
 FROM ${RUNTIME_IMAGE}
 
-RUN apt-get update \
+ARG APT_MIRROR=""
+
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list ]; then \
+		mirror="${APT_MIRROR#http://}"; \
+		mirror="${mirror#https://}"; \
+		mirror="${mirror%/}"; \
+		sed -i -E "s|https?://(archive|ports|security)\.ubuntu\.com|http://${mirror}|g" /etc/apt/sources.list; \
+	fi \
+	&& apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates curl tzdata \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& groupadd -f -g 10001 mydouyin \

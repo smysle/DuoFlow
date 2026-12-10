@@ -220,7 +220,7 @@ internal fun ManualCompanionPad(
     LaunchedEffect(Unit) {
         runCatching { firstFocus.requestFocus() }
     }
-    BackHandler(enabled = !isTv) { onCancel() }
+    BackHandler { onCancel() }
 
     Column(
         modifier = Modifier

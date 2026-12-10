@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +166,68 @@ func TestPlayURLSupports4KAnd2K(t *testing.T) {
 				t.Fatalf("hevc=%v: quality[%d] = %+v, want %+v", tc.hevc, i, qs[i], w)
 			}
 		}
+	}
+}
+
+func TestPlayURLAndVideosKeepDirectCDNBackupURLsAndLiveFetchedAt(t *testing.T) {
+	a := aweme{
+		ID:   "7500001",
+		Desc: "弱网备选CDN",
+	}
+	a.Video.PlayAddr = addr{
+		URLs: []string{
+			"https://v3-web.douyinvod.com/top-direct.mp4",
+			"https://www.douyin.com/aweme/v1/play/?video_id=top",
+			"https://v26-web.douyinvod.com/top-backup.mp4",
+		},
+		W:    1920,
+		H:    1080,
+		Size: 100,
+	}
+	a.Video.Gears = []struct {
+		Name   string `json:"gear_name"`
+		H265   int    `json:"is_h265"`
+		Format string
+		Addr   addr `json:"play_addr"`
+	}{
+		{
+			Name:   "normal_1080_0",
+			Format: "mp4",
+			Addr: addr{
+				URLs: []string{
+					"https://v3-web.douyinvod.com/1080-a.mp4",
+					"https://www.douyin.com/aweme/v1/play/?video_id=1080",
+					"https://v26-web.douyinvod.com/1080-b.mp4",
+				},
+				W:    1920,
+				H:    1080,
+				Size: 80,
+			},
+		},
+	}
+	vs := videos([]aweme{a})
+	if len(vs) != 1 {
+		t.Fatalf("videos len = %d, want 1", len(vs))
+	}
+	v := vs[0]
+	if v.PlayURL != "https://www.douyin.com/aweme/v1/play/?video_id=1080" {
+		t.Fatalf("PlayURL = %q", v.PlayURL)
+	}
+	wantBackups := []string{
+		"https://v3-web.douyinvod.com/1080-a.mp4",
+		"https://v26-web.douyinvod.com/1080-b.mp4",
+	}
+	if !slices.Equal(v.PlayBackupURLs, wantBackups) {
+		t.Fatalf("PlayBackupURLs = %v, want %v", v.PlayBackupURLs, wantBackups)
+	}
+	if len(v.Qualities) != 1 || !slices.Equal(v.Qualities[0].BackupURLs, wantBackups) {
+		t.Fatalf("Qualities = %+v, want BackupURLs %v", v.Qualities, wantBackups)
+	}
+
+	raw := `{"id_str":"999","status":2,"title":"开播","owner":{"id_str":"1","nickname":"主播","web_rid":"888"},"stream_url":{"hls_pull_url":"https://live.example/a.m3u8"}}`
+	lv, ok := decodeRoom([]byte(raw), true)
+	if !ok || lv.Live == nil || lv.Live.FetchedAt.IsZero() {
+		t.Fatalf("decodeRoom FetchedAt = %+v, ok=%v", lv.Live, ok)
 	}
 }
 

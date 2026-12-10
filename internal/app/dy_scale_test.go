@@ -387,3 +387,87 @@ func TestDyScaleEnglishTranslation(t *testing.T) {
 		}
 	}
 }
+
+func TestDyCtrlWheelAndPinchZoom(t *testing.T) {
+	t.Parallel()
+
+	p := stub("推荐", 3)
+	for _, s := range p.list {
+		s.v.Duration = time.Minute
+		ready(t, s)
+	}
+	a := withRoots(&app{pages: []*page{p}, paused: true})
+	tt := newTester(a)
+	tt.SetSize(1280, 820)
+	tt.Frame()
+	tt.Frame()
+
+	cx, cy := float32(640), float32(410)
+	// Ctrl+Wheel up zooms in without advancing p.idx.
+	tt.HoldModifiers(ui.Ctrl)
+	tt.Wheel(cx, cy, 0, -120)
+	tt.Frame()
+	if p.idx != 0 {
+		t.Fatalf("Ctrl+Wheel up advanced feed slot: idx=%d, want 0", p.idx)
+	}
+	if got := a.effectiveVideoZoom(); got < 1.09 || got > 1.11 {
+		t.Fatalf("after Ctrl+Wheel up: zoom=%v, want ~1.1", got)
+	}
+	if !tt.HasText("画面缩放：110%") {
+		t.Fatalf("after Ctrl+Wheel up: missing toast 画面缩放：110%%, texts=%q", tt.Texts())
+	}
+
+	// Super+Wheel up (macOS Cmd+Wheel) zooms further without advancing p.idx.
+	tt.HoldModifiers(ui.Super)
+	tt.Wheel(cx, cy, 0, -120)
+	tt.Frame()
+	if p.idx != 0 {
+		t.Fatalf("Super+Wheel up advanced feed slot: idx=%d, want 0", p.idx)
+	}
+	if got := a.effectiveVideoZoom(); got < 1.19 || got > 1.21 {
+		t.Fatalf("after Super+Wheel up: zoom=%v, want ~1.2", got)
+	}
+
+	// Trackpad pinch zooms continuously without advancing p.idx.
+	tt.HoldModifiers(0)
+	tt.Pinch(cx, cy, 1.5)
+	tt.Frame()
+	if p.idx != 0 {
+		t.Fatalf("InputZoom advanced feed slot: idx=%d, want 0", p.idx)
+	}
+	if got := a.effectiveVideoZoom(); got < 1.79 || got > 1.81 {
+		t.Fatalf("after InputZoom 1.5x: zoom=%v, want ~1.8", got)
+	}
+
+	// Ctrl+Wheel down zooms back out without stepping to previous slot.
+	tt.HoldModifiers(ui.Ctrl)
+	tt.Wheel(cx, cy, 0, 120)
+	tt.Frame()
+	if p.idx != 0 {
+		t.Fatalf("Ctrl+Wheel down moved feed slot: idx=%d, want 0", p.idx)
+	}
+	if got := a.effectiveVideoZoom(); got < 1.69 || got > 1.71 {
+		t.Fatalf("after Ctrl+Wheel down: zoom=%v, want ~1.7", got)
+	}
+
+	// Plain wheel without Ctrl/Super still advances the feed.
+	tt.HoldModifiers(0)
+	tt.Wheel(cx, cy, 0, 120)
+	tt.Frame()
+	if p.idx != 1 {
+		t.Fatalf("plain wheel did not advance feed: idx=%d, want 1", p.idx)
+	}
+
+	// Clicking 画面 -> 重置缩放 resets zoom back to 100%.
+	if err := tt.Click("画面：170%"); err != nil {
+		t.Fatalf("open scale menu at 170%%: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("重置缩放"); err != nil {
+		t.Fatalf("click 重置缩放: %v", err)
+	}
+	tt.Frame()
+	if a.effectiveVideoZoom() != 1 || a.hasCustomZoom() {
+		t.Fatalf("after reset: zoom=%v custom=%v", a.effectiveVideoZoom(), a.hasCustomZoom())
+	}
+}

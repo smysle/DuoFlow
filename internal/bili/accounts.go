@@ -34,6 +34,11 @@ func (a SavedAccount) IsVIP() bool {
 	return a.VIPStatus == 1 && a.VIPType > 0
 }
 
+// HasAppAuth reports whether this saved account holds a non-expired App OAuth access_key.
+func (a SavedAccount) HasAppAuth() bool {
+	return a.Session.HasAppAuth(time.Now())
+}
+
 // DisplayName returns a user-facing label for this account.
 func (a SavedAccount) DisplayName() string {
 	if s := strings.TrimSpace(a.Name); s != "" {
@@ -304,6 +309,14 @@ func (c *Client) upsertAccountLocked(s Session, makeActive bool) {
 		if next.Coins == 0 && prev.Coins != 0 && s.Account.MID == 0 {
 			next.Coins = prev.Coins
 			next.Session.Account.Coins = prev.Coins
+		}
+		if strings.TrimSpace(next.Session.RefreshToken) == "" && strings.TrimSpace(prev.Session.RefreshToken) != "" {
+			next.Session.RefreshToken = prev.Session.RefreshToken
+		}
+		if strings.TrimSpace(next.Session.AccessKey) == "" && strings.TrimSpace(prev.Session.AccessKey) != "" {
+			next.Session.AccessKey = prev.Session.AccessKey
+			next.Session.AppRefreshToken = prev.Session.AppRefreshToken
+			next.Session.AppTokenExpiresAt = prev.Session.AppTokenExpiresAt
 		}
 		c.accounts[idx] = next
 	} else {

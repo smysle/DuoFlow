@@ -670,7 +670,7 @@ public struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("自定义代理（全局 / 海外平台与插件）")
+                Text("自定义代理（海外平台与插件）")
                     .font(.subheadline)
                     .foregroundStyle(DuoTheme.textPrimary)
 
@@ -723,6 +723,20 @@ public struct SettingsView: View {
                 }
             }
             .padding(.vertical, 4)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(
+                    "影视（MyTV）源走代理",
+                    isOn: Binding(
+                        get: { settings.tvboxUseProxy },
+                        set: { value in mutateSettings { $0.tvboxUseProxy = value } }
+                    )
+                )
+                Text("关闭时影视订阅与直播源默认直连，不影响 TikTok / YouTube 等海外平台代理。")
+                    .font(.caption2)
+                    .foregroundStyle(DuoTheme.textSecondary)
+            }
+            .padding(.vertical, 2)
         }
     }
 

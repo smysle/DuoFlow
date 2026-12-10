@@ -12,11 +12,12 @@ import (
 //     callback: K-weighted (ITU-R BS.1770-4) energy, a smoothed AGC gain and a
 //     soft-knee limiter, with no heap allocation and no locks.
 //   - ScalarLeveler drives a player whose only control is a [0, 1] volume. It
-//     plays at LoudnessScalarHeadroomDB below full volume, so a quiet stream
-//     has that much room to be raised.
+//     keeps normal and quiet streams at full user volume (no static headroom
+//     cut, matching YouTube's -14 LUFS ceiling model) and cuts streams louder
+//     than LoudnessTargetLUFS down to target (#464).
 const (
-	LoudnessTargetLUFS       = -16.0
-	LoudnessScalarHeadroomDB = 6.0
+	LoudnessTargetLUFS       = -14.0
+	LoudnessScalarHeadroomDB = 0.0
 	LoudnessPCMMaxBoostDB    = 9.0
 	LoudnessPCMMaxCutDB      = 18.0
 	LoudnessLimiterCeiling   = 0.89125 // -1.0 dBFS: the limiter's knee
@@ -40,7 +41,7 @@ const (
 	scalarPeakAttack  = 0.120
 	scalarPeakRelease = 2.0
 	// scalarCrestDB is the peak-to-loudness ratio ObservePeak assumes for
-	// typical programme: a -16 LUFS stream peaks near -4 dBFS.
+	// typical programme: a -14 LUFS stream peaks near -2 dBFS.
 	scalarCrestDB  = 12.0
 	scalarPeakGate = 0.003 // about -50 dBFS
 )

@@ -21,9 +21,10 @@ import (
 const tvboxLivesFile = "tv-lives.json"
 
 type tvboxLive struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	UserAgent string `json:"userAgent,omitempty"`
 }
 
 type tvboxLiveData struct {
@@ -61,6 +62,23 @@ func tvboxLiveKey(u string) string {
 	return fmt.Sprintf("%08x", h.Sum32())
 }
 
+func liveHeaders(ua string) map[string]string {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return nil
+	}
+	return map[string]string{"User-Agent": ua}
+}
+
+func headerValue(h map[string]string, name string) string {
+	for k, v := range h {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 // liveSources are the active subscription's lives, then the TV's own.
 func (t *tvboxMode) liveSources(ctx context.Context) []tvbox.LiveSource {
 	var out []tvbox.LiveSource
@@ -69,13 +87,18 @@ func (t *tvboxMode) liveSources(ctx context.Context) []tvbox.LiveSource {
 	}
 	t.mu.Lock()
 	for _, l := range t.lives {
-		out = append(out, tvbox.LiveSource{Name: l.Name, URL: l.URL})
+		out = append(out, tvbox.LiveSource{Name: l.Name, URL: l.URL, Headers: liveHeaders(l.UserAgent)})
 	}
 	t.mu.Unlock()
 	return out
 }
 
-func liveSourceKey(src tvbox.LiveSource) string { return tvboxLiveKey(src.URL + "\x00" + src.Name) }
+func liveSourceKey(src tvbox.LiveSource) string {
+	if ua := headerValue(src.Headers, "User-Agent"); ua != "" {
+		return tvboxLiveKey(src.URL + "\x00" + src.Name + "\x00" + ua)
+	}
+	return tvboxLiveKey(src.URL + "\x00" + src.Name)
+}
 
 func (t *tvboxMode) loadLive(ctx context.Context, src tvbox.LiveSource) ([]tvbox.LiveGroup, error) {
 	key := liveSourceKey(src)
@@ -249,10 +272,11 @@ func (t *tvboxMode) playLive(ctx context.Context, scope *PlayScope, req PlayRequ
 // --- /api/v1/tvbox/* ---
 
 type tvboxSubView struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	URL    string `json:"url"`
-	Active bool   `json:"active"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	UserAgent string `json:"userAgent,omitempty"`
+	Active    bool   `json:"active"`
 }
 
 type tvboxDiskView struct {
@@ -265,9 +289,10 @@ type tvboxDiskView struct {
 }
 
 type tvboxLiveView struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	UserAgent string `json:"userAgent,omitempty"`
 	// FromSub is a live source of the active subscription, which leaves
 	// with it rather than on its own.
 	FromSub bool `json:"fromSub"`
@@ -304,18 +329,18 @@ func (t *tvboxMode) Sources(ctx context.Context) (any, error) {
 		FilterAds: st.AdsFiltered(),
 	}
 	for _, s := range st.Subscriptions {
-		out.Subscriptions = append(out.Subscriptions, tvboxSubView{ID: s.ID, Name: s.Name, URL: s.URL, Active: s.ID == active.ID})
+		out.Subscriptions = append(out.Subscriptions, tvboxSubView{ID: s.ID, Name: s.Name, URL: s.URL, UserAgent: s.UserAgent, Active: s.ID == active.ID})
 	}
 	for _, l := range st.Libraries {
 		out.Disks = append(out.Disks, tvboxDiskView{ID: l.ID, Name: l.Name, Kind: string(l.Kind), URL: l.BaseURL, Username: l.Username, RootPath: l.RootPath})
 	}
 	t.mu.Lock()
 	cfg := t.cfg
-	if active.URL == "" || !strings.HasPrefix(t.cfgKey, active.URL+"\x00") {
+	if active.URL == "" || !strings.HasPrefix(t.cfgKey, active.URL+"\x00") || !strings.HasSuffix(t.cfgKey, "\x00"+active.UserAgent) {
 		cfg = nil
 	}
 	for _, l := range t.lives {
-		out.Lives = append(out.Lives, tvboxLiveView{ID: l.ID, Name: l.Name, URL: l.URL})
+		out.Lives = append(out.Lives, tvboxLiveView{ID: l.ID, Name: l.Name, URL: l.URL, UserAgent: l.UserAgent})
 	}
 	t.mu.Unlock()
 	if cfg == nil && active.URL != "" {
@@ -331,7 +356,7 @@ func (t *tvboxMode) Sources(ctx context.Context) (any, error) {
 	}
 	if cfg != nil {
 		for _, l := range cfg.Lives {
-			out.Lives = append(out.Lives, tvboxLiveView{ID: liveSourceKey(l), Name: l.Name, URL: l.URL, FromSub: true})
+			out.Lives = append(out.Lives, tvboxLiveView{ID: liveSourceKey(l), Name: l.Name, URL: l.URL, UserAgent: headerValue(l.Headers, "User-Agent"), FromSub: true})
 		}
 		site, _ := t.activeSite(cfg)
 		for _, s := range tvboxSites(cfg) {
@@ -366,8 +391,9 @@ func (t *tvboxMode) AddSource(ctx context.Context, in TVSourceInput) (TVSourceAd
 }
 
 func (t *tvboxMode) addSubscription(ctx context.Context, in TVSourceInput) (TVSourceAdded, error) {
+	ua := strings.TrimSpace(in.UserAgent)
 	lctx, cancel := context.WithTimeout(ctx, tvboxConfigTimeout)
-	cfg, err := t.svc.LoadConfig(lctx, in.URL, "")
+	cfg, err := t.svc.LoadSubscription(lctx, tvbox.Subscription{Name: in.Name, URL: in.URL, UserAgent: ua}, "")
 	cancel()
 	if err == nil && cfg == nil {
 		err = tvbox.ErrEmptySubscription
@@ -378,7 +404,7 @@ func (t *tvboxMode) addSubscription(ctx context.Context, in TVSourceInput) (TVSo
 		}
 		return TVSourceAdded{}, tvboxErr(err)
 	}
-	sub, st, err := t.store.AddSubscription(in.Name, in.URL)
+	sub, st, err := t.store.AddSubscriptionWithUA(in.Name, in.URL, ua)
 	if err != nil {
 		return TVSourceAdded{}, err
 	}
@@ -386,7 +412,7 @@ func (t *tvboxMode) addSubscription(ctx context.Context, in TVSourceInput) (TVSo
 	if err := t.store.SaveState(st); err != nil {
 		return TVSourceAdded{}, err
 	}
-	t.setConfig(sub.URL+"\x00"+cfg.ActiveDepot, cfg)
+	t.setConfig(subConfigKey(sub, cfg.ActiveDepot), cfg)
 	return TVSourceAdded{ID: sub.ID, Kind: "sub", Name: sub.Name}, nil
 }
 
@@ -424,19 +450,30 @@ func (t *tvboxMode) addLive(ctx context.Context, in TVSourceInput) (TVSourceAdde
 	if !ok {
 		return TVSourceAdded{}, errBadRequest("直播列表地址需要以 http:// 或 https:// 开头")
 	}
-	l := tvboxLive{ID: tvboxLiveKey(u), Name: tvFirst(in.Name, "直播"), URL: u}
-	if _, err := t.loadLive(ctx, tvbox.LiveSource{Name: l.Name, URL: l.URL}); err != nil {
+	ua := strings.TrimSpace(in.UserAgent)
+	l := tvboxLive{ID: tvboxLiveKey(u), Name: tvFirst(in.Name, "直播"), URL: u, UserAgent: ua}
+	if _, err := t.loadLive(ctx, tvbox.LiveSource{Name: l.Name, URL: l.URL, Headers: liveHeaders(l.UserAgent)}); err != nil {
 		return TVSourceAdded{}, err
 	}
 	t.mu.Lock()
 	lives := append([]tvboxLive(nil), t.lives...)
-	t.mu.Unlock()
+	var prevKeys []string
 	replaced := false
 	for i := range lives {
 		if lives[i].ID == l.ID {
+			prev := lives[i]
+			prevKey := liveSourceKey(tvbox.LiveSource{Name: prev.Name, URL: prev.URL, Headers: liveHeaders(prev.UserAgent)})
+			newKey := liveSourceKey(tvbox.LiveSource{Name: l.Name, URL: l.URL, Headers: liveHeaders(l.UserAgent)})
+			if prevKey != newKey {
+				prevKeys = append(prevKeys, prevKey)
+			}
 			lives[i], replaced = l, true
 		}
 	}
+	for _, k := range prevKeys {
+		delete(t.liveData, k)
+	}
+	t.mu.Unlock()
 	if !replaced {
 		lives = append(lives, l)
 	}

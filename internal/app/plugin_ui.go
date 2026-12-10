@@ -2,13 +2,161 @@ package app
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/plugin"
 )
+
+type radioCoverPalette struct {
+	from   ui.Color
+	to     ui.Color
+	accent ui.Color
+}
+
+var radioCoverPalettes = []radioCoverPalette{
+	{from: ui.Hex("#0C3B4E"), to: ui.Hex("#0F766E"), accent: ui.Hex("#5EEAD4")},
+	{from: ui.Hex("#451A03"), to: ui.Hex("#B45309"), accent: ui.Hex("#FCD34D")},
+	{from: ui.Hex("#1E1B4B"), to: ui.Hex("#4338CA"), accent: ui.Hex("#A5B4FC")},
+	{from: ui.Hex("#4C0519"), to: ui.Hex("#BE123C"), accent: ui.Hex("#FDA4AF")},
+	{from: ui.Hex("#064E3B"), to: ui.Hex("#047857"), accent: ui.Hex("#6EE7B7")},
+	{from: ui.Hex("#3B0764"), to: ui.Hex("#7E22CE"), accent: ui.Hex("#D8B4FE")},
+	{from: ui.Hex("#0F172A"), to: ui.Hex("#0369A1"), accent: ui.Hex("#7DD3FC")},
+	{from: ui.Hex("#431407"), to: ui.Hex("#C2410C"), accent: ui.Hex("#FDBA74")},
+}
+
+func isRadioPlugin(p *pluginApp) bool {
+	return p != nil && (p.manifest.EffectiveGroup() == plugin.GroupReadListen || p.id == "radio")
+}
+
+func isRadioCard(p *pluginApp, card plugin.CatalogCard) bool {
+	return strings.EqualFold(strings.TrimSpace(card.ContentKind), "radio") || isRadioPlugin(p)
+}
+
+func radioCoverPaletteFor(id, title string) radioCoverPalette {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(title))
+	return radioCoverPalettes[int(h.Sum32())%len(radioCoverPalettes)]
+}
+
+func radioCoverMonogram(title string) string {
+	s := strings.TrimSpace(title)
+	if s == "" {
+		return "FM"
+	}
+	upper := strings.ToUpper(s)
+	// Match well-known broadcast call-signs first (e.g. CNR-1, CCTV, NHK, BBC, RTHK, CRI, VOA, NPR).
+	if strings.HasPrefix(upper, "CNR") {
+		rest := strings.TrimLeft(upper[3:], "-_ ")
+		digits := ""
+		for _, r := range rest {
+			if r >= '0' && r <= '9' && len(digits) < 2 {
+				digits += string(r)
+			} else {
+				break
+			}
+		}
+		if digits != "" {
+			return "CNR-" + digits
+		}
+		return "CNR"
+	}
+	for _, sign := range []string{"CCTV", "RTHK", "NHK", "BBC", "CRI", "VOA", "NPR"} {
+		if strings.HasPrefix(upper, sign) {
+			return sign
+		}
+	}
+
+	// Leading ASCII alphanumeric token (e.g. WKDM, KEXP, 891, AsiaFM -> ASIA).
+	runes := []rune(s)
+	if len(runes) > 0 && runes[0] < 128 && (unicode.IsLetter(runes[0]) || unicode.IsDigit(runes[0])) {
+		var tok []rune
+		for _, r := range runes {
+			if r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+				tok = append(tok, unicode.ToUpper(r))
+				if len(tok) == 4 {
+					break
+				}
+			} else {
+				break
+			}
+		}
+		if len(tok) >= 2 {
+			return string(tok)
+		}
+	}
+
+	// Prefer the first 2 Han characters for CJK station names (e.g. "怀集", "第一", "清晨").
+	var han []rune
+	for _, r := range runes {
+		if unicode.Is(unicode.Han, r) {
+			han = append(han, r)
+			if len(han) == 2 {
+				return string(han)
+			}
+		}
+	}
+	if len(han) > 0 {
+		return string(han)
+	}
+
+	var fallback []rune
+	for _, r := range runes {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			fallback = append(fallback, unicode.ToUpper(r))
+			if len(fallback) == 3 {
+				break
+			}
+		}
+	}
+	if len(fallback) > 0 {
+		return string(fallback)
+	}
+	return "FM"
+}
+
+func renderRadioProceduralCover(c *ui.Context, key string, card plugin.CatalogCard, size float32, compact bool) {
+	title := pluginFirstNonEmpty(card.Title, card.ID)
+	cp := radioCoverPaletteFor(card.ID, title)
+	mono := radioCoverMonogram(title)
+	ringOuter := max(48, size*0.82)
+	ringInner := max(32, size*0.58)
+	fontSize := min(float32(30), max(float32(18), size*0.18))
+	if len([]rune(mono)) >= 4 {
+		fontSize = min(float32(23), max(float32(14), size*0.145))
+	}
+	if compact {
+		fontSize = min(float32(22), max(float32(14), size*0.24))
+		if len([]rune(mono)) >= 4 {
+			fontSize = min(float32(16), max(float32(11), size*0.18))
+		}
+	}
+
+	ui.Box(c.Key(key+":radio-art")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
+		Gradient(cp.from, cp.to, 135).PassThrough().Children(func() {
+		ui.Box(c).Absolute().Size(ringOuter, ringOuter).Radius(ringOuter/2).
+			Border(1, ui.RGBA(255, 255, 255, 0.11)).PassThrough()
+		ui.Box(c).Absolute().Size(ringInner, ringInner).Radius(ringInner/2).
+			Border(1, cp.accent.Alpha(0.24)).PassThrough()
+		ui.Column(c).Center().Gap(onOff(compact, float32(2), 4)).PaddingX(8).PassThrough().Children(func() {
+			rawText(c, mono).FontSize(fontSize).FontWeight(800).TextColor(white).SingleLine().PassThrough()
+			if !compact {
+				sub := strings.TrimSpace(card.Area)
+				if sub != "" && len([]rune(sub)) <= 8 {
+					rawText(c, sub).FontSize(10.5).FontWeight(600).TextColor(cp.accent.Alpha(0.92)).SingleLine().PassThrough()
+				} else {
+					ui.Text(c, tl("FM · LIVE")).FontSize(10.5).FontWeight(600).TextColor(cp.accent.Alpha(0.92)).SingleLine().PassThrough()
+				}
+			}
+		})
+	})
+}
 
 const (
 	pluginMaxContentW = 1500
@@ -98,7 +246,8 @@ func (a *app) pluginDock(c *ui.Context, p *pluginApp, winH float32) {
 		case pluginRootHome:
 			items = append(items, pluginDockItem{key: "home", icon: iconCompass, label: "推荐", root: pluginRootHome})
 		case pluginRootCatalog:
-			items = append(items, pluginDockItem{key: "catalog", icon: iconGrid, label: "影视库", root: pluginRootCatalog})
+			catLbl := onOff(isRadioPlugin(p), "电台库", "影视库")
+			items = append(items, pluginDockItem{key: "catalog", icon: iconGrid, label: catLbl, root: pluginRootCatalog})
 		case pluginRootShortDrama:
 			items = append(items, pluginDockItem{key: "short", icon: iconDrama, label: "短剧", root: pluginRootShortDrama})
 		case pluginRootCalendar:
@@ -505,7 +654,11 @@ func (a *app) pluginPosterCard(
 	onPick func(plugin.CatalogCard),
 ) {
 	title := pluginFirstNonEmpty(card.Title, card.ID)
+	isRadio := isRadioCard(p, card)
 	posterH := cardW * 1.42
+	if isRadio {
+		posterH = cardW
+	}
 	btn := ui.ButtonBase(c.Key(key)).Column().Width(cardW).Gap(7).AlignItems(ui.Stretch).
 		FocusRing(false).Label(rawStr(title))
 	hovered := btn.Hovered()
@@ -516,10 +669,14 @@ func (a *app) pluginPosterCard(
 			poster.Shadow(0, 10, 24, -8, pal.cardShadow)
 		}
 		poster.Children(func() {
+			var bmp *ui.Bitmap
 			if p != nil && p.img != nil && card.PosterURL != "" {
-				if bmp := p.img.getSized(card.PosterURL, coverEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
-				}
+				bmp = p.img.getSized(card.PosterURL, coverEdge)
+			}
+			if bmp != nil {
+				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+			} else if isRadio {
+				renderRadioProceduralCover(c, key, card, cardW, false)
 			}
 			if kindLbl := pluginKindLabel(card.ContentKind); kindLbl != "" {
 				ui.Row(c).Absolute().Top(8).Left(8).Height(20).PaddingX(7).Radius(5).
@@ -583,7 +740,9 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 		TrackScroll(&p.homeScroll).Children(func() {
 		ui.Row(c.Key(prefix + "-home-head")).AlignItems(ui.Center).Children(func() {
 			sub := "热播影视精选与你的续看片单"
-			if p.hasCap(plugin.CapShortDrama) {
+			if isRadioPlugin(p) {
+				sub = "全球直播电台精选与最近收听"
+			} else if p.hasCap(plugin.CapShortDrama) {
 				sub = "热播电影、剧集、动漫、短剧与你的续看片单"
 			}
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
@@ -603,7 +762,8 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 		a.pluginErrorBanner(c, prefix+":home", p.homeErr, func() { a.pluginLoadHomeFor(p, false) })
 
 		if p.homeLoading && len(p.homeSections) == 0 {
-			ui.Text(c, tl("正在加载推荐片单…")).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
+			loadMsg := onOff(isRadioPlugin(p), "正在加载推荐电台…", "正在加载推荐片单…")
+			ui.Text(c, tl(loadMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
 		if p.homeLoaded && len(p.homeSections) == 0 && p.homeErr == "" {
@@ -629,9 +789,10 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 
 func (a *app) pluginContinueWatchingRail(c *ui.Context, p *pluginApp, entries []plugin.HistoryEntry, cardW float32) {
 	prefix := "pl-" + p.id
+	railTitle := onOff(isRadioPlugin(p), "最近收听", "继续观看")
 	ui.Column(c.Key(prefix + "-continue-rail")).Gap(10).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("继续观看")).FontSize(16.5).FontWeight(700).TextColor(pal.strong).Grow(1)
+			ui.Text(c, tl(railTitle)).FontSize(16.5).FontWeight(700).TextColor(pal.strong).Grow(1)
 		})
 		ui.Row(c).Gap(pluginPosterGap).AlignItems(ui.Start).Children(func() {
 			for i, entry := range entries {
@@ -710,11 +871,13 @@ func (a *app) pluginCatalogView(c *ui.Context, p *pluginApp) {
 		a.pluginErrorBanner(c, prefix+":catalog", p.catalog.err, func() { a.pluginLoadCatalogFor(p, false) })
 
 		if p.catalog.loading && len(p.catalog.items) == 0 {
-			ui.Text(c, tl("正在检索影视库…")).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
+			loadMsg := onOff(isRadioPlugin(p), "正在检索电台库…", "正在检索影视库…")
+			ui.Text(c, tl(loadMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
 		if p.catalog.loaded && len(p.catalog.items) == 0 && p.catalog.err == "" {
-			ui.Text(c, tl("没有符合筛选条件的影视")).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
+			emptyMsg := onOff(isRadioPlugin(p), "没有符合筛选条件的电台", "没有符合筛选条件的影视")
+			ui.Text(c, tl(emptyMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
 
@@ -963,7 +1126,11 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 		ui.Row(c.Key(prefix + "-search-head")).AlignItems(ui.Center).Gap(10).Children(func() {
 			rawText(c, pg.query).FontSize(18.5).FontWeight(700).TextColor(pal.strong).SingleLine().Shrink(1).MinWidth(0)
 			if l.loaded {
-				ui.Text(c, tl(fmt.Sprintf("共找到 %d 部相关影视", len(l.items)))).FontSize(12.5).TextColor(pal.muted)
+				foundMsg := fmt.Sprintf("共找到 %d 部相关影视", len(l.items))
+				if isRadioPlugin(p) {
+					foundMsg = fmt.Sprintf("共找到 %d 个相关电台", len(l.items))
+				}
+				ui.Text(c, tl(foundMsg)).FontSize(12.5).TextColor(pal.muted)
 			}
 			ui.Box(c).Grow(1)
 			if hasAI {
@@ -983,11 +1150,15 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 		a.pluginErrorBanner(c, prefix+":search", l.err, func() { a.pluginLoadSearchPage(p, pg, false) })
 
 		if l.loading && len(l.items) == 0 {
-			ui.Text(c, tl("正在搜索片库…")).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
+			searchLoad := onOff(isRadioPlugin(p), "正在搜索电台库…", "正在搜索片库…")
+			ui.Text(c, tl(searchLoad)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}
 		if l.loaded && len(l.items) == 0 && l.err == "" {
 			emptyMsg := onOff(hasAI, "没有找到匹配的影视，可点击右上角「改用 AI 智能找片」试试剧情检索", "没有找到匹配的影视")
+			if isRadioPlugin(p) {
+				emptyMsg = "没有找到匹配的电台"
+			}
 			ui.Text(c, tl(emptyMsg)).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
 			return
 		}

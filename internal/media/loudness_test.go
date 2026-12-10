@@ -209,8 +209,8 @@ func TestScalarLeveler(t *testing.T) {
 	if got := s.EffectiveVolume(1, true); math.Abs(got-nominal) > 1e-9 {
 		t.Errorf("no metadata: volume %v, want nominal %v", got, nominal)
 	}
-	// When levelling is enabled without metadata, user gain > 1 consumes the
-	// -6 dB headroom smoothly up to full scale 1.0.
+	// When levelling is enabled without metadata, volume stays at full scale
+	// (no static headroom cut) and clamps cleanly at 1.0 for boost values > 1.
 	if got := s.EffectiveVolume(2.0, true); got < 0.99 || got > 1.0 {
 		t.Errorf("no metadata at 200%%: volume %v, want near 1.0", got)
 	}
@@ -221,17 +221,17 @@ func TestScalarLeveler(t *testing.T) {
 	if want := nominal * dbToLinear(LoudnessTargetLUFS+7.5); math.Abs(loud-want) > 1e-9 {
 		t.Errorf("-7.5 LUFS seeded gain %.3f, want %.3f", loud, want)
 	}
-	if quiet <= nominal || quiet > 1 {
-		t.Errorf("-22 LUFS seeded gain %.3f, want in (%.3f, 1]", quiet, nominal)
+	if quiet < nominal || quiet > 1 {
+		t.Errorf("-22 LUFS seeded gain %.3f, want in [%.3f, 1]", quiet, nominal)
 	}
 
 	tick := 50 * time.Millisecond
-	l := NewScalarLeveler(NewLoudnessMeta(-16, 0))
-	for range 4 { // 200 ms of a -4 LUFS blast, which wants 12 dB less
+	l := NewScalarLeveler(NewLoudnessMeta(LoudnessTargetLUFS, 0))
+	for range 5 { // 250 ms of a -4 LUFS blast, which wants 10 dB less
 		l.ObserveLUFS(-4, tick)
 	}
-	if cut := linearToDB(l.Gain() / nominal); cut > -8 {
-		t.Errorf("ObserveLUFS: 200 ms of a 12 dB blast cut %.2f dB, want at least 8", cut)
+	if cut := linearToDB(l.Gain() / nominal); cut > -7 {
+		t.Errorf("ObserveLUFS: 250 ms of a 10 dB blast cut %.2f dB, want at least 7", cut)
 	}
 	held := l.Gain()
 	for range 100 {
@@ -241,12 +241,13 @@ func TestScalarLeveler(t *testing.T) {
 		t.Errorf("ObserveLUFS: silence moved gain %v → %v", held, l.Gain())
 	}
 
-	pk := NewScalarLeveler(NewLoudnessMeta(-16, 0))
-	for range 4 { // full-scale peaks read as a -12 LUFS stream: a gain of -10 dB
+	pk := NewScalarLeveler(NewLoudnessMeta(LoudnessTargetLUFS, 0))
+	for range 6 { // 300 ms of full-scale peaks read as a -12 LUFS stream
 		pk.ObservePeak(1.0, tick)
 	}
-	if got := linearToDB(pk.Gain()); math.Abs(got+10) > 1 {
-		t.Errorf("ObservePeak: gain %.2f dB after 200 ms of full-scale peaks, want -10 ± 1", got)
+	wantPeakDB := scalarGainDB(-scalarCrestDB)
+	if got := linearToDB(pk.Gain()); math.Abs(got-wantPeakDB) > 0.5 {
+		t.Errorf("ObservePeak: gain %.2f dB after 300 ms of full-scale peaks, want %.1f ± 0.5", got, wantPeakDB)
 	}
 	held = pk.Gain()
 	for range 100 {
@@ -254,6 +255,47 @@ func TestScalarLeveler(t *testing.T) {
 	}
 	if pk.Gain() != held {
 		t.Errorf("ObservePeak: silence moved gain %v → %v", held, pk.Gain())
+	}
+}
+
+// Regression for #464: enabling 音量均衡 on Windows (ScalarLeveler) must not
+// crush normal -14 LUFS, quiet, or unmeasured desktop streams, and toggling it
+// off must not cause a jarring volume jump on normal content.
+func TestLoudnessNormDoesNotCrushNormalDesktopAudio(t *testing.T) {
+	t.Parallel()
+	const userVol = 0.8
+
+	for _, tc := range []struct {
+		name string
+		meta LoudnessMeta
+	}{
+		{"unmeasured", LoudnessMeta{}},
+		{"standard_-14_LUFS", NewLoudnessMeta(-14.0, 0.9)},
+		{"moderate_-16_LUFS", NewLoudnessMeta(-16.0, 0.8)},
+		{"quiet_-22_LUFS", NewLoudnessMeta(-22.0, 0.4)},
+	} {
+		s := NewScalarLeveler(tc.meta)
+		off := s.EffectiveVolume(userVol, false)
+		on := s.EffectiveVolume(userVol, true)
+		if math.Abs(on-off) > 1e-9 {
+			t.Errorf("%s: EffectiveVolume(on)=%.4f vs off=%.4f (%.2f dB drop), want 0 dB drop", tc.name, on, off, linearToDB(on/off))
+		}
+	}
+
+	// Loud -6 LUFS streams are still attenuated cleanly down to -14 LUFS (-8 dB).
+	loud := NewScalarLeveler(NewLoudnessMeta(-6.0, 1.0))
+	gotDB := linearToDB(loud.EffectiveVolume(userVol, true) / userVol)
+	if math.Abs(gotDB-(-8.0)) > 0.1 {
+		t.Errorf("loud -6 LUFS stream gain = %+.2f dB, want -8.0 dB", gotDB)
+	}
+
+	// Normal speech/video peaking at -2 dBFS (~ -14 LUFS) stays at full volume under WASAPI peak metering.
+	metered := NewScalarLeveler(LoudnessMeta{})
+	for range 60 {
+		metered.ObservePeak(dbToLinear(-2.0), 50*time.Millisecond)
+	}
+	if got := metered.EffectiveVolume(userVol, true); math.Abs(got-userVol) > 0.02 {
+		t.Errorf("metered -2 dBFS stream volume = %.4f, want ~%.4f", got, userVol)
 	}
 }
 
