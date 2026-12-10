@@ -1,13 +1,15 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Root Coordinate Space Bridge
+// MARK: - Root Window Host Environment Flag
 
 private struct DuoHasRootCoordinateSpaceKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
 extension EnvironmentValues {
+    /// Indicates whether the view hierarchy is hosted inside `DuoHingeHost`, guaranteeing
+    /// that `.global` window coordinates align with `DuoHingeHostViewController`'s root-window crease frames.
     var duoHasRootCoordinateSpace: Bool {
         get { self[DuoHasRootCoordinateSpaceKey.self] }
         set { self[DuoHasRootCoordinateSpaceKey.self] = newValue }
@@ -69,7 +71,10 @@ private struct DuoChromePreferencesModifier: ViewModifier {
     func body(content: Content) -> some View {
         let prefs = chromeState.preferences
         let base = content
-            .preferredColorScheme(prefs.statusBarStyle == .darkContent ? .light : .dark)
+            .background(
+                Color.clear
+                    .preferredColorScheme(prefs.statusBarStyle == .darkContent ? .light : .dark)
+            )
             .statusBarHidden(prefs.prefersStatusBarHidden)
             .persistentSystemOverlays(prefs.prefersHomeIndicatorAutoHidden ? .hidden : .automatic)
             .defersSystemGestures(on: prefs.deferSystemGestures ? .all : [])

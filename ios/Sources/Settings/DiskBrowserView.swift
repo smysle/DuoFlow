@@ -101,7 +101,7 @@ public struct DiskBrowserView: View {
         }
         .background(canvasBackground)
         .tint(accentColor)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .task {
             await loadDisks()
             reconcileInitialDisk()
@@ -212,13 +212,11 @@ public struct DiskBrowserView: View {
                                             .foregroundStyle(DuoTheme.textPrimary)
                                             .lineLimit(1)
                                         if !disk.kind.isEmpty {
-                                            Text(disk.kind.uppercased())
-                                                .font(.caption2.weight(.medium))
-                                                .foregroundStyle(DuoTheme.textSecondary)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Capsule().fill(DuoTheme.surfaceElevated))
-                                                .fixedSize(horizontal: true, vertical: false)
+                                            DuoTagBadge(
+                                                disk.kind.uppercased(),
+                                                font: .caption2.weight(.medium),
+                                                horizontalPadding: 6
+                                            )
                                         }
                                     }
                                     Text(disk.url)
@@ -332,21 +330,22 @@ public struct DiskBrowserView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { index, node in
-                            if index > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(DuoTheme.textTertiary)
-                            }
                             let isCurrent = index == breadcrumbs.count - 1
-                            Button {
-                                guard !isCurrent else { return }
-                                jumpToBreadcrumb(index: index, disk: disk)
-                            } label: {
-                                Text(node.title)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 160)
+                            HStack(spacing: 6) {
+                                if index > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(DuoTheme.textTertiary)
+                                }
+                                Button {
+                                    guard !isCurrent else { return }
+                                    jumpToBreadcrumb(index: index, disk: disk)
+                                } label: {
+                                    Text(node.title)
+                                        .frame(maxWidth: 160)
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: isCurrent, accent: accentColor, compact: true))
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: isCurrent, accent: accentColor, compact: true))
                             .id(node.id)
                         }
                     }
@@ -393,13 +392,11 @@ public struct DiskBrowserView: View {
                         .foregroundStyle(canTap ? DuoTheme.textPrimary : DuoTheme.textTertiary)
                         .lineLimit(2)
                     if !entry.isDir && entry.size > 0 {
-                        Text(DuoFormatters.bytes(entry.size))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(DuoTheme.textSecondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(DuoTheme.surfaceElevated))
-                            .fixedSize(horizontal: true, vertical: false)
+                        DuoTagBadge(
+                            DuoFormatters.bytes(entry.size),
+                            font: .caption2.monospacedDigit(),
+                            horizontalPadding: 6
+                        )
                     }
                 }
 

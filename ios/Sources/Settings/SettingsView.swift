@@ -268,7 +268,7 @@ public struct SettingsView: View {
         adaptiveContent
             .background(canvasBackground.ignoresSafeArea())
             .tint(activeAccent)
-            .preferredColorScheme(.dark)
+            .environment(\.colorScheme, .dark)
             .onAppear {
                 proxyDraft = settings.proxyUrl
                 if crashReport != nil {
@@ -485,6 +485,9 @@ public struct SettingsView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
+            }
+            .onAppear {
+                proxy.scrollTo(selectedCategory, anchor: .center)
             }
             .onChange(of: selectedCategory) { _, next in
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -913,14 +916,13 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textTertiary)
             } else {
-                DanmakuChipFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                WrappingChipFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                     ForEach(settings.danmakuBlock, id: \.self) { keyword in
                         Button {
                             removeDanmakuBlockKeyword(keyword)
                         } label: {
                             HStack(spacing: 4) {
                                 Text(keyword)
-                                    .lineLimit(1)
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(DuoTheme.textSecondary)
@@ -1164,23 +1166,14 @@ public struct SettingsView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(DuoTheme.textPrimary)
                             .lineLimit(1)
-                        Text(plugin.builtin ? "内置" : "扩展")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(plugin.builtin ? DuoTheme.textSecondary : pluginAccent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule().fill(plugin.builtin ? DuoTheme.surfaceElevated : pluginAccent.opacity(0.18))
-                            )
-                            .fixedSize()
+                        DuoTagBadge(
+                            plugin.builtin ? "内置" : "扩展",
+                            foreground: plugin.builtin ? DuoTheme.textSecondary : pluginAccent,
+                            background: plugin.builtin ? DuoTheme.surfaceElevated : pluginAccent.opacity(0.18),
+                            horizontalPadding: 6
+                        )
                         if plugin.isVertical {
-                            Text("竖屏")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(DuoTheme.surfaceElevated))
-                                .fixedSize()
+                            DuoTagBadge("竖屏", font: .caption2.weight(.medium), horizontalPadding: 6)
                         }
                     }
 
@@ -1210,12 +1203,7 @@ public struct SettingsView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(plugin.capabilities, id: \.self) { cap in
-                            Text(cap)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(DuoTheme.surfaceElevated))
+                            DuoTagBadge(cap, font: .caption2.monospaced(), verticalPadding: 3)
                         }
                     }
                 }
@@ -1469,25 +1457,25 @@ public struct SettingsView: View {
                 Spacer(minLength: 8)
 
                 if signedIn {
-                    Text("已登录")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(DuoTheme.ok)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(DuoTheme.ok.opacity(0.16)))
-                        .fixedSize()
+                    DuoTagBadge(
+                        "已登录",
+                        foreground: DuoTheme.ok,
+                        background: DuoTheme.ok.opacity(0.16),
+                        horizontalPadding: 8,
+                        verticalPadding: 3
+                    )
                 } else if needsLogin {
-                    Text("需登录")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(DuoTheme.warning)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
-                        .fixedSize()
+                    DuoTagBadge(
+                        "需登录",
+                        foreground: DuoTheme.warning,
+                        background: DuoTheme.warning.opacity(0.16),
+                        horizontalPadding: 8,
+                        verticalPadding: 3
+                    )
                 }
             }
 
-            DanmakuChipFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+            WrappingChipFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 if webSite != nil {
                     Button {
                         onOpenWebLogin(mode)
@@ -1575,13 +1563,12 @@ public struct SettingsView: View {
                             .foregroundStyle(activeAccent)
                             .fontWeight(.semibold)
                         if postureStore.simulatedPostureOverride != nil {
-                            Text("模拟")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(DuoTheme.warning)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(DuoTheme.warning.opacity(0.18)))
-                                .fixedSize()
+                            DuoTagBadge(
+                                "模拟",
+                                foreground: DuoTheme.warning,
+                                background: DuoTheme.warning.opacity(0.18),
+                                horizontalPadding: 6
+                            )
                         }
                     }
                 }
@@ -1621,7 +1608,7 @@ public struct SettingsView: View {
                         .fontWeight(.semibold)
                 }
 
-                LabeledContent("屏幕尺寸") {
+                LabeledContent("窗口尺寸") {
                     Text("\(Int(metrics.containerSize.width.rounded())) × \(Int(metrics.containerSize.height.rounded())) pt")
                         .monospacedDigit()
                 }
@@ -1903,11 +1890,49 @@ public struct SettingsView: View {
     }
 }
 
-// MARK: - Wrapping Chip Flow Layout for Danmaku Blocklist
+// MARK: - Wrapping Chip Flow Layout
 
-private struct DanmakuChipFlowLayout: Layout {
+private struct WrappingChipFlowLayout: Layout {
     let horizontalSpacing: CGFloat
     let verticalSpacing: CGFloat
+
+    private struct Arrangement {
+        let frames: [CGRect]
+        let size: CGSize
+    }
+
+    private func arrange(maxWidth: CGFloat, subviews: Subviews) -> Arrangement {
+        let hasFiniteWidth = maxWidth.isFinite
+        let limitWidth = hasFiniteWidth ? max(0, maxWidth) : CGFloat.infinity
+        let subviewProposal = ProposedViewSize(width: hasFiniteWidth ? limitWidth : nil, height: nil)
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var measuredMaxWidth: CGFloat = 0
+        var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+
+        for subview in subviews {
+            let rawSize = subview.sizeThatFits(subviewProposal)
+            let clampedWidth = hasFiniteWidth ? min(rawSize.width, limitWidth) : rawSize.width
+            let size = CGSize(width: clampedWidth, height: rawSize.height)
+            if currentX > 0 && currentX + size.width > limitWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: currentX, y: currentY), size: size))
+            measuredMaxWidth = max(measuredMaxWidth, currentX + size.width)
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+
+        let resolvedWidth = hasFiniteWidth ? limitWidth : measuredMaxWidth
+        return Arrangement(
+            frames: frames,
+            size: CGSize(width: resolvedWidth, height: currentY + rowHeight)
+        )
+    }
 
     func sizeThatFits(
         proposal: ProposedViewSize,
@@ -1915,30 +1940,7 @@ private struct DanmakuChipFlowLayout: Layout {
         cache: inout ()
     ) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
-        let subviewProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var measuredMaxWidth: CGFloat = 0
-
-        for subview in subviews {
-            let rawSize = subview.sizeThatFits(subviewProposal)
-            let clampedWidth = maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width
-            let size = CGSize(width: clampedWidth, height: rawSize.height)
-            if currentX > 0 && currentX + size.width > maxWidth {
-                currentX = 0
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            measuredMaxWidth = max(measuredMaxWidth, currentX + size.width)
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
-        }
-
-        return CGSize(
-            width: proposal.width ?? measuredMaxWidth,
-            height: currentY + rowHeight
-        )
+        return arrange(maxWidth: maxWidth, subviews: subviews).size
     }
 
     func placeSubviews(
@@ -1947,28 +1949,13 @@ private struct DanmakuChipFlowLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) {
-        let maxWidth = bounds.width
-        let subviewProposal = ProposedViewSize(width: maxWidth, height: nil)
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let rawSize = subview.sizeThatFits(subviewProposal)
-            let clampedWidth = min(rawSize.width, bounds.width)
-            let size = CGSize(width: clampedWidth, height: rawSize.height)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
-                currentX = bounds.minX
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
+        let arrangement = arrange(maxWidth: bounds.width, subviews: subviews)
+        for (subview, frame) in zip(subviews, arrangement.frames) {
             subview.place(
-                at: CGPoint(x: currentX, y: currentY),
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                 anchor: .topLeading,
-                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
+                proposal: ProposedViewSize(width: frame.width, height: frame.height)
             )
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
         }
     }
 }
@@ -1988,6 +1975,7 @@ private struct InstallPluginSheet: View {
     @State private var isValidJSON: Bool = false
     @State private var isInstalling: Bool = false
     @State private var errorMessage: String = ""
+    @FocusState private var isEditorFocused: Bool
 
     private var trimmedText: String {
         bundleText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2018,6 +2006,7 @@ private struct InstallPluginSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                             .scrollContentBackground(.hidden)
+                            .focused($isEditorFocused)
                     }
 
                     HStack {
@@ -2101,10 +2090,15 @@ private struct InstallPluginSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("安装") {
-                        Task { await submitInstall() }
+                    if isInstalling {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button("安装") {
+                            Task { await submitInstall() }
+                        }
+                        .disabled(!isValidJSON)
                     }
-                    .disabled(isInstalling || !isValidJSON)
                 }
             }
             .onChange(of: bundleText) { _, newValue in
@@ -2121,6 +2115,7 @@ private struct InstallPluginSheet: View {
     @MainActor
     private func submitInstall() async {
         guard !isInstalling else { return }
+        isEditorFocused = false
         let trimmed = trimmedText
         guard let data = trimmed.data(using: .utf8),
               (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] != nil else {

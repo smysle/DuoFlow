@@ -767,6 +767,20 @@ internal struct MediaCardCoverView: View {
         return nil
     }
 
+    private var bottomLeadingEpisodeBadge: String? {
+        guard showBottomLeadingBadge,
+              showTopTrailingBadge,
+              card.score.isEmpty,
+              effectiveTopBadge != nil else {
+            return nil
+        }
+        return episodeTag
+    }
+
+    private var showsBottomLeadingOverlay: Bool {
+        (showBottomLeadingBadge && !card.score.isEmpty) || bottomLeadingEpisodeBadge != nil
+    }
+
     private var progressFraction: CGFloat? {
         guard card.progressSec > 0, card.durationSec > 0 else { return nil }
         return min(1.0, max(0.02, CGFloat(card.progressSec) / CGFloat(card.durationSec)))
@@ -784,7 +798,7 @@ internal struct MediaCardCoverView: View {
                 )
             }
             .overlay(alignment: .bottom) {
-                if (showBottomLeadingBadge && !card.score.isEmpty) || bottomTrailingBadge != nil || progressFraction != nil {
+                if showsBottomLeadingOverlay || bottomTrailingBadge != nil || progressFraction != nil {
                     LinearGradient(
                         colors: [.clear, Color.black.opacity(0.72)],
                         startPoint: .top,
@@ -847,23 +861,21 @@ internal struct MediaCardCoverView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if showBottomLeadingBadge {
-                    if !card.score.isEmpty {
-                        HStack(spacing: 2) {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 9))
-                            Text(card.score)
-                                .font(.caption2.weight(.bold))
-                        }
-                        .foregroundStyle(DuoTheme.ratingGold)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.black.opacity(0.62)))
-                        .padding(6)
-                    } else if effectiveTopBadge != nil, let ep = episodeTag {
-                        badgePill(text: ep, fill: Color.black.opacity(0.62))
-                            .padding(6)
+                if showBottomLeadingBadge && !card.score.isEmpty {
+                    HStack(spacing: 2) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9))
+                        Text(card.score)
+                            .font(.caption2.weight(.bold))
                     }
+                    .foregroundStyle(DuoTheme.ratingGold)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(6)
+                } else if let ep = bottomLeadingEpisodeBadge {
+                    badgePill(text: ep, fill: Color.black.opacity(0.62))
+                        .padding(6)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -920,6 +932,7 @@ public struct MediaCardTile: View {
     public var sourceLabel: String?
     public var onAccentColor: Color?
     public var showTopTrailingBadge: Bool
+    public var showBottomLeadingBadge: Bool
     public var subtitleOverride: String?
     public var bottomTrailingBadgeOverride: String?
     public var onTap: () -> Void
@@ -934,6 +947,7 @@ public struct MediaCardTile: View {
         sourceLabel: String? = nil,
         onAccentColor: Color? = nil,
         showTopTrailingBadge: Bool = true,
+        showBottomLeadingBadge: Bool = true,
         subtitleOverride: String? = nil,
         bottomTrailingBadgeOverride: String? = nil,
         onTap: @escaping () -> Void
@@ -947,6 +961,7 @@ public struct MediaCardTile: View {
         self.sourceLabel = sourceLabel
         self.onAccentColor = onAccentColor
         self.showTopTrailingBadge = showTopTrailingBadge
+        self.showBottomLeadingBadge = showBottomLeadingBadge
         self.subtitleOverride = subtitleOverride
         self.bottomTrailingBadgeOverride = bottomTrailingBadgeOverride
         self.onTap = onTap
@@ -988,6 +1003,7 @@ public struct MediaCardTile: View {
                     sourceLabel: sourceLabel,
                     onAccentColor: onAccentColor,
                     showTopTrailingBadge: showTopTrailingBadge,
+                    showBottomLeadingBadge: showBottomLeadingBadge,
                     bottomTrailingBadge: bottomTrailingBadge
                 )
                 VStack(alignment: .leading, spacing: 2) {
@@ -1085,7 +1101,7 @@ public struct FeedGridView: View {
         VStack(spacing: 0) {
             if !activeFolderStack.isEmpty {
                 folderBreadcrumbBar
-                Divider().overlay(DuoTheme.stroke)
+                Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
             }
 
             feedBody(channel: channel)
@@ -1380,7 +1396,6 @@ public struct FeedGridView: View {
                 }
             } label: {
                 Label("沉浸刷", systemImage: "flame.fill")
-                    .lineLimit(1)
             }
             .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
             .fixedSize(horizontal: true, vertical: false)
@@ -1398,9 +1413,8 @@ public struct FeedGridView: View {
     }
 
     private func heroCardBanner(hero: MediaCard, contextList: [MediaCard]) -> some View {
-        let isCompactLandscape = !metrics.isRegularHeight && metrics.containerSize.width > metrics.containerSize.height
         let heroHeight: CGFloat = {
-            if isCompactLandscape {
+            if metrics.isCompactLandscape {
                 let baseHeight = metrics.contentSize.height > 0 ? metrics.contentSize.height : metrics.containerSize.height
                 return min(185, max(120, baseHeight * 0.42))
             }

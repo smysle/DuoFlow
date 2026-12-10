@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 public struct ReaderPreferences: Equatable, Codable, Sendable {
     public var fontSize: CGFloat
@@ -295,6 +296,7 @@ public struct DuoAdaptiveSidebarLayout<Sidebar: View, TopBar: View, Detail: View
             // Slot 2: Hairline divider.
             Rectangle()
                 .fill(DuoTheme.stroke)
+                .ignoresSafeArea(edges: isSideBySide ? [] : .horizontal)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
@@ -408,5 +410,184 @@ private struct DuoAdaptiveSidebarEngine: Layout {
             // Slot 1: Hidden sidebar
             subviews[1].place(at: .zero, anchor: .topLeading, proposal: .zero)
         }
+    }
+}
+
+// MARK: - Shared Status / Tag Capsule Badge
+
+/// Compact non-wrapping capsule tag badge shared across Settings, TVBox, Disk, Companion, and Auth views.
+public struct DuoTagBadge: View {
+    public let text: String
+    public var foreground: Color
+    public var background: Color
+    public var font: Font
+    public var horizontalPadding: CGFloat
+    public var verticalPadding: CGFloat
+
+    public init(
+        _ text: String,
+        foreground: Color = DuoTheme.textSecondary,
+        background: Color = DuoTheme.surfaceElevated,
+        font: Font = .caption2.weight(.semibold),
+        horizontalPadding: CGFloat = 7,
+        verticalPadding: CGFloat = 2
+    ) {
+        self.text = text
+        self.foreground = foreground
+        self.background = background
+        self.font = font
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+    }
+
+    public var body: some View {
+        Text(text)
+            .font(font)
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(Capsule().fill(background))
+    }
+}
+
+// MARK: - Shared Window Keyboard Overlap Utility
+
+/// Computes software-keyboard overlap against the active application `UIWindowScene` key window,
+/// safely ignoring AirPlay / external display scenes and thin hardware-keyboard shortcut bars.
+@MainActor
+public enum DuoKeyboardMetrics {
+    public static let softwareKeyboardThreshold: CGFloat = 60
+
+    public static func overlapHeight(from notification: Notification) -> CGFloat {
+        guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              !endFrame.isNull,
+              !endFrame.isInfinite,
+              !endFrame.isEmpty
+        else {
+            return 0
+        }
+        let appScenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let activeScene = appScenes.first(where: { $0.activationState == .foregroundActive })
+            ?? appScenes.first
+        guard let activeScene,
+              let window = activeScene.keyWindow ?? activeScene.windows.first
+        else {
+            return 0
+        }
+        let windowFrame = window.convert(endFrame, from: activeScene.screen.coordinateSpace)
+        let intersection = window.bounds.intersection(windowFrame)
+        guard !intersection.isNull,
+              !intersection.isEmpty,
+              intersection.maxY >= window.bounds.maxY - 4
+        else {
+            return 0
+        }
+        return intersection.height > softwareKeyboardThreshold ? intersection.height : 0
+    }
+}
+
+// MARK: - Shared Left-Edge Interactive Swipe-Back Modifier
+
+private enum DuoEdgeSwipeLatch {
+    case undecided
+    case tracking
+    case ignored
+}
+
+/// Interactive left-bezel swipe-back gesture isolated inside a `ViewModifier` so 60–120Hz drag
+/// updates only translate the hosted view without re-evaluating the wrapped screen's `body`.
+/// Uses `.global` coordinates (`0...18pt` bezel zone) to avoid colliding with landscape 59pt safe
+/// areas or interior horizontal `ScrollView`s, and keeps the view slid out once committed.
+private struct DuoEdgeSwipeBackModifier: ViewModifier {
+    let enabled: Bool
+    let onDismiss: () -> Void
+
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var dragOffset: CGFloat = 0
+    @State private var latch: DuoEdgeSwipeLatch = .undecided
+    @State private var isDismissCommitted = false
+    @GestureState private var isGestureActive = false
+
+    func body(content: Content) -> some View {
+        ZStack {
+            content
+                .offset(x: layoutDirection == .rightToLeft ? -dragOffset : dragOffset)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                .updating($isGestureActive) { value, state, _ in
+                    if value.startLocation.x >= 0, value.startLocation.x <= 18 {
+                        state = true
+                    }
+                }
+                .onChanged { value in
+                    guard enabled, !isDismissCommitted else { return }
+                    if latch == .undecided {
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if value.startLocation.x >= 0,
+                           value.startLocation.x <= 18,
+                           dx > 0,
+                           dx > abs(dy) * 1.6 {
+                            latch = .tracking
+                        } else {
+                            latch = .ignored
+                        }
+                    }
+                    guard latch == .tracking else { return }
+                    dragOffset = max(0, value.translation.width)
+                }
+                .onEnded { value in
+                    let wasTracking = (latch == .tracking)
+                    latch = .undecided
+                    guard wasTracking, enabled, !isDismissCommitted else {
+                        if !isDismissCommitted {
+                            resetDragOffset()
+                        }
+                        return
+                    }
+                    let dx = value.translation.width
+                    let predicted = value.predictedEndTranslation.width
+                    if dx > 76 || predicted > 130 {
+                        isDismissCommitted = true
+                        onDismiss()
+                    } else {
+                        resetDragOffset()
+                    }
+                },
+            including: enabled ? .all : .subviews
+        )
+        .onChange(of: isGestureActive) { _, active in
+            if !active {
+                latch = .undecided
+                if !isDismissCommitted {
+                    resetDragOffset()
+                }
+            }
+        }
+        .onChange(of: enabled) { _, nowEnabled in
+            if !nowEnabled && !isDismissCommitted {
+                latch = .undecided
+                resetDragOffset()
+            }
+        }
+    }
+
+    private func resetDragOffset() {
+        guard dragOffset != 0 else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            dragOffset = 0
+        }
+    }
+}
+
+public extension View {
+    /// Attaches a window-bezel left-edge swipe-back gesture (`0...18pt` in `.global` coordinates).
+    func duoEdgeSwipeBack(enabled: Bool = true, onDismiss: @escaping () -> Void) -> some View {
+        modifier(DuoEdgeSwipeBackModifier(enabled: enabled, onDismiss: onDismiss))
     }
 }

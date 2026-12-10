@@ -406,8 +406,6 @@ public final class NativeReverseBridge: NSObject {
         activeEvalWebView = nil
         tearDownSlot(directSlot, reason: reason)
         tearDownSlot(proxySlot, reason: reason)
-        webViewHostContainer?.removeFromSuperview()
-        webViewHostContainer = nil
     }
 
     private func tearDownSlot(_ slot: WebViewSlot, reason: Error) {
@@ -579,23 +577,19 @@ public final class NativeReverseBridge: NSObject {
         let container: UIView
         if let existing = webViewHostContainer {
             container = existing
+            if container.frame != Self.webViewHostContainerFrame {
+                container.frame = Self.webViewHostContainerFrame
+            }
         } else {
             let created = UIView(frame: Self.webViewHostContainerFrame)
-            created.clipsToBounds = true
-            created.alpha = 0.01
-            created.isUserInteractionEnabled = false
             created.isAccessibilityElement = false
             created.accessibilityElementsHidden = true
             created.isOpaque = false
-            created.backgroundColor = .clear
             created.autoresizingMask = []
             webViewHostContainer = created
             container = created
         }
 
-        if container.frame != Self.webViewHostContainerFrame {
-            container.frame = Self.webViewHostContainerFrame
-        }
         container.clipsToBounds = true
         container.alpha = 0.01
         container.isUserInteractionEnabled = false

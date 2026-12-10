@@ -11,6 +11,7 @@ public struct ModePickerSheet: View {
     public let onOpenLogin: ((CoreMode) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @State private var sheetWidth: CGFloat = 0
 
     public init(
         modeInfos: [ModeInfo],
@@ -37,8 +38,12 @@ public struct ModePickerSheet: View {
         return visible.isEmpty ? ModeGroup.allCases : visible
     }
 
-    private var effectiveWidth: CGFloat {
+    private var fallbackWidth: CGFloat {
         metrics.contentSize.width > 0 ? metrics.contentSize.width : metrics.containerSize.width
+    }
+
+    private var effectiveWidth: CGFloat {
+        sheetWidth > 0 ? sheetWidth : fallbackWidth
     }
 
     private var isCompactWidth: Bool {
@@ -46,10 +51,15 @@ public struct ModePickerSheet: View {
     }
 
     private var columnCount: Int {
-        if metrics.supportsSideBySide || effectiveWidth >= 620 {
+        if effectiveWidth >= 620 {
             return 3
         }
         return effectiveWidth < 320 ? 1 : 2
+    }
+
+    private func updateSheetWidth(_ width: CGFloat) {
+        guard width > 0, abs(sheetWidth - width) > 0.5 else { return }
+        sheetWidth = width
     }
 
     private func info(for mode: CoreMode) -> ModeInfo {
@@ -95,6 +105,17 @@ public struct ModePickerSheet: View {
                 .padding(16)
             }
             .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            updateSheetWidth(proxy.size.width)
+                        }
+                        .onChange(of: proxy.size.width) { _, newWidth in
+                            updateSheetWidth(newWidth)
+                        }
+                }
+            }
             .navigationTitle("切换平台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -174,9 +195,11 @@ public struct ModePickerSheet: View {
                 ViewThatFits(in: .horizontal) {
                     statusChipRow(info: info, tight: false)
                     statusChipRow(info: info, tight: true)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        statusChipRow(info: info, tight: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
-                .clipped()
             }
             .padding(compact ? 10 : 12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -217,8 +240,6 @@ public struct ModePickerSheet: View {
             if info.isPlugin {
                 statusChip(title: "插件", symbol: "puzzlepiece.extension.fill", color: DuoTheme.accentPurple, tight: tight)
             }
-
-            Spacer(minLength: 0)
         }
     }
 
@@ -234,7 +255,6 @@ public struct ModePickerSheet: View {
         .padding(.horizontal, tight ? 5 : 6)
         .padding(.vertical, 2.5)
         .background(Capsule().fill(color.opacity(0.16)))
-        .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
     }
 }

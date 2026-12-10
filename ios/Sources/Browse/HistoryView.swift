@@ -87,7 +87,7 @@ public struct HistoryView: View {
             contentBody
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .onAppear {
             if isActive && (!hasLoadedOnce || dirtyWhileInactive) {
                 reloadHistory()
@@ -148,7 +148,6 @@ public struct HistoryView: View {
                     showClearAllConfirmation = true
                 }
                 .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, compact: true, destructive: true))
-                .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(isClearingAll)
 
@@ -158,7 +157,6 @@ public struct HistoryView: View {
                     }
                 }
                 .buttonStyle(DuoPillButtonStyle(active: isManaging, accent: DuoTheme.accent, compact: true))
-                .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -356,6 +354,7 @@ public struct HistoryView: View {
                 sourceLabel: modeLabel(for: card.source),
                 onAccentColor: DuoTheme.onAccentColor(for: card.source, modeInfos: modeInfos),
                 showTopTrailingBadge: !isManaging,
+                showBottomLeadingBadge: false,
                 subtitleOverride: resumeSummaryText(for: card),
                 bottomTrailingBadgeOverride: resumeTimestampText(for: card)
             ) {
@@ -370,10 +369,12 @@ public struct HistoryView: View {
                         .font(.title3)
                         .foregroundStyle(DuoTheme.textPrimary, DuoTheme.danger)
                         .shadow(color: .black.opacity(0.4), radius: 4)
+                        .padding(6)
+                        .frame(minWidth: 36, minHeight: 36, alignment: .topTrailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isDeleting || isClearingAll)
-                .padding(6)
             }
         }
     }

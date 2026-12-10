@@ -81,9 +81,7 @@ public struct LongPlayerStage: View {
     @State private var hasConsumedInitialStart: Bool = false
     @State private var lockState: PlayerTouchLock = .open
     @State private var isFullCinema: Bool = false
-    @State private var isFoldedFullscreen: Bool = false
-    @State private var foldedWantsPortraitExit: Bool = false
-    @State private var isObservingDeviceOrientation: Bool = false
+    @State private var landscapeOrientation = PlayerLandscapeOrientationState()
     @State private var useAspectFill: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var selectedSideTab: SideTab = .episodes
@@ -193,19 +191,15 @@ public struct LongPlayerStage: View {
             splitRatio: 0.62
         ).showsSecondary
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
+        let isFolded = !baseSplitShowsSecondary && !metrics.isTabletop
         let isFoldedLandscape = metrics.posture == .folded
             && metrics.containerSize.width > metrics.containerSize.height
             && metrics.containerSize.height > 0
-        let isEffectiveFoldedFullscreen = isFoldedFullscreen || isFoldedLandscape
+        let isEffectiveFoldedFullscreen = landscapeOrientation.isForcedLandscape || isFoldedLandscape
         let isFullscreenActive = (canToggleFullCinema && isFullCinema)
-            || (!baseSplitShowsSecondary && !metrics.isTabletop && isEffectiveFoldedFullscreen)
-        let desiredOrientation: DuoOrientationPreference = {
-            guard !baseSplitShowsSecondary && !metrics.isTabletop else { return .automatic }
-            if isFoldedFullscreen { return .landscape }
-            if foldedWantsPortraitExit { return .portrait }
-            return .automatic
-        }()
-        let isCompactFolded = !baseSplitShowsSecondary && !metrics.isTabletop && !isEffectiveFoldedFullscreen
+            || (isFolded && isEffectiveFoldedFullscreen)
+        let desiredOrientation = landscapeOrientation.desiredOrientation(isFolded: isFolded)
+        let isCompactFolded = isFolded && !isEffectiveFoldedFullscreen
 
         let baseCompactHeight = max(
             180,
@@ -238,7 +232,6 @@ public struct LongPlayerStage: View {
                         minHeight: isCompactFolded ? compactVideoHeight : 0,
                         maxHeight: isCompactFolded ? compactVideoHeight : .infinity
                     )
-                    .clipped()
                     .animation(.easeInOut(duration: 0.2), value: isBlockKeywordFocused)
 
                     if isCompactFolded {
@@ -267,16 +260,10 @@ public struct LongPlayerStage: View {
                 disableVerticalBar: true
             )
         )
-        .onChange(of: isFoldedLandscape) { _, landscape in
-            if !landscape && foldedWantsPortraitExit && UIDevice.current.orientation == .portrait {
-                foldedWantsPortraitExit = false
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            if !isFoldedLandscape && foldedWantsPortraitExit && UIDevice.current.orientation == .portrait {
-                foldedWantsPortraitExit = false
-            }
-        }
+        .observePlayerLandscapeOrientation(
+            isFoldedLandscape: isFoldedLandscape,
+            state: $landscapeOrientation
+        )
         .onChange(of: isCompactFolded) { _, compact in
             if compact && lockState != .open {
                 lockState = .open
@@ -290,12 +277,7 @@ public struct LongPlayerStage: View {
         }
         .onChange(of: baseSplitShowsSecondary) { _, showsSecondary in
             if showsSecondary {
-                if isFoldedFullscreen {
-                    isFoldedFullscreen = false
-                }
-                if foldedWantsPortraitExit {
-                    foldedWantsPortraitExit = false
-                }
+                landscapeOrientation.reset()
             } else if isFullCinema {
                 isFullCinema = false
             }
@@ -304,10 +286,6 @@ public struct LongPlayerStage: View {
             await startPlayback()
         }
         .onAppear {
-            if !isObservingDeviceOrientation {
-                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-                isObservingDeviceOrientation = true
-            }
             wireCallbacks()
             scheduleHUDAutoHide()
         }
@@ -366,10 +344,6 @@ public struct LongPlayerStage: View {
             }
         }
         .onDisappear {
-            if isObservingDeviceOrientation {
-                UIDevice.current.endGeneratingDeviceOrientationNotifications()
-                isObservingDeviceOrientation = false
-            }
             PlayerHardwareAdjuster.shared.endVolumeAdjustment()
             settingsActions.flush()
             hud.cancelAll()
@@ -736,7 +710,7 @@ public struct LongPlayerStage: View {
         isFullscreenActive: Bool,
         isFoldedLandscape: Bool
     ) -> some View {
-        let isExpanded = canToggleFullCinema ? isFullCinema : (isFoldedFullscreen || isFoldedLandscape)
+        let isExpanded = canToggleFullCinema ? isFullCinema : (landscapeOrientation.isForcedLandscape || isFoldedLandscape)
         let topPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.top) : 10
         let bottomPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.bottom) : 10
         let leadingPad: CGFloat = isFullscreenActive ? max(14, metrics.safeAreaInsets.leading + 8) : 12
@@ -750,12 +724,12 @@ public struct LongPlayerStage: View {
                     font: .subheadline.weight(.bold),
                     accessibilityLabel: "返回"
                 ) {
-                    if !canToggleFullCinema && (isFoldedFullscreen || isFoldedLandscape) {
+                    if !canToggleFullCinema && (landscapeOrientation.isForcedLandscape || isFoldedLandscape) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            isFoldedFullscreen = false
-                            if isFoldedLandscape {
-                                foldedWantsPortraitExit = true
-                            }
+                            landscapeOrientation.exitLandscape(
+                                isCurrentlyLandscape: isFoldedLandscape,
+                                deviceOrientation: UIDevice.current.orientation
+                            )
                         }
                         scheduleHUDAutoHide()
                     } else {
@@ -819,16 +793,11 @@ public struct LongPlayerStage: View {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         if canToggleFullCinema {
                             isFullCinema.toggle()
-                        } else if isFoldedFullscreen {
-                            isFoldedFullscreen = false
-                            if isFoldedLandscape {
-                                foldedWantsPortraitExit = true
-                            }
-                        } else if isFoldedLandscape {
-                            foldedWantsPortraitExit = true
                         } else {
-                            foldedWantsPortraitExit = false
-                            isFoldedFullscreen = true
+                            landscapeOrientation.toggleLandscape(
+                                isCurrentlyLandscape: isFoldedLandscape,
+                                deviceOrientation: UIDevice.current.orientation
+                            )
                         }
                     }
                     scheduleHUDAutoHide()
@@ -904,6 +873,7 @@ public struct LongPlayerStage: View {
                         }
 
                         Spacer(minLength: 4)
+                            .layoutPriority(-1)
 
                         let trailingControls = bottomHUDTrailingControls(isFullscreenActive: isFullscreenActive)
                         ViewThatFits(in: .horizontal) {

@@ -1,6 +1,7 @@
 import Darwin
 import Network
 import SwiftUI
+import UIKit
 
 // MARK: - Native iOS Bonjour Companion Discovery (_mydouyin-companion._tcp)
 
@@ -417,11 +418,20 @@ public struct CompanionPairView: View {
                     proxy.scrollTo(Self.pinEntryCardAnchorID, anchor: .bottom)
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                guard isActive, pinFieldFocused, pairingTarget != nil else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(Self.pinEntryCardAnchorID, anchor: .bottom)
+                }
+            }
         }
         .onAppear {
             syncDiscoveryLifecycle()
         }
-        .onChange(of: isActive) { _, _ in
+        .onChange(of: isActive) { _, nextActive in
+            if !nextActive {
+                pinFieldFocused = false
+            }
             syncDiscoveryLifecycle()
         }
         .onChange(of: scenePhase) { _, _ in
@@ -508,16 +518,14 @@ public struct CompanionPairView: View {
                 Spacer(minLength: 0)
 
                 if status.paired {
-                    Text(status.online ? "在线" : "离线")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(status.online ? DuoTheme.ok : DuoTheme.warning)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill((status.online ? DuoTheme.ok : DuoTheme.warning).opacity(0.16))
-                        )
-                        .fixedSize()
+                    DuoTagBadge(
+                        status.online ? "在线" : "离线",
+                        foreground: status.online ? DuoTheme.ok : DuoTheme.warning,
+                        background: (status.online ? DuoTheme.ok : DuoTheme.warning).opacity(0.16),
+                        font: .caption.weight(.semibold),
+                        horizontalPadding: 10,
+                        verticalPadding: 4
+                    )
                 }
             }
 
@@ -525,12 +533,12 @@ public struct CompanionPairView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(status.capabilities, id: \.self) { cap in
-                            Text(cap)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(DuoTheme.surfaceElevated))
+                            DuoTagBadge(
+                                cap,
+                                font: .caption2.weight(.medium),
+                                horizontalPadding: 8,
+                                verticalPadding: 4
+                            )
                         }
                     }
                 }
@@ -743,16 +751,20 @@ public struct CompanionPairView: View {
 
     private func pinEntryCard(for peer: CompanionPeer) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("与「\(peer.name.isEmpty ? peer.host : peer.name)」配对")
                         .font(.headline)
                         .foregroundStyle(DuoTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Text(peer.port > 0 ? Self.formatHostPort(host: peer.host, port: peer.port) : "\(peer.host)（自动探测端口）")
                         .font(.caption.monospaced())
                         .foregroundStyle(DuoTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button("取消") {
                     pairingTarget = nil
                     pinCode = ""
@@ -761,6 +773,7 @@ public struct CompanionPairView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(DuoTheme.textSecondary)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             Text("请输入电脑/NAS 上显示的 6 位配对码：")
@@ -838,7 +851,7 @@ public struct CompanionPairView: View {
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(DuoTheme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
         .toolbar {
-            if pinFieldFocused {
+            if isActive {
                 ToolbarItemGroup(placement: .keyboard) {
                     Button("完成") {
                         pinFieldFocused = false
@@ -853,7 +866,9 @@ public struct CompanionPairView: View {
             }
         }
         .onAppear {
-            pinFieldFocused = true
+            if isActive {
+                pinFieldFocused = true
+            }
         }
     }
 

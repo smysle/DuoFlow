@@ -1547,6 +1547,129 @@ internal struct PlayerGestureOverlayBadge: View {
     }
 }
 
+// MARK: - Shared Landscape Orientation State Machine & Device Orientation Observer
+
+/// Pure, unit-testable state machine managing folded-mode landscape fullscreen & portrait-exit overrides
+/// shared across `LongPlayerStage` and `ShortFeedStage`.
+public struct PlayerLandscapeOrientationState: Equatable, Sendable {
+    public var isForcedLandscape: Bool
+    public var wantsPortraitExit: Bool
+
+    public init(isForcedLandscape: Bool = false, wantsPortraitExit: Bool = false) {
+        self.isForcedLandscape = isForcedLandscape
+        self.wantsPortraitExit = wantsPortraitExit
+    }
+
+    public func desiredOrientation(isFolded: Bool) -> DuoOrientationPreference {
+        guard isFolded else { return .automatic }
+        if isForcedLandscape { return .landscape }
+        if wantsPortraitExit { return .portrait }
+        return .automatic
+    }
+
+    public mutating func exitLandscape(
+        isCurrentlyLandscape: Bool,
+        deviceOrientation: UIDeviceOrientation
+    ) {
+        isForcedLandscape = false
+        wantsPortraitExit = isCurrentlyLandscape || deviceOrientation.isLandscape
+    }
+
+    public mutating func toggleLandscape(
+        isCurrentlyLandscape: Bool,
+        deviceOrientation: UIDeviceOrientation
+    ) {
+        if isForcedLandscape || isCurrentlyLandscape {
+            exitLandscape(isCurrentlyLandscape: isCurrentlyLandscape, deviceOrientation: deviceOrientation)
+        } else {
+            wantsPortraitExit = false
+            isForcedLandscape = true
+        }
+    }
+
+    public mutating func handleClipBecameNonLandscape(
+        isCurrentlyLandscape: Bool,
+        deviceOrientation: UIDeviceOrientation
+    ) {
+        guard isForcedLandscape else { return }
+        isForcedLandscape = false
+        wantsPortraitExit = isCurrentlyLandscape || deviceOrientation.isLandscape
+    }
+
+    public mutating func reconcile(
+        isCurrentlyLandscape: Bool,
+        deviceOrientation: UIDeviceOrientation
+    ) {
+        if wantsPortraitExit && !isCurrentlyLandscape && !deviceOrientation.isLandscape {
+            wantsPortraitExit = false
+        }
+    }
+
+    public mutating func reset() {
+        if isForcedLandscape {
+            isForcedLandscape = false
+        }
+        if wantsPortraitExit {
+            wantsPortraitExit = false
+        }
+    }
+}
+
+/// Balances `UIDevice` orientation notification generation and reconciles `PlayerLandscapeOrientationState`
+/// across window rotations and physical device orientation changes.
+internal struct PlayerDeviceOrientationObserverModifier: ViewModifier {
+    let isFoldedLandscape: Bool
+    @Binding var state: PlayerLandscapeOrientationState
+
+    @State private var isObserving: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if !isObserving {
+                    UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                    isObserving = true
+                }
+                state.reconcile(
+                    isCurrentlyLandscape: isFoldedLandscape,
+                    deviceOrientation: UIDevice.current.orientation
+                )
+            }
+            .onChange(of: isFoldedLandscape) { _, landscape in
+                state.reconcile(
+                    isCurrentlyLandscape: landscape,
+                    deviceOrientation: UIDevice.current.orientation
+                )
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                state.reconcile(
+                    isCurrentlyLandscape: isFoldedLandscape,
+                    deviceOrientation: UIDevice.current.orientation
+                )
+            }
+            .onDisappear {
+                if isObserving {
+                    UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                    isObserving = false
+                }
+            }
+    }
+}
+
+internal extension View {
+    func observePlayerLandscapeOrientation(
+        isFoldedLandscape: Bool,
+        state: Binding<PlayerLandscapeOrientationState>
+    ) -> some View {
+        modifier(
+            PlayerDeviceOrientationObserverModifier(
+                isFoldedLandscape: isFoldedLandscape,
+                state: state
+            )
+        )
+    }
+}
+
 // MARK: - Stage Local Toast Fallback
 
 internal struct PlayerStageToastOverlay: View {

@@ -380,6 +380,7 @@ public struct QRLoginSheet: View {
                 .foregroundStyle(DuoTheme.textPrimary)
                 .multilineTextAlignment(.center)
         }
+        .padding(8)
         .frame(width: qrCardSize, height: qrCardSize)
         .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
@@ -465,7 +466,7 @@ public struct QRLoginSheet: View {
             Text(statusSummaryText)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(DuoTheme.textPrimary)
-                .multilineTextAlignment(.center)
+                .multilineTextAlignment(isCompactHeight ? .leading : .center)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

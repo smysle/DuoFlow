@@ -31,7 +31,7 @@ public struct ShortFeedStage: View {
         var id: String { rawValue }
     }
 
-    private enum ActiveSheet: Identifiable, Equatable {
+    private enum ActiveSheet: Identifiable {
         case comments
         case episodes
         case qualitySpeed
@@ -68,9 +68,7 @@ public struct ShortFeedStage: View {
     @State private var selectedSideTab: SideTab = .comments
     @State private var activeSheet: ActiveSheet?
     @State private var pendingSheetAfterDismiss: ActiveSheet?
-    @State private var isForcedLandscape: Bool = false
-    @State private var wantsPortraitExit: Bool = false
-    @State private var isObservingDeviceOrientation: Bool = false
+    @State private var landscapeOrientation = PlayerLandscapeOrientationState()
     @State private var suppressSwipeEnd: Bool = false
     @State private var isSwipingVertically: Bool = false
     @State private var dragOffsetY: CGFloat = 0
@@ -181,7 +179,7 @@ public struct ShortFeedStage: View {
             splitRatio: 0.56
         ).showsSecondary
         let isFolded = !baseSplitShowsSecondary && !metrics.isTabletop
-        let isMetricsFoldedLandscape = isFolded
+        let isFoldedLandscape = metrics.posture == .folded
             && metrics.containerSize.width > metrics.containerSize.height
             && metrics.containerSize.height > 0
         let isHorizontalClip = activeVideoAspect > 1.1
@@ -189,12 +187,7 @@ public struct ShortFeedStage: View {
         let effectiveShowHUD = hud.showHUD || controller.errorMessage != nil
         let isEdgeToEdge = isFolded || (canToggleFullCinema && isFullCinema)
         let hideSystemChrome = (canToggleFullCinema && isFullCinema) || (isFolded && !effectiveShowHUD)
-        let desiredOrientation: DuoOrientationPreference = {
-            guard isFolded else { return .automatic }
-            if isForcedLandscape { return .landscape }
-            if wantsPortraitExit { return .portrait }
-            return .automatic
-        }()
+        let desiredOrientation = landscapeOrientation.desiredOrientation(isFolded: isFolded)
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -214,7 +207,8 @@ public struct ShortFeedStage: View {
                     videoSurfaceStage(
                         metrics: metrics,
                         canToggleFullCinema: canToggleFullCinema,
-                        isEdgeToEdge: isEdgeToEdge
+                        isEdgeToEdge: isEdgeToEdge,
+                        isFoldedLandscape: isFoldedLandscape
                     )
                 } secondary: {
                     if metrics.isTabletop {
@@ -244,40 +238,27 @@ public struct ShortFeedStage: View {
             triggerPaginationIfNeeded()
         }
         .onAppear {
-            if !isObservingDeviceOrientation {
-                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-                isObservingDeviceOrientation = true
-            }
             wireControllerCallbacks()
             scheduleHUDAutoHide()
         }
-        .onChange(of: isMetricsFoldedLandscape) { _, landscape in
-            if !landscape && wantsPortraitExit && UIDevice.current.orientation == .portrait {
-                wantsPortraitExit = false
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            if !isMetricsFoldedLandscape && wantsPortraitExit && UIDevice.current.orientation == .portrait {
-                wantsPortraitExit = false
-            }
-        }
+        .observePlayerLandscapeOrientation(
+            isFoldedLandscape: isFoldedLandscape,
+            state: $landscapeOrientation
+        )
         .onChange(of: isFolded) { _, folded in
             if !folded {
-                if isForcedLandscape { isForcedLandscape = false }
-                if wantsPortraitExit { wantsPortraitExit = false }
+                landscapeOrientation.reset()
             }
         }
         .onChange(of: isHorizontalClip) { _, horizontal in
-            if !horizontal && isForcedLandscape {
-                isForcedLandscape = false
-                wantsPortraitExit = true
+            if !horizontal {
+                landscapeOrientation.handleClipBecameNonLandscape(
+                    isCurrentlyLandscape: isFoldedLandscape,
+                    deviceOrientation: UIDevice.current.orientation
+                )
             }
         }
         .onChange(of: currentIndex) { _, _ in
-            if !isHorizontalClip && isForcedLandscape {
-                isForcedLandscape = false
-                wantsPortraitExit = true
-            }
             controller.refreshRemoteCommandStates()
         }
         .onChange(of: controller.errorMessage) { _, err in
@@ -361,10 +342,6 @@ public struct ShortFeedStage: View {
             }
         }
         .onDisappear {
-            if isObservingDeviceOrientation {
-                UIDevice.current.endGeneratingDeviceOrientationNotifications()
-                isObservingDeviceOrientation = false
-            }
             pendingSheetAfterDismiss = nil
             settingsActions.flush()
             paginationTask?.cancel()
@@ -391,7 +368,8 @@ public struct ShortFeedStage: View {
     private func videoSurfaceStage(
         metrics: DuoLayoutMetrics,
         canToggleFullCinema: Bool,
-        isEdgeToEdge: Bool
+        isEdgeToEdge: Bool,
+        isFoldedLandscape: Bool
     ) -> some View {
         let isFolded = !canToggleFullCinema && !metrics.isTabletop
         let hasError = controller.errorMessage != nil
@@ -413,7 +391,6 @@ public struct ShortFeedStage: View {
             : 20
 
         return GeometryReader { geo in
-            let isFoldedLandscape = isFolded && geo.size.width > geo.size.height && geo.size.height > 0
             let showFloatingDock = isFolded && !isFoldedLandscape && effectiveShowHUD && !lockState.isLocked && !hasError
             let isCompactTopBar = geo.size.width < 430
             let isCompactDock = geo.size.height < 700
@@ -609,8 +586,8 @@ public struct ShortFeedStage: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                 }
-                            } else if isFolded && (isForcedLandscape || isFoldedLandscape || activeVideoAspect > 1.1) {
-                                let inLandscape = isForcedLandscape || isFoldedLandscape
+                            } else if isFolded && (landscapeOrientation.isForcedLandscape || isFoldedLandscape || activeVideoAspect > 1.1) {
+                                let inLandscape = landscapeOrientation.isForcedLandscape || isFoldedLandscape
                                 if isCompactTopBar {
                                     PlayerCircleIconButton(
                                         systemName: inLandscape
@@ -714,95 +691,21 @@ public struct ShortFeedStage: View {
                                     }
 
                                     Spacer(minLength: 4)
+                                        .layoutPriority(-1)
 
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 6) {
-                                            if isFullCinema || isFoldedLandscape {
-                                                let actions = controller.session?.actions ?? PlayActions()
-                                                if actions.canLike {
-                                                    cinemaPillButton(
-                                                        icon: actions.liked ? "heart.fill" : "heart",
-                                                        label: actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "赞",
-                                                        tint: actions.liked ? accent : .white
-                                                    ) {
-                                                        Task { await controller.toggleInteraction(.like) }
-                                                        scheduleHUDAutoHide()
-                                                    }
-                                                }
-                                                if actions.canCollect {
-                                                    cinemaPillButton(
-                                                        icon: actions.collected ? "star.fill" : "star",
-                                                        label: actions.collected ? "已藏" : "收藏",
-                                                        tint: actions.collected ? accent : .white
-                                                    ) {
-                                                        Task { await controller.toggleInteraction(.collect) }
-                                                        scheduleHUDAutoHide()
-                                                    }
-                                                }
-                                                if actions.canFollow {
-                                                    cinemaPillButton(
-                                                        icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
-                                                        label: actions.followed ? "已关" : "关注",
-                                                        tint: actions.followed ? accent : .white
-                                                    ) {
-                                                        Task { await controller.toggleInteraction(.follow) }
-                                                        scheduleHUDAutoHide()
-                                                    }
-                                                }
-                                                cinemaPillButton(icon: "bubble.right.fill", label: "评论", tint: .white) {
-                                                    activeSheet = .comments
-                                                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
-                                                }
-                                                if hasEpisodes || feedCards.count > 1 {
-                                                    cinemaPillButton(icon: "list.number", label: "选集", tint: .white) {
-                                                        activeSheet = .episodes
-                                                    }
-                                                }
-                                                if hasRoutes {
-                                                    cinemaPillButton(icon: "point.3.connected.trianglepath.dotted", label: "线路", tint: .white) {
-                                                        activeSheet = .route
-                                                    }
-                                                }
-                                                if danmakuSupported {
-                                                    cinemaPillButton(icon: "text.bubble", label: "弹幕设置", tint: effectiveSettings.danmaku ? accent : .white) {
-                                                        activeSheet = .danmaku
-                                                    }
-                                                }
-                                            }
-
-                                            if hasSubtitles {
-                                                cinemaPillButton(
-                                                    icon: "captions.bubble",
-                                                    label: "字幕",
-                                                    tint: effectiveSettings.subtitles ? accent : .white
-                                                ) {
-                                                    activeSheet = .subtitle
-                                                }
-                                            }
-
-                                            Button(String(format: "%.2g×", controller.playbackRate)) {
-                                                activeSheet = .qualitySpeed
-                                            }
-                                            .font(.caption.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(Capsule().fill(Color.black.opacity(0.52)))
-                                            .buttonStyle(.plain)
-
-                                            PlayerCircleIconButton(
-                                                systemName: "aspectratio",
-                                                foreground: gravity == .resizeAspectFill ? accent : .white,
-                                                font: .caption.weight(.semibold),
-                                                accessibilityLabel: gravity == .resizeAspectFill ? "适应画面" : "铺满画面"
-                                            ) {
-                                                let currentlyFilled = (gravity == .resizeAspectFill)
-                                                forceAspectFill = !currentlyFilled
-                                                scheduleHUDAutoHide()
-                                            }
+                                    let trailingControls = bottomCinemaTrailingControls(
+                                        isFoldedLandscape: isFoldedLandscape,
+                                        danmakuSupported: danmakuSupported,
+                                        hasSubtitles: hasSubtitles,
+                                        hasRoutes: hasRoutes,
+                                        gravity: gravity
+                                    )
+                                    ViewThatFits(in: .horizontal) {
+                                        trailingControls
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            trailingControls
                                         }
                                     }
-                                    .frame(maxWidth: geo.size.width * 0.56)
                                 }
                                 .padding(.leading, leadingSafePad)
                                 .padding(.trailing, trailingSafePad)
@@ -875,6 +778,101 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private func bottomCinemaTrailingControls(
+        isFoldedLandscape: Bool,
+        danmakuSupported: Bool,
+        hasSubtitles: Bool,
+        hasRoutes: Bool,
+        gravity: AVLayerVideoGravity
+    ) -> some View {
+        HStack(spacing: 6) {
+            if isFullCinema || isFoldedLandscape {
+                let actions = controller.session?.actions ?? PlayActions()
+                if actions.canLike {
+                    cinemaPillButton(
+                        icon: actions.liked ? "heart.fill" : "heart",
+                        label: actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "赞",
+                        tint: actions.liked ? accent : .white
+                    ) {
+                        Task { await controller.toggleInteraction(.like) }
+                        scheduleHUDAutoHide()
+                    }
+                }
+                if actions.canCollect {
+                    cinemaPillButton(
+                        icon: actions.collected ? "star.fill" : "star",
+                        label: actions.collected ? "已藏" : "收藏",
+                        tint: actions.collected ? accent : .white
+                    ) {
+                        Task { await controller.toggleInteraction(.collect) }
+                        scheduleHUDAutoHide()
+                    }
+                }
+                if actions.canFollow {
+                    cinemaPillButton(
+                        icon: actions.followed ? "person.fill.checkmark" : "person.badge.plus",
+                        label: actions.followed ? "已关" : "关注",
+                        tint: actions.followed ? accent : .white
+                    ) {
+                        Task { await controller.toggleInteraction(.follow) }
+                        scheduleHUDAutoHide()
+                    }
+                }
+                cinemaPillButton(icon: "bubble.right.fill", label: "评论", tint: .white) {
+                    activeSheet = .comments
+                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
+                }
+                if hasEpisodes || feedCards.count > 1 {
+                    cinemaPillButton(icon: "list.number", label: "选集", tint: .white) {
+                        activeSheet = .episodes
+                    }
+                }
+                if hasRoutes {
+                    cinemaPillButton(icon: "point.3.connected.trianglepath.dotted", label: "线路", tint: .white) {
+                        activeSheet = .route
+                    }
+                }
+                if danmakuSupported {
+                    cinemaPillButton(icon: "text.bubble", label: "弹幕设置", tint: effectiveSettings.danmaku ? accent : .white) {
+                        activeSheet = .danmaku
+                    }
+                }
+            }
+
+            if hasSubtitles {
+                cinemaPillButton(
+                    icon: "captions.bubble",
+                    label: "字幕",
+                    tint: effectiveSettings.subtitles ? accent : .white
+                ) {
+                    activeSheet = .subtitle
+                }
+            }
+
+            Button(String(format: "%.2g×", controller.playbackRate)) {
+                activeSheet = .qualitySpeed
+            }
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color.black.opacity(0.52)))
+            .buttonStyle(.plain)
+
+            PlayerCircleIconButton(
+                systemName: "aspectratio",
+                foreground: gravity == .resizeAspectFill ? accent : .white,
+                font: .caption.weight(.semibold),
+                accessibilityLabel: gravity == .resizeAspectFill ? "适应画面" : "铺满画面"
+            ) {
+                let currentlyFilled = (gravity == .resizeAspectFill)
+                forceAspectFill = !currentlyFilled
+                scheduleHUDAutoHide()
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
     private func cinemaPillButton(icon: String, label: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
@@ -912,12 +910,20 @@ public struct ShortFeedStage: View {
                 }
             }
 
+        let edgeMargin: CGFloat = 24
+        let isInsideEdgeDeadZone: (CGPoint) -> Bool = { start in
+            start.y < edgeMargin
+                || start.y > stageSize.height - edgeMargin
+                || start.x < edgeMargin
+                || start.x > stageSize.width - edgeMargin
+        }
+
         let swipeGesture = DragGesture(minimumDistance: 18)
             .updating($isSwipeGestureActive) { _, state, _ in
                 state = true
             }
             .onChanged { value in
-                guard !isHoldBoosting && !suppressSwipeEnd else { return }
+                guard !isHoldBoosting && !suppressSwipeEnd && !isInsideEdgeDeadZone(value.startLocation) else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dy) > abs(dx) else { return }
@@ -937,6 +943,7 @@ public struct ShortFeedStage: View {
                     suppressSwipeEnd = false
                     return
                 }
+                guard !isInsideEdgeDeadZone(value.startLocation) else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dy) > abs(dx), abs(dy) >= 48 else { return }
@@ -963,18 +970,15 @@ public struct ShortFeedStage: View {
         if isTabletop || !effectiveShowHUD || lockState.isLocked || controller.errorMessage != nil {
             return 16
         }
-        return (isFolded && !isFoldedLandscape) ? 154 : 88
+        return (isFolded && !isFoldedLandscape) ? 154 : (isLive ? 72 : 120)
     }
 
     private func toggleFoldedLandscape(isCurrentlyLandscape: Bool) {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            if isForcedLandscape || isCurrentlyLandscape {
-                isForcedLandscape = false
-                wantsPortraitExit = isCurrentlyLandscape || UIDevice.current.orientation != .portrait
-            } else {
-                wantsPortraitExit = false
-                isForcedLandscape = true
-            }
+            landscapeOrientation.toggleLandscape(
+                isCurrentlyLandscape: isCurrentlyLandscape,
+                deviceOrientation: UIDevice.current.orientation
+            )
         }
     }
 
@@ -1204,7 +1208,7 @@ public struct ShortFeedStage: View {
         .background(DuoTheme.surface)
     }
 
-    // MARK: - Floating Dock (Bounded height for 678pt cover screen; ViewThatFits avoids dead ScrollView strip)
+    // MARK: - Floating Dock (Bounded height for compact portrait screens; ViewThatFits avoids dead ScrollView strip)
 
     private func floatingActionDock(maxHeight: CGFloat, compact: Bool) -> some View {
         let stack = floatingActionDockStack(compact: compact)

@@ -1,8 +1,83 @@
 import Foundation
 import MediaPlayer
 import SwiftUI
+import UIKit
 import XCTest
 @testable import DuoFlow
+
+fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable {
+    var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
+    var playCallCount: Int = 0
+    var nextPlayResult: Result<PlaySession, Error>
+
+    init(
+        nextPlayResult: Result<PlaySession, Error> = .failure(
+            CoreAPIError(status: 500, detail: ErrorDetail(code: "upstream", message: "boom"))
+        )
+    ) {
+        self.nextPlayResult = nextPlayResult
+    }
+
+    init(session: PlaySession) {
+        self.nextPlayResult = .success(session)
+    }
+
+    var nextPlaySession: PlaySession {
+        get { (try? nextPlayResult.get()) ?? PlaySession(source: .bili, id: "stub") }
+        set { nextPlayResult = .success(newValue) }
+    }
+
+    func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
+    func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
+    func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
+    func modes() async throws -> [ModeInfo] { [] }
+    func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
+    func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
+    func detail(card: MediaCard) async throws -> Detail { Detail() }
+    func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
+    func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
+    func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
+    func deleteRecent(query: String) async throws {}
+    func play(request: PlayRequest) async throws -> PlaySession {
+        playCallCount += 1
+        return try nextPlayResult.get()
+    }
+    func reportProgress(_ report: ProgressReport) async throws {}
+    func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
+    func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
+    func subtitleText(url: String) async throws -> String { "" }
+    func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
+    func history(limit: Int) async throws -> [MediaCard] { [] }
+    func deleteHistory(source: CoreMode, id: String) async throws {}
+    func clearAllHistory() async throws {}
+    func tvboxSources() async throws -> TvboxSources { TvboxSources() }
+    func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
+    func deleteTVBoxSource(id: String, kind: String) async throws {}
+    func activateTVBoxSource(id: String) async throws {}
+    func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
+    func liveGroups() async throws -> [LiveGroup] { [] }
+    func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
+    func saveReadProgress(_ progress: ReadProgress) async throws {}
+    func authStatus() async throws -> AuthStatus { AuthStatus() }
+    func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
+    func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
+    func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
+    func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
+    func logout(mode: CoreMode) async throws {}
+    func plugins() async throws -> [PluginInfo] { [] }
+    func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
+    func deletePlugin(id: String) async throws {}
+    func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
+    func settings() async throws -> CoreSettings { CoreSettings() }
+    func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
+    func reportProxy(_ proxyURL: String) async throws {}
+    func discoverCompanions() async throws -> [CompanionPeer] { [] }
+    func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
+    func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
+    func companionSync() async throws {}
+    func unpair() async throws {}
+    func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
+}
 
 final class AppRoutingAndStateTests: XCTestCase {
     // MARK: - AppStore.resolveCardDestination Matrix
@@ -523,66 +598,7 @@ final class AppRoutingAndStateTests: XCTestCase {
 
     @MainActor
     func testPlaybackControllerAudioToVideoFailureClearsMiniBarAndSessionsInvalidatedReloads() async {
-        final class StubPlaybackClient: CoreClientProtocol, @unchecked Sendable {
-            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
-            var playCallCount: Int = 0
-            var nextPlayResult: Result<PlaySession, Error> = .failure(
-                CoreAPIError(status: 500, detail: ErrorDetail(code: "upstream", message: "boom"))
-            )
-
-            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
-            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
-            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
-            func modes() async throws -> [ModeInfo] { [] }
-            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
-            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
-            func detail(card: MediaCard) async throws -> Detail { Detail() }
-            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
-            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
-            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
-            func deleteRecent(query: String) async throws {}
-            func play(request: PlayRequest) async throws -> PlaySession {
-                playCallCount += 1
-                return try nextPlayResult.get()
-            }
-            func reportProgress(_ report: ProgressReport) async throws {}
-            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
-            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
-            func subtitleText(url: String) async throws -> String { "" }
-            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
-            func history(limit: Int) async throws -> [MediaCard] { [] }
-            func deleteHistory(source: CoreMode, id: String) async throws {}
-            func clearAllHistory() async throws {}
-            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
-            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
-            func deleteTVBoxSource(id: String, kind: String) async throws {}
-            func activateTVBoxSource(id: String) async throws {}
-            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
-            func liveGroups() async throws -> [LiveGroup] { [] }
-            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
-            func saveReadProgress(_ progress: ReadProgress) async throws {}
-            func authStatus() async throws -> AuthStatus { AuthStatus() }
-            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
-            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
-            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
-            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
-            func logout(mode: CoreMode) async throws {}
-            func plugins() async throws -> [PluginInfo] { [] }
-            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
-            func deletePlugin(id: String) async throws {}
-            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
-            func settings() async throws -> CoreSettings { CoreSettings() }
-            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
-            func reportProxy(_ proxyURL: String) async throws {}
-            func discoverCompanions() async throws -> [CompanionPeer] { [] }
-            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
-            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
-            func companionSync() async throws {}
-            func unpair() async throws {}
-            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
-        }
-
-        let client = StubPlaybackClient()
+        let client = StubCoreClient()
         let controller = PlaybackController(client: client, imageLoader: nil)
 
         // 1. Start a Ximalaya audio session at 2.5× speed.
@@ -816,9 +832,8 @@ final class AppRoutingAndStateTests: XCTestCase {
 
     @MainActor
     func testPushDestinationStopsActiveNonPiPPlayerWhenPushingReaderOrDetail() async {
-        final class MinimalStubClient: CoreClientProtocol, @unchecked Sendable {
-            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
-            var nextPlaySession: PlaySession = PlaySession(
+        let client = StubCoreClient(
+            session: PlaySession(
                 sessionId: "s-vid",
                 source: .bili,
                 id: "BV1",
@@ -826,57 +841,7 @@ final class AppRoutingAndStateTests: XCTestCase {
                 streamUrl: "http://127.0.0.1:1/v.m3u8",
                 streamType: "hls"
             )
-
-            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
-            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
-            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
-            func modes() async throws -> [ModeInfo] { [] }
-            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
-            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
-            func detail(card: MediaCard) async throws -> Detail { Detail() }
-            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
-            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
-            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
-            func deleteRecent(query: String) async throws {}
-            func play(request: PlayRequest) async throws -> PlaySession { nextPlaySession }
-            func reportProgress(_ report: ProgressReport) async throws {}
-            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
-            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
-            func subtitleText(url: String) async throws -> String { "" }
-            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
-            func history(limit: Int) async throws -> [MediaCard] { [] }
-            func deleteHistory(source: CoreMode, id: String) async throws {}
-            func clearAllHistory() async throws {}
-            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
-            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
-            func deleteTVBoxSource(id: String, kind: String) async throws {}
-            func activateTVBoxSource(id: String) async throws {}
-            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
-            func liveGroups() async throws -> [LiveGroup] { [] }
-            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
-            func saveReadProgress(_ progress: ReadProgress) async throws {}
-            func authStatus() async throws -> AuthStatus { AuthStatus() }
-            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
-            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
-            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
-            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
-            func logout(mode: CoreMode) async throws {}
-            func plugins() async throws -> [PluginInfo] { [] }
-            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
-            func deletePlugin(id: String) async throws {}
-            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
-            func settings() async throws -> CoreSettings { CoreSettings() }
-            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
-            func reportProxy(_ proxyURL: String) async throws {}
-            func discoverCompanions() async throws -> [CompanionPeer] { [] }
-            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
-            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
-            func companionSync() async throws {}
-            func unpair() async throws {}
-            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
-        }
-
-        let client = MinimalStubClient()
+        )
         let controller = PlaybackController(client: client, imageLoader: nil)
         let store = AppStore()
         store.playbackController = controller
@@ -1007,63 +972,6 @@ final class AppRoutingAndStateTests: XCTestCase {
 
     @MainActor
     func testPlaybackControllerRemoteCommandsAndNowPlayingLifecycle() async {
-        final class RemoteStubClient: CoreClientProtocol, @unchecked Sendable {
-            var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
-            var nextSession: PlaySession
-
-            init(session: PlaySession) {
-                self.nextSession = session
-            }
-
-            func updateEndpoint(_ newEndpoint: CoreEndpoint) { endpoint = newEndpoint }
-            func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
-            func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
-            func modes() async throws -> [ModeInfo] { [] }
-            func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
-            func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
-            func detail(card: MediaCard) async throws -> Detail { Detail() }
-            func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
-            func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
-            func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
-            func deleteRecent(query: String) async throws {}
-            func play(request: PlayRequest) async throws -> PlaySession { nextSession }
-            func reportProgress(_ report: ProgressReport) async throws {}
-            func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
-            func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
-            func subtitleText(url: String) async throws -> String { "" }
-            func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
-            func history(limit: Int) async throws -> [MediaCard] { [] }
-            func deleteHistory(source: CoreMode, id: String) async throws {}
-            func clearAllHistory() async throws {}
-            func tvboxSources() async throws -> TvboxSources { TvboxSources() }
-            func addTVBoxSource(_ input: TVSourceInput) async throws -> TVSourceAdded { TVSourceAdded() }
-            func deleteTVBoxSource(id: String, kind: String) async throws {}
-            func activateTVBoxSource(id: String) async throws {}
-            func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
-            func liveGroups() async throws -> [LiveGroup] { [] }
-            func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
-            func saveReadProgress(_ progress: ReadProgress) async throws {}
-            func authStatus() async throws -> AuthStatus { AuthStatus() }
-            func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
-            func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
-            func importAuth(mode: CoreMode, cookies: [WebAuthCookie]) async throws -> AuthModeStatus { AuthModeStatus() }
-            func importAuthRaw(mode: CoreMode, rawBody: Data, contentType: String) async throws -> AuthModeStatus { AuthModeStatus() }
-            func logout(mode: CoreMode) async throws {}
-            func plugins() async throws -> [PluginInfo] { [] }
-            func installPlugin(bundleJSON: Data) async throws -> PluginInfo { PluginInfo() }
-            func deletePlugin(id: String) async throws {}
-            func verifyPlugin(id: String, probeNetwork: Bool) async throws -> PluginVerifyReport { PluginVerifyReport() }
-            func settings() async throws -> CoreSettings { CoreSettings() }
-            func saveSettings(_ settings: CoreSettings) async throws -> CoreSettings { settings }
-            func reportProxy(_ proxyURL: String) async throws {}
-            func discoverCompanions() async throws -> [CompanionPeer] { [] }
-            func pair(_ request: PairRequest) async throws -> PairResult { throw NSError(domain: "Stub", code: 0) }
-            func companionStatus() async throws -> CompanionStatus { CompanionStatus() }
-            func companionSync() async throws {}
-            func unpair() async throws {}
-            func eventStream(onConnected: @escaping @Sendable () -> Void) -> AsyncStream<CoreEvent> { AsyncStream { $0.finish() } }
-        }
-
         let singleSession = PlaySession(
             sessionId: "s-single",
             source: .bili,
@@ -1072,7 +980,7 @@ final class AppRoutingAndStateTests: XCTestCase {
             streamUrl: "http://127.0.0.1:1/single.mp4",
             streamType: "progressive"
         )
-        let client = RemoteStubClient(session: singleSession)
+        let client = StubCoreClient(session: singleSession)
         let controller = PlaybackController(client: client, imageLoader: nil)
         let center = MPRemoteCommandCenter.shared()
 
@@ -1109,7 +1017,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertFalse(center.previousTrackCommand.isEnabled)
 
         // Multi-episode video at currentEpisodeIndex 1/3 enables both previousTrack and nextTrack.
-        client.nextSession = PlaySession(
+        client.nextPlaySession = PlaySession(
             sessionId: "s-multi",
             source: .bili,
             id: "BVmulti",
@@ -1133,7 +1041,42 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertTrue(center.nextTrackCommand.isEnabled)
         XCTAssertTrue(center.previousTrackCommand.isEnabled)
 
-        // stop() must disable all 8 commands, clear nowPlayingInfo, and set playbackState = .stopped.
+        // Switching to a failing client.play() must clear Now Playing, set .stopped, and disable all remote commands.
+        client.nextPlayResult = .failure(
+            CoreAPIError(status: 500, detail: ErrorDetail(code: "upstream", message: "failed"))
+        )
+        await controller.play(
+            card: MediaCard(source: .bili, id: "BVfail", title: "失败视频"),
+            request: PlayRequest(source: .bili, id: "BVfail"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
+        XCTAssertFalse(center.playCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+
+        // External-player-only session keeps session non-nil for handoff, yet clears Now Playing and ignores updates.
+        client.nextPlaySession = PlaySession(
+            sessionId: "s-ext",
+            source: .tvbox,
+            id: "tv-1",
+            title: "MKV 外置片源",
+            streamUrl: "http://127.0.0.1:1/movie.mkv",
+            streamType: "mkv"
+        )
+        await controller.play(
+            card: MediaCard(source: .tvbox, id: "tv-1", title: "MKV 外置片源"),
+            request: PlayRequest(source: .tvbox, id: "tv-1"),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        XCTAssertTrue(controller.needsExternalPlayer)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
+        XCTAssertFalse(center.playCommand.isEnabled)
+
+        // stop() leaves all 8 commands disabled and Now Playing cleared.
         controller.stop()
         XCTAssertFalse(center.playCommand.isEnabled)
         XCTAssertFalse(center.pauseCommand.isEnabled)
@@ -1145,5 +1088,46 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertFalse(center.previousTrackCommand.isEnabled)
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
+    }
+
+    func testPlayerLandscapeOrientationStateReleasesFlatDeviceAndHoldsPhysicalLandscape() {
+        var state = PlayerLandscapeOrientationState()
+        XCTAssertEqual(state.desiredOrientation(isFolded: true), .automatic)
+
+        // Enter forced landscape under portrait lock.
+        state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait)
+        XCTAssertTrue(state.isForcedLandscape)
+        XCTAssertEqual(state.desiredOrientation(isFolded: true), .landscape)
+
+        // Exit landscape while phone is physically held sideways -> holds portrait against physical landscape.
+        state.toggleLandscape(isCurrentlyLandscape: true, deviceOrientation: .landscapeLeft)
+        XCTAssertFalse(state.isForcedLandscape)
+        XCTAssertTrue(state.wantsPortraitExit)
+        XCTAssertEqual(state.desiredOrientation(isFolded: true), .portrait)
+
+        // Window finishes rotating to portrait while phone is still held sideways -> must keep holding portrait.
+        state.reconcile(isCurrentlyLandscape: false, deviceOrientation: .landscapeLeft)
+        XCTAssertTrue(state.wantsPortraitExit)
+        XCTAssertEqual(state.desiredOrientation(isFolded: true), .portrait)
+
+        // Phone placed flat (.faceUp) or upright (.portrait) or Simulator (.unknown) -> releases hold back to .automatic!
+        for nonLandscape in [UIDeviceOrientation.faceUp, .faceDown, .unknown, .portrait] {
+            var s = PlayerLandscapeOrientationState(isForcedLandscape: false, wantsPortraitExit: true)
+            s.reconcile(isCurrentlyLandscape: false, deviceOrientation: nonLandscape)
+            XCTAssertFalse(s.wantsPortraitExit, "Expected \(nonLandscape.rawValue) to release portrait exit hold")
+            XCTAssertEqual(s.desiredOrientation(isFolded: true), .automatic)
+        }
+
+        // Swiping onto a vertical clip while forced landscape (when already portrait / rejected rotation) never strands wantsPortraitExit.
+        var rejected = PlayerLandscapeOrientationState(isForcedLandscape: true, wantsPortraitExit: false)
+        rejected.handleClipBecameNonLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait)
+        XCTAssertFalse(rejected.isForcedLandscape)
+        XCTAssertFalse(rejected.wantsPortraitExit)
+
+        // Unfolded posture always stays .automatic.
+        var forced = PlayerLandscapeOrientationState(isForcedLandscape: true, wantsPortraitExit: false)
+        XCTAssertEqual(forced.desiredOrientation(isFolded: false), .automatic)
+        forced.reset()
+        XCTAssertEqual(forced, PlayerLandscapeOrientationState())
     }
 }

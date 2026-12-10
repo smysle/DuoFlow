@@ -23,7 +23,7 @@ public enum DuoVerticalBarEdge: String, Equatable, Hashable, Sendable {
     case trailing
 }
 
-/// Normalized division/hinge crease rectangle in the root container's coordinate space.
+/// Normalized division/hinge crease rectangle in window (`.global`) or local container coordinates.
 public struct DuoCreaseRegion: Equatable, Sendable {
     public var frame: CGRect
     public var isHorizontal: Bool
@@ -148,10 +148,7 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
         if posture == .tabletop {
             return true
         }
-        return posture == .unfolded
-            && !isSimulatedPosture
-            && containerSize.height > containerSize.width
-            && hingeStatus != .unknown
+        return isUnfoldedPortrait
     }
 
     /// True when unfolded in portrait orientation on genuine foldable hardware
@@ -164,9 +161,14 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
             && isFoldableHardware
     }
 
-    /// True when the screen has enough horizontal canvas for side-by-side Duo split panes
-    /// (unfolded landscape inner screen 951×669 pt or iPad landscape), or when the user explicitly
-    /// simulates Unfolded preview on a narrower display. Never splits across a horizontal crease or portrait inner screen.
+    /// True on compact-height landscape phones (e.g. standard iPhones rotated to 667×375, 852×393, 932×430).
+    public var isCompactLandscape: Bool {
+        !isRegularHeight && containerSize.width > containerSize.height
+    }
+
+    /// True when the screen has enough horizontal canvas for side-by-side split panes
+    /// (unfolded Duo landscape 951×669 pt, iPad portrait/landscape), or when the user explicitly
+    /// simulates Unfolded preview on a narrower display. Never splits across a horizontal crease or portrait Duo inner screen.
     public var supportsSideBySide: Bool {
         guard posture == .unfolded else { return false }
         if isSimulatedPosture { return true }
@@ -314,7 +316,7 @@ public struct DuoChromePreferences: Equatable, Sendable {
 
 /// Shared `PreferenceKey` allowing any SwiftUI stage to propagate `DuoChromePreferences`
 /// (`prefersStatusBarHidden`, `prefersHomeIndicatorAutoHidden`, `deferSystemGestures`,
-/// `orientation`, and `disableVerticalBar`) to `DuoHingeHost`.
+/// `orientation`, `disableVerticalBar`, and `statusBarStyle`) to `DuoHingeHost`.
 public struct DuoChromePreferencesKey: PreferenceKey {
     public static let defaultValue: DuoChromePreferences = .default
 

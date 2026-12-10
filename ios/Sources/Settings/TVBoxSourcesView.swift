@@ -70,7 +70,7 @@ public struct TVBoxSourcesView: View {
         contentView
             .background(canvasBackground)
             .tint(accentColor)
-            .preferredColorScheme(.dark)
+            .environment(\.colorScheme, .dark)
             .task {
                 await loadSources()
             }
@@ -210,13 +210,12 @@ public struct TVBoxSourcesView: View {
                                         .foregroundStyle(DuoTheme.textPrimary)
                                         .lineLimit(1)
                                     if isActive {
-                                        Text("当前启用")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(accentColor)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(accentColor.opacity(0.18)))
-                                            .fixedSize()
+                                        DuoTagBadge(
+                                            "当前启用",
+                                            foreground: accentColor,
+                                            background: accentColor.opacity(0.18),
+                                            horizontalPadding: 6
+                                        )
                                     }
                                 }
                                 Text(sub.url)
@@ -278,13 +277,11 @@ public struct TVBoxSourcesView: View {
                                         .foregroundStyle(DuoTheme.textPrimary)
                                         .lineLimit(1)
                                     if !disk.kind.isEmpty {
-                                        Text(disk.kind.uppercased())
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(DuoTheme.textSecondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(DuoTheme.surfaceElevated))
-                                            .fixedSize()
+                                        DuoTagBadge(
+                                            disk.kind.uppercased(),
+                                            font: .caption2.weight(.medium),
+                                            horizontalPadding: 6
+                                        )
                                     }
                                 }
                                 Text(disk.url)
@@ -345,13 +342,12 @@ public struct TVBoxSourcesView: View {
                                         .foregroundStyle(DuoTheme.textPrimary)
                                         .lineLimit(1)
                                     if live.fromSub {
-                                        Text("订阅自带")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(accentColor)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(accentColor.opacity(0.18)))
-                                            .fixedSize()
+                                        DuoTagBadge(
+                                            "订阅自带",
+                                            foreground: accentColor,
+                                            background: accentColor.opacity(0.18),
+                                            horizontalPadding: 6
+                                        )
                                     }
                                 }
                                 Text(live.url)
@@ -402,15 +398,13 @@ public struct TVBoxSourcesView: View {
                     .font(.subheadline)
                     .foregroundStyle(DuoTheme.textPrimary)
                 Spacer(minLength: 8)
-                Text(sources.filterAds ? "已开启" : "已关闭")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(sources.filterAds ? DuoTheme.ok : DuoTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().fill(sources.filterAds ? DuoTheme.ok.opacity(0.16) : DuoTheme.surfaceElevated)
-                    )
-                    .fixedSize()
+                DuoTagBadge(
+                    sources.filterAds ? "已开启" : "已关闭",
+                    foreground: sources.filterAds ? DuoTheme.ok : DuoTheme.textSecondary,
+                    background: sources.filterAds ? DuoTheme.ok.opacity(0.16) : DuoTheme.surfaceElevated,
+                    horizontalPadding: 8,
+                    verticalPadding: 3
+                )
             }
 
             if !sources.engineUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -423,13 +417,11 @@ public struct TVBoxSourcesView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(DuoTheme.textPrimary)
                         Spacer(minLength: 4)
-                        Text("已连接")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(DuoTheme.ok)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(DuoTheme.ok.opacity(0.16)))
-                            .fixedSize()
+                        DuoTagBadge(
+                            "已连接",
+                            foreground: DuoTheme.ok,
+                            background: DuoTheme.ok.opacity(0.16)
+                        )
                     }
                     Text(sources.engineUrl)
                         .font(.caption.monospaced())
@@ -451,7 +443,8 @@ public struct TVBoxSourcesView: View {
 
         return Section {
             ForEach(Array(displayed.enumerated()), id: \.offset) { _, site in
-                let hasSubtitleKey = !site.key.isEmpty && site.key != site.name
+                let displayName = site.name.isEmpty ? site.key : site.name
+                let hasSubtitleKey = !site.key.isEmpty && site.key != displayName
                 HStack(spacing: 10) {
                     Image(systemName: site.active ? "checkmark.circle.fill" : "globe")
                         .font(.callout)
@@ -460,7 +453,7 @@ public struct TVBoxSourcesView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(site.name.isEmpty ? site.key : site.name)
+                            Text(displayName)
                                 .font(.subheadline.weight(site.active ? .semibold : .regular))
                                 .foregroundStyle(DuoTheme.textPrimary)
                                 .lineLimit(1)
@@ -468,13 +461,12 @@ public struct TVBoxSourcesView: View {
                             Spacer(minLength: 4)
 
                             if site.active {
-                                Text("当前")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(accentColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(accentColor.opacity(0.18)))
-                                    .fixedSize()
+                                DuoTagBadge(
+                                    "当前",
+                                    foreground: accentColor,
+                                    background: accentColor.opacity(0.18),
+                                    horizontalPadding: 6
+                                )
                             }
                         }
 
@@ -488,22 +480,20 @@ public struct TVBoxSourcesView: View {
                                         .truncationMode(.middle)
                                 }
                                 if site.searchable {
-                                    Text("可搜索")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(DuoTheme.ok)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(DuoTheme.ok.opacity(0.15)))
-                                        .fixedSize()
+                                    DuoTagBadge(
+                                        "可搜索",
+                                        foreground: DuoTheme.ok,
+                                        background: DuoTheme.ok.opacity(0.15),
+                                        font: .caption2.weight(.medium),
+                                        horizontalPadding: 6
+                                    )
                                 }
                                 if !site.type.isEmpty {
-                                    Text(site.type)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(DuoTheme.textSecondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(DuoTheme.surfaceElevated))
-                                        .fixedSize()
+                                    DuoTagBadge(
+                                        site.type,
+                                        font: .caption2.monospaced(),
+                                        horizontalPadding: 6
+                                    )
                                 }
                             }
                         }
@@ -748,6 +738,14 @@ private enum DiskBackendType: String, CaseIterable, Identifiable {
 }
 
 private struct AddTVBoxSourceSheet: View {
+    private enum Field: Hashable {
+        case name
+        case url
+        case username
+        case password
+        case token
+    }
+
     let client: any CoreClientProtocol
     let accent: Color
     let onAccent: Color
@@ -766,6 +764,7 @@ private struct AddTVBoxSourceSheet: View {
 
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String = ""
+    @FocusState private var focusedField: Field?
 
     init(
         client: any CoreClientProtocol,
@@ -811,6 +810,7 @@ private struct AddTVBoxSourceSheet: View {
                 Section(kind == .tmdb ? "API 凭证" : "基本信息") {
                     if kind != .tmdb {
                         TextField("名称（可选）", text: $name)
+                            .focused($focusedField, equals: .name)
                     }
 
                     TextField(urlPlaceholder, text: $url)
@@ -818,6 +818,7 @@ private struct AddTVBoxSourceSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .keyboardType(kind == .tmdb ? .asciiCapable : .URL)
+                        .focused($focusedField, equals: .url)
                 }
 
                 if kind == .disk {
@@ -832,11 +833,14 @@ private struct AddTVBoxSourceSheet: View {
                         TextField("用户名（可选）", text: $username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
+                            .focused($focusedField, equals: .username)
 
                         SecureField("密码（可选）", text: $password)
+                            .focused($focusedField, equals: .password)
 
                         if diskType == .openlist {
                             SecureField("OpenList Token（可选）", text: $token)
+                                .focused($focusedField, equals: .token)
                         }
                     }
                 }
@@ -884,10 +888,15 @@ private struct AddTVBoxSourceSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("添加") {
-                        Task { await submit() }
+                    if isSubmitting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button("添加") {
+                            Task { await submit() }
+                        }
+                        .disabled(!canSubmit)
                     }
-                    .disabled(!canSubmit)
                 }
             }
         }
@@ -898,6 +907,7 @@ private struct AddTVBoxSourceSheet: View {
     @MainActor
     private func submit() async {
         guard canSubmit else { return }
+        focusedField = nil
         isSubmitting = true
         errorMessage = ""
         defer { isSubmitting = false }

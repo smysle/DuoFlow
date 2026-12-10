@@ -12,16 +12,94 @@ public struct DuoPostureBadge: View {
         self.postureStore = postureStore
     }
 
-    private var effectiveMetrics: DuoLayoutMetrics {
-        postureStore.effectiveMetrics
+    public var body: some View {
+        if postureStore.metrics.isFoldableHardware || postureStore.simulatedPostureOverride != nil {
+            let metrics = postureStore.effectiveMetrics
+            let label = postureLabel(for: metrics)
+            let angle = angleLabel(for: metrics)
+            let currentOverride = postureStore.simulatedPostureOverride
+
+            Menu {
+                Section {
+                    Text(menuSubtitle(for: metrics, postureLabel: label, angleLabel: angle))
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = nil
+                } label: {
+                    menuOptionLabel(title: "Auto", selected: currentOverride == nil)
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .folded
+                } label: {
+                    menuOptionLabel(title: "模拟外屏", selected: currentOverride == .folded)
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .unfolded
+                } label: {
+                    menuOptionLabel(title: "模拟展开", selected: currentOverride == .unfolded)
+                }
+
+                Button {
+                    postureStore.simulatedPostureOverride = .tabletop
+                } label: {
+                    menuOptionLabel(title: "模拟悬停", selected: currentOverride == .tabletop)
+                }
+            } label: {
+                badgePill(metrics: metrics, postureLabel: label, angleLabel: angle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityText(for: metrics, postureLabel: label, angleLabel: angle))
+        }
     }
 
-    private var isSimulated: Bool {
-        effectiveMetrics.isSimulatedPosture
+    private func badgePill(
+        metrics: DuoLayoutMetrics,
+        postureLabel: String,
+        angleLabel: String?
+    ) -> some View {
+        let isSimulated = metrics.isSimulatedPosture
+        return HStack(spacing: 5) {
+            Image(systemName: postureIcon(for: metrics))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSimulated ? DuoTheme.accent : DuoTheme.textSecondary)
+
+            Text(postureLabel)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(DuoTheme.textPrimary)
+
+            if let angleLabel {
+                Text(angleLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(DuoTheme.textSecondary)
+            }
+
+            if isSimulated {
+                Circle()
+                    .fill(DuoTheme.accent)
+                    .frame(width: 5, height: 5)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(DuoTheme.surfaceElevated)
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            isSimulated ? DuoTheme.accent.opacity(0.65) : DuoTheme.stroke,
+                            lineWidth: 1
+                        )
+                )
+        )
+        .contentShape(Capsule())
     }
 
-    private var postureLabel: String {
-        switch effectiveMetrics.posture {
+    private func postureLabel(for metrics: DuoLayoutMetrics) -> String {
+        switch metrics.posture {
         case .folded:
             return "外屏"
         case .unfolded:
@@ -31,8 +109,8 @@ public struct DuoPostureBadge: View {
         }
     }
 
-    private var postureSymbol: String {
-        switch effectiveMetrics.posture {
+    private func postureIcon(for metrics: DuoLayoutMetrics) -> String {
+        switch metrics.posture {
         case .folded:
             return "iphone"
         case .unfolded:
@@ -42,9 +120,9 @@ public struct DuoPostureBadge: View {
         }
     }
 
-    private var angleLabel: String? {
-        guard !isSimulated,
-              let radians = effectiveMetrics.hingeAngleRadians,
+    private func angleLabel(for metrics: DuoLayoutMetrics) -> String? {
+        guard !metrics.isSimulatedPosture,
+              let radians = metrics.hingeAngleRadians,
               radians.isFinite,
               radians >= 0 else {
             return nil
@@ -53,99 +131,31 @@ public struct DuoPostureBadge: View {
         return "\(degrees)°"
     }
 
-    public var body: some View {
-        let metrics = postureStore.effectiveMetrics
-        let shouldShow = postureStore.metrics.isFoldableHardware || metrics.isSimulatedPosture
-        if shouldShow {
-            Menu {
-                Section {
-                    Text(menuSubtitle)
-                }
-
-                Button {
-                    postureStore.simulatedPostureOverride = nil
-                } label: {
-                    menuOptionLabel(title: "Auto", selected: postureStore.simulatedPostureOverride == nil)
-                }
-
-                Button {
-                    postureStore.simulatedPostureOverride = .folded
-                } label: {
-                    menuOptionLabel(title: "模拟外屏", selected: postureStore.simulatedPostureOverride == .folded)
-                }
-
-                Button {
-                    postureStore.simulatedPostureOverride = .unfolded
-                } label: {
-                    menuOptionLabel(title: "模拟展开", selected: postureStore.simulatedPostureOverride == .unfolded)
-                }
-
-                Button {
-                    postureStore.simulatedPostureOverride = .tabletop
-                } label: {
-                    menuOptionLabel(title: "模拟悬停", selected: postureStore.simulatedPostureOverride == .tabletop)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: postureSymbol)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isSimulated ? DuoTheme.accent : DuoTheme.textSecondary)
-
-                    Text(postureLabel)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(DuoTheme.textPrimary)
-
-                    if let angleLabel {
-                        Text(angleLabel)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(DuoTheme.textSecondary)
-                    }
-
-                    if isSimulated {
-                        Circle()
-                            .fill(DuoTheme.accent)
-                            .frame(width: 5, height: 5)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(DuoTheme.surfaceElevated)
-                        .overlay(
-                            Capsule()
-                                .stroke(
-                                    isSimulated ? DuoTheme.accent.opacity(0.65) : DuoTheme.stroke,
-                                    lineWidth: 1
-                                )
-                        )
-                )
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(accessibilityText)
-        } else {
-            EmptyView()
-        }
-    }
-
-    private var menuSubtitle: String {
-        let size = effectiveMetrics.containerSize
+    private func menuSubtitle(
+        for metrics: DuoLayoutMetrics,
+        postureLabel: String,
+        angleLabel: String?
+    ) -> String {
+        let size = metrics.containerSize
         let dims = "\(Int(size.width.rounded()))×\(Int(size.height.rounded())) pt"
         if let angleLabel {
             return "当前姿态：\(postureLabel) · \(angleLabel) · \(dims)"
         }
-        if isSimulated {
+        if metrics.isSimulatedPosture {
             return "模拟姿态：\(postureLabel) · \(dims)"
         }
         return "自动检测：\(postureLabel) · \(dims)"
     }
 
-    private var accessibilityText: String {
+    private func accessibilityText(
+        for metrics: DuoLayoutMetrics,
+        postureLabel: String,
+        angleLabel: String?
+    ) -> String {
         if let angleLabel {
             return "设备姿态 \(postureLabel) \(angleLabel)"
         }
-        return isSimulated ? "设备姿态 模拟\(postureLabel)" : "设备姿态 \(postureLabel)"
+        return metrics.isSimulatedPosture ? "设备姿态 模拟\(postureLabel)" : "设备姿态 \(postureLabel)"
     }
 
     @ViewBuilder

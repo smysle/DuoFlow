@@ -198,13 +198,20 @@ public struct WebLoginSheet: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if activeProxyConfigured {
-                            Text("代理")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(accentColor.opacity(0.18)))
-                                .fixedSize(horizontal: true, vertical: false)
+                            DuoTagBadge(
+                                "代理",
+                                foreground: accentColor,
+                                background: accentColor.opacity(0.18),
+                                horizontalPadding: 6,
+                                verticalPadding: 1
+                            )
+                        }
+                        if verticalSizeClass == .compact && hasDetectedRequiredCookies {
+                            DuoTagBadge(
+                                "已就绪",
+                                foreground: DuoTheme.ok,
+                                background: DuoTheme.ok.opacity(0.16)
+                            )
                         }
                     }
                     if verticalSizeClass != .compact {
@@ -687,6 +694,7 @@ public struct CookieImportSheet: View {
     @State private var detectedFormat: DetectedInputFormat = .empty
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String = ""
+    @FocusState private var isEditorFocused: Bool
 
     public init(
         mode: CoreMode,
@@ -781,6 +789,7 @@ public struct CookieImportSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                             .scrollContentBackground(.hidden)
+                            .focused($isEditorFocused)
                     }
 
                     HStack {
@@ -862,10 +871,15 @@ public struct CookieImportSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("导入") {
-                        Task { await submitImport() }
+                    if isSubmitting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button("导入") {
+                            Task { await submitImport() }
+                        }
+                        .disabled(!canSubmit)
                     }
-                    .disabled(!canSubmit)
                 }
             }
             .onChange(of: rawText) { _, _ in
@@ -999,6 +1013,7 @@ public struct CookieImportSheet: View {
     @MainActor
     private func submitImport() async {
         guard !isSubmitting else { return }
+        isEditorFocused = false
         let trimmed = trimmedInput
         guard !trimmed.isEmpty else {
             errorMessage = isRenren ? "请先粘贴人人视频 Token。" : "请先粘贴 Cookie 内容。"

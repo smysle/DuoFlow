@@ -143,10 +143,6 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         DuoTheme.canvasBackground(oledBlack: settings.oledBlack)
     }
 
-    private var isCompactLandscape: Bool {
-        !metrics.isRegularHeight && metrics.containerSize.width > metrics.containerSize.height
-    }
-
     public var body: some View {
         DuoAdaptiveNavigationContainer(metrics: metrics) {
             unfoldedSideRail
@@ -167,7 +163,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         }
         .tint(accent)
         .background(canvasBackground.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .sheet(isPresented: $showModePicker, onDismiss: {
             if let mode = pendingLoginMode {
                 pendingLoginMode = nil
@@ -209,7 +205,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
             mountedTabs = [activeTab]
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
-            let visible = keyboardOverlapHeight(from: notification) > 60
+            let visible = DuoKeyboardMetrics.overlapHeight(from: notification) > 0
             if isKeyboardVisible != visible {
                 isKeyboardVisible = visible
             }
@@ -348,7 +344,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
 
     private var foldedTopHeader: some View {
         Group {
-            if isCompactLandscape {
+            if metrics.isCompactLandscape {
                 HStack(spacing: 10) {
                     modeCapsuleButton
                     if siblingModes.count > 1 {
@@ -531,9 +527,9 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(DuoTheme.surface.opacity(0.88))
+        .background(DuoTheme.surface.opacity(0.88).ignoresSafeArea(edges: [.top, .horizontal]))
         .overlay(alignment: .bottom) {
-            Divider().overlay(DuoTheme.stroke)
+            Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
         }
     }
 
@@ -556,10 +552,8 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Capsule().fill(DuoTheme.warning.opacity(0.16)))
-                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
-            .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -614,34 +608,11 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     .buttonStyle(DuoPillButtonStyle(active: selected, accent: pillAccent, compact: true))
                 }
             }
-            .padding(.horizontal, (metrics.supportsSideBySide || isCompactLandscape) ? 2 : 14)
+            .padding(.horizontal, (metrics.supportsSideBySide || metrics.isCompactLandscape) ? 2 : 14)
         }
     }
 
     // MARK: - Actions
-
-    @MainActor
-    private func keyboardOverlapHeight(from notification: Notification) -> CGFloat {
-        let rawEndFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey]
-        guard let endFrame = (rawEndFrame as? NSValue)?.cgRectValue ?? (rawEndFrame as? CGRect),
-              !endFrame.isNull,
-              !endFrame.isInfinite else {
-            return 0
-        }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        if let activeScene,
-           let window = activeScene.windows.first(where: { $0.isKeyWindow }) ?? activeScene.windows.first {
-            let localEndFrame = window.convert(endFrame, from: activeScene.screen.coordinateSpace)
-            let intersection = window.bounds.intersection(localEndFrame)
-            guard !intersection.isNull, !intersection.isEmpty else { return 0 }
-            guard intersection.maxY >= window.bounds.maxY - 4 else { return 0 }
-            return intersection.height
-        }
-        let screenHeight = activeScene?.screen.bounds.height ?? metrics.containerSize.height
-        guard screenHeight > 0, endFrame.maxY >= screenHeight - 4 else { return 0 }
-        return max(0, screenHeight - endFrame.minY)
-    }
 
     private func chooseMode(_ mode: CoreMode) {
         if activeTab != .discover {

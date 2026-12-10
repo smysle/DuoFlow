@@ -201,6 +201,7 @@ public struct AudioPlayerStage: View {
             let isCompactLandscape = !hasSplitSecondary
                 && !metrics.isTabletop
                 && geo.size.width > geo.size.height
+                && geo.size.width >= 540
                 && geo.size.height < 480
             let isCompactPortrait = !hasSplitSecondary && !metrics.isTabletop && !isCompactLandscape && geo.size.height < 680
             let artSize = responsiveArtworkSize(
@@ -239,6 +240,29 @@ public struct AudioPlayerStage: View {
                     titleBlock(centered: true, compact: true)
                     backgroundPlaybackPill
                 }
+                let rightColumn = VStack(spacing: 12) {
+                    if let errorMessage = controller.errorMessage {
+                        PlayerErrorOverlay(
+                            message: errorMessage,
+                            action: controller.errorAction,
+                            accent: accent,
+                            compact: true,
+                            onRetry: { Task { await retryPlayback() } },
+                            onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
+                            onOpenSettings: onOpenSettings
+                        )
+                    }
+
+                    PlayerLiveScrubBar(
+                        progressState: controller.progressState,
+                        accent: accent,
+                        compact: false,
+                        onSeek: { controller.seek(to: $0) }
+                    )
+
+                    transportControls(compact: geo.size.width < 600)
+                    utilityControlsStrip(showChaptersButton: true)
+                }
 
                 VStack(spacing: 8) {
                     topHeaderBar
@@ -252,28 +276,11 @@ public struct AudioPlayerStage: View {
                         }
                         .frame(width: leftColumnWidth)
 
-                        VStack(spacing: 12) {
-                            if let errorMessage = controller.errorMessage {
-                                PlayerErrorOverlay(
-                                    message: errorMessage,
-                                    action: controller.errorAction,
-                                    accent: accent,
-                                    compact: true,
-                                    onRetry: { Task { await retryPlayback() } },
-                                    onOpenLogin: onOpenLogin.map { cb in { cb(card.source) } },
-                                    onOpenSettings: onOpenSettings
-                                )
+                        ViewThatFits(in: .vertical) {
+                            rightColumn
+                            ScrollView(.vertical, showsIndicators: false) {
+                                rightColumn
                             }
-
-                            PlayerLiveScrubBar(
-                                progressState: controller.progressState,
-                                accent: accent,
-                                compact: false,
-                                onSeek: { controller.seek(to: $0) }
-                            )
-
-                            transportControls(compact: geo.size.width < 600)
-                            utilityControlsStrip(showChaptersButton: true)
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -901,7 +908,7 @@ public struct AudioPlayerStage: View {
                 chapterPlaylistPanel(showHeader: false)
             }
         }
-        .presentationDetents(sheet == .chapters ? [.medium, .large] : [.medium])
+        .presentationDetents([.medium, .large])
     }
 
     private func sheetTitle(for sheet: ActiveSheet) -> String {

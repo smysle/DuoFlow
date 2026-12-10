@@ -32,7 +32,8 @@ public struct DuoSplitGeometry: Equatable, Sendable {
         minPrimarySize: CGFloat = 200,
         minSecondarySize: CGFloat = 320,
         hideSecondaryInSplit: Bool = false,
-        localDivisionRegion: DuoCreaseRegion? = nil
+        localDivisionRegion: DuoCreaseRegion? = nil,
+        layoutDirection: LayoutDirection = .leftToRight
     ) -> DuoSplitGeometry {
         let width = max(0, containerSize.width)
         let height = max(0, containerSize.height)
@@ -60,8 +61,28 @@ public struct DuoSplitGeometry: Equatable, Sendable {
             activeDivision = local
             axisOrigin = .zero
         } else if let rootRegion = metrics.divisionRegion, rootRegion.isActive {
-            activeDivision = rootRegion
-            axisOrigin = originInRoot
+            if layoutDirection == .rightToLeft && !rootRegion.isHorizontal {
+                // `metrics.divisionRegion` and `originInRoot` use physical LTR window coordinates,
+                // while `DuoSplitLayout` uses SwiftUI's default RTL mirroring in `placeSubviews`.
+                // Mirror the vertical crease's X bounds within `[originInRoot.x, originInRoot.x + width]`
+                // so SwiftUI's mirrored placement aligns the divider precisely on the physical hinge.
+                let mirroredLocalMinX = (originInRoot.x + width) - rootRegion.frame.maxX
+                let mirroredWidth = max(0, rootRegion.frame.maxX - rootRegion.frame.minX)
+                activeDivision = DuoCreaseRegion(
+                    frame: CGRect(
+                        x: mirroredLocalMinX,
+                        y: rootRegion.frame.minY,
+                        width: mirroredWidth,
+                        height: rootRegion.frame.height
+                    ),
+                    isHorizontal: false,
+                    isActive: true
+                )
+                axisOrigin = CGPoint(x: 0, y: originInRoot.y)
+            } else {
+                activeDivision = rootRegion
+                axisOrigin = originInRoot
+            }
         } else {
             activeDivision = nil
             axisOrigin = originInRoot
@@ -343,6 +364,7 @@ public struct DuoSplitContainer<Primary: View, Secondary: View>: View {
     private let secondary: Secondary
 
     @Environment(\.duoHasRootCoordinateSpace) private var hasRootCoordinateSpace
+    @Environment(\.layoutDirection) private var layoutDirection
 
     public init(
         metrics: DuoLayoutMetrics,
@@ -379,7 +401,8 @@ public struct DuoSplitContainer<Primary: View, Secondary: View>: View {
                 minPrimarySize: minPrimarySize,
                 minSecondarySize: minSecondarySize,
                 hideSecondaryInSplit: hideSecondaryInSplit,
-                localDivisionRegion: localDivision
+                localDivisionRegion: localDivision,
+                layoutDirection: layoutDirection
             )
 
             DuoSplitLayout(geometry: geometry) {

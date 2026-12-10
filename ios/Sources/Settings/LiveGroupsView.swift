@@ -47,6 +47,7 @@ public struct LiveGroupsView: View {
     public let onPlayChannel: (LiveChannel, [LiveChannel]) -> Void
 
     @State private var groups: [LiveGroup] = []
+    @State private var stableGroups: [StableGroupItem] = []
     @State private var cachedAllChannels: [LiveChannel] = []
     @State private var selectedGroupIndex: Int = 0
     @State private var searchQuery: String = ""
@@ -95,7 +96,7 @@ public struct LiveGroupsView: View {
         return min(max(selectedGroupIndex, 0), groups.count - 1)
     }
 
-    private var stableGroups: [StableGroupItem] {
+    private static func makeStableGroups(from groups: [LiveGroup]) -> [StableGroupItem] {
         var counts: [String: Int] = [:]
         return groups.enumerated().map { index, group in
             let base = group.name.isEmpty ? "__default__" : group.name
@@ -123,13 +124,12 @@ public struct LiveGroupsView: View {
     }
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 172), spacing: 10)]
+        [GridItem(.adaptive(minimum: 164), spacing: 10)]
     }
 
     private var selectedStableGroupID: String? {
-        let items = stableGroups
-        guard clampedGroupIndex >= 0, clampedGroupIndex < items.count else { return nil }
-        return items[clampedGroupIndex].id
+        guard clampedGroupIndex >= 0, clampedGroupIndex < stableGroups.count else { return nil }
+        return stableGroups[clampedGroupIndex].id
     }
 
     private func stableChannelItems(from channels: [LiveChannel]) -> [StableChannelItem] {
@@ -162,7 +162,7 @@ public struct LiveGroupsView: View {
         }
         .background(canvasBackground)
         .tint(accentColor)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .task {
             await loadGroups()
         }
@@ -425,7 +425,7 @@ public struct LiveGroupsView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 56, maxHeight: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DuoTheme.surface))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DuoTheme.stroke, lineWidth: 1))
         }
@@ -443,6 +443,7 @@ public struct LiveGroupsView: View {
             let fetched = try await client.liveGroups()
             guard !Task.isCancelled else { return }
             groups = fetched
+            stableGroups = Self.makeStableGroups(from: fetched)
             cachedAllChannels = fetched.flatMap(\.channels)
             actionError = ""
             if selectedGroupIndex >= fetched.count {

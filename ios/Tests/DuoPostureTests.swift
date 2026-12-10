@@ -577,18 +577,24 @@ final class DuoPostureTests: XCTestCase {
         XCTAssertTrue(iPadPortrait.supportsSideBySide)
         XCTAssertTrue(iPadPortrait.supportsBookSpread)
 
-        // Explicit hasHardwareHinge flag marks foldable hardware even while hingeStatus == .unknown.
+        // Explicit hasHardwareHinge flag marks foldable hardware even while hingeStatus == .unknown,
+        // and aligns hasHorizontalCrease with isUnfoldedPortrait on unfolded portrait canvases.
         let hingeOnly = DuoLayoutMetrics.resolve(
             hasHardwareHinge: true,
             hingeStatus: .unknown,
             hingeAngleRadians: nil,
-            containerSize: CGSize(width: 466, height: 678),
-            isRegularWidth: false,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
             isRegularHeight: true,
             verticalBarEdge: .unspecified,
             divisionRegion: nil
         )
         XCTAssertTrue(hingeOnly.isFoldableHardware)
+        XCTAssertTrue(hingeOnly.isUnfoldedPortrait)
+        XCTAssertTrue(hingeOnly.hasHorizontalCrease)
+        XCTAssertFalse(hingeOnly.isCompactLandscape)
+        XCTAssertTrue(proLandscape.isCompactLandscape)
+        XCTAssertFalse(proPortrait.isCompactLandscape)
     }
 
     func testDuoChromePreferencesStatusBarStylePropagation() {
@@ -634,6 +640,46 @@ final class DuoPostureTests: XCTestCase {
         XCTAssertLessThanOrEqual(origin.x + split.primaryFrame.maxX, crease.frame.minX + 1)
         let secondary = try XCTUnwrap(split.secondaryFrame)
         XCTAssertGreaterThanOrEqual(origin.x + secondary.minX, crease.frame.maxX - 1)
+
+        // RTL horizontal crease mirroring keeps physical hinge alignment when asymmetrically offset.
+        let rtlSplit = DuoSplitGeometry.resolve(
+            metrics: metrics,
+            containerSize: CGSize(width: 862, height: 649),
+            originInRoot: origin,
+            splitRatio: 0.52,
+            respectsCrease: true,
+            layoutDirection: .rightToLeft
+        )
+        XCTAssertTrue(rtlSplit.usesPhysicalCrease)
+        let rtlDivider = try XCTUnwrap(rtlSplit.dividerFrame)
+        let physicalDividerMinXInRTL = origin.x + (862 - rtlDivider.maxX)
+        XCTAssertEqual(physicalDividerMinXInRTL, crease.frame.minX, accuracy: 1.5)
+
+        // Horizontal tabletop crease with non-zero top safe-area originInRoot.y (e.g. 59pt).
+        let hCrease = DuoCreaseRegion(frame: CGRect(x: 0, y: 470, width: 669, height: 11), isHorizontal: true, isActive: true)
+        let tabletopMetrics = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: .pi / 2,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: hCrease
+        )
+        let tabletopOrigin = CGPoint(x: 0, y: 59)
+        let tabletopSplit = DuoSplitGeometry.resolve(
+            metrics: tabletopMetrics,
+            containerSize: CGSize(width: 669, height: 858),
+            originInRoot: tabletopOrigin,
+            splitRatio: 0.52,
+            respectsCrease: true
+        )
+        XCTAssertEqual(tabletopSplit.mode, .tabletop)
+        XCTAssertTrue(tabletopSplit.usesPhysicalCrease)
+        XCTAssertLessThanOrEqual(tabletopOrigin.y + tabletopSplit.primaryFrame.maxY, hCrease.frame.minY + 1)
+        let tabletopSecondary = try XCTUnwrap(tabletopSplit.secondaryFrame)
+        XCTAssertGreaterThanOrEqual(tabletopOrigin.y + tabletopSecondary.minY, hCrease.frame.maxY - 1)
 
         let spread = ReaderSpreadGeometry.resolve(
             containerSize: CGSize(width: 892, height: 649),

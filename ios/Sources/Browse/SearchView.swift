@@ -94,7 +94,7 @@ public struct SearchView: View {
             searchBody
         }
         .background(DuoTheme.canvasBackground(oledBlack: oledBlack).ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .onAppear {
             guard isActive else { return }
             syncOnBecomeActive()
@@ -199,7 +199,6 @@ public struct SearchView: View {
                     submitSearch(query, allModes: searchAllModes)
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
-                .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
 
                 if fieldFocused {
@@ -215,7 +214,6 @@ public struct SearchView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                 }
             }
@@ -628,6 +626,7 @@ public struct SearchView: View {
                                         fixedWidth: tileWidth,
                                         onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: modeInfos)
                                     ) {
+                                        fieldFocused = false
                                         onOpenCard(entry.card, mediaItems)
                                     }
                                 }
@@ -648,6 +647,7 @@ public struct SearchView: View {
                                         imageLoader: imageLoader,
                                         onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: modeInfos)
                                     ) {
+                                        fieldFocused = false
                                         onOpenCard(entry.card, mediaItems)
                                     }
                                     .onAppear {
@@ -729,6 +729,7 @@ public struct SearchView: View {
                     let isLiveBadge = !card.badge.isEmpty && card.badge.contains("直播")
 
                     Button {
+                        fieldFocused = false
                         onOpenCard(card, [card])
                     } label: {
                         VStack(spacing: 8) {

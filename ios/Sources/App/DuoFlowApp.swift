@@ -69,9 +69,37 @@ public struct DuoFlowApp: App {
     }
 }
 
+@MainActor
+private final class ToastKeyboardState: ObservableObject {
+    @Published var isKeyboardVisible = false
+}
+
+/// Non-publishing box so `ToastOverlayView.body` stays uninvalidated on keyboard transitions
+/// while no toast is shown, yet `ToastPositionedBanner` sees live keyboard visibility on frame 0
+/// even when the keyboard opened before the toast mounted.
+@MainActor
+private final class ToastKeyboardStateOwner: ObservableObject {
+    let state = ToastKeyboardState()
+}
+
+private func toastBottomPadding(
+    isBrowseReady: Bool,
+    showsBottomTabBar: Bool,
+    isMiniBarVisible: Bool,
+    isKeyboardVisible: Bool
+) -> CGFloat {
+    if isKeyboardVisible {
+        return 16
+    }
+    let base: CGFloat = showsBottomTabBar ? 72 : 28
+    let miniBarExtra: CGFloat = (isBrowseReady && isMiniBarVisible) ? 60 : 0
+    return base + miniBarExtra
+}
+
 private struct ToastOverlayView: View {
     @ObservedObject var toastState: ToastHostState
     let store: AppStore
+    @StateObject private var keyboardOwner = ToastKeyboardStateOwner()
 
     var body: some View {
         VStack {
@@ -80,7 +108,8 @@ private struct ToastOverlayView: View {
                 ToastPositionedBanner(
                     text: toast,
                     store: store,
-                    postureStore: store.postureStore
+                    postureStore: store.postureStore,
+                    keyboardState: keyboardOwner.state
                 )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -88,6 +117,17 @@ private struct ToastOverlayView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.2), value: toastState.message)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+            let visible = DuoKeyboardMetrics.overlapHeight(from: notification) > 0
+            if keyboardOwner.state.isKeyboardVisible != visible {
+                keyboardOwner.state.isKeyboardVisible = visible
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if keyboardOwner.state.isKeyboardVisible {
+                keyboardOwner.state.isKeyboardVisible = false
+            }
+        }
     }
 }
 
@@ -95,6 +135,7 @@ private struct ToastPositionedBanner: View {
     let text: String
     @ObservedObject var store: AppStore
     @ObservedObject var postureStore: DuoPostureStore
+    @ObservedObject var keyboardState: ToastKeyboardState
 
     private var isBrowseReady: Bool {
         store.bootState == .ready && store.destination == .browse
@@ -105,16 +146,26 @@ private struct ToastPositionedBanner: View {
     }
 
     var body: some View {
+        let isKeyboardVisible = keyboardState.isKeyboardVisible
         if let miniBar = store.playbackController?.miniBarState {
             ToastMiniBarAwareBanner(
                 text: text,
                 isBrowseReady: isBrowseReady,
                 showsBottomTabBar: showsBottomTabBar,
+                isKeyboardVisible: isKeyboardVisible,
                 miniBar: miniBar
             )
         } else {
             DuoToastBanner(text: text)
-                .padding(.bottom, showsBottomTabBar ? 72 : 28)
+                .padding(
+                    .bottom,
+                    toastBottomPadding(
+                        isBrowseReady: isBrowseReady,
+                        showsBottomTabBar: showsBottomTabBar,
+                        isMiniBarVisible: false,
+                        isKeyboardVisible: isKeyboardVisible
+                    )
+                )
         }
     }
 }
@@ -123,17 +174,24 @@ private struct ToastMiniBarAwareBanner: View {
     let text: String
     let isBrowseReady: Bool
     let showsBottomTabBar: Bool
+    let isKeyboardVisible: Bool
     @ObservedObject var miniBar: PlaybackMiniBarState
 
-    private var bottomPadding: CGFloat {
-        let base: CGFloat = showsBottomTabBar ? 72 : 28
-        let miniBarExtra: CGFloat = (isBrowseReady && miniBar.isAudioBackgroundActive) ? 60 : 0
-        return base + miniBarExtra
+    private var isMiniBarVisible: Bool {
+        miniBar.isAudioBackgroundActive && miniBar.miniPlayerCard != nil
     }
 
     var body: some View {
         DuoToastBanner(text: text)
-            .padding(.bottom, bottomPadding)
+            .padding(
+                .bottom,
+                toastBottomPadding(
+                    isBrowseReady: isBrowseReady,
+                    showsBottomTabBar: showsBottomTabBar,
+                    isMiniBarVisible: isMiniBarVisible,
+                    isKeyboardVisible: isKeyboardVisible
+                )
+            )
     }
 }
 

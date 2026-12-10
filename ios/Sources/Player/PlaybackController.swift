@@ -641,7 +641,7 @@ public final class PlaybackController: ObservableObject {
                 errorMessage = error.localizedDescription
                 errorAction = .retry
             }
-            refreshRemoteCommandStates()
+            clearNowPlayingAndDeactivateAudioSession()
         }
     }
 
@@ -702,9 +702,7 @@ public final class PlaybackController: ObservableObject {
             )
         } else {
             if shouldAutoPlay && player.timeControlStatus == .paused {
-                if lastAudioSessionMode == nil {
-                    configureAudioSession(isAudioMode: isAudioBackgroundActive)
-                }
+                configureAudioSession(isAudioMode: isAudioBackgroundActive)
                 applyEffectiveRate(startPlaying: true)
                 syncAudioPlayerPlayState()
                 updateNowPlayingInfo()
@@ -780,11 +778,7 @@ public final class PlaybackController: ObservableObject {
             cleanupDetachedPiPController(pip)
         }
 
-        deactivateAudioSession()
-        refreshRemoteCommandStates()
-        let nowPlayingCenter = MPNowPlayingInfoCenter.default()
-        nowPlayingCenter.nowPlayingInfo = nil
-        nowPlayingCenter.playbackState = .stopped
+        clearNowPlayingAndDeactivateAudioSession()
     }
 
     // MARK: - Transport & Controls
@@ -807,9 +801,7 @@ public final class PlaybackController: ObservableObject {
             updateNowPlayingInfo()
         } else {
             guard let item = player.currentItem else { return }
-            if lastAudioSessionMode == nil {
-                configureAudioSession(isAudioMode: isAudioBackgroundActive)
-            }
+            configureAudioSession(isAudioMode: isAudioBackgroundActive)
             shouldAutoPlayWhenReady = true
             if item.status != .readyToPlay && pendingSeekSec != nil {
                 // Seek will apply automatically on `.readyToPlay` and resume playback.
@@ -835,9 +827,7 @@ public final class PlaybackController: ObservableObject {
     /// Explicitly restarts the current VOD stream from 0:00 and begins playback without racing `isPlaying`.
     public func replayFromStart() {
         guard let currentSession = session, !currentSession.isLive else { return }
-        if lastAudioSessionMode == nil {
-            configureAudioSession(isAudioMode: isAudioBackgroundActive)
-        }
+        configureAudioSession(isAudioMode: isAudioBackgroundActive)
         endedFired = false
         shouldAutoPlayWhenReady = true
         seekRequestID &+= 1
@@ -1509,11 +1499,7 @@ public final class PlaybackController: ObservableObject {
             shouldAutoPlayWhenReady = false
             errorMessage = "未获取到有效的播放地址"
             errorAction = .retry
-            deactivateAudioSession()
-            refreshRemoteCommandStates()
-            let nowPlayingCenter = MPNowPlayingInfoCenter.default()
-            nowPlayingCenter.nowPlayingInfo = nil
-            nowPlayingCenter.playbackState = .stopped
+            clearNowPlayingAndDeactivateAudioSession()
             return
         }
 
@@ -1525,11 +1511,7 @@ public final class PlaybackController: ObservableObject {
             needsExternalPlayer = true
             errorMessage = "当前流格式暂不支持内置播放器，请点击使用 Infuse / VLC 等外部播放器打开"
             errorAction = .none
-            deactivateAudioSession()
-            refreshRemoteCommandStates()
-            let nowPlayingCenter = MPNowPlayingInfoCenter.default()
-            nowPlayingCenter.nowPlayingInfo = nil
-            nowPlayingCenter.playbackState = .stopped
+            clearNowPlayingAndDeactivateAudioSession()
             return
         }
 
@@ -1875,7 +1857,7 @@ public final class PlaybackController: ObservableObject {
         let tokenBox = audioSessionTokenBox
         let token = tokenBox.advance()
         Self.audioSessionQueue.async { [weak self] in
-            guard tokenBox.isCurrent(token) else { return }
+            guard self != nil, tokenBox.isCurrent(token) else { return }
             let audioSession = AVAudioSession.sharedInstance()
             let succeeded: Bool
             do {
@@ -1893,6 +1875,7 @@ public final class PlaybackController: ObservableObject {
                     self.hasActivatedAudioSession = true
                 } else {
                     self.lastAudioSessionMode = nil
+                    self.hasActivatedAudioSession = false
                 }
                 completion?()
             }
@@ -1909,6 +1892,17 @@ public final class PlaybackController: ObservableObject {
             guard tokenBox.isCurrent(token) else { return }
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    private func clearNowPlayingAndDeactivateAudioSession() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        cachedArtwork = nil
+        deactivateAudioSession()
+        refreshRemoteCommandStates()
+        let nowPlayingCenter = MPNowPlayingInfoCenter.default()
+        nowPlayingCenter.nowPlayingInfo = nil
+        nowPlayingCenter.playbackState = .stopped
     }
 
     private func setupForegroundNotifications() {
@@ -1946,6 +1940,9 @@ public final class PlaybackController: ObservableObject {
                     self.wasPlayingBeforeInterruption = self.isPlaying
                         || self.player.timeControlStatus == .playing
                         || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    self.audioSessionTokenBox.advance()
+                    self.hasActivatedAudioSession = false
+                    self.lastAudioSessionMode = nil
                     self.player.pause()
                     self.audioPlayer?.pause()
                     self.isPlaying = false
@@ -2120,7 +2117,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func updateNowPlayingInfo() {
-        guard let currentSession = session else { return }
+        guard let currentSession = session, !needsExternalPlayer, errorMessage == nil else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentSession.title.isEmpty ? (currentCard?.title ?? "正在播放") : currentSession.title,
             MPMediaItemPropertyArtist: currentSession.author.isEmpty ? (currentCard?.author ?? currentSession.source.fallbackLabel) : currentSession.author,
@@ -2502,10 +2499,7 @@ public final class PlaybackController: ObservableObject {
         needsExternalPlayer = true
         errorMessage = error?.localizedDescription ?? fallbackMessage
         errorAction = .retry
-        deactivateAudioSession()
-        refreshRemoteCommandStates()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        MPNowPlayingInfoCenter.default().playbackState = .stopped
+        clearNowPlayingAndDeactivateAudioSession()
     }
 
     private func startPeriodicObserver() {

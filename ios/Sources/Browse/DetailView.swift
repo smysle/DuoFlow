@@ -1,12 +1,6 @@
 import SwiftUI
 
 public struct DetailView: View {
-    private enum EdgeSwipeLatch {
-        case undecided
-        case tracking
-        case ignored
-    }
-
     private static let episodesPerChunk = 30
 
     private let card: MediaCard
@@ -32,9 +26,6 @@ public struct DetailView: View {
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
     @State private var loadGeneration: Int = 0
-    @State private var edgeSwipeLatch: EdgeSwipeLatch = .undecided
-    @State private var edgeSwipeOffset: CGFloat = 0
-    @GestureState private var isEdgeSwipeActive: Bool = false
 
     public init(
         card: MediaCard,
@@ -128,93 +119,31 @@ public struct DetailView: View {
 
     public var body: some View {
         ZStack(alignment: .top) {
-            ZStack(alignment: .top) {
-                canvasBackground.ignoresSafeArea()
+            canvasBackground.ignoresSafeArea()
 
-                cinematicBackdrop
+            cinematicBackdrop
 
-                VStack(spacing: 0) {
-                    topNavigationBar
+            VStack(spacing: 0) {
+                topNavigationBar
 
-                    if isLoading && detail == nil {
-                        loadingState
-                    } else if let error, detail == nil {
-                        errorState(error)
-                    } else if let detail {
-                        DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
-                            primaryDetailPane(detail: detail)
-                        } secondary: {
-                            secondaryDetailPane(detail: detail)
-                        }
-                    }
-                }
-            }
-            .offset(x: edgeSwipeOffset)
-        }
-        .simultaneousGesture(edgeSwipeBackGesture)
-        .onChange(of: isEdgeSwipeActive) { _, active in
-            if !active {
-                edgeSwipeLatch = .undecided
-                if edgeSwipeOffset != 0 {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        edgeSwipeOffset = 0
+                if isLoading && detail == nil {
+                    loadingState
+                } else if let error, detail == nil {
+                    errorState(error)
+                } else if let detail {
+                    DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
+                        primaryDetailPane(detail: detail)
+                    } secondary: {
+                        secondaryDetailPane(detail: detail)
                     }
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .duoEdgeSwipeBack(onDismiss: onClose)
+        .environment(\.colorScheme, .dark)
         .task(id: card.uniqueKey) {
             await loadDetail(for: card)
         }
-    }
-
-    private var edgeSwipeBackGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .updating($isEdgeSwipeActive) { value, state, _ in
-                if value.startLocation.x <= 22 {
-                    state = true
-                }
-            }
-            .onChanged { value in
-                guard value.startLocation.x <= 22 else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                switch edgeSwipeLatch {
-                case .undecided:
-                    if dx > 0 && dx > abs(dy) * 1.6 {
-                        edgeSwipeLatch = .tracking
-                        edgeSwipeOffset = max(0, dx)
-                    } else {
-                        edgeSwipeLatch = .ignored
-                    }
-                case .tracking:
-                    edgeSwipeOffset = max(0, dx)
-                case .ignored:
-                    break
-                }
-            }
-            .onEnded { value in
-                let wasTracking = (edgeSwipeLatch == .tracking)
-                edgeSwipeLatch = .undecided
-                guard wasTracking else {
-                    if edgeSwipeOffset != 0 {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            edgeSwipeOffset = 0
-                        }
-                    }
-                    return
-                }
-                let dx = value.translation.width
-                let predictedWidth = value.predictedEndTranslation.width
-                if dx > 76 || predictedWidth > 130 {
-                    edgeSwipeOffset = 0
-                    onClose()
-                } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        edgeSwipeOffset = 0
-                    }
-                }
-            }
     }
 
     // MARK: - Cinematic Top Backdrop & Gradient Scrim
@@ -290,7 +219,6 @@ public struct DetailView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
 
             Text(displayCard.title)

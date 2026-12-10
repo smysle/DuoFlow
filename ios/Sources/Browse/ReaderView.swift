@@ -758,10 +758,18 @@ private struct PersistedReaderPreferences: Codable, Equatable {
 // MARK: - Fanqie Novel Reader View (iPhone Duo Book Spread Showcase)
 
 public struct ReaderView: View {
-    private enum EdgeSwipeLatch {
-        case undecided
-        case tracking
-        case ignored
+    private struct GeometrySignature: Equatable {
+        let width: Int
+        let height: Int
+        let isSpreadMode: Bool
+        let usesTabletopLayout: Bool
+        let creaseKey: String
+        let chapterItemId: String
+        let chapterAppliedGeneration: Int
+
+        var stringValue: String {
+            "\(width)x\(height)|\(isSpreadMode)|\(usesTabletopLayout)|\(creaseKey)|\(chapterItemId)|\(chapterAppliedGeneration)"
+        }
     }
 
     private static let prefsStorageKey = "duoflow.duo.readerPrefs.v1"
@@ -817,14 +825,14 @@ public struct ReaderView: View {
     @State private var prefetchGeneration: Int = 0
     @State private var paginationTask: Task<Void, Never>?
     @State private var paginationGeneration: Int = 0
+    @State private var inFlightPaginationSignature: String = ""
+    @State private var inFlightPaginationDebounce: UInt64 = 0
     @State private var nextPaginationTask: Task<Void, Never>?
     @State private var nextPaginationGeneration: Int = 0
     @State private var chapterTurnTask: Task<Void, Never>?
     @State private var scrollAppendTask: Task<Void, Never>?
     @State private var scrollAppendGeneration: Int = 0
-    @State private var edgeSwipeLatch: EdgeSwipeLatch = .undecided
-    @State private var edgeSwipeOffset: CGFloat = 0
-    @GestureState private var isEdgeSwipeActive: Bool = false
+    @State private var isClosing: Bool = false
 
     public init(
         book: MediaCard,
@@ -957,91 +965,70 @@ public struct ReaderView: View {
             let geomSig = geometrySignature(size: geo.size, originInRoot: originInRoot)
 
             ZStack {
-                ZStack {
-                    paperColor.ignoresSafeArea()
+                paperColor.ignoresSafeArea()
 
-                    if isLoading && chapter == nil {
-                        loadingCanvas
-                    } else if let error, chapter == nil {
-                        errorCanvas(error)
-                    } else if let chapter {
-                        if usesTabletopLayout {
-                            horizontalCreaseReadingCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
-                        } else if isSpreadMode {
-                            bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
-                        } else if useScrollModeInFolded {
-                            foldedScrollCanvas(chapter: chapter, viewportSize: geo.size)
-                        } else {
-                            foldedSinglePageCanvas(chapter: chapter, viewportSize: geo.size)
-                        }
+                if isLoading && chapter == nil {
+                    loadingCanvas
+                } else if let error, chapter == nil {
+                    errorCanvas(error)
+                } else if let chapter {
+                    if usesTabletopLayout {
+                        horizontalCreaseReadingCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
+                    } else if isSpreadMode {
+                        bookSpreadCanvas(chapter: chapter, viewportSize: geo.size, originInRoot: originInRoot)
+                    } else if useScrollModeInFolded {
+                        foldedScrollCanvas(chapter: chapter, viewportSize: geo.size)
+                    } else {
+                        foldedSinglePageCanvas(chapter: chapter, viewportSize: geo.size)
                     }
+                }
 
-                    // Non-blocking loading pill when turning chapters while an existing chapter is displayed.
-                    if isLoading && chapter != nil {
-                        VStack {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(accentColor)
-                                Text("正在加载章节…")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(DuoTheme.textPrimary)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(
-                                Capsule()
-                                    .fill(DuoTheme.surface.opacity(0.94))
-                                    .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
-                            )
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-                            .padding(.top, 14)
-                            Spacer()
+                // Non-blocking loading pill when turning chapters while an existing chapter is displayed.
+                if isLoading && chapter != nil {
+                    VStack {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(accentColor)
+                            Text("正在加载章节…")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(DuoTheme.textPrimary)
                         }
-                        .environment(\.colorScheme, .dark)
-                        .allowsHitTesting(false)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(DuoTheme.surface.opacity(0.94))
+                                .overlay(Capsule().stroke(DuoTheme.stroke, lineWidth: 1))
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                        .padding(.top, 14)
+                        Spacer()
+                    }
+                    .environment(\.colorScheme, .dark)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
+                // Floating error banner when chapter-turn fails while an existing chapter is visible.
+                if let error, chapter != nil {
+                    floatingChapterErrorOverlay(error)
                         .transition(.opacity)
-                    }
+                }
 
-                    // Floating error banner when chapter-turn fails while an existing chapter is visible.
-                    if let error, chapter != nil {
-                        floatingChapterErrorOverlay(error)
-                            .transition(.opacity)
-                    }
-
-                    if showMenu {
-                        readerMenuOverlay(viewportSize: geo.size)
-                            .transition(.opacity)
-                    }
-                }
-                .offset(x: edgeSwipeOffset)
-            }
-            .simultaneousGesture(
-                scrollEdgeSwipeBackGesture,
-                including: allowsEdgeSwipeBack ? .all : .subviews
-            )
-            .onChange(of: isEdgeSwipeActive) { _, active in
-                if !active {
-                    edgeSwipeLatch = .undecided
-                    if edgeSwipeOffset != 0 {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            edgeSwipeOffset = 0
-                        }
-                    }
+                if showMenu {
+                    readerMenuOverlay(viewportSize: geo.size)
+                        .transition(.opacity)
                 }
             }
-            .onChange(of: allowsEdgeSwipeBack) { _, allowed in
-                if !allowed {
-                    edgeSwipeLatch = .undecided
-                    if edgeSwipeOffset != 0 {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            edgeSwipeOffset = 0
-                        }
-                    }
-                }
+            .duoEdgeSwipeBack(enabled: allowsEdgeSwipeBack) {
+                closeReader()
             }
-            .onChange(of: geomSig) { _, _ in
-                let debounce: UInt64 = pagesReadyForCurrentChapter ? 120_000_000 : 0
+            .onChange(of: geomSig) { oldSig, newSig in
+                let immediate = pages.isEmpty
+                    || !pagesReadyForCurrentChapter
+                    || oldSig.isSpreadMode != newSig.isSpreadMode
+                let debounce: UInt64 = immediate ? 0 : 120_000_000
                 schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: debounce)
             }
             .onChange(of: typographySignature) { _, _ in
@@ -1055,6 +1042,8 @@ public struct ReaderView: View {
                     paginationTask?.cancel()
                     paginationTask = nil
                     paginationGeneration &+= 1
+                    inFlightPaginationSignature = ""
+                    inFlightPaginationDebounce = 0
                     nextPaginationTask?.cancel()
                     nextPaginationTask = nil
                     nextPaginationGeneration &+= 1
@@ -1068,9 +1057,6 @@ public struct ReaderView: View {
                         scrollChapters = [ch]
                     }
                 }
-            }
-            .onChange(of: isSpreadMode) { _, _ in
-                schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
             }
             .onAppear {
                 schedulePagination(viewportSize: geo.size, originInRoot: originInRoot, debounceNanoseconds: 0)
@@ -1105,6 +1091,8 @@ public struct ReaderView: View {
             paginationTask?.cancel()
             paginationTask = nil
             paginationGeneration &+= 1
+            inFlightPaginationSignature = ""
+            inFlightPaginationDebounce = 0
             nextPaginationTask?.cancel()
             nextPaginationTask = nil
             nextPaginationGeneration &+= 1
@@ -1900,7 +1888,6 @@ public struct ReaderView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -1941,7 +1928,6 @@ public struct ReaderView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     }
 
@@ -1965,7 +1951,6 @@ public struct ReaderView: View {
                             turnChapter(-1, atEnd: false)
                         } label: {
                             Label("上一章", systemImage: "chevron.backward")
-                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
@@ -1985,10 +1970,8 @@ public struct ReaderView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text("下一章")
-                                    .lineLimit(1)
                                 Image(systemName: "chevron.right")
                             }
-                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
@@ -2011,7 +1994,6 @@ public struct ReaderView: View {
                             Button("A−") {
                                 preferences.fontSize = max(14, preferences.fontSize - 1)
                             }
-                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
 
                             Slider(value: $preferences.fontSize, in: 14...32, step: 1)
@@ -2020,7 +2002,6 @@ public struct ReaderView: View {
                             Button("A+") {
                                 preferences.fontSize = min(32, preferences.fontSize + 1)
                             }
-                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
                         }
                     }
@@ -2040,7 +2021,6 @@ public struct ReaderView: View {
                             Button("−") {
                                 preferences.lineSpacing = max(4, preferences.lineSpacing - 1)
                             }
-                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
 
                             Slider(value: $preferences.lineSpacing, in: 4...20, step: 1)
@@ -2049,7 +2029,6 @@ public struct ReaderView: View {
                             Button("+") {
                                 preferences.lineSpacing = min(20, preferences.lineSpacing + 1)
                             }
-                            .lineLimit(1)
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
                         }
                     }
@@ -2067,7 +2046,6 @@ public struct ReaderView: View {
                                 preferences.marginPreset = preset
                             } label: {
                                 Text(title)
-                                    .lineLimit(1)
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DuoPillButtonStyle(active: preferences.marginPreset == preset, accent: accentColor))
@@ -2098,7 +2076,6 @@ public struct ReaderView: View {
                             useScrollModeInFolded = false
                         } label: {
                             Text(canUseSpreadMode ? "双页翻页" : "单页翻页")
-                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: !useScrollModeInFolded, accent: accentColor))
@@ -2107,7 +2084,6 @@ public struct ReaderView: View {
                             useScrollModeInFolded = true
                         } label: {
                             Text("连续滚动")
-                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DuoPillButtonStyle(active: useScrollModeInFolded, accent: accentColor))
@@ -2153,9 +2129,7 @@ public struct ReaderView: View {
                     .overlay(Circle().stroke(swatchInk.opacity(0.45), lineWidth: 1))
                     .frame(width: 16, height: 16)
                 Text(title)
-                    .lineLimit(1)
             }
-            .lineLimit(1)
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(DuoPillButtonStyle(active: selected, accent: accentColor, compact: true))
@@ -2182,27 +2156,10 @@ public struct ReaderView: View {
                     Image(systemName: "chevron.backward")
                         .font(.subheadline.weight(.semibold))
                     Text("返回")
-                        .font(.subheadline.weight(.medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(inkColor)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    Capsule()
-                        .fill(preferences.darkPaper ? DuoTheme.surfaceElevated : inkColor.opacity(0.08))
-                        .overlay(
-                            Capsule().stroke(
-                                preferences.darkPaper ? DuoTheme.stroke : inkColor.opacity(0.22),
-                                lineWidth: 1
-                            )
-                        )
-                )
-                .frame(minHeight: 38)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .lineLimit(1)
+            .buttonStyle(paperPillStyle(active: false))
             .fixedSize(horizontal: true, vertical: false)
             .padding(.leading, 16)
             .padding(.top, 12)
@@ -2225,11 +2182,8 @@ public struct ReaderView: View {
                 onOpenLogin: onOpenLogin.map { cb in { cb(.fanqie) } },
                 onOpenSettings: onOpenSettings
             )
-            Button("退出阅读") {
-                Task {
-                    await flushSaveProgressImmediately()
-                    onClose()
-                }
+            Button("返回") {
+                closeReader()
             }
             .buttonStyle(DuoPillButtonStyle(active: false, accent: accentColor))
         }
@@ -2243,7 +2197,7 @@ public struct ReaderView: View {
         let effectiveAction: ErrorAction = (error.code == "need_login" || error.action == .login) ? .login : error.action
 
         return ZStack {
-            Color.black.opacity(0.35)
+            Color.black.opacity(0.55)
                 .ignoresSafeArea()
                 .onTapGesture {
                     self.error = nil
@@ -2273,6 +2227,8 @@ public struct ReaderView: View {
     // MARK: - Navigation Gestures & Page Turns
 
     private func closeReader() {
+        guard !isClosing else { return }
+        isClosing = true
         guard chapter != nil else {
             saveTask?.cancel()
             saveTask = nil
@@ -2283,55 +2239,6 @@ public struct ReaderView: View {
             await flushSaveProgressImmediately()
             onClose()
         }
-    }
-
-    private var scrollEdgeSwipeBackGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .updating($isEdgeSwipeActive) { value, state, _ in
-                if allowsEdgeSwipeBack && value.startLocation.x <= 22 {
-                    state = true
-                }
-            }
-            .onChanged { value in
-                guard allowsEdgeSwipeBack, value.startLocation.x <= 22 else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                switch edgeSwipeLatch {
-                case .undecided:
-                    if dx > 0 && dx > abs(dy) * 1.6 {
-                        edgeSwipeLatch = .tracking
-                        edgeSwipeOffset = max(0, dx)
-                    } else {
-                        edgeSwipeLatch = .ignored
-                    }
-                case .tracking:
-                    edgeSwipeOffset = max(0, dx)
-                case .ignored:
-                    break
-                }
-            }
-            .onEnded { value in
-                let wasTracking = (edgeSwipeLatch == .tracking)
-                edgeSwipeLatch = .undecided
-                guard wasTracking && allowsEdgeSwipeBack else {
-                    if edgeSwipeOffset != 0 {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            edgeSwipeOffset = 0
-                        }
-                    }
-                    return
-                }
-                let dx = value.translation.width
-                let predictedWidth = value.predictedEndTranslation.width
-                if dx > 76 || predictedWidth > 130 {
-                    edgeSwipeOffset = 0
-                    closeReader()
-                } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        edgeSwipeOffset = 0
-                    }
-                }
-            }
     }
 
     private var horizontalPageTurnGesture: some Gesture {
@@ -2429,6 +2336,8 @@ public struct ReaderView: View {
         paginationTask?.cancel()
         paginationTask = nil
         paginationGeneration &+= 1
+        inFlightPaginationSignature = ""
+        inFlightPaginationDebounce = 0
         nextPaginationTask?.cancel()
         nextPaginationTask = nil
         nextPaginationGeneration &+= 1
@@ -2490,7 +2399,7 @@ public struct ReaderView: View {
 
     // MARK: - Background Pagination & Scroll Sync
 
-    private func geometrySignature(size: CGSize, originInRoot: CGPoint) -> String {
+    private func geometrySignature(size: CGSize, originInRoot: CGPoint) -> GeometrySignature {
         let creaseKey: String
         if let r = metrics.divisionRegion, r.isActive {
             let local = r.frame.offsetBy(dx: -originInRoot.x, dy: -originInRoot.y)
@@ -2502,11 +2411,19 @@ public struct ReaderView: View {
         } else {
             creaseKey = "none"
         }
-        return "\(Int(size.width))x\(Int(size.height))|\(isSpreadMode)|\(usesTabletopLayout)|\(creaseKey)|\(chapter?.itemId ?? "")|\(chapterAppliedGeneration)"
+        return GeometrySignature(
+            width: Int(size.width),
+            height: Int(size.height),
+            isSpreadMode: isSpreadMode,
+            usesTabletopLayout: usesTabletopLayout,
+            creaseKey: creaseKey,
+            chapterItemId: chapter?.itemId ?? "",
+            chapterAppliedGeneration: chapterAppliedGeneration
+        )
     }
 
     private func fullLayoutSignature(size: CGSize, originInRoot: CGPoint) -> String {
-        "\(geometrySignature(size: size, originInRoot: originInRoot))|\(typographySignature)"
+        "\(geometrySignature(size: size, originInRoot: originInRoot).stringValue)|\(typographySignature)"
     }
 
     private func effectiveScrollRatio() -> CGFloat {
@@ -2617,6 +2534,8 @@ public struct ReaderView: View {
             paginationTask?.cancel()
             paginationTask = nil
             paginationGeneration &+= 1
+            inFlightPaginationSignature = ""
+            inFlightPaginationDebounce = 0
             nextPaginationTask?.cancel()
             nextPaginationTask = nil
             nextPaginationGeneration &+= 1
@@ -2628,6 +2547,11 @@ public struct ReaderView: View {
         let sig = fullLayoutSignature(size: viewportSize, originInRoot: originInRoot)
         if sig == lastLayoutSignature && pagesReadyForCurrentChapter {
             scheduleNextChapterPaginationIfNeeded()
+            return
+        }
+        if paginationTask != nil,
+           inFlightPaginationSignature == sig,
+           debounceNanoseconds >= inFlightPaginationDebounce {
             return
         }
 
@@ -2677,11 +2601,20 @@ public struct ReaderView: View {
         let spreadModeSnapshot = isSpreadMode
 
         paginationTask?.cancel()
-        paginationGeneration += 1
+        paginationGeneration &+= 1
         let gen = paginationGeneration
         let cancellationFlag = PaginationCancellationFlag()
+        inFlightPaginationSignature = sig
+        inFlightPaginationDebounce = debounceNanoseconds
 
         paginationTask = Task {
+            defer {
+                if gen == paginationGeneration {
+                    paginationTask = nil
+                    inFlightPaginationSignature = ""
+                    inFlightPaginationDebounce = 0
+                }
+            }
             if debounceNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: debounceNanoseconds)
                 guard !Task.isCancelled else { return }
@@ -2821,6 +2754,8 @@ public struct ReaderView: View {
         paginationTask?.cancel()
         paginationTask = nil
         paginationGeneration &+= 1
+        inFlightPaginationSignature = ""
+        inFlightPaginationDebounce = 0
         nextPaginationTask?.cancel()
         nextPaginationTask = nil
         nextPaginationGeneration &+= 1
