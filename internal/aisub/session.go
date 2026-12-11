@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,10 +14,14 @@ import (
 )
 
 const (
-	lookAhead = 20 * time.Second
-	vodChunk  = 11 * time.Second
-	liveChunk = 4500 * time.Millisecond
-	pcmFrame  = time.Second / media.SubtitleSampleRate
+	lookAhead              = 20 * time.Second
+	vodChunk               = 11 * time.Second
+	liveChunk              = 4500 * time.Millisecond
+	pcmFrame               = time.Second / media.SubtitleSampleRate
+	defaultChunkRetryDelay = 250 * time.Millisecond
+	maxChunkRetries        = 2
+	maxStartupFailures     = 2
+	maxMidPlaybackFailures = 4
 )
 
 type timeRange struct{ start, end time.Duration }
@@ -27,15 +33,18 @@ type translationJob struct {
 }
 
 type subtitleSession struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	onUpdate func()
-	store    *CueStore
-	live     bool
-	wake     chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	onUpdate   func()
+	store      *CueStore
+	live       bool
+	wake       chan struct{}
+	retryDelay time.Duration
 
 	mu        sync.Mutex
 	status    Status
+	chunkWarn string
+	transWarn string
 	at        time.Duration
 	ready     bool
 	paused    bool
@@ -45,13 +54,16 @@ type subtitleSession struct {
 	liveReady time.Time
 }
 
-func newSession(parent context.Context, cfg Config, src StreamSource, open func(context.Context, StreamSource) (subtitleAudio, error), onUpdate func()) *subtitleSession {
+func newSession(parent context.Context, cfg Config, src StreamSource, open func(context.Context, StreamSource) (subtitleAudio, error), freeHTTP *http.Client, retryDelay time.Duration, onUpdate func()) *subtitleSession {
+	if retryDelay <= 0 {
+		retryDelay = defaultChunkRetryDelay
+	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &subtitleSession{
 		ctx: ctx, cancel: cancel, onUpdate: onUpdate, store: NewCueStore(), live: src.Live,
-		status: Status{Kind: StatusPreparing}, wake: make(chan struct{}, 1),
+		status: Status{Kind: StatusPreparing}, wake: make(chan struct{}, 1), retryDelay: retryDelay,
 	}
-	go s.run(cfg, src, open)
+	go s.run(cfg, src, open, freeHTTP)
 	return s
 }
 
@@ -95,6 +107,21 @@ func (s *subtitleSession) notify() {
 	}
 }
 
+func (s *subtitleSession) syncDetailLocked() bool {
+	if s.status.Kind == StatusError {
+		return false
+	}
+	detail := s.chunkWarn
+	if detail == "" {
+		detail = s.transWarn
+	}
+	if s.status.Detail == detail {
+		return false
+	}
+	s.status.Detail = detail
+	return true
+}
+
 func (s *subtitleSession) fail(err error) {
 	s.mu.Lock()
 	s.status.Kind, s.status.Detail = StatusError, err.Error()
@@ -102,7 +129,7 @@ func (s *subtitleSession) fail(err error) {
 	s.notify()
 }
 
-func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Context, StreamSource) (subtitleAudio, error)) {
+func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Context, StreamSource) (subtitleAudio, error), freeHTTP *http.Client) {
 	s.notify()
 	select {
 	case <-s.ctx.Done():
@@ -122,14 +149,19 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		defer close(jobs)
 		t := translator{cfg: cfg, http: client}
 		if cfg.TranslateMode == TranslateFree {
-			t.free = freeTranslation
+			if freeHTTP != nil {
+				t.free = newFreeTranslator(freeHTTP, 20*time.Second)
+			} else {
+				t.free = freeTranslation
+			}
 		}
 		go s.translate(t, jobs)
 	}
 
 	var coverage []timeRange
 	var liveAt, endOfAudio time.Duration
-	var audioEnded bool
+	var audioEnded, everSucceeded bool
+	var consecutiveFailures int
 	s.mu.Lock()
 	liveAt = s.at
 	s.mu.Unlock()
@@ -160,20 +192,7 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		s.mu.Unlock()
 
 		length := min(end-start, vodChunk)
-		readCtx, stopRead := context.WithTimeout(ctx, 35*time.Second)
-		chunk, readErr := audio.Read(readCtx, start, length)
-		if errors.Is(readErr, context.DeadlineExceeded) {
-			readErr = errors.New("读取音频超时，请检查播放网络或切换音轨")
-		}
-		stopRead()
-		var reply transcription
-		var asrErr error
-		if (readErr == nil || errors.Is(readErr, io.EOF)) && hasSpeechEnergy(chunk.Samples) {
-			if !src.Live && readErr == nil {
-				cutAtPause(&chunk)
-			}
-			reply, asrErr = transcribe(ctx, client, cfg, chunk.Samples)
-		}
+		res := s.readAndTranscribeChunk(ctx, audio, client, cfg, src.Live, start, length, everSucceeded)
 		s.mu.Lock()
 		obsolete := ctx.Err() != nil
 		s.stopWork = nil
@@ -182,29 +201,40 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 			s.mu.Unlock()
 			continue
 		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) || asrErr != nil {
+		if res.err != nil {
+			consecutiveFailures++
+			limit := maxMidPlaybackFailures
+			if !everSucceeded {
+				limit = maxStartupFailures
+			}
+			if res.permanent || (!everSucceeded && !res.audioOK) || consecutiveFailures >= limit {
+				s.mu.Unlock()
+				s.fail(res.err)
+				return
+			}
+			skippedEnd := max(start+length, res.chunk.End)
+			coverage = addCoverage(coverage, timeRange{start, skippedEnd})
+			liveAt = skippedEnd
+			changed := s.status.Kind != StatusRunning
+			s.status.Kind = StatusRunning
+			s.chunkWarn = "当前片段识别失败，后续将自动恢复：" + res.err.Error()
+			changed = s.syncDetailLocked() || changed
 			s.mu.Unlock()
-			s.fail(errors.Join(readErr, asrErr))
-			return
+			if changed {
+				s.notify()
+			}
+			continue
 		}
-		if src.Live && len(chunk.Samples) == 0 {
-			s.mu.Unlock()
-			s.fail(errors.New("直播音频已中断，请重新打开 AI 字幕"))
-			return
-		}
-		if !src.Live && errors.Is(readErr, io.EOF) {
+		if !src.Live && res.eof {
 			// EOF after a seek past the media only bounds audio length from above.
-			endOfAudio, audioEnded = max(start, chunk.End), true
+			endOfAudio, audioEnded = max(start, res.chunk.End), true
 		}
-		processed := max(start, chunk.End)
-		if processed == start && readErr == nil {
-			s.mu.Unlock()
-			s.fail(errors.New("音频解码器未返回可用的媒体时间"))
-			return
-		}
+		processed := max(start, res.chunk.End)
+		everSucceeded = true
+		consecutiveFailures = 0
 		coverage = addCoverage(coverage, timeRange{start, processed})
 		liveAt = processed
-		cues := reply.cues(chunk)
+		cues := res.reply.cues(res.chunk)
 		var preceding []string
 		if cfg.TranslateMode == TranslateLLM && len(cues) > 0 {
 			preceding = s.store.preceding(cues[0].Start)
@@ -213,8 +243,10 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		s.store.SetAhead(processed)
 		changed := s.status.Kind != StatusRunning
 		s.status.Kind = StatusRunning
-		if reply.Language != "" && s.status.DetectedLang != reply.Language {
-			s.status.DetectedLang = reply.Language
+		s.chunkWarn = ""
+		changed = s.syncDetailLocked() || changed
+		if res.reply.Language != "" && s.status.DetectedLang != res.reply.Language {
+			s.status.DetectedLang = res.reply.Language
 			changed = true
 		}
 		if s.live && added > 0 {
@@ -235,6 +267,96 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 	}
 }
 
+type chunkResult struct {
+	chunk     media.SubtitlePCM
+	reply     transcription
+	err       error
+	permanent bool
+	audioOK   bool
+	eof       bool
+}
+
+func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subtitleAudio, client *http.Client, cfg Config, live bool, start, length time.Duration, everSucceeded bool) chunkResult {
+	var chunk media.SubtitlePCM
+	var readErr error
+	for attempt := 0; ; attempt++ {
+		readCtx, stopRead := context.WithTimeout(ctx, 35*time.Second)
+		chunk, readErr = audio.Read(readCtx, start, length)
+		timedOut := errors.Is(readErr, context.DeadlineExceeded) && ctx.Err() == nil
+		stopRead()
+		if timedOut {
+			readErr = errors.New("读取音频超时，请检查播放网络或切换音轨")
+		}
+		if ctx.Err() != nil {
+			return chunkResult{err: ctx.Err()}
+		}
+		if readErr == nil {
+			if live && len(chunk.Samples) == 0 {
+				readErr = errors.New("直播音频已中断，请重新打开 AI 字幕")
+			} else if !live && max(start, chunk.End) == start {
+				readErr = errors.New("音频解码器未返回可用的媒体时间")
+			}
+		}
+		if readErr == nil || errors.Is(readErr, io.EOF) {
+			break
+		}
+		if attempt >= maxChunkRetries || !sleepContext(ctx, s.retryDelay*time.Duration(attempt+1)) {
+			return chunkResult{chunk: chunk, err: readErr}
+		}
+	}
+
+	isEOF := errors.Is(readErr, io.EOF)
+	var reply transcription
+	if hasSpeechEnergy(chunk.Samples) {
+		if !live && !isEOF {
+			cutAtPause(&chunk)
+		}
+		for attempt := 0; ; attempt++ {
+			var asrErr error
+			reply, asrErr = transcribe(ctx, client, cfg, chunk.Samples)
+			if asrErr == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return chunkResult{chunk: chunk, err: ctx.Err(), audioOK: true, eof: isEOF}
+			}
+			if isPermanentASRError(asrErr, everSucceeded) {
+				return chunkResult{chunk: chunk, err: asrErr, permanent: true, audioOK: true, eof: isEOF}
+			}
+			if attempt >= maxChunkRetries || !sleepContext(ctx, s.retryDelay*time.Duration(attempt+1)) {
+				return chunkResult{chunk: chunk, err: asrErr, audioOK: true, eof: isEOF}
+			}
+		}
+	}
+	return chunkResult{chunk: chunk, reply: reply, audioOK: true, eof: isEOF}
+}
+
+func isPermanentASRError(err error, everSucceeded bool) bool {
+	if err == nil {
+		return false
+	}
+	var status endpointStatus
+	if errors.As(err, &status) {
+		code := int(status)
+		return code != http.StatusRequestTimeout && code != http.StatusTooManyRequests && code < 500
+	}
+	if !everSucceeded && errors.Is(err, errEndpointJSON) {
+		return true
+	}
+	return strings.Contains(err.Error(), "接口地址无效")
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (s *subtitleSession) translate(t translator, jobs <-chan translationJob) {
 	for job := range jobs {
 		if s.ctx.Err() != nil {
@@ -251,12 +373,11 @@ func (s *subtitleSession) translate(t translator, jobs <-chan translationJob) {
 		}
 		s.mu.Lock()
 		if s.status.Kind == StatusRunning {
-			detail := ""
+			s.transWarn = ""
 			if err != nil {
-				detail = "字幕翻译暂不可用，请检查翻译服务设置"
+				s.transWarn = "字幕翻译暂不可用，请检查翻译服务设置"
 			}
-			changed = changed || s.status.Detail != detail
-			s.status.Detail = detail
+			changed = s.syncDetailLocked() || changed
 		}
 		s.mu.Unlock()
 		if changed {

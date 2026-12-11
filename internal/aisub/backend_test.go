@@ -264,3 +264,243 @@ func waitForSubtitle(t *testing.T, ctx context.Context, ready func() bool) {
 		}
 	}
 }
+
+func TestConfigProbesFreeTranslationConnectivity(t *testing.T) {
+	asr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprint(w, `{"data":[{"id":"whisper-1"}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer asr.Close()
+
+	var freeReachable atomic.Bool
+	freeClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !freeReachable.Load() {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`["你好。"]`)),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	eng := subtitleEngine{freeHTTP: freeClient}
+
+	cfgFree := Config{BaseURL: asr.URL + "/v1", TranslateMode: TranslateFree}
+	if _, err := eng.TestConfig(t.Context(), cfgFree); err == nil || !strings.Contains(err.Error(), "免费翻译") {
+		t.Fatalf("expected unreachable free translation error, got %v", err)
+	}
+
+	cfgOff := Config{BaseURL: asr.URL + "/v1", TranslateMode: TranslateOff}
+	if msg, err := eng.TestConfig(t.Context(), cfgOff); err != nil || msg != "语音识别接口连接成功" {
+		t.Fatalf("TranslateOff TestConfig = %q, %v", msg, err)
+	}
+
+	freeReachable.Store(true)
+	if msg, err := eng.TestConfig(t.Context(), cfgFree); err != nil || msg != "语音识别和免费翻译连接成功" {
+		t.Fatalf("reachable TranslateFree TestConfig = %q, %v", msg, err)
+	}
+
+	// Subsequent TestConfig must re-probe live connectivity rather than hitting a stale cache.
+	freeReachable.Store(false)
+	if _, err := eng.TestConfig(t.Context(), cfgFree); err == nil || !strings.Contains(err.Error(), "免费翻译") {
+		t.Fatalf("expected second probe after outage to fail, got %v", err)
+	}
+}
+
+func TestTranslateLLMWrappedJSONAndBatchMismatchFallback(t *testing.T) {
+	var mode atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Lines []string `json:"lines"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[1].Content), &input); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		var content string
+		switch mode.Load() {
+		case 0:
+			content = "<think>Check [1, 2]</think>\nSure, here is the JSON:\n{\"translations\":[\"第一句\",\"第二句\"]}\nDone."
+		case 1:
+			content = "Translated lines:\n```json\n{\"lines\":[\"甲\",\"乙\"]}\n```\nHope this helps."
+		case 2:
+			if len(input.Lines) > 1 {
+				// Simulate LLM merging 3 cues into 2 elements on a batch call.
+				content = `["合并句","第三句"]`
+			} else {
+				content = fmt.Sprintf(`[%q]`, "译:"+input.Lines[0])
+			}
+		case 3:
+			if len(input.Lines) > 1 {
+				content = `["前缀一","前缀二"]`
+			} else {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, content)
+	}))
+	defer server.Close()
+
+	cfg := Config{
+		BaseURL:       server.URL,
+		TranslateMode: TranslateLLM,
+		LLMBaseURL:    server.URL,
+		LLMModel:      "test-llm",
+	}.Normalized()
+
+	got, err := translateLLM(t.Context(), server.Client(), cfg, nil, []string{"One", "Two"})
+	if err != nil || len(got) != 2 || got[0] != "第一句" || got[1] != "第二句" {
+		t.Fatalf("prose + object wrapper = %q, %v", got, err)
+	}
+
+	mode.Store(1)
+	got, err = translateLLM(t.Context(), server.Client(), cfg, nil, []string{"A", "B"})
+	if err != nil || len(got) != 2 || got[0] != "甲" || got[1] != "乙" {
+		t.Fatalf("fenced lines object = %q, %v", got, err)
+	}
+
+	mode.Store(2)
+	got, err = translateLLM(t.Context(), server.Client(), cfg, []string{"ctx"}, []string{"L1", "L2", "L3"})
+	if err != nil || len(got) != 3 || got[0] != "译:L1" || got[1] != "译:L2" || got[2] != "译:L3" {
+		t.Fatalf("per-line fallback = %q, %v", got, err)
+	}
+
+	mode.Store(3)
+	got, err = translateLLM(t.Context(), server.Client(), cfg, nil, []string{"L1", "L2", "L3"})
+	if err != nil || len(got) != 3 || got[0] != "前缀一" || got[1] != "前缀二" || got[2] != "" {
+		t.Fatalf("prefix fallback = %q, %v", got, err)
+	}
+}
+
+func TestSessionSurvivesTransientChunkErrorsAndFailsOnAuthError(t *testing.T) {
+	var chunk1Attempts, chunk2Attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer bad-key" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		wav, _ := io.ReadAll(f)
+		f.Close()
+		if r.MultipartForm != nil {
+			r.MultipartForm.RemoveAll()
+		}
+		// Distinguish chunks by encoded marker in the first PCM sample.
+		var tag int16
+		if len(wav) >= 46 {
+			tag = int16(binary.LittleEndian.Uint16(wav[44:46]))
+		}
+		switch tag {
+		case 0:
+			fmt.Fprint(w, `{"text":"cue-0"}`)
+		case 11:
+			if chunk1Attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"text":"cue-11"}`)
+		case 22:
+			chunk2Attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			fmt.Fprintf(w, `{"text":"cue-%d"}`, tag)
+		}
+	}))
+	defer server.Close()
+
+	speechAudio := func(ctx context.Context, at, length time.Duration) (media.SubtitlePCM, error) {
+		pcm := make([]int16, length*media.SubtitleSampleRate/time.Second)
+		for i := range pcm {
+			pcm[i] = int16((i%81 - 40) * 60)
+		}
+		if len(pcm) > 0 {
+			pcm[0] = int16(at / time.Second)
+		}
+		return media.SubtitlePCM{Start: at, End: at + length, Samples: pcm}, ctx.Err()
+	}
+
+	engine := subtitleEngine{
+		openAudio: func(context.Context, StreamSource) (subtitleAudio, error) {
+			return subtitleAudioFunc(speechAudio), nil
+		},
+		retryDelay: 5 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	session, err := engine.Start(ctx, Config{BaseURL: server.URL, APIKey: "good-key", TranslateMode: TranslateOff}, StreamSource{Client: server.Client(), Duration: 50 * time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Playhead at 0 covers [0..11s] and [11..22s]; chunk 11s fails once with 503 and recovers on retry.
+	session.UpdatePlayhead(0, false)
+	waitForSubtitle(t, ctx, func() bool {
+		_, cue, ok := session.Snapshot(15 * time.Second)
+		return ok && cue.Text == "cue-11"
+	})
+	if chunk1Attempts.Load() != 2 {
+		t.Fatalf("expected 1 retry on chunk 11s, got %d attempts", chunk1Attempts.Load())
+	}
+
+	// Advancing to 11s brings [22..33s] inside the 15s lookahead while keeping [33..44s]
+	// outside it until the next playhead advance, so the transient chunk warning is observed deterministically.
+	session.UpdatePlayhead(11*time.Second, false)
+	waitForSubtitle(t, ctx, func() bool {
+		st, _, _ := session.Snapshot(11 * time.Second)
+		return chunk2Attempts.Load() == 3 && st.Kind == StatusRunning && st.Detail != ""
+	})
+
+	// Advancing to 25s triggers chunk [33..44s], which succeeds, produces cues, and clears the warning.
+	session.UpdatePlayhead(25*time.Second, false)
+	waitForSubtitle(t, ctx, func() bool {
+		st, cue, ok := session.Snapshot(35 * time.Second)
+		return ok && cue.Text == "cue-33" && st.Kind == StatusRunning && st.Detail == ""
+	})
+
+	// Permanent 401 auth error must fail immediately without retrying.
+	var authCalls atomic.Int32
+	authEngine := subtitleEngine{
+		openAudio: func(context.Context, StreamSource) (subtitleAudio, error) {
+			return subtitleAudioFunc(func(ctx context.Context, at, length time.Duration) (media.SubtitlePCM, error) {
+				authCalls.Add(1)
+				return speechAudio(ctx, at, length)
+			}), nil
+		},
+		retryDelay: 5 * time.Millisecond,
+	}
+	badSess, err := authEngine.Start(ctx, Config{BaseURL: server.URL, APIKey: "bad-key", TranslateMode: TranslateOff}, StreamSource{Client: server.Client()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badSess.Close()
+	badSess.UpdatePlayhead(0, true)
+	waitForSubtitle(t, ctx, func() bool {
+		st, _, _ := badSess.Snapshot(0)
+		return st.Kind == StatusError && strings.Contains(st.Detail, "API Key")
+	})
+	if authCalls.Load() != 1 {
+		t.Fatalf("permanent 401 should not retry chunks, audio reads = %d", authCalls.Load())
+	}
+}

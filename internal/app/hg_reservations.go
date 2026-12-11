@@ -54,8 +54,7 @@ func (a *app) hgReserved(seriesID string) bool {
 }
 
 // hgToggleReservation reserves s, a series to come, season of the series
-// it is one of, or drops its local reservation. When signed in, adding a
-// reservation also submits it to the Hongguo account.
+// it is one of, or drops its reservation locally and in the signed-in account.
 func (a *app) hgToggleReservation(s hg.Series, season string) {
 	h := a.ensureHG()
 	if h.res == nil || s.ID == "" {
@@ -63,16 +62,31 @@ func (a *app) hgToggleReservation(s hg.Series, season string) {
 	}
 	h.resRev++
 	cloudRes := a.hgCloudReserved(s.ID)
-	if _, ok := h.res.Get(s.ID); ok {
+	if e, ok := h.res.Get(s.ID); ok {
 		if err := h.res.Unreserve(s.ID); err != nil {
 			a.toast = "取消预约失败：" + err.Error()
 			return
 		}
-		if cloudRes {
-			a.toast = "已取消本机上线提醒（红果账号预约请在手机端管理）"
-		} else {
-			a.toast = "已取消预约"
+		if h.auth.api != nil && h.auth.signedIn {
+			online := e.Online()
+			cloudItem, hasCloud := hgCloudReservationFor(&h.auth, s.ID, online)
+			if !hasCloud {
+				online = !online
+				cloudItem, hasCloud = hgCloudReservationFor(&h.auth, s.ID, online)
+			}
+			if hasCloud {
+				okToast := onOff(e.Online(), "已移除预约", "已取消预约")
+				a.hgSyncDeleteReservations([]hgReservation{{
+					Series:      s,
+					CloudItemID: cloudItem.ItemID,
+					InCloud:     true,
+					CloudOnline: online,
+					Online:      e.Online(),
+				}}, online, okToast)
+				return
+			}
 		}
+		a.toast = onOff(e.Online(), "已移除预约", "已取消预约")
 		return
 	}
 	expected := s.DisplayStatus()
@@ -101,6 +115,88 @@ func (a *app) hgToggleReservation(s hg.Series, season string) {
 		return
 	}
 	a.toast = "已预约，上线后会提醒你"
+}
+
+// hgReservationWatched reports whether an online reservation has already been
+// watched to the end on this device or in the signed-in account.
+func hgReservationWatched(h *hgApp, it hgReservation) bool {
+	if h == nil || !it.Online || !it.Playable || it.Series.ID == "" {
+		return false
+	}
+	e, ok := hgMergedProgress(h, it.Series.ID)
+	if !ok {
+		return false
+	}
+	if e.EpisodeCount <= 0 {
+		e.EpisodeCount = it.Series.EpisodeCount
+	}
+	return hgSeriesDone(e)
+}
+
+// hgDeleteReservation removes a reservation from this device and, when present
+// in the signed-in Hongguo account, from the cloud reservation list as well.
+func (a *app) hgDeleteReservation(it hgReservation) {
+	h := a.hg
+	if h == nil {
+		return
+	}
+	if it.InLocal && h.res != nil && it.Series.ID != "" {
+		if err := h.res.Unreserve(it.Series.ID); err != nil {
+			if it.Online {
+				a.toast = "移除预约失败：" + err.Error()
+			} else {
+				a.toast = "取消预约失败：" + err.Error()
+			}
+			return
+		}
+		h.resRev++
+	}
+	okToast := onOff(it.Online, "已移除预约", "已取消预约")
+	if it.InCloud && h.auth.api != nil && h.auth.signedIn {
+		a.hgSyncDeleteReservations([]hgReservation{it}, it.CloudOnline, okToast)
+		return
+	}
+	if it.InLocal {
+		a.toast = okToast
+	}
+}
+
+// hgClearWatchedReservations batch-removes all finished online reservations
+// from both local storage and the signed-in Hongguo account.
+func (a *app) hgClearWatchedReservations(items []hgReservation) {
+	h := a.hg
+	if h == nil || len(items) == 0 {
+		return
+	}
+	var localRemoved int
+	var cloudOnline, cloudUpcoming []hgReservation
+	for _, it := range items {
+		if it.InLocal && h.res != nil && it.Series.ID != "" {
+			if err := h.res.Unreserve(it.Series.ID); err == nil {
+				localRemoved++
+			}
+		}
+		if it.InCloud && h.auth.api != nil && h.auth.signedIn {
+			if it.CloudOnline {
+				cloudOnline = append(cloudOnline, it)
+			} else {
+				cloudUpcoming = append(cloudUpcoming, it)
+			}
+		}
+	}
+	if localRemoved > 0 {
+		h.resRev++
+	}
+	okToast := fmt.Sprintf("已清理 %d 部已看完的预约", len(items))
+	if len(cloudOnline) > 0 {
+		a.hgSyncDeleteReservations(cloudOnline, true, okToast)
+	}
+	if len(cloudUpcoming) > 0 {
+		a.hgSyncDeleteReservations(cloudUpcoming, false, okToast)
+	}
+	if len(cloudOnline) == 0 && len(cloudUpcoming) == 0 && localRemoved > 0 {
+		a.toast = okToast
+	}
 }
 
 // hgApplyCloudOnlineReservations reconciles locally tracked reservations
@@ -347,6 +443,14 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 	cloud := au.api != nil && au.signedIn
 	upcoming := len(split[1])
 	checking := h.resChecking || (cloud && au.resvLoading)
+	var watchedOnline []hgReservation
+	if h.resFilter != 1 {
+		for _, it := range split[2] {
+			if hgReservationWatched(h, it) {
+				watchedOnline = append(watchedOnline, it)
+			}
+		}
+	}
 	ui.Row(c.Key("hg-res-head")).Padding(4, 24+barGutter, 4, 24).Gap(8).AlignItems(ui.Center).Children(func() {
 		if len(split[0]) > 0 {
 			if f := hgSplitPills(a, c, "hg-res-filter", hgResPills, split, h.resFilter); f != h.resFilter {
@@ -367,6 +471,12 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 		}
 		ui.Text(c, tl(status)).FontSize(12.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0).PaddingX(4)
 		a.hgTrackLayoutToggle(c, h)
+		if len(watchedOnline) > 0 {
+			clearBtn := ui.Button(c.Key("hg-res-clear-watched"), tl(fmt.Sprintf("清理已看完 (%d)", len(watchedOnline))))
+			if clearBtn.Clicked() {
+				a.hgClearWatchedReservations(watchedOnline)
+			}
+		}
 		check := ui.Button(c.Key("hg-res-check"), tl(onOff(checking, "检查中…", "检查上线")))
 		if checking || upcoming == 0 {
 			check.Disabled(true)
@@ -415,6 +525,9 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 		meta := func() {
 			if it.Online {
 				hgTag(c, onOff(s.EpisodeCount > 0, fmt.Sprintf("已上线 · 共%d集", s.EpisodeCount), "已上线"), pal.accent)
+				if hgReservationWatched(h, it) {
+					hgTag(c, "已看完", tvOKColor)
+				}
 			} else {
 				hgTag(c, "待上线", ui.Hex("#e08b36"))
 			}
@@ -428,8 +541,6 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 		actions := func() {
 			switch {
 			case !it.Playable:
-				ui.Text(c, tl("待上线")).FontSize(12.5).TextColor(pal.faint)
-				return
 			case it.Online:
 				if ui.Button(c.Key("res-watch:"+s.ID), tl("立即观看")).Clicked() {
 					a.hgSeenRelease(s.ID)
@@ -441,8 +552,13 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 					a.hgToggleReservation(s, it.SeasonLabel)
 				}
 			}
-			if it.InLocal && ui.Button(c.Key("res-drop:"+s.ID), tl(onOff(it.Online, "移除", onOff(it.InCloud, "取消提醒", "取消预约")))).Clicked() {
-				a.hgToggleReservation(s, "")
+			if it.InLocal || (it.InCloud && au.signedIn) {
+				dropBtn := ui.Button(c.Key("res-drop:"+s.ID), tl(onOff(it.Online, "移除", "取消预约")))
+				if au.resvDeleting[hgReservationCloudID(it)] {
+					dropBtn.Disabled(true)
+				} else if dropBtn.Clicked() {
+					a.hgDeleteReservation(it)
+				}
 			}
 		}
 		a.hgListCard(c, h, "res", s, title, it.Playable, meta, time.Time{}, actions)

@@ -82,6 +82,7 @@ import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.isDynamicPostCard
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
@@ -181,7 +182,12 @@ fun TvSurface(
     val hovered by pointer.collectIsHoveredAsState()
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    val hoverContainer = if (focusedContainer.luminance() > 0.5f) TvColors.focusFill else focusedContainer
+    val isDark = TvColors.isDark
+    val hoverContainer = if ((isDark && focusedContainer.luminance() > 0.5f) || (!isDark && focusedContainer.luminance() < 0.35f)) {
+        TvColors.focusFill
+    } else {
+        focusedContainer
+    }
     fun activate(action: () -> Unit) {
         runCatching { focus.requestFocus() }
         action()
@@ -379,7 +385,11 @@ fun MediaCardView(
                 if (it) onFocused?.invoke()
             },
         ) {
-            Cover(coverUrl, Modifier.fillMaxSize())
+            if (card.isDynamicPostCard && coverUrl.isBlank()) {
+                DynamicTextCardSurface(card, Modifier.fillMaxSize())
+            } else {
+                Cover(coverUrl, Modifier.fillMaxSize())
+            }
             if (card.badge.isNotEmpty() || card.isLive) {
                 Text(
                     if (card.isLive) "● 直播" else card.badge,
@@ -419,7 +429,7 @@ fun MediaCardView(
             focused,
             Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp),
             style = if (focused) titleStyle.copy(fontWeight = FontWeight.Bold) else titleStyle,
-            color = if (focused) Color.White else TvColors.text,
+            color = if (focused) TvColors.focusText else TvColors.text,
         )
         val meta = card.subtitle.ifEmpty { card.author }
         if (meta.isNotEmpty()) {
@@ -511,7 +521,7 @@ private fun KeyHintLabel(keys: String, label: String) {
             keys,
             style = MaterialTheme.typography.labelSmall,
             color = TvColors.text,
-            modifier = Modifier.background(Color(0x33FFFFFF), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.background(TvColors.keycapBg, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
         )
         Text(" $label", style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
     }

@@ -11,6 +11,7 @@ public struct HistoryView: View {
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
     private let onOpenLogin: ((CoreMode) -> Void)?
     private let onOpenSettings: (() -> Void)?
+    public let onHistoryMutated: ((CoreMode?, String?) -> Void)?
     public let onToast: ((String) -> Void)?
 
     @State private var items: [MediaCard] = []
@@ -36,6 +37,7 @@ public struct HistoryView: View {
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
+        onHistoryMutated: ((CoreMode?, String?) -> Void)? = nil,
         onToast: ((String) -> Void)? = nil
     ) {
         self.client = client
@@ -48,6 +50,7 @@ public struct HistoryView: View {
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+        self.onHistoryMutated = onHistoryMutated
         self.onToast = onToast
     }
 
@@ -520,6 +523,7 @@ public struct HistoryView: View {
         }
         do {
             try await client.deleteHistory(source: card.source, id: card.id)
+            onHistoryMutated?(card.source, card.id)
             onToast?("已删除「\(card.title)」")
         } catch {
             onToast?(browseErrorDetail(from: error).message)
@@ -541,6 +545,7 @@ public struct HistoryView: View {
         }
         do {
             try await client.clearAllHistory()
+            onHistoryMutated?(nil, nil)
             onToast?("已清空全部观看历史")
         } catch {
             withAnimation(.easeInOut(duration: 0.2)) {

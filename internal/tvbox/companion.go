@@ -33,21 +33,27 @@ import (
 )
 
 const (
-	companionJar          = "companion-service.jar"
-	companionEnvDir       = "MYDOUYIN_TVBOX_ENGINE"
-	companionReadyTimeout = 25 * time.Second
-	companionIdleTimeout  = 15 * time.Minute
-	companionCallTimeout  = 25 * time.Second
-	companionShutdownWait = 1500 * time.Millisecond
-	companionExitWait     = 2500 * time.Millisecond
-	companionCancelWait   = 2 * time.Second
-	companionHealthWait   = 5 * time.Second
-	maxCompanionZipBytes  = 1 << 30
-	maxCompanionUnpacked  = 2 << 30
-	companionLogLines     = 20
+	companionJar            = "companion-service.jar"
+	companionEnvDir         = "MYDOUYIN_TVBOX_ENGINE"
+	companionReadyTimeout   = 25 * time.Second
+	companionIdleTimeout    = 15 * time.Minute
+	companionCallTimeout    = 25 * time.Second
+	companionInitTimeout    = 90 * time.Second // cold JAR download + dex2jar + unidbg init on homeContent
+	companionShutdownWait   = 1500 * time.Millisecond
+	companionExitWait       = 2500 * time.Millisecond
+	companionCancelWait     = 2 * time.Second
+	companionHealthWait     = 5 * time.Second
+	spiderPendingMaxRetries = 2
+	maxCompanionZipBytes    = 1 << 30
+	maxCompanionUnpacked    = 2 << 30
+	companionLogLines       = 20
 )
 
-var companionReadyRe = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
+var (
+	companionReadyRe        = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
+	engineSourceVersionRe   = regexp.MustCompile(`(?i)\bxiugou-tv\s+v([0-9]+(?:\.[0-9]+)*)\b`)
+	spiderPendingRetryDelay = 2 * time.Second
+)
 
 // engineManifestURL lists the official engine package of each platform, so
 // installing needs no path or URL from the user.
@@ -56,11 +62,15 @@ var engineManifestURL = "https://dl.imclawd.tech/mydouyin/tvbox-engine.json"
 // enginePackage is one platform's entry in the engine manifest, keyed by
 // GOOS-GOARCH under "packages".
 type enginePackage struct {
-	URL    string `json:"url"`
-	SHA256 string `json:"sha256"`
+	Version string `json:"-"`
+	URL     string `json:"url"`
+	SHA256  string `json:"sha256"`
 }
 
-var _ CompanionService = (*Client)(nil)
+var (
+	_ CompanionService        = (*Client)(nil)
+	_ CompanionVersionChecker = (*Client)(nil)
+)
 
 // companion owns the T3 engine configuration, its detected status, and the
 // one local JVM subprocess (or the configured external server) at a time.
@@ -303,6 +313,7 @@ func (m *companion) detectLocked() {
 		st.HasUnidbg, st.HasPyShell = isDir(filepath.Join(dir, "lib-unidbg")), isDir(filepath.Join(dir, "pyshell"))
 		if fi, err := os.Stat(st.JarPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 			st.Installed = true
+			st.PackageVersion = readEnginePackageVersion(dir)
 			if st.JavaPath = findJava(dir, m.javaPath); st.JavaPath == "" {
 				st.Err = "未找到 Java 运行时：请安装 JDK 21，或在设置里指定 java 可执行文件"
 			}
@@ -323,6 +334,63 @@ func (m *companion) setStoppedLocked(errMsg string) {
 	if errMsg != "" {
 		m.status.Err = errMsg
 	}
+}
+
+func readEnginePackageVersion(dir string) string {
+	f, err := os.Open(filepath.Join(dir, "SOURCE.txt"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4<<10))
+	if err != nil {
+		return ""
+	}
+	if m := engineSourceVersionRe.FindSubmatch(data); len(m) == 2 {
+		return string(m[1])
+	}
+	return ""
+}
+
+// CompareEngineVersion compares dot-separated numeric release versions such as
+// "1.3.1" and "1.3.3" (optional leading "v"). Returns -1, 0, or 1.
+func CompareEngineVersion(a, b string) int {
+	pa, pb := parseVersionParts(a), parseVersionParts(b)
+	n := max(len(pa), len(pb))
+	for i := range n {
+		var va, vb int
+		if i < len(pa) {
+			va = pa[i]
+		}
+		if i < len(pb) {
+			vb = pb[i]
+		}
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+	}
+	return 0
+}
+
+func parseVersionParts(v string) []int {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
+	if v == "" {
+		return nil
+	}
+	raw := strings.Split(v, ".")
+	out := make([]int, 0, len(raw))
+	for _, s := range raw {
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			break
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func isDir(p string) bool {
@@ -793,7 +861,7 @@ func (c *Client) companionPost(ctx context.Context, target string, body []byte) 
 		return nil, fmt.Errorf("tvbox: T3 引擎响应超过 %d 字节", maxAPIBytes)
 	}
 	if resp.StatusCode >= 400 && !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		return nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
+		return nil, newStatusError(resp, req)
 	}
 	return data, nil
 }
@@ -822,61 +890,130 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 	if site.Timeout > 0 {
 		timeout = time.Duration(site.Timeout) * time.Second
 	}
+	if method == "homeContent" && timeout < companionInitTimeout {
+		// First-load homeContent can download a multi-MB spider JAR, run
+		// dex2jar + verification repair, and boot unidbg native helpers.
+		timeout = companionInitTimeout
+	}
 	if method == "playerContent" && timeout < 45*time.Second {
 		// Netdisk spiders (e.g. Quark/UC/Baidu) may pop a 30s QR login dialog
 		// via /ui/events while waiting for the user to scan.
 		timeout = 45 * time.Second
 	}
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < timeout {
-		timeout = max(time.Until(dl), time.Second)
-	}
-	rpcID := newRPCID()
-	body := map[string]string{
-		"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
-		"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(timeout.Milliseconds(), 10),
-	}
-	for k, v := range fields {
-		body[k] = v
-	}
-	payload, _ := json.Marshal(body)
-	cctx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
-	defer cancel()
-	data, err := c.companionPost(cctx, base+"/spider/call", payload)
-	if err != nil {
-		if ctx.Err() != nil {
-			go c.cancelSpider(base, rpcID)
-			return nil, ctx.Err()
+	st := c.CompanionStatus()
+	localEngine := st.EngineDir != ""
+
+	for attempt := 0; attempt <= spiderPendingMaxRetries; attempt++ {
+		attemptTimeout := timeout
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return nil, ctx.Err()
+			}
+			if rem < attemptTimeout {
+				attemptTimeout = max(rem, time.Second)
+			}
 		}
-		return nil, fmt.Errorf("tvbox: %s 的 T3 调用失败：%w", site.Name, err)
-	}
-	var rep spiderReply
-	if err := json.Unmarshal(data, &rep); err != nil {
-		return nil, fmt.Errorf("tvbox: %s 的 T3 引擎返回了无效 JSON：%w", site.Name, err)
-	}
-	if rep.Code.v != 0 {
-		return nil, spiderError(site, method, rep)
-	}
-	out := bytes.TrimSpace(rep.Data)
-	if len(out) > 0 && out[0] == '"' {
-		var s string
-		if err := json.Unmarshal(out, &s); err != nil {
-			return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
+		rpcID := newRPCID()
+		body := map[string]string{
+			"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
+			"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(attemptTimeout.Milliseconds(), 10),
 		}
-		out = bytes.TrimSpace([]byte(s))
+		for k, v := range fields {
+			body[k] = v
+		}
+		payload, _ := json.Marshal(body)
+		cctx, cancel := context.WithTimeout(ctx, attemptTimeout+5*time.Second)
+		data, err := c.companionPost(cctx, base+"/spider/call", payload)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				go c.cancelSpider(base, rpcID)
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("tvbox: %s 的 T3 调用失败：%w", site.Name, err)
+		}
+		var rep spiderReply
+		if err := json.Unmarshal(data, &rep); err != nil {
+			return nil, fmt.Errorf("tvbox: %s 的 T3 引擎返回了无效 JSON：%w", site.Name, err)
+		}
+		if rep.Code.v != 0 {
+			if attempt < spiderPendingMaxRetries && isPendingSpiderInit(method, rep) && waitForSpiderRetry(ctx, spiderPendingRetryDelay) {
+				continue
+			}
+			return nil, spiderError(site, method, rep, localEngine, st.PackageVersion)
+		}
+		out := bytes.TrimSpace(rep.Data)
+		if len(out) > 0 && out[0] == '"' {
+			var s string
+			if err := json.Unmarshal(out, &s); err != nil {
+				return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
+			}
+			out = bytes.TrimSpace([]byte(s))
+		}
+		if len(out) == 0 || string(out) == "null" {
+			out = []byte("{}")
+		}
+		return out, nil
 	}
-	if len(out) == 0 || string(out) == "null" {
-		out = []byte("{}")
-	}
-	return out, nil
+	return nil, fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：站点组件尚未就绪，请稍后重试", site.Name, method)
 }
 
-func spiderError(site Site, method string, rep spiderReply) error {
+func isPendingSpiderInit(method string, rep spiderReply) bool {
+	switch method {
+	case "homeContent", "homeVideoContent", "categoryContent", "searchContent":
+	default:
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(rep.Stage)), "init") &&
+		strings.Contains(string(rep.Detail), "尚未就绪")
+}
+
+// waitForSpiderRetry pauses delay before retrying a pending-init spider call,
+// returning false without sleeping when the caller's deadline cannot fit both
+// the pause and another call.
+func waitForSpiderRetry(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= delay+time.Second {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func needsEngineUpdateHint(rep spiderReply) bool {
+	text := string(rep.Detail) + " " + string(rep.Error)
+	if strings.Contains(text, "ClassFormatError") || strings.Contains(text, "VerifyError") {
+		return true
+	}
+	missing := strings.Contains(text, "NoClassDefFoundError") ||
+		strings.Contains(text, "NoSuchMethodError") ||
+		strings.Contains(text, "NoSuchFieldError")
+	return missing && (strings.Contains(text, "android/") || strings.Contains(text, "android."))
+}
+
+func spiderError(site Site, method string, rep spiderReply, localEngine bool, pkgVer string) error {
 	msg := firstNonEmpty(string(rep.Error), "未知错误")
 	if d := strings.TrimSpace(string(rep.Detail)); d != "" && d != msg {
 		msg += "（" + d + "）"
 	}
 	if rep.Stage == "interaction" {
 		return interactionError{fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)}
+	}
+	if localEngine && needsEngineUpdateHint(rep) {
+		if pkgVer != "" {
+			msg += fmt.Sprintf("。当前安卓源引擎为 v%s，请到「设置 → MyTV」点击「更新引擎」升级后重试", pkgVer)
+		} else {
+			msg += "。请到「设置 → MyTV」点击「更新引擎」升级安卓源引擎后重试"
+		}
 	}
 	return fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：%s", site.Name, method, msg)
 }
@@ -926,8 +1063,16 @@ func (c *Client) CompanionDownloadURL(ctx context.Context) (string, error) {
 	return p.URL, err
 }
 
+// CompanionLatestVersion returns the latest official engine release version
+// from the engine manifest (e.g. "1.3.3").
+func (c *Client) CompanionLatestVersion(ctx context.Context) (string, error) {
+	p, err := c.officialEngine(ctx)
+	return p.Version, err
+}
+
 func parseEnginePackage(data []byte, platform string) (enginePackage, error) {
 	var m struct {
+		Version  string                   `json:"version"`
 		Packages map[string]enginePackage `json:"packages"`
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -955,6 +1100,7 @@ func parseEnginePackage(data []byte, platform string) (enginePackage, error) {
 	if sum, err := hex.DecodeString(p.SHA256); err != nil || len(sum) != sha256.Size {
 		return enginePackage{}, errors.New("tvbox: 安卓源引擎下载校验值无效")
 	}
+	p.Version = strings.TrimSpace(m.Version)
 	return p, nil
 }
 
@@ -1087,7 +1233,7 @@ func (c *Client) downloadTo(ctx context.Context, src string, w io.Writer, onProg
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("tvbox: 下载 T3 引擎失败：%w", &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)})
+		return fmt.Errorf("tvbox: 下载 T3 引擎失败：%w", newStatusError(resp, req))
 	}
 	total := resp.ContentLength
 	if total > maxCompanionZipBytes {
@@ -1597,7 +1743,7 @@ func (c *Client) CompanionUIEvents(ctx context.Context, after int64, waitMs int)
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
+		return nil, newStatusError(resp, req)
 	}
 	var out CompanionUIEventsResp
 	if err := json.Unmarshal(data, &out); err != nil {

@@ -390,7 +390,7 @@ func TestDanmakuColorSpritesAndSameColorCount(t *testing.T) {
 	}
 
 	// When dmMergeText (同色括号) is active, the "(3)" suffix inherits the bullet's RGB color.
-	countRedPixels := func(bullets []dmBullet) (redPx, whitePx int) {
+	countRedPixels := func(bullets []dmBullet) (redPx, whitePx, spanX int) {
 		ma := &app{dmMergeText: true}
 		var mf dmField
 		tt := ui.NewTester(func(c *ui.Context) {
@@ -401,13 +401,21 @@ func TestDanmakuColorSpritesAndSameColorCount(t *testing.T) {
 			})
 		}, 800, 140)
 		mimg := tt.Image()
+		w := mimg.Bounds().Dx()
+		minX, maxX := w, -1
 		for i := 0; i < len(mimg.Pix); i += 4 {
 			r, g, b := mimg.Pix[i], mimg.Pix[i+1], mimg.Pix[i+2]
 			if r > 190 && g < 120 && b < 120 {
 				redPx++
+				x := (i / 4) % w
+				minX = min(minX, x)
+				maxX = max(maxX, x)
 			} else if r > 210 && g > 210 && b > 210 {
 				whitePx++
 			}
+		}
+		if maxX >= minX {
+			spanX = maxX - minX + 1
 		}
 		return
 	}
@@ -416,10 +424,11 @@ func TestDanmakuColorSpritesAndSameColorCount(t *testing.T) {
 		{At: 100 * time.Millisecond, Text: "高能", Color: 0xff4d4f, Seq: 2},
 		{At: 200 * time.Millisecond, Text: "高能", Color: 0xff4d4f, Seq: 3},
 	}
-	singleRedPx, _ := countRedPixels(mergedRed[:1])
-	mergedRedPx, mergedWhitePx := countRedPixels(mergedRed)
-	if mergedRedPx <= singleRedPx*6/5 || mergedWhitePx != 0 {
-		t.Fatalf("expected colored 同色括号 count pixels: singleRed=%d mergedRed=%d white=%d", singleRedPx, mergedRedPx, mergedWhitePx)
+	singleRedPx, _, singleSpanX := countRedPixels(mergedRed[:1])
+	mergedRedPx, mergedWhitePx, mergedSpanX := countRedPixels(mergedRed)
+	if mergedRedPx <= singleRedPx+singleRedPx/8 || mergedSpanX <= singleSpanX+12 || mergedWhitePx != 0 {
+		t.Fatalf("expected colored 同色括号 count pixels: singleRed=%d (span=%d) mergedRed=%d (span=%d) white=%d",
+			singleRedPx, singleSpanX, mergedRedPx, mergedSpanX, mergedWhitePx)
 	}
 }
 

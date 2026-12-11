@@ -428,7 +428,7 @@ private fun ListRow(icon: String, title: String, meta: String, enabled: Boolean 
                 style = if (focused && enabled) titleStyle.copy(fontWeight = FontWeight.SemiBold) else titleStyle,
                 color = when {
                     !enabled -> TvColors.textFaint
-                    focused -> Color.White
+                    focused -> TvColors.focusText
                     else -> TvColors.text
                 },
                 maxLines = 1,

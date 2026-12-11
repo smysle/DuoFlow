@@ -401,9 +401,11 @@ func TestStreamProxyCachesVODHeadAndStreamsTail(t *testing.T) {
 // the cached head runs out (#28): the bytes past it are already coming.
 func TestStreamProxyPlayFromStartDoesNotStallAfterHead(t *testing.T) {
 	t.Parallel()
-	const ttfb = 400 * time.Millisecond
+	const ttfb = 600 * time.Millisecond
+	var hits atomic.Int32
 	payload := bytes.Repeat([]byte("0123456789abcdef"), (2<<20)/16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		time.Sleep(ttfb)
 		http.ServeContent(w, r, "clip.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
 	}))
@@ -423,15 +425,23 @@ func TestStreamProxyPlayFromStartDoesNotStallAfterHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	rest, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var firstPast [1]byte
+	if _, err := io.ReadFull(resp.Body, firstPast[:]); err != nil {
 		t.Fatal(err)
 	}
 	if waited := time.Since(start); waited >= ttfb/2 {
-		t.Fatalf("the bytes past the cached head took %v, the upstream's first-byte time is %v", waited, ttfb)
+		t.Fatalf("first byte past the cached head took %v, the upstream's first-byte time is %v", waited, ttfb)
 	}
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := append(firstPast[:], tail...)
 	if !bytes.Equal(rest, payload[vodHeadCacheSize:]) {
 		t.Fatalf("the bytes past the cached head differ: got %d bytes, want %d", len(rest), len(payload)-vodHeadCacheSize)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
 	}
 }
 
@@ -1461,6 +1471,62 @@ func TestFetchFastFailsUnhealthyRedirectHostAndAvoidsIt(t *testing.T) {
 	}
 }
 
+// On a slow link each step of the hop to a redirect target (connect, TLS,
+// first byte) takes its time, together past redirectHopTimeout: a target that
+// keeps answering is slow, not dead, and must play rather than be avoided.
+// A phone hotspot under load turned every Douyin and Bilibili CDN into a
+// "bad" one this way, and every video failed for minutes (#522).
+func TestFetchWaitsForSlowRedirectTargetThatKeepsProgressing(t *testing.T) {
+	oldHop, oldTTL := redirectHopTimeout, redirectBadTTL
+	redirectHopTimeout = 150 * time.Millisecond
+	redirectBadTTL = time.Minute
+	defaultRedirectHealth.reset()
+	t.Cleanup(func() {
+		redirectHopTimeout = oldHop
+		redirectBadTTL = oldTTL
+		defaultRedirectHealth.reset()
+	})
+
+	const step = 100 * time.Millisecond
+	slowCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(step)
+		_, _ = io.WriteString(w, "slow-body")
+	}))
+	defer slowCDN.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, slowCDN.URL+"/clip", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	cdnAddr := strings.TrimPrefix(slowCDN.URL, "http://")
+	tr := origin.Client().Transport.(*http.Transport).Clone()
+	dial := (&net.Dialer{}).DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == cdnAddr {
+			time.Sleep(step)
+		}
+		return dial(ctx, network, addr)
+	}
+	client := &http.Client{Transport: tr}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL+"/video", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := fetch(client, req)
+	if err != nil {
+		t.Fatalf("fetch through a slow but answering CDN: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(got) != "slow-body" {
+		t.Fatalf("body = %q, want slow-body", got)
+	}
+	if defaultRedirectHealth.isBad(strings.ToLower(cdnAddr), time.Now()) {
+		t.Fatal("a slow CDN that answered was marked unhealthy")
+	}
+}
+
 func TestFetchSelfHealsRecoveredSingleTargetRedirect(t *testing.T) {
 	oldHop, oldTTL := redirectHopTimeout, redirectBadTTL
 	redirectHopTimeout = 100 * time.Millisecond
@@ -1716,5 +1782,89 @@ func TestStreamProxyPreflightFallbackSources(t *testing.T) {
 				t.Fatalf("read fallback stream err=%v len=%d want=%d", err, len(got), len(payload))
 			}
 		})
+	}
+}
+
+func TestEncryptedHLSSegmentWithRandomSyncBytesNotTruncated(t *testing.T) {
+	t.Parallel()
+
+	ciphertext := make([]byte, 800)
+	for i := range ciphertext {
+		b := byte((i*73 + 19) & 0xFF)
+		if b == 0x47 {
+			b = 0x48
+		}
+		ciphertext[i] = b
+	}
+	ciphertext[40] = 0x47
+	ciphertext[40+tsPacketSize] = 0x47
+	ciphertext[40+2*tsPacketSize] = 0x47
+
+	keyBytes := []byte("0123456789abcdef")
+	playlist := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, playlist)
+		case "/enc.key":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(keyBytes)
+		case "/seg0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(ciphertext)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var teed atomic.Int32
+	pu, rel, err := localProxy.registerOptions(t.Context(), srv.URL+"/index.m3u8", StreamOptions{
+		Client: srv.Client(),
+		onSegmentAudio: func([]byte, string) {
+			teed.Add(1)
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("registerOptions: %v", err)
+	}
+	defer rel()
+
+	presp, err := http.Get(pu)
+	if err != nil {
+		t.Fatalf("GET rewritten playlist: %v", err)
+	}
+	pbody, _ := io.ReadAll(presp.Body)
+	presp.Body.Close()
+
+	var segURL string
+	for _, line := range strings.Split(string(pbody), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "http://") && strings.Contains(line, "/seg.ts") {
+			segURL = line
+			break
+		}
+	}
+	if segURL == "" {
+		t.Fatalf("rewritten playlist missing seg.ts URL:\n%s", string(pbody))
+	}
+
+	sresp, err := http.Get(segURL)
+	if err != nil {
+		t.Fatalf("GET seg.ts: %v", err)
+	}
+	got, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+
+	if sresp.StatusCode != http.StatusOK {
+		t.Fatalf("GET seg.ts status = %d", sresp.StatusCode)
+	}
+	if len(got) != len(ciphertext) || !bytes.Equal(got, ciphertext) {
+		t.Fatalf("seg.ts length = %d (want %d), exact match = %v", len(got), len(ciphertext), bytes.Equal(got, ciphertext))
+	}
+	if teed.Load() != 0 {
+		t.Fatalf("encrypted seg.ts unexpectedly teed into onSegmentAudio %d times", teed.Load())
 	}
 }

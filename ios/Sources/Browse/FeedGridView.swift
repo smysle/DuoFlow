@@ -12,11 +12,11 @@ internal func browseErrorDetail(from error: Error) -> ErrorDetail {
 }
 
 internal func browseCardAspect(for card: MediaCard) -> String {
-    if card.isLive || !card.isVertical {
-        return card.aspect.isEmpty ? "16:9" : card.aspect
-    }
-    if card.aspect == "2:3" || card.aspect == "3:4" || card.aspect == "9:16" {
+    if !card.aspect.isEmpty {
         return card.aspect
+    }
+    if card.isLive || !card.isVertical {
+        return "16:9"
     }
     return "9:16"
 }
@@ -112,7 +112,7 @@ public final class FeedCacheStore: ObservableObject {
     }
 
     public static func filterShortFeedCards(_ cards: [MediaCard]) -> [MediaCard] {
-        cards.filter { !$0.isLive && !$0.isReservationOnly && !$0.isFolder }
+        cards.filter { !$0.isLive && !$0.isReservationOnly && !$0.isFolder && !$0.isUserCard && !$0.isDynamicPostCard }
     }
 
     public func feedKey(mode: CoreMode, channelId: String) -> String {
@@ -137,6 +137,36 @@ public final class FeedCacheStore: ObservableObject {
 
     public func selectChannel(_ tab: ChannelTab, for mode: CoreMode) {
         selectedChannelIdByMode[mode] = tab.id
+    }
+
+    public func clearSelectedChannelIfMatches(mode: CoreMode, channelId: String, fallback: String? = nil) {
+        guard selectedChannelIdByMode[mode] == channelId else { return }
+        if let fallback, !fallback.isEmpty {
+            selectedChannelIdByMode[mode] = fallback
+        } else {
+            selectedChannelIdByMode.removeValue(forKey: mode)
+        }
+    }
+
+    /// Removes matching items from a cached feed page in place (e.g. after deleting a Hongguo
+    /// reservation or watch history entry) without disrupting scroll position or active filters.
+    public func removeItems(
+        mode: CoreMode,
+        channelId: String,
+        requiredFilter: (key: String, value: String)? = nil,
+        where predicate: (MediaCard) -> Bool
+    ) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        guard var state = feeds[key], var page = state.page else { return }
+        if let requiredFilter, state.filter[requiredFilter.key] != requiredFilter.value {
+            return
+        }
+        let beforeCount = page.items.count
+        page.items.removeAll(where: predicate)
+        if page.items.count != beforeCount {
+            state.page = page
+            feeds[key] = state
+        }
     }
 
     public func ensureChannels(mode: CoreMode, client: any CoreClientProtocol, force: Bool = false) async {
@@ -202,7 +232,7 @@ public final class FeedCacheStore: ObservableObject {
             channelId: channelId,
             filter: current?.filter ?? [:],
             client: client,
-            keepExistingOnRefresh: false
+            keepExistingOnRefresh: current?.page != nil
         )
     }
 
@@ -790,12 +820,16 @@ internal struct MediaCardCoverView: View {
         Color.clear
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
-                CoverAsyncImage(
-                    urlString: card.cover,
-                    source: card.source,
-                    loader: imageLoader,
-                    contentMode: .fill
-                )
+                if card.isDynamicPostCard && card.cover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    dynamicTextCardSurface
+                } else {
+                    CoverAsyncImage(
+                        urlString: card.cover,
+                        source: card.source,
+                        loader: imageLoader,
+                        contentMode: .fill
+                    )
+                }
             }
             .overlay(alignment: .bottom) {
                 if showsBottomLeadingOverlay || bottomTrailingBadge != nil || progressFraction != nil {
@@ -909,6 +943,52 @@ internal struct MediaCardCoverView: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(DuoTheme.stroke, lineWidth: 1)
             )
+    }
+
+    private var hasTopTrailingBadge: Bool {
+        showTopTrailingBadge
+            && (card.isLive || card.isFolder || card.isReservationOnly || effectiveTopBadge != nil || episodeTag != nil)
+    }
+
+    private var dynamicTextCardSurface: some View {
+        let post = BiliDynamicPost(card: card)
+        let preview = post.cardPreviewText(fallbackTitle: card.title)
+        let reservesTopRow = showSourceBadge || (post.author.isEmpty && hasTopTrailingBadge)
+        let authorTrailingInset: CGFloat = (!showSourceBadge && hasTopTrailingBadge) ? 76 : 0
+        let previewLineLimit = (reservesTopRow && !post.author.isEmpty) ? 2 : 3
+        return ZStack(alignment: .leading) {
+            LinearGradient(
+                colors: [DuoTheme.surfaceElevated, DuoTheme.surface],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            Rectangle()
+                .fill(accent.opacity(0.82))
+                .frame(width: 3)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if !post.author.isEmpty {
+                    Text(post.author)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .padding(.trailing, authorTrailingInset)
+                }
+                Text(preview)
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                    .lineSpacing(1.5)
+                    .lineLimit(previewLineLimit)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 11)
+            .padding(.trailing, 10)
+            .padding(.top, reservesTopRow ? 28 : 8)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
     }
 
     private func badgePill(text: String, fill: Color, foreground: Color = .white) -> some View {
@@ -1048,6 +1128,10 @@ public struct FeedGridView: View {
     private let onOpenLogin: (CoreMode) -> Void
     private let onOpenSettings: () -> Void
     private let onOpenSources: (() -> Void)?
+    private let onHistoryChanged: (() -> Void)?
+    private let onToast: ((String) -> Void)?
+
+    @State private var deletingKeys: Set<String> = []
 
     public init(
         client: any CoreClientProtocol,
@@ -1063,7 +1147,9 @@ public struct FeedGridView: View {
         onLaunchShortFeed: (([MediaCard], Int) -> Void)? = nil,
         onOpenLogin: @escaping (CoreMode) -> Void,
         onOpenSettings: @escaping () -> Void,
-        onOpenSources: (() -> Void)? = nil
+        onOpenSources: (() -> Void)? = nil,
+        onHistoryChanged: (() -> Void)? = nil,
+        onToast: ((String) -> Void)? = nil
     ) {
         self.client = client
         self.imageLoader = imageLoader
@@ -1079,6 +1165,8 @@ public struct FeedGridView: View {
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
         self.onOpenSources = onOpenSources
+        self.onHistoryChanged = onHistoryChanged
+        self.onToast = onToast
     }
 
     private var accent: Color {
@@ -1240,6 +1328,13 @@ public struct FeedGridView: View {
                         filterGroupsSection(groups: page.filters, currentFilter: state.filter, channelId: channel.id)
                     }
 
+                    if mode == .hongguo && channel.id == "track" && state.filter["track"] == "reservations" && !flattenedItems.isEmpty {
+                        Text("长按卡片可移除「已上线」或取消预约")
+                            .font(.caption)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .padding(.horizontal, 14)
+                    }
+
                     if shouldRenderShelves {
                         if let hero = page.hero {
                             heroCardBanner(hero: hero, contextList: flattenedItems.isEmpty ? [hero] : flattenedItems)
@@ -1310,6 +1405,10 @@ public struct FeedGridView: View {
                 .padding(.bottom, 28)
             }
             .refreshable {
+                if mode == .hongguo && channel.id == "track" {
+                    try? await client.syncHongguo()
+                    onHistoryChanged?()
+                }
                 await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client)
             }
             .task(id: "\(mode.id)|\(channel.id)|\(page.nextCursor)|\(flattenedItems.count)") {
@@ -1650,6 +1749,52 @@ public struct FeedGridView: View {
         }
     }
 
+    private func deleteHongguoReservation(_ card: MediaCard) async {
+        guard card.isHongguoReservation else { return }
+        let key = card.uniqueKey
+        guard !deletingKeys.contains(key) else { return }
+        deletingKeys.insert(key)
+        defer { deletingKeys.remove(key) }
+
+        let itemId = card.hongguoSubscribeItemId
+        let online = card.hongguoReservationOnline
+        do {
+            try await client.deleteHongguoReservation(itemId: itemId, seriesId: card.id, online: online)
+            cacheStore.removeItems(
+                mode: .hongguo,
+                channelId: "track",
+                requiredFilter: (key: "track", value: "reservations")
+            ) { candidate in
+                candidate.id == card.id || (!itemId.isEmpty && candidate.hongguoSubscribeItemId == itemId)
+            }
+            onToast?(online ? "已从「已上线」移除「\(card.title)」" : "已取消预约「\(card.title)」")
+        } catch {
+            onToast?(browseErrorDetail(from: error).message)
+        }
+    }
+
+    private func deleteHongguoRecentHistory(_ card: MediaCard) async {
+        let key = card.uniqueKey
+        guard !deletingKeys.contains(key) else { return }
+        deletingKeys.insert(key)
+        defer { deletingKeys.remove(key) }
+
+        do {
+            try await client.deleteHistory(source: card.source, id: card.id)
+            cacheStore.removeItems(
+                mode: .hongguo,
+                channelId: "track",
+                requiredFilter: (key: "track", value: "recent")
+            ) { candidate in
+                candidate.id == card.id
+            }
+            onHistoryChanged?()
+            onToast?("已删除「\(card.title)」")
+        } catch {
+            onToast?(browseErrorDetail(from: error).message)
+        }
+    }
+
     private func adaptiveItemsGrid(
         items: [MediaCard],
         channel: ChannelTab,
@@ -1657,13 +1802,21 @@ public struct FeedGridView: View {
         isLoadingMore: Bool,
         loadMoreError: ErrorDetail?
     ) -> some View {
+        let isDouyinPicks = mode == .douyin && channel.id == "picks"
+        let isHongguoRecent = mode == .hongguo && channel.id == "track" && feedState.filter["track"] == "recent"
         let verticalCount = items.filter { $0.isVertical && !$0.isLive }.count
-        let predominantlyVertical = !items.isEmpty && verticalCount * 2 >= items.count
+        let predominantlyVertical = !isDouyinPicks && !items.isEmpty && verticalCount * 2 >= items.count
         let gridAspect: String = {
+            if isDouyinPicks {
+                return "16:9"
+            }
             if channel.kind == "live" {
                 if let first = items.first, !first.aspect.isEmpty {
                     return first.aspect
                 }
+                return "16:9"
+            }
+            if !items.isEmpty && items.allSatisfy({ $0.aspect == "16:9" }) {
                 return "16:9"
             }
             if predominantlyVertical {
@@ -1685,8 +1838,11 @@ public struct FeedGridView: View {
         return VStack(spacing: 16) {
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(entries) { entry in
-                    let tileAspect = browseCardAspect(for: entry.card)
-                    MediaCardTile(
+                    let tileAspect = isDouyinPicks ? "16:9" : browseCardAspect(for: entry.card)
+                    let showReservationMenu = entry.card.isHongguoReservation
+                    let showRecentDeleteMenu = isHongguoRecent && entry.card.source == .hongguo
+                    let isDeleting = deletingKeys.contains(entry.card.uniqueKey)
+                    let tile = MediaCardTile(
                         card: entry.card,
                         aspect: tileAspect,
                         accent: accent,
@@ -1694,6 +1850,44 @@ public struct FeedGridView: View {
                         onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: [modeInfo])
                     ) {
                         handleCardTap(entry.card, context: items)
+                    }
+                    Group {
+                        if showReservationMenu || showRecentDeleteMenu {
+                            tile.contextMenu {
+                                if showReservationMenu {
+                                    if !entry.card.isReservationOnly {
+                                        Button {
+                                            handleCardTap(entry.card, context: items)
+                                        } label: {
+                                            Label("查看详情", systemImage: "play.rectangle")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        Task { await deleteHongguoReservation(entry.card) }
+                                    } label: {
+                                        Label(
+                                            entry.card.hongguoReservationOnline ? "从「已上线」移除" : "取消预约",
+                                            systemImage: "trash"
+                                        )
+                                    }
+                                    .disabled(isDeleting)
+                                } else if showRecentDeleteMenu {
+                                    Button {
+                                        handleCardTap(entry.card, context: items)
+                                    } label: {
+                                        Label("继续观看", systemImage: "play.fill")
+                                    }
+                                    Button(role: .destructive) {
+                                        Task { await deleteHongguoRecentHistory(entry.card) }
+                                    } label: {
+                                        Label("删除观看记录", systemImage: "trash")
+                                    }
+                                    .disabled(isDeleting)
+                                }
+                            }
+                        } else {
+                            tile
+                        }
                     }
                     .onAppear {
                         if hasMore && loadMoreError == nil && !isLoadingMore && entry.index >= max(0, items.count - 4) {
@@ -1790,26 +1984,50 @@ public struct FeedGridView: View {
         }
     }
 
+    public static func emptyFeedStateInfo(
+        mode: CoreMode,
+        channelId: String,
+        filter: [String: String],
+        signedIn: Bool
+    ) -> (message: String, showFanqieLoginAction: Bool) {
+        if mode == .fanqie && channelId == "shelf" {
+            let isComic = filter["kind"] == "comic"
+            if isComic && !signedIn {
+                return ("还没有同步番茄漫剧收藏。登录番茄小说账号可同步云端漫剧收藏。", true)
+            }
+            if isComic {
+                return ("暂无番茄漫剧收藏", false)
+            }
+            if !signedIn {
+                return ("书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。", true)
+            }
+        }
+        return ("这里还没有内容", false)
+    }
+
     @ViewBuilder
     private func emptyFeedState(channel: ChannelTab) -> some View {
+        let info = Self.emptyFeedStateInfo(
+            mode: mode,
+            channelId: channel.id,
+            filter: feedState.filter,
+            signedIn: modeInfo.signedIn
+        )
         VStack(spacing: 12) {
             Image(systemName: ModeGroup.symbolName(for: mode))
                 .font(.largeTitle)
                 .foregroundStyle(DuoTheme.textTertiary)
-            if mode == .fanqie && channel.id == "shelf" && !modeInfo.signedIn {
-                Text("书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。")
-                    .font(.subheadline)
-                    .foregroundStyle(DuoTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+            Text(info.message)
+                .font(.subheadline)
+                .foregroundStyle(DuoTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+            if info.showFanqieLoginAction {
                 Button("前往登录") {
                     onOpenLogin(.fanqie)
                 }
                 .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
             } else {
-                Text("这里还没有内容")
-                    .font(.subheadline)
-                    .foregroundStyle(DuoTheme.textSecondary)
                 Button("重新加载") {
                     Task { await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client) }
                 }

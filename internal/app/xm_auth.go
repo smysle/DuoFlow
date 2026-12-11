@@ -128,13 +128,15 @@ func (a *app) xmTopRight(c *ui.Context, nameW float32) {
 	}
 	if x.signedIn {
 		nick := xmFirstNonEmpty(x.session.Nickname, "已登录")
-		btn := ui.ButtonBase(c.Key("xm-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+		btn := ui.ButtonBase(c.Key("xm-account")).Height(32).Padding(0, onOff(nameW > 0 || x.session.IsVIP, float32(11), 5), 0, 5).Gap(7).Radius(16).
 			AlignItems(ui.Center).FocusRing(false).Label(rawStr(nick))
 		on := x.accountOpen
 		btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 			Border(1, onOff(on || x.session.IsVIP, pal.accent.Alpha(0.55), pal.pillBorder)).Children(func() {
 			a.xmAvatar(c, x, x.session.AvatarURL, nick, 22)
-			rawText(c, nick).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			if nameW > 0 {
+				rawText(c, nick).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			}
 			if x.session.IsVIP {
 				ui.Row(c).Height(16).PaddingX(5).Radius(4).AlignItems(ui.Center).Background(pal.accent.Alpha(0.16)).Children(func() {
 					ui.Text(c, "VIP").FontSize(9.5).FontWeight(700).TextColor(pal.accent).SingleLine()

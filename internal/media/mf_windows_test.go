@@ -310,6 +310,13 @@ func (fakeSplitSource) leadOf(int) time.Duration                  { return 0 }
 func (fakeSplitSource) setPlayhead(time.Duration)                 {}
 func (fakeSplitSource) restore()                                  {}
 
+type trackingSplitSource struct {
+	fakeSplitSource
+	playhead time.Duration
+}
+
+func (f *trackingSplitSource) setPlayhead(t time.Duration) { f.playhead = t }
+
 // Split-audio streams switch to audio-master mode while the video-only MF
 // engine is dormant/unseen (#372): audio keeps playing & loops seamlessly,
 // Position follows audio, restoring returns audio's exact position without
@@ -461,5 +468,52 @@ func TestSplitAudioNewlyOpenedUnseenPlaysAndEnds(t *testing.T) {
 	}
 	if _, err := l.Frame(); err != io.EOF {
 		t.Fatalf("Frame() err = %v after unseen audio EOF, want io.EOF", err)
+	}
+}
+
+// #475: splitDecoder.canSeekBuffered identifies in-memory seek targets without
+// blocking behind an active Read, and Live.Seek updates the split playhead and
+// pauses non-parked DASH/HLS split audio immediately.
+func TestSplitDecoderCanSeekBufferedAndLiveSeekUpdatesPlayhead(t *testing.T) {
+	d := &splitDecoder{
+		dec:     &AudioDecoder{},
+		histAt:  2 * sampleRate,
+		decNext: 10 * sampleRate,
+	}
+	if !d.canSeekBuffered(15 * time.Second) {
+		t.Fatal("expected +5s ahead of decNext to be buffered-seekable")
+	}
+	if !d.canSeekBuffered(2 * time.Second) {
+		t.Fatal("expected histAt boundary to be buffered-seekable")
+	}
+	if d.canSeekBuffered(1 * time.Second) {
+		t.Fatal("expected target before histAt not to be buffered-seekable")
+	}
+	if d.canSeekBuffered(30 * time.Second) {
+		t.Fatal("expected target beyond splitSkipMax not to be buffered-seekable")
+	}
+	// Mutex held (simulated active Read): TryLock fails cleanly instead of blocking.
+	d.mu.Lock()
+	if d.canSeekBuffered(15 * time.Second) {
+		d.mu.Unlock()
+		t.Fatal("canSeekBuffered returned true while mutex was held")
+	}
+	d.mu.Unlock()
+
+	l, _ := reenteringLive(t)
+	src := &trackingSplitSource{fakeSplitSource: fakeSplitSource{dur: 60 * time.Second}}
+	ap := audio.NewPlayer(&silentPCMDecoder{frames: int64(sampleRate) * 60})
+	ap.SetVolume(0)
+	ap.Play()
+	l.split = &splitAudio{
+		split: src,
+		p:     ap,
+	}
+	l.Seek(15 * time.Second)
+	if src.playhead != 15*time.Second {
+		t.Fatalf("Live.Seek playhead = %v, want 15s", src.playhead)
+	}
+	if ap.Playing() {
+		t.Fatal("Live.Seek did not pause non-parked split audio")
 	}
 }

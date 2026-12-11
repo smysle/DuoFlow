@@ -1,0 +1,305 @@
+package dev.margbug.mydouyin.tv.player
+
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.annotation.OptIn
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import dev.margbug.mydouyin.tv.core.CoreClient
+import dev.margbug.mydouyin.tv.core.CoreEndpoint
+import dev.margbug.mydouyin.tv.core.CoreJson
+import dev.margbug.mydouyin.tv.core.Episode
+import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.PlayRequest
+import dev.margbug.mydouyin.tv.core.PlaySession
+import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.core.VideoScaleMode
+import dev.margbug.mydouyin.tv.remote.RemoteState
+import dev.margbug.mydouyin.tv.remote.ShortPhase
+import dev.margbug.mydouyin.tv.remote.UiIntent
+import dev.margbug.mydouyin.tv.ui.AppRoot
+import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.CoreUi
+import dev.margbug.mydouyin.tv.ui.LocalIsTv
+import dev.margbug.mydouyin.tv.ui.Page
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+
+@OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [26], qualifiers = "w960dp-h960dp-xhdpi")
+class TouchShortVideoScaleUiTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    private lateinit var server: MockWebServer
+    private val savedSettings = CopyOnWriteArrayList<TvSettings>()
+    private val createdVms = mutableListOf<AppViewModel>()
+
+    @Before
+    fun setUp() {
+        savedSettings.clear()
+        createdVms.clear()
+        server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath
+                return when {
+                    path == "/api/v1/settings" && request.method == "PUT" -> {
+                        val body = request.body.readUtf8()
+                        val decoded = CoreJson.decodeFromString(TvSettings.serializer(), body)
+                        savedSettings += decoded
+                        MockResponse().setResponseCode(200).setBody(CoreJson.encodeToString(TvSettings.serializer(), decoded))
+                    }
+                    path == "/api/v1/auth/status" -> MockResponse().setResponseCode(200).setBody("""{"modes":{}}""")
+                    else -> MockResponse().setResponseCode(200).setBody("{}")
+                }
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        createdVms.forEach { vm -> runCatching { vm.playback.close() } }
+        createdVms.clear()
+        server.shutdown()
+    }
+
+    private fun createReadyVm(): AppViewModel {
+        val sleepScope = TestScope(StandardTestDispatcher())
+        val app = RuntimeEnvironment.getApplication()
+        if (app.applicationInfo.nativeLibraryDir == null) {
+            app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
+        }
+        val vm = AppViewModel(
+            app = app,
+            sleepScope = sleepScope,
+            sleepClockMs = { sleepScope.testScheduler.currentTime },
+        )
+        val deadline = System.currentTimeMillis() + 5_000
+        while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+            ShadowLooper.idleMainLooper()
+        }
+        val endpoint = CoreEndpoint(apiBaseUrl = server.url("/").toString(), token = "test-token")
+        AppViewModel::class.java.getDeclaredField("client").apply {
+            isAccessible = true
+            set(vm, CoreClient(endpoint))
+        }
+        AppViewModel::class.java.declaredMethods.first { it.name == "setCore" }.apply {
+            isAccessible = true
+            invoke(vm, CoreUi.Ready)
+        }
+        createdVms += vm
+        return vm
+    }
+
+    private fun hongguoSession() = PlaySession(
+        sessionId = "s-hg-scale",
+        source = Mode.HONGGUO,
+        id = "hg-scale-1",
+        title = "红果短剧缩放测试",
+        author = "红果剧场",
+        streamUrl = "http://127.0.0.1/hg.m3u8",
+        isVertical = true,
+        aspectRatio = 9f / 16f,
+        durationSec = 180,
+        episodes = listOf(
+            Episode(index = 0, id = "ep-1", title = "第1集"),
+            Episode(index = 1, id = "ep-2", title = "第2集"),
+        ),
+        currentEpisodeIndex = 0,
+    )
+
+    private fun findPlayerView(root: View): PlayerView? {
+        if (root is PlayerView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findPlayerView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun requirePlayerView(): PlayerView {
+        var found: PlayerView? = null
+        composeRule.runOnIdle {
+            found = findPlayerView(composeRule.activity.window.decorView)
+        }
+        return requireNotNull(found) { "PlayerView not found in view hierarchy" }
+    }
+
+    private data class PlayerBounds(val top: Int, val width: Int, val height: Int)
+
+    private fun requirePlayerBounds(): PlayerBounds {
+        lateinit var bounds: PlayerBounds
+        composeRule.runOnIdle {
+            val view = requireNotNull(findPlayerView(composeRule.activity.window.decorView)) { "PlayerView not found" }
+            val loc = IntArray(2)
+            view.getLocationInWindow(loc)
+            bounds = PlayerBounds(top = loc[1], width = view.width, height = view.height)
+        }
+        return bounds
+    }
+
+    @Test
+    fun touchShortFeedSwitchesAllFourScaleModesInPortraitAndLandscapeAndPersists() {
+        val vm = createReadyVm()
+        var viewport by mutableStateOf(DpSize(412.dp, 915.dp))
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) {
+                Box(Modifier.size(viewport)) {
+                    AppRoot(vm)
+                }
+            }
+        }
+        composeRule.runOnIdle {
+            val hg = hongguoSession()
+            vm.intent(UiIntent.PlayShort)
+            vm.playback.applyOpenedState(hg, PlayRequest(Mode.HONGGUO, hg.id), startAtSec = 0, origin = MediaCard(Mode.HONGGUO, hg.id, isVertical = true))
+        }
+        composeRule.waitForIdle()
+
+        // Default mode is FIT_CENTER -> RESIZE_MODE_FIT, vertically centered inside 412x915dp.
+        assertEquals(VideoScaleMode.FIT_CENTER, vm.settings.shortVideoScale)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, requirePlayerView().resizeMode)
+        val initialBounds = requirePlayerBounds()
+
+        val expectedOrder = listOf(
+            VideoScaleMode.FIT_TOP to AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            VideoScaleMode.CROP_ZOOM to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            VideoScaleMode.STRETCH_FILL to AspectRatioFrameLayout.RESIZE_MODE_FILL,
+            VideoScaleMode.FIT_CENTER to AspectRatioFrameLayout.RESIZE_MODE_FIT,
+        )
+
+        fun verifySwitchSequence(orientationLabel: String): Map<VideoScaleMode, PlayerBounds> {
+            val boundsByMode = LinkedHashMap<VideoScaleMode, PlayerBounds>()
+            for ((targetMode, expectedResize) in expectedOrder) {
+                val beforeSaves = savedSettings.size
+                composeRule.onNodeWithText("倍速 1.0× · ${vm.settings.shortVideoScale.label}").performClick()
+                composeRule.waitForIdle()
+                assertEquals("$orientationLabel: options panel should open", ShortPhase.OPTIONS, (vm.remote as? RemoteState.ShortFeed)?.phase)
+                composeRule.onNodeWithText("画面缩放").assertExists()
+
+                composeRule.onNodeWithText(targetMode.label).performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000) {
+                    ShadowLooper.idleMainLooper()
+                    savedSettings.size > beforeSaves
+                }
+                composeRule.waitForIdle()
+
+                assertEquals("$orientationLabel: panel should close after pick", ShortPhase.FEED_PLAYING, (vm.remote as? RemoteState.ShortFeed)?.phase)
+                assertEquals("$orientationLabel: vm setting", targetMode, vm.settings.shortVideoScale)
+                assertEquals("$orientationLabel: persisted setting", targetMode, savedSettings.last().shortVideoScale)
+                assertEquals("$orientationLabel: PlayerView.resizeMode", expectedResize, requirePlayerView().resizeMode)
+                boundsByMode[targetMode] = requirePlayerBounds()
+            }
+            return boundsByMode
+        }
+
+        // Portrait (412x915dp): FIT_TOP sits above FIT_CENTER; CROP_ZOOM & STRETCH_FILL fill full height.
+        val portraitBounds = verifySwitchSequence("portrait")
+        assertEquals(initialBounds, portraitBounds.getValue(VideoScaleMode.FIT_CENTER))
+        assertTrue(
+            "portrait FIT_TOP (${portraitBounds[VideoScaleMode.FIT_TOP]}) should sit above FIT_CENTER (${portraitBounds[VideoScaleMode.FIT_CENTER]})",
+            portraitBounds.getValue(VideoScaleMode.FIT_TOP).top < portraitBounds.getValue(VideoScaleMode.FIT_CENTER).top,
+        )
+        assertTrue(
+            "portrait CROP_ZOOM should expand taller than FIT_CENTER",
+            portraitBounds.getValue(VideoScaleMode.CROP_ZOOM).height > portraitBounds.getValue(VideoScaleMode.FIT_CENTER).height,
+        )
+        assertEquals(portraitBounds.getValue(VideoScaleMode.CROP_ZOOM), portraitBounds.getValue(VideoScaleMode.STRETCH_FILL))
+
+        // Landscape (915x412dp): CROP_ZOOM & STRETCH_FILL expand wider than pillarboxed FIT_CENTER.
+        viewport = DpSize(915.dp, 412.dp)
+        composeRule.waitForIdle()
+        val landscapeBounds = verifySwitchSequence("landscape")
+        assertTrue(
+            "landscape CROP_ZOOM (${landscapeBounds[VideoScaleMode.CROP_ZOOM]}) should expand wider than FIT_CENTER (${landscapeBounds[VideoScaleMode.FIT_CENTER]})",
+            landscapeBounds.getValue(VideoScaleMode.CROP_ZOOM).width > landscapeBounds.getValue(VideoScaleMode.FIT_CENTER).width,
+        )
+        assertEquals(landscapeBounds.getValue(VideoScaleMode.CROP_ZOOM), landscapeBounds.getValue(VideoScaleMode.STRETCH_FILL))
+    }
+
+    @Test
+    fun settingsPaneCyclesShortVideoScaleOnTouchAndHidesItOnTv() {
+        val vm = createReadyVm()
+        var isTv by mutableStateOf(false)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides isTv) {
+                Box(Modifier.size(412.dp, 915.dp)) {
+                    AppRoot(vm)
+                }
+            }
+        }
+        composeRule.runOnIdle { vm.showPage(Page.SETTINGS) }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("短视频画面缩放").assertExists()
+        composeRule.onNodeWithText("自适应居中").assertExists()
+
+        val cycleTargets = listOf(
+            VideoScaleMode.FIT_TOP,
+            VideoScaleMode.CROP_ZOOM,
+            VideoScaleMode.STRETCH_FILL,
+            VideoScaleMode.FIT_CENTER,
+        )
+        for (expected in cycleTargets) {
+            val beforeSaves = savedSettings.size
+            composeRule.onNodeWithText("短视频画面缩放").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                ShadowLooper.idleMainLooper()
+                savedSettings.size > beforeSaves
+            }
+            composeRule.waitForIdle()
+
+            assertEquals(expected, vm.settings.shortVideoScale)
+            assertEquals(expected, savedSettings.last().shortVideoScale)
+            composeRule.onNodeWithText(expected.label).assertExists()
+        }
+
+        // Switch to TV: setting row must be hidden.
+        isTv = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("短视频画面缩放").assertDoesNotExist()
+        assertNotNull(savedSettings.lastOrNull())
+    }
+}

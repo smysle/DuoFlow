@@ -261,7 +261,7 @@ func TestRecentSearchRowsAppearWhenEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("最近搜索") || !tt.HasText("猫猫") {
+	if !tt.HasText("搜索历史") || !tt.HasText("猫猫") {
 		t.Fatalf("texts = %q", tt.Texts())
 	}
 }
@@ -306,11 +306,11 @@ func TestForgetRecentSearches(t *testing.T) {
 	if tt.HasText("猫猫") || !tt.HasText("狗狗") {
 		t.Fatalf("after ×: %q", tt.Texts())
 	}
-	if err := tt.Click("清空最近搜索"); err != nil {
+	if err := tt.Click("清空搜索历史"); err != nil {
 		t.Fatalf("清空: %v", err)
 	}
 	tt.Frame()
-	if len(a.hub.Searches(0)) != 0 || tt.HasText("最近搜索") {
+	if len(a.hub.Searches(0)) != 0 || tt.HasText("搜索历史") {
 		t.Fatalf("after 清空: %+v %q", a.hub.Searches(0), tt.Texts())
 	}
 }

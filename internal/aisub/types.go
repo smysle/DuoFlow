@@ -27,9 +27,10 @@ type Config struct {
 	Model    string `json:"model,omitempty"`
 	Language string `json:"language,omitempty"` // "" = auto-detect, or ISO-639-1 ("en", "ja", ...)
 
-	TranslateMode TranslateMode `json:"translateMode,omitempty"`
-	TargetLang    string        `json:"targetLang,omitempty"` // default "zh-CN"
-	Bilingual     bool          `json:"bilingual,omitempty"`
+	TranslateMode  TranslateMode `json:"translateMode,omitempty"`
+	TargetLang     string        `json:"targetLang,omitempty"` // default "zh-CN"
+	Bilingual      bool          `json:"bilingual,omitempty"`
+	VerticalOffset int           `json:"verticalOffset,omitempty"`
 
 	LLMBaseURL string `json:"llmBaseUrl,omitempty"`
 	LLMAPIKey  string `json:"llmApiKey,omitempty"`
@@ -76,16 +77,17 @@ var Presets = []Preset{
 // Normalized returns a trimmed copy with defaults applied.
 func (c Config) Normalized() Config {
 	out := Config{
-		BaseURL:       strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
-		APIKey:        strings.TrimSpace(c.APIKey),
-		Model:         strings.TrimSpace(c.Model),
-		Language:      strings.TrimSpace(c.Language),
-		TranslateMode: c.TranslateMode,
-		TargetLang:    strings.TrimSpace(c.TargetLang),
-		Bilingual:     c.Bilingual,
-		LLMBaseURL:    strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
-		LLMAPIKey:     strings.TrimSpace(c.LLMAPIKey),
-		LLMModel:      strings.TrimSpace(c.LLMModel),
+		BaseURL:        strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
+		APIKey:         strings.TrimSpace(c.APIKey),
+		Model:          strings.TrimSpace(c.Model),
+		Language:       strings.TrimSpace(c.Language),
+		TranslateMode:  c.TranslateMode,
+		TargetLang:     strings.TrimSpace(c.TargetLang),
+		Bilingual:      c.Bilingual,
+		VerticalOffset: min(max(0, c.VerticalOffset), 240),
+		LLMBaseURL:     strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
+		LLMAPIKey:      strings.TrimSpace(c.LLMAPIKey),
+		LLMModel:       strings.TrimSpace(c.LLMModel),
 	}
 	switch out.TranslateMode {
 	case TranslateFree, TranslateLLM, TranslateOff:
@@ -107,6 +109,7 @@ func (c Config) IsZero() bool {
 		c.TranslateMode == TranslateFree &&
 		(strings.TrimSpace(c.TargetLang) == "" || strings.TrimSpace(c.TargetLang) == "zh-CN") &&
 		!c.Bilingual &&
+		c.VerticalOffset <= 0 &&
 		strings.TrimSpace(c.LLMBaseURL) == "" &&
 		strings.TrimSpace(c.LLMAPIKey) == "" &&
 		strings.TrimSpace(c.LLMModel) == ""

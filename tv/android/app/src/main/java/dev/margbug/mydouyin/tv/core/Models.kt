@@ -16,6 +16,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -390,6 +391,7 @@ data class ProgressReport(
     val positionSec: Int,
     val durationSec: Int,
     val finished: Boolean = false,
+    val flush: Boolean = false,
     val card: MediaCard,
 )
 
@@ -468,6 +470,10 @@ val MediaCard.episodeIndex: Int get() = (episode - 1).coerceAtLeast(0)
 val MediaCard.isUserCard: Boolean
     get() = extra["kind"]?.jsonPrimitive?.contentOrNull == "user" || id.startsWith("user:")
 
+/** True when this card represents a non-video dynamic post (picture, text, or forwarded post). */
+val MediaCard.isDynamicPostCard: Boolean
+    get() = extra["kind"]?.jsonPrimitive?.contentOrNull == "dynamic" || id.startsWith("dyn:")
+
 /** Creator identifier (`sec_uid` for Douyin) carried by a video, live, or user card. */
 val MediaCard.creatorAuthorId: String
     get() = authorId.ifEmpty { if (id.startsWith("user:")) id.removePrefix("user:") else "" }
@@ -475,6 +481,19 @@ val MediaCard.creatorAuthorId: String
 /** Proxied avatar URL carried by a user card or a video card's extra metadata. */
 val MediaCard.authorAvatarUrl: String
     get() = if (isUserCard) cover else extra["authorAvatar"]?.jsonPrimitive?.contentOrNull.orEmpty()
+
+/** True when this card came from Hongguo's 我的预约 tab (已上线 or 待上线). */
+val MediaCard.isHongguoReservation: Boolean
+    get() = source == Mode.HONGGUO && extra["isReservation"]?.jsonPrimitive?.booleanOrNull == true
+
+/** True when a Hongguo reservation card belongs to the 已上线 list. */
+val MediaCard.hongguoReservationOnline: Boolean
+    get() = extra["reservationOnline"]?.jsonPrimitive?.booleanOrNull == true
+
+/** Hongguo UserSubscribeItem.item_id used for deleting a reservation, falling back to card id. */
+val MediaCard.hongguoSubscribeItemId: String
+    get() = extra["subscribeItemId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+        ?: id.removePrefix("reservation:")
 
 @Serializable
 data class DanmakuPage(val items: List<DanmakuItem> = emptyList())
@@ -599,6 +618,19 @@ data class QrPoll(
     val dead: Boolean get() = status == "expired" || status == "failed" || status == "canceled"
 }
 
+@Serializable
+enum class VideoScaleMode(val id: String, val label: String) {
+    @SerialName("fit_center") FIT_CENTER("fit_center", "自适应居中"),
+    @SerialName("fit_top") FIT_TOP("fit_top", "置顶自适应"),
+    @SerialName("crop_zoom") CROP_ZOOM("crop_zoom", "铺满裁剪"),
+    @SerialName("stretch_fill") STRETCH_FILL("stretch_fill", "拉伸填满"),
+    ;
+
+    companion object {
+        val DEFAULT: VideoScaleMode = FIT_CENTER
+    }
+}
+
 /**
  * TV settings (internal/core Settings). `PUT /api/v1/settings` replaces the whole object, so every
  * field the core has must round-trip here, including ones the TV never edits ([theme], [danmakuBlock]).
@@ -607,9 +639,11 @@ data class QrPoll(
 data class TvSettings(
     val theme: String = "dark",
     @SerialName("oledBlack") val oledPureBlack: Boolean = false,
+    val shortVideoScale: VideoScaleMode = VideoScaleMode.FIT_CENTER,
     val proxyUrl: String = "",
     val tvboxUseProxy: Boolean = false,
     val skipLive: Boolean = false,
+    val hideDouyinPicks: Boolean = false,
     @SerialName("autoNext") val autoplayNext: Boolean = true,
     @SerialName("danmaku") val danmakuEnabled: Boolean = true,
     val danmakuDensity: Float = 0.6f,

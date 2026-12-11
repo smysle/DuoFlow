@@ -15,12 +15,13 @@ func TestUIFontResolveAndFallback(t *testing.T) {
 		choice string
 		prefix string
 	}{
-		{"HarmonyOS Sans SC", "HarmonyOS Sans SC"},
-		{"harmonyos sans sc", "HarmonyOS Sans SC"},
-		{"MiSans", "MiSans"},
+		{"system-ui", systemUIFont},
+		{"HarmonyOS Sans SC", "HarmonyOS Sans SC, HarmonyOS Sans"},
+		{"harmonyos sans sc", "HarmonyOS Sans SC, HarmonyOS Sans"},
+		{"MiSans", "MiSans, MiSans VF, MiSans Normal"},
 		{"LXGW WenKai", "LXGW WenKai, 霞鹜文楷, LXGW WenKai Screen"},
-		{"Noto Sans SC", "Noto Sans SC, Source Han Sans SC, 思源黑体"},
-		{"PingFang SC", "PingFang SC, 苹方-简, Hiragino Sans GB"},
+		{"Noto Sans SC", "Noto Sans SC, Noto Sans CJK SC, Source Han Sans SC, Source Han Sans CN, 思源黑体"},
+		{"PingFang SC", "PingFang SC, PingFang, PingFangSC, 苹方-简, Hiragino Sans GB"},
 		{"Microsoft YaHei UI", "Microsoft YaHei UI, Microsoft YaHei"},
 		{"  Sarasa Gothic SC  ", "Sarasa Gothic SC"},
 		{"Maple Mono NF CN, Segoe UI", "Maple Mono NF CN, Segoe UI"},
@@ -32,6 +33,71 @@ func TestUIFontResolveAndFallback(t *testing.T) {
 		if !strings.Contains(got, "system-ui") {
 			t.Errorf("resolveUIFont(%q) = %q, missing system-ui fallback", tc.choice, got)
 		}
+		// #560: explicit presets and custom fonts fall back to systemUIFont,
+		// never silently hijacking into MiSans / HarmonyOS from appFont.
+		if !strings.EqualFold(tc.choice, "MiSans") && strings.Contains(got, "MiSans") {
+			t.Errorf("resolveUIFont(%q) = %q, must not fall back into MiSans", tc.choice, got)
+		}
+	}
+}
+
+// #560: verify installed-font detection, missing-font fallback without MiSans
+// hijack, variant discovery for Windows single-weight font packs, and UI hints.
+func TestUIFontInstalledDetectionAndVariants(t *testing.T) {
+	t.Parallel()
+	// Simulate Windows PC with MiSans + Microsoft YaHei UI installed, no HarmonyOS or PingFang.
+	winInstalled := []string{"Segoe UI", "Microsoft YaHei UI", "MiSans"}
+
+	if res := resolveUIFontWithInstalled("HarmonyOS Sans SC", winInstalled); !res.missing || res.matched != "" || strings.Contains(res.stack, "MiSans") {
+		t.Fatalf("missing HarmonyOS unexpected: %+v", res)
+	}
+	if res := resolveUIFontWithInstalled("PingFang SC", winInstalled); !res.missing || res.matched != "" || strings.Contains(res.stack, "MiSans") {
+		t.Fatalf("missing PingFang unexpected: %+v", res)
+	}
+	if res := resolveUIFontWithInstalled("MiSans", winInstalled); res.missing || res.matched != "MiSans" {
+		t.Fatalf("installed MiSans unexpected: %+v", res)
+	}
+	if res := resolveUIFontWithInstalled("system-ui", winInstalled); res.missing || strings.Contains(res.stack, "MiSans") {
+		t.Fatalf("system-ui preset unexpected: %+v", res)
+	}
+
+	// Single-weight Windows PingFang pack registered as "PingFang SC Regular" / "PingFang SC Bold".
+	variantInstalled := []string{"Segoe UI", "Microsoft YaHei UI", "PingFang SC Bold", "PingFang SC Regular", "MiSans"}
+	res := resolveUIFontWithInstalled("PingFang SC", variantInstalled)
+	if res.missing || res.matched != "PingFang SC Regular" || !strings.HasPrefix(res.stack, "PingFang SC Regular, ") {
+		t.Fatalf("PingFang variant discovery failed: %+v", res)
+	}
+
+	// Non-ASCII custom name (localized DirectWrite family) is not falsely flagged missing.
+	if res := resolveUIFontWithInstalled("苹方-简", winInstalled); res.missing {
+		t.Fatalf("localized custom font should not be flagged missing: %+v", res)
+	}
+
+	// Settings UI shows missing-font warning and toast when picking an uninstalled preset.
+	p := stub("推荐", 1)
+	a := withRoots(&app{
+		pages:        []*page{p},
+		settingsOpen: true,
+		uiFontListFn: func() []string { return winInstalled },
+	})
+	tt := newTester(a)
+	if err := tt.Click("外观与窗口"); err != nil {
+		t.Fatalf("open 外观与窗口: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("界面字体选择"); err != nil {
+		t.Fatalf("open font select: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("HarmonyOS Sans SC"); err != nil {
+		t.Fatalf("pick HarmonyOS Sans SC: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("系统未安装「HarmonyOS Sans SC」，已回退到系统默认字体") {
+		t.Fatalf("expected missing font toast, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("当前系统未安装所选字体，已回退到系统默认字体；安装字体并重启后即可生效") {
+		t.Fatalf("expected missing font hint row description, texts=%q", tt.Texts())
 	}
 }
 

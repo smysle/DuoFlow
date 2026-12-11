@@ -132,6 +132,39 @@ func (a *app) fqDetailAdaptationActions(c *ui.Context, d fq.BookDetail) {
 	}
 }
 
+// fqOpenVideoInHongguo jumps from a synced Fanqie motion-comic/drama favorite
+// into MyHongguo's detail page (or directly into playback when play is true).
+func (a *app) fqOpenVideoInHongguo(vf fq.CloudVideoFavorite, play bool) {
+	id := strings.TrimSpace(vf.SeriesID)
+	if id == "" {
+		return
+	}
+	series := hg.Series{
+		ID:           id,
+		Title:        vf.Title,
+		CoverURL:     vf.CoverURL,
+		Abstract:     vf.Abstract,
+		EpisodeCount: vf.EpisodeCount,
+		ContentType:  vf.ContentType,
+	}
+	a.switchMode(modeHongguo)
+	if play {
+		a.hgOpenPlayer(series, nil, 0)
+		return
+	}
+	a.hgOpenDetail(series)
+}
+
+// fqOpenHongguoComics switches to MyHongguo and opens the 漫剧 discover channel.
+func (a *app) fqOpenHongguoComics() {
+	a.switchMode(modeHongguo)
+	h := a.ensureHG()
+	a.hgCheckAuth()
+	h.discardStack()
+	h.root = hgRootDiscover
+	a.hgSelectDiscoverChannel("漫剧")
+}
+
 // fqSweepImages is a no-op now that hubImages(hub.Fanqie) returns a.fq.img and
 // sweepModeImages sweeps it once per frame (sweeping twice would advance frame
 // twice and drop live covers when the cache exceeds budget).

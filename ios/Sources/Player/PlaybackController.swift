@@ -556,8 +556,8 @@ public final class PlaybackController: ObservableObject {
         resetRetryCount: Bool
     ) async {
         // Persist progress & release server-side PlayScope of the outgoing stream before clearing state (#468).
-        if session != nil {
-            reportProgress(finished: false)
+        if session != nil && !endedFired {
+            reportProgress(finished: false, flush: true)
         }
         closeCoreSession(activeCoreSessionIdBox.take())
 
@@ -685,7 +685,15 @@ public final class PlaybackController: ObservableObject {
     }
 
     /// Pauses active AVPlayer/audioPlayer right before Go core loopback suspension without clearing `shouldAutoPlayWhenReady`.
-    public func pauseForBackgroundSuspend() {
+    /// Returns any in-flight progress flush task so callers can await it before tearing down loopback listeners.
+    @discardableResult
+    public func pauseForBackgroundSuspend() -> Task<Void, Never>? {
+        let flushTask: Task<Void, Never>?
+        if session != nil && !endedFired {
+            flushTask = reportProgress(finished: false, flush: true)
+        } else {
+            flushTask = nil
+        }
         stallRecoveryTask?.cancel()
         stallRecoveryTask = nil
         if player.timeControlStatus != .paused {
@@ -695,6 +703,7 @@ public final class PlaybackController: ObservableObject {
         isPlaying = false
         isBuffering = false
         danmakuEngine.stopLive()
+        return flushTask
     }
 
     /// Recovers active playback after the app returns from background suspension.
@@ -757,8 +766,8 @@ public final class PlaybackController: ObservableObject {
 
     /// Stops playback, reports final progress, closes server-side PlayScope, clears overlays, resets speed & mini-player, and clears Now Playing.
     public func stop() {
-        if session != nil {
-            reportProgress(finished: false)
+        if session != nil && !endedFired {
+            reportProgress(finished: false, flush: true)
         }
         closeCoreSession(activeCoreSessionIdBox.take())
         playGeneration &+= 1
@@ -837,7 +846,9 @@ public final class PlaybackController: ObservableObject {
             audioPlayer?.pause()
             isPlaying = false
             isBuffering = false
-            reportProgress(finished: false)
+            if !endedFired {
+                reportProgress(finished: false, flush: true)
+            }
             updateNowPlayingInfo()
         } else {
             if session?.isLive == true,
@@ -1402,12 +1413,15 @@ public final class PlaybackController: ObservableObject {
 
         guard let url = handoffURL else { return false }
 
-        // Pause local playback & mark handoff active with a 60s background task guard.
+        // Pause local playback, flush progress, & mark handoff active with a 60s background task guard.
         shouldAutoPlayWhenReady = false
         player.pause()
         audioPlayer?.pause()
         isPlaying = false
         isBuffering = false
+        if session != nil && !endedFired {
+            reportProgress(finished: false, flush: true)
+        }
         beginExternalPlayerHandoff()
 
         UIApplication.shared.open(url, options: [:]) { [weak self] opened in
@@ -1904,6 +1918,10 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
+    public func showToast(_ text: String) {
+        emitToast(text)
+    }
+
     private func emitToast(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
@@ -2069,6 +2087,10 @@ public final class PlaybackController: ObservableObject {
                     self.player.pause()
                     self.audioPlayer?.pause()
                     self.isPlaying = false
+                    if self.wasPlayingBeforeInterruption && !self.endedFired {
+                        self.reportProgress(finished: false, flush: true)
+                        self.updateNowPlayingInfo()
+                    }
                 case .ended:
                     let shouldResume = self.wasPlayingBeforeInterruption
                     self.wasPlayingBeforeInterruption = false
@@ -2109,12 +2131,17 @@ public final class PlaybackController: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasActive = self.isPlaying
+                    || self.player.timeControlStatus != .paused
+                    || (self.audioPlayer?.timeControlStatus ?? .paused) != .paused
                 self.shouldAutoPlayWhenReady = false
                 self.player.pause()
                 self.audioPlayer?.pause()
                 self.isPlaying = false
                 self.isBuffering = false
-                self.reportProgress(finished: false)
+                if wasActive && !self.endedFired {
+                    self.reportProgress(finished: false, flush: true)
+                }
                 self.updateNowPlayingInfo()
             }
         }
@@ -2726,6 +2753,9 @@ public final class PlaybackController: ObservableObject {
                     audioPlayer?.pause()
                     isPlaying = false
                     isBuffering = false
+                    if !endedFired {
+                        reportProgress(finished: false, flush: true)
+                    }
                     updateNowPlayingInfo()
                 } else {
                     sleepTimerRemainingSec = nextRemaining
@@ -2787,7 +2817,7 @@ public final class PlaybackController: ObservableObject {
             isBuffering = false
         }
         audioPlayer?.pause()
-        reportProgress(finished: true)
+        reportProgress(finished: true, flush: true)
 
         if sleepAfterCurrentTrack {
             sleepAfterCurrentTrack = false
@@ -2810,8 +2840,9 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
-    private func reportProgress(finished: Bool) {
-        guard let currentSession = session, !currentSession.isLive else { return }
+    @discardableResult
+    private func reportProgress(finished: Bool, flush: Bool = false) -> Task<Void, Never>? {
+        guard let currentSession = session, !currentSession.isLive else { return nil }
         let pos = max(0, Int(currentTimeSec))
         let dur = max(0, Int(durationSec > 0 ? durationSec : Double(currentSession.durationSec)))
 
@@ -2843,11 +2874,12 @@ public final class PlaybackController: ObservableObject {
             positionSec: pos,
             durationSec: dur,
             finished: finished,
+            flush: flush,
             card: card
         )
 
         let apiClient = client
-        Task {
+        return Task {
             try? await apiClient.reportProgress(report)
         }
     }

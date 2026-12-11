@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"testing"
@@ -12,13 +13,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// #330: in 清屏, auto-next to the next episode brings neither the bar nor
-// the title strip back; without it the bar still shows for the new episode.
-// #357: 全屏 keeps the next episode picture-only too, auto-next or 下一集.
+// #330, #357, #524: with the pointer resting on the picture, neither auto-next
+// nor 上一集 brings the hidden bar back, in the window, 清屏, 网页全屏 and
+// 全屏 alike; moving the pointer still does.
 func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ clear, full bool }{{false, false}, {true, false}, {false, true}} {
-		clear, quiet := tc.clear, tc.clear || tc.full
+	for _, tc := range []struct{ clear, theater, full bool }{{}, {clear: true}, {theater: true}, {full: true}} {
 		svc := &playerStubHGService{
 			resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
 				return hg.Playback{EpisodeID: epID, Duration: time.Minute, ExpiresAt: time.Now().Add(10 * time.Minute),
@@ -27,12 +27,15 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		}
 		a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
 		a.switchMode(modeHongguo)
-		a.setClear(clear)
+		a.setClear(tc.clear)
+		a.theater = tc.theater
 		a.setFullScreen(tc.full)
 		tt.Frame()
 		a.hgOpenPlayer(hg.Series{ID: "ser-clear", Title: "沉浸连播剧", EpisodeCount: 2},
 			[]hg.Episode{{ID: "ep-1", Index: 1, Duration: time.Minute}, {ID: "ep-2", Index: 2, Duration: time.Minute}}, 0)
 		waitUntil(t, a, tt, "ep-1 ready", func() bool { return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading })
+		tt.Move(400, 300)
+		tt.Frame()
 		tt.Advance(controlsHideAfter + 500*time.Millisecond)
 		tt.Frame()
 		tt.Advance(250 * time.Millisecond)
@@ -60,14 +63,8 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		if a.hg.player.epIdx != 1 {
 			t.Fatalf("%+v: did not auto-advance to ep-2", tc)
 		}
-		if quiet && barShown {
+		if barShown {
 			t.Fatalf("%+v: auto-next popped the controls up", tc)
-		}
-		if !quiet && !barShown {
-			t.Fatal("without 清屏 or 全屏 the new episode no longer shows the controls")
-		}
-		if !tc.full {
-			continue
 		}
 		a.hg.player.lastNav = time.Time{}
 		a.hgStepEpisode(-1)
@@ -79,7 +76,12 @@ func TestHGAutoNextKeepsClearScreen(t *testing.T) {
 		})
 		tt.Frame()
 		if _, ok := tt.Find("进度"); ok || barShown {
-			t.Fatal("全屏: switching episode popped the controls up")
+			t.Fatalf("%+v: switching episode popped the controls up", tc)
+		}
+		tt.Move(420, 310)
+		tt.Frame()
+		if _, ok := tt.Find("进度"); !ok {
+			t.Fatalf("%+v: moving the pointer no longer wakes the controls", tc)
 		}
 	}
 }
@@ -224,5 +226,114 @@ func TestHGClearScreenKeepsDanmakuControlledByToggle(t *testing.T) {
 	}
 	if lanes := a.hg.player.dm.lane; len(lanes) != 2 {
 		t.Fatalf("清屏 ON + 弹 ON after auto-next: expected 2 flying bullets on ep-2, got lanes=%v", lanes)
+	}
+}
+
+func TestHGEpisodeSwitchDebouncesLoadingOverlay(t *testing.T) {
+	t.Parallel()
+	const loadingText = "正在解析播放地址…"
+	gateEp2 := make(chan struct{})
+	gateEp3 := make(chan struct{})
+
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			switch epID {
+			case "ep-2":
+				<-gateEp2
+			case "ep-3":
+				<-gateEp3
+			case "ep-4":
+				return hg.Playback{}, errors.New("playback Boom")
+			}
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  time.Minute,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams:   []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}},
+			}, nil
+		},
+	}
+
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+
+	eps := []hg.Episode{
+		{ID: "ep-1", Index: 1, Duration: time.Minute},
+		{ID: "ep-2", Index: 2, Duration: time.Minute},
+		{ID: "ep-3", Index: 3, Duration: time.Minute},
+		{ID: "ep-4", Index: 4, Duration: time.Minute},
+	}
+	a.hgOpenPlayer(hg.Series{ID: "ser-debounce", Title: "防抖连播剧", EpisodeCount: len(eps)}, eps, 0)
+	waitUntil(t, a, tt, "ep-1 ready", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	mu.Lock()
+	vp1 := (*opened)[0].player
+	mu.Unlock()
+	vp1.setErr(io.EOF)
+	tt.Frame()
+	waitUntil(t, a, tt, "ep-2 loading", func() bool {
+		return a.hg.player.epIdx == 1 && a.hg.player.loading
+	})
+	if tt.HasText(loadingText) {
+		t.Fatalf("frame 1 of auto-next flashed %q", loadingText)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasText(loadingText) {
+		t.Fatalf("200ms into auto-next showed %q before 450ms threshold", loadingText)
+	}
+	flashed := false
+	close(gateEp2)
+	waitUntil(t, a, tt, "ep-2 ready", func() bool {
+		if tt.HasText(loadingText) {
+			flashed = true
+		}
+		return a.hg.player.epIdx == 1 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	tt.Frame()
+	if flashed || tt.HasText(loadingText) {
+		t.Fatalf("fast 200ms episode switch flashed %q", loadingText)
+	}
+
+	tt.Move(400, 300)
+	tt.Frame()
+	if err := tt.Click("下一集"); err != nil {
+		t.Fatalf("click 下一集: %v", err)
+	}
+	if !a.hg.player.loading || a.hg.player.epIdx != 2 {
+		t.Fatalf("expected ep-3 loading, got epIdx=%d loading=%v", a.hg.player.epIdx, a.hg.player.loading)
+	}
+	if tt.HasText(loadingText) {
+		t.Fatalf("frame 1 of manual switch flashed %q", loadingText)
+	}
+	tt.Advance(440 * time.Millisecond)
+	if tt.HasText(loadingText) {
+		t.Fatalf("440ms into manual switch showed %q early", loadingText)
+	}
+	tt.Advance(20 * time.Millisecond)
+	if !tt.HasText(loadingText) {
+		t.Fatalf("460ms into slow switch did not render %q; texts=%q", loadingText, tt.Texts())
+	}
+	close(gateEp3)
+	waitUntil(t, a, tt, "ep-3 ready", func() bool {
+		return a.hg.player.epIdx == 2 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if tt.HasText(loadingText) {
+		t.Fatalf("%q remained on screen after ep-3 finished loading", loadingText)
+	}
+
+	a.hg.player.lastNav = time.Time{}
+	a.hgStepEpisode(1)
+	tt.Frame()
+	waitUntil(t, a, tt, "ep-4 error", func() bool {
+		return a.hg.player.epIdx == 3 && !a.hg.player.loading
+	})
+	if tt.HasText(loadingText) {
+		t.Fatalf("error state showed %q", loadingText)
+	}
+	if !tt.HasText("重试") {
+		t.Fatalf("playback error did not render retry banner immediately; texts=%q", tt.Texts())
 	}
 }

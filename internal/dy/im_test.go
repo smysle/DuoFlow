@@ -395,3 +395,20 @@ func TestShareFriendsListsAsDouyinPanel(t *testing.T) {
 		t.Fatalf("group %+v, account %+v", g, us[0])
 	}
 }
+
+func TestShareFriendsPreservesUID(t *testing.T) {
+	spotlight := `{"status_code":0,
+		"mix_recent_share_users":[{"sec_uid":"recent","conv_id":"c1"}],
+		"followings":[
+			{"uid":"1001","sec_uid":"recent","nickname":"最近","follow_status":2},
+			{"uid":1002,"sec_uid":"mutual","nickname":"互关","follow_status":2}
+		]}`
+	c := fakeIMClient(t, spotlight, map[string]string{"recent": "最近"}, nil)
+	us, err := c.ShareFriends()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us) != 2 || us[0].UID != "1001" || us[1].UID != "1002" {
+		t.Fatalf("share friends UIDs = %+v, want 1001 and 1002", us)
+	}
+}

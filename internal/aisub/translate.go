@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -15,11 +16,24 @@ import (
 	"golang.org/x/text/language"
 )
 
-var freeTranslation = yt.New(yt.Config{HTTPClient: &http.Client{
-	Transport:     systemClient.Transport,
-	Timeout:       20 * time.Second,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-}})
+var freeTranslation = newFreeTranslator(nil, 20*time.Second)
+
+func newFreeTranslator(base *http.Client, timeout time.Duration) *yt.Client {
+	transport := systemClient.Transport
+	if base != nil {
+		if base.Transport != nil {
+			transport = base.Transport
+		}
+		if base.Timeout > 0 {
+			timeout = base.Timeout
+		}
+	}
+	return yt.New(yt.Config{HTTPClient: &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}})
+}
 
 type translator struct {
 	cfg  Config
@@ -150,6 +164,65 @@ func alreadyInTarget(text, source, target string) bool {
 }
 
 func translateLLM(ctx context.Context, client *http.Client, cfg Config, preceding, lines []string) ([]string, error) {
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	content, err := requestLLMTranslation(ctx, client, cfg, preceding, lines)
+	if err != nil {
+		return nil, err
+	}
+	batch, ok := parseLLMTranslations(content, len(lines))
+	if ok && len(batch) == len(lines) {
+		return batch, nil
+	}
+	if len(lines) == 1 && ok && len(batch) > 0 {
+		return []string{joinNonEmpty(batch)}, nil
+	}
+	if len(lines) > 1 {
+		out := make([]string, len(lines))
+		resolved := 0
+		ctxLines := slices.Clone(preceding)
+		for i, line := range lines {
+			if ctx.Err() != nil {
+				break
+			}
+			tail := ctxLines
+			if len(tail) > 2 {
+				tail = tail[len(tail)-2:]
+			}
+			single, singleErr := requestLLMTranslation(ctx, client, cfg, tail, []string{line})
+			if singleErr == nil {
+				if parsed, singleOK := parseLLMTranslations(single, 1); singleOK && len(parsed) > 0 {
+					if val := joinNonEmpty(parsed); val != "" {
+						out[i] = val
+						resolved++
+					}
+				}
+			}
+			ctxLines = append(ctxLines, line)
+		}
+		if resolved > 0 {
+			if ok {
+				for i := range out {
+					if out[i] == "" && i < len(batch) {
+						out[i] = strings.TrimSpace(batch[i])
+					}
+				}
+			}
+			return out, nil
+		}
+		if ok && len(batch) > 0 {
+			n := copy(out, batch)
+			if len(batch) > len(out) && n > 0 {
+				out[n-1] = joinNonEmpty(batch[n-1:])
+			}
+			return out, nil
+		}
+	}
+	return nil, errors.New("AI 翻译未按原字幕逐行返回，请检查模型是否遵循 JSON 输出要求")
+}
+
+func requestLLMTranslation(ctx context.Context, client *http.Client, cfg Config, preceding, lines []string) (string, error) {
 	type message struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
@@ -176,19 +249,145 @@ func translateLLM(ctx context.Context, client *http.Client, cfg Config, precedin
 		} `json:"choices"`
 	}
 	if err := endpointRequest(ctx, client, "AI 翻译", http.MethodPost, cfg.LLMBaseURL, "chat/completions", key, "application/json", bytes.NewReader(body), &reply); err != nil {
-		return nil, err
+		return "", err
 	}
-	var translated []string
-	if len(reply.Choices) != 0 {
-		text := strings.TrimSpace(reply.Choices[0].Message.Content)
-		if strings.HasPrefix(text, "```") && strings.HasSuffix(text, "```") {
-			if _, rest, ok := strings.Cut(text, "\n"); ok {
-				text = strings.TrimSpace(strings.TrimSuffix(rest, "```"))
+	if len(reply.Choices) == 0 {
+		return "", nil
+	}
+	return reply.Choices[0].Message.Content, nil
+}
+
+func parseLLMTranslations(content string, wantCount int) ([]string, bool) {
+	text := strings.TrimSpace(content)
+	if text == "" {
+		return nil, false
+	}
+	if _, after, ok := strings.Cut(text, "</think>"); ok {
+		text = strings.TrimSpace(after)
+	}
+	allowSingle := wantCount == 1
+	var fallback []string
+	consider := func(list []string) bool {
+		if len(list) == 0 {
+			return false
+		}
+		if len(list) == wantCount {
+			fallback = list
+			return true
+		}
+		if fallback == nil {
+			fallback = list
+		}
+		return false
+	}
+
+	for _, block := range extractFencedBlocks(text) {
+		if list, ok := decodeTranslationJSON([]byte(block), allowSingle); ok && consider(list) {
+			return fallback, true
+		}
+	}
+	if list, ok := decodeTranslationJSON([]byte(text), allowSingle); ok && consider(list) {
+		return fallback, true
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] != '[' && text[i] != '{' {
+			continue
+		}
+		var raw json.RawMessage
+		if json.NewDecoder(strings.NewReader(text[i:])).Decode(&raw) != nil {
+			continue
+		}
+		if list, ok := decodeTranslationJSON(raw, allowSingle); ok {
+			if consider(list) {
+				return fallback, true
+			}
+			if len(raw) > 1 {
+				i += len(raw) - 1
 			}
 		}
-		if json.Unmarshal([]byte(text), &translated) == nil && len(translated) == len(lines) {
-			return translated, nil
+	}
+	return fallback, len(fallback) > 0
+}
+
+func extractFencedBlocks(text string) []string {
+	var blocks []string
+	rest := text
+	for {
+		_, afterOpen, ok := strings.Cut(rest, "```")
+		if !ok {
+			break
+		}
+		block, afterClose, ok := strings.Cut(afterOpen, "```")
+		if !ok {
+			break
+		}
+		if firstLine, body, hasNewline := strings.Cut(block, "\n"); hasNewline && !strings.ContainsAny(strings.TrimSpace(firstLine), " \t[]{}\"") {
+			block = body
+		}
+		if trimmed := strings.TrimSpace(block); trimmed != "" {
+			blocks = append(blocks, trimmed)
+		}
+		rest = afterClose
+	}
+	return blocks
+}
+
+var llmTranslationKeys = []string{
+	"translations", "lines", "results", "result", "data", "items", "subtitles", "output", "translation", "text",
+}
+
+func decodeTranslationJSON(raw []byte, allowSingleString bool) ([]string, bool) {
+	var arr []string
+	if json.Unmarshal(raw, &arr) == nil {
+		return arr, true
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		for _, k := range llmTranslationKeys {
+			val, exists := obj[k]
+			if !exists {
+				continue
+			}
+			var sub []string
+			if json.Unmarshal(val, &sub) == nil {
+				return sub, true
+			}
+			if allowSingleString || len(obj) == 1 {
+				var single string
+				if json.Unmarshal(val, &single) == nil {
+					return []string{single}, true
+				}
+			}
+		}
+		var sole []string
+		matches := 0
+		for _, val := range obj {
+			var sub []string
+			if json.Unmarshal(val, &sub) == nil {
+				sole = sub
+				matches++
+			}
+		}
+		if matches == 1 {
+			return sole, true
+		}
+		return nil, false
+	}
+	if allowSingleString {
+		var single string
+		if json.Unmarshal(raw, &single) == nil {
+			return []string{single}, true
 		}
 	}
-	return nil, errors.New("AI 翻译未按原字幕逐行返回，请检查模型是否遵循 JSON 输出要求")
+	return nil, false
+}
+
+func joinNonEmpty(parts []string) string {
+	var clean []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	return strings.Join(clean, " ")
 }

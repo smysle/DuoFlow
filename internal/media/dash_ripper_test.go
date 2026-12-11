@@ -404,3 +404,47 @@ func TestDASHAccelSlotsServePlayerFirst(t *testing.T) {
 		t.Fatal("the waiting fetch ahead never got a connection")
 	}
 }
+
+func TestDASHAccelHTTPSBaseClientSpeaksHTTP11(t *testing.T) {
+	t.Parallel()
+	data := accelBlob(128<<10, 19)
+	var protoMajor atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protoMajor.Store(int32(r.ProtoMajor))
+		http.ServeContent(w, r, "v.m4s", time.Time{}, bytes.NewReader(data))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	baseTr := srv.Client().Transport.(*http.Transport).Clone()
+	baseTr.ForceAttemptHTTP2 = true
+	base := &http.Client{Transport: baseTr.Clone()}
+
+	accel := NewDASHAccel(DASHAccelConfig{Conns: 2, Lookahead: -1})
+	t.Cleanup(accel.Close)
+	urls := []string{srv.URL + "/v.m4s"}
+	src := &ripSource{client: base, urls: urls, hosts: urlHosts(urls)}
+
+	var out []byte
+	if err := accel.rip(context.Background(), src, 0, int64(len(data)-1), nil, func(b []byte) error {
+		out = append(out, b...)
+		return nil
+	}); err != nil {
+		t.Fatalf("rip against HTTP/2-capable TLS server: %v", err)
+	}
+	if !bytes.Equal(out, data) {
+		t.Fatalf("output differs from file (%d bytes, want %d)", len(out), len(data))
+	}
+	if got := protoMajor.Load(); got != 1 {
+		t.Errorf("upstream saw HTTP/%d, want HTTP/1", got)
+	}
+	resp, err := base.Get(srv.URL + "/v.m4s")
+	if err != nil {
+		t.Fatalf("base client GET after accel: %v", err)
+	}
+	resp.Body.Close()
+	if resp.ProtoMajor != 2 {
+		t.Errorf("base client negotiated HTTP/%d after accel cloned it, want HTTP/2", resp.ProtoMajor)
+	}
+}

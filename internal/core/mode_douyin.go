@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ var (
 
 // dyAPI is the subset of *dy.Client used by feeds, search, live rooms, and follow writes.
 type dyAPI interface {
+	Picks(tab int) dy.Pager[dy.Video]
 	FollowFeed() dy.Pager[dy.Video]
 	FollowLive() ([]dy.Video, error)
 	History() dy.Pager[dy.Video]
@@ -164,13 +166,54 @@ func dyErr(err error) error {
 
 var dyChannels = []ChannelTab{
 	{ID: "recommend", Title: "推荐", Kind: "short_feed"},
+	{ID: "picks", Title: "精选", Kind: "grid"},
 	{ID: "follow", Title: "关注", Kind: "grid"},
 	{ID: "follow_live", Title: "关注直播", Kind: "live"},
 	{ID: "live", Title: "直播", Kind: "live"},
 	{ID: "history", Title: "历史", Kind: "grid"},
 }
 
-func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) { return dyChannels, nil }
+func (m *dyMode) Channels(context.Context) ([]ChannelTab, error) {
+	if m.e != nil && m.e.settings != nil && m.e.settings.Get().HideDouyinPicks {
+		out := make([]ChannelTab, 0, len(dyChannels)-1)
+		for _, ch := range dyChannels {
+			if ch.ID != "picks" {
+				out = append(out, ch)
+			}
+		}
+		return out, nil
+	}
+	return append([]ChannelTab(nil), dyChannels...), nil
+}
+
+func dyPicksFilter() FilterGroup {
+	opts := make([]FilterOption, 0, len(dy.Tabs))
+	for _, t := range dy.Tabs {
+		v := ""
+		if t.ID != 0 {
+			v = strconv.Itoa(t.ID)
+		}
+		opts = append(opts, FilterOption{Value: v, Label: t.Name})
+	}
+	return FilterGroup{Key: "tab", Label: "分类", Options: opts}
+}
+
+func dyPicksTab(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	for _, t := range dy.Tabs {
+		if t.ID == id {
+			return id
+		}
+	}
+	return 0
+}
 
 func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if secUID, ok := strings.CutPrefix(q.Channel, "author:"); ok {
@@ -186,10 +229,19 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		return FeedPage{Items: m.followLiveCards(rooms)}, nil
 	}
-	var start func() dy.Pager[dy.Video]
+	var (
+		pageKey = q.Channel
+		filters []FilterGroup
+		start   func() dy.Pager[dy.Video]
+	)
 	switch q.Channel {
 	case "", "recommend":
 		start = func() dy.Pager[dy.Video] { return m.c.Feed }
+	case "picks":
+		tabID := dyPicksTab(q.Filter.Get("tab"))
+		pageKey = fmt.Sprintf("picks:%d", tabID)
+		filters = []FilterGroup{dyPicksFilter()}
+		start = func() dy.Pager[dy.Video] { return m.api().Picks(tabID) }
 	case "follow":
 		if !m.signedIn() {
 			return FeedPage{}, ErrNeedLogin("登录抖音后查看关注")
@@ -205,7 +257,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	default:
 		return FeedPage{}, errNotFound("抖音没有这个频道：" + q.Channel)
 	}
-	vs, next, err := m.pages.page(ctx, q.Channel, q.Cursor, start)
+	vs, next, err := m.pages.page(ctx, pageKey, q.Cursor, start)
 	if err != nil {
 		return FeedPage{}, dyErr(err)
 	}
@@ -218,6 +270,14 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	}
 	skipLive := q.Channel != "live" && q.Channel != "follow" && q.Channel != "history" && m.e.settings.Get().SkipLive
 	items := shortCards(m.e, ModeDouyin, m.videos, vs, skipLive)
+	if q.Channel == "picks" {
+		for i := range items {
+			items[i].Aspect = Aspect16x9
+			if v, ok := m.videos.get(items[i].ID); ok && v.WideCover != "" {
+				items[i].Cover = m.e.ImageURL(ModeDouyin, v.WideCover)
+			}
+		}
+	}
 	if q.Channel == "follow" && q.Cursor == "" {
 		liveCtx, cancel := context.WithTimeout(ctx, dyFollowLiveTimeout)
 		rooms, liveErr := m.fetchFollowLive(liveCtx)
@@ -232,7 +292,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			items = prependUniqueCards(liveCards, items)
 		}
 	}
-	return FeedPage{Items: items, NextCursor: next, HasMore: next != ""}, nil
+	return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
 }
 
 func (m *dyMode) fetchFollowLive(ctx context.Context) ([]dy.Video, error) {

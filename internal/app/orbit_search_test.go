@@ -30,14 +30,14 @@ func TestOrbitSearchShowsNothingUntilFocused(t *testing.T) {
 	if dir := os.Getenv("DY_ORBIT_SHOT"); dir != "" {
 		shoot(t, tt, filepath.Join(dir, "2-idle-with-recent.png"))
 	}
-	if tt.HasText("最近搜索") {
+	if tt.HasText("搜索历史") {
 		t.Fatal("recent searches show before the box is focused")
 	}
 	if err := tt.Click("搜索"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("最近搜索") || !tt.HasText("猫猫") {
+	if !tt.HasText("搜索历史") || !tt.HasText("猫猫") {
 		t.Fatalf("focused box: %q", tt.Texts())
 	}
 	if dir := os.Getenv("DY_ORBIT_SHOT"); dir != "" {

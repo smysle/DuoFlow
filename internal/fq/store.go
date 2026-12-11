@@ -25,10 +25,11 @@ const (
 )
 
 type shelfDiskState struct {
-	Version               int         `json:"version"`
-	AutoSyncCloudProgress *bool       `json:"auto_sync_cloud_progress,omitempty"`
-	Items                 []ShelfItem `json:"items"`
-	Bookmarks             []Bookmark  `json:"bookmarks,omitempty"`
+	Version               int                  `json:"version"`
+	AutoSyncCloudProgress *bool                `json:"auto_sync_cloud_progress,omitempty"`
+	Items                 []ShelfItem          `json:"items"`
+	Bookmarks             []Bookmark           `json:"bookmarks,omitempty"`
+	VideoFavorites        []CloudVideoFavorite `json:"video_favorites,omitempty"`
 }
 
 // Store persists bookshelf membership, reading progress, and bookmarks to
@@ -40,6 +41,7 @@ type Store struct {
 	autoSyncCloudProgress bool
 	items                 map[string]ShelfItem
 	bookmarks             map[string]Bookmark
+	videoFavs             map[string]CloudVideoFavorite
 }
 
 // NewStore opens or initializes a Store under dir (memory-only if dir == "").
@@ -52,6 +54,7 @@ func NewStore(dir string, now func() time.Time) (*Store, error) {
 		autoSyncCloudProgress: true,
 		items:                 make(map[string]ShelfItem),
 		bookmarks:             make(map[string]Bookmark),
+		videoFavs:             make(map[string]CloudVideoFavorite),
 	}
 	dir = strings.TrimSpace(dir)
 	if dir != "" {
@@ -109,6 +112,16 @@ func (s *Store) load() error {
 		bm.SourceID = normalizeSourceID(bm.SourceID)
 		s.bookmarks[bm.ID] = bm
 	}
+	for _, vf := range st.VideoFavorites {
+		vf.SeriesID = strings.TrimSpace(vf.SeriesID)
+		if vf.SeriesID == "" {
+			continue
+		}
+		if vf.EpisodeCount < 0 {
+			vf.EpisodeCount = 0
+		}
+		s.videoFavs[vf.SeriesID] = vf
+	}
 	return nil
 }
 
@@ -122,6 +135,7 @@ func (s *Store) saveLocked() error {
 		AutoSyncCloudProgress: &autoSync,
 		Items:                 s.snapshotItemsLocked(),
 		Bookmarks:             s.snapshotBookmarksLocked(""),
+		VideoFavorites:        s.snapshotVideoFavoritesLocked(),
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -175,6 +189,215 @@ func (s *Store) snapshotBookmarksLocked(bookKey string) []Bookmark {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+func (s *Store) snapshotVideoFavoritesLocked() []CloudVideoFavorite {
+	out := make([]CloudVideoFavorite, 0, len(s.videoFavs))
+	for _, vf := range s.videoFavs {
+		out = append(out, vf)
+	}
+	sortCloudVideoFavorites(out)
+	return out
+}
+
+func sortCloudVideoFavorites(items []CloudVideoFavorite) {
+	sort.Slice(items, func(i, j int) bool {
+		ti, tj := latestVideoFavTime(items[i]), latestVideoFavTime(items[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return items[i].SeriesID < items[j].SeriesID
+	})
+}
+
+func latestVideoFavTime(v CloudVideoFavorite) time.Time {
+	if v.UpdatedAt.After(v.CollectedAt) {
+		return v.UpdatedAt
+	}
+	return v.CollectedAt
+}
+
+func fillVideoFavoriteMeta(dst *CloudVideoFavorite, src CloudVideoFavorite) {
+	if dst.Title == "" && src.Title != "" {
+		dst.Title = src.Title
+	}
+	if dst.CoverURL == "" && src.CoverURL != "" {
+		dst.CoverURL = src.CoverURL
+	}
+	if dst.Abstract == "" && src.Abstract != "" {
+		dst.Abstract = src.Abstract
+	}
+	if dst.EpisodeCount <= 0 && src.EpisodeCount > 0 {
+		dst.EpisodeCount = src.EpisodeCount
+	}
+	if dst.ContentType == 0 && src.ContentType != 0 {
+		dst.ContentType = src.ContentType
+	}
+}
+
+func mergeVideoFavorite(base, extra CloudVideoFavorite) CloudVideoFavorite {
+	out := base
+	fillVideoFavoriteMeta(&out, extra)
+	if out.BookType == 0 && extra.BookType != 0 {
+		out.BookType = extra.BookType
+	}
+	if out.CollectedAt.IsZero() || (!extra.CollectedAt.IsZero() && extra.CollectedAt.After(out.CollectedAt)) {
+		out.CollectedAt = extra.CollectedAt
+	}
+	if out.UpdatedAt.IsZero() || (!extra.UpdatedAt.IsZero() && extra.UpdatedAt.After(out.UpdatedAt)) {
+		out.UpdatedAt = extra.UpdatedAt
+	}
+	if out.CollectedAt.After(out.UpdatedAt) {
+		out.UpdatedAt = out.CollectedAt
+	}
+	return out
+}
+
+func videoFavoriteEqual(a, b CloudVideoFavorite) bool {
+	return a.SeriesID == b.SeriesID &&
+		a.Title == b.Title &&
+		a.CoverURL == b.CoverURL &&
+		a.Abstract == b.Abstract &&
+		a.EpisodeCount == b.EpisodeCount &&
+		a.ContentType == b.ContentType &&
+		a.BookType == b.BookType &&
+		a.CollectedAt.Equal(b.CollectedAt) &&
+		a.UpdatedAt.Equal(b.UpdatedAt)
+}
+
+func videoFavoriteMapEqual(a, b map[string]CloudVideoFavorite) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !videoFavoriteEqual(va, vb) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeVideoFavorite(vf CloudVideoFavorite) (CloudVideoFavorite, bool) {
+	vf.SeriesID = strings.TrimSpace(vf.SeriesID)
+	if vf.SeriesID == "" {
+		return CloudVideoFavorite{}, false
+	}
+	if vf.EpisodeCount < 0 {
+		vf.EpisodeCount = 0
+	}
+	if !vf.CollectedAt.IsZero() {
+		vf.CollectedAt = vf.CollectedAt.UTC()
+	}
+	if !vf.UpdatedAt.IsZero() {
+		vf.UpdatedAt = vf.UpdatedAt.UTC()
+	}
+	return vf, true
+}
+
+// ListVideoFavorites returns synced cloud video favorites sorted newest first.
+func (s *Store) ListVideoFavorites() []CloudVideoFavorite {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshotVideoFavoritesLocked()
+}
+
+// ReplaceCloudVideoFavorites replaces stored cloud video favorites with the
+// deduplicated incoming snapshot while preserving already-hydrated metadata
+// for matching series IDs when incoming fields are empty.
+func (s *Store) ReplaceCloudVideoFavorites(incoming []CloudVideoFavorite) (int, error) {
+	nextMap := make(map[string]CloudVideoFavorite, len(incoming))
+	for _, raw := range incoming {
+		vf, ok := normalizeVideoFavorite(raw)
+		if !ok {
+			continue
+		}
+		if prev, dup := nextMap[vf.SeriesID]; dup {
+			nextMap[vf.SeriesID] = mergeVideoFavorite(prev, vf)
+		} else {
+			nextMap[vf.SeriesID] = vf
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for id, vf := range nextMap {
+		if existing, ok := s.videoFavs[id]; ok {
+			fillVideoFavoriteMeta(&vf, existing)
+			nextMap[id] = vf
+		}
+	}
+	if videoFavoriteMapEqual(s.videoFavs, nextMap) {
+		return len(nextMap), nil
+	}
+	prev := s.videoFavs
+	s.videoFavs = nextMap
+	if err := s.saveLocked(); err != nil {
+		s.videoFavs = prev
+		return 0, err
+	}
+	return len(nextMap), nil
+}
+
+// HydrateVideoFavorites fills missing metadata fields on existing video
+// favorites without mutating CollectedAt or UpdatedAt timestamps.
+func (s *Store) HydrateVideoFavorites(patches []CloudVideoFavorite) int {
+	if len(patches) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var prev map[string]CloudVideoFavorite
+	for _, p := range patches {
+		id := strings.TrimSpace(p.SeriesID)
+		if id == "" {
+			continue
+		}
+		existing, ok := s.videoFavs[id]
+		if !ok {
+			continue
+		}
+		next := existing
+		fillVideoFavoriteMeta(&next, p)
+		if videoFavoriteEqual(existing, next) {
+			continue
+		}
+		if prev == nil {
+			prev = make(map[string]CloudVideoFavorite, len(patches))
+		}
+		if _, saved := prev[id]; !saved {
+			prev[id] = existing
+		}
+		s.videoFavs[id] = next
+	}
+	if len(prev) == 0 {
+		return 0
+	}
+	if err := s.saveLocked(); err != nil {
+		for id, old := range prev {
+			s.videoFavs[id] = old
+		}
+		return 0
+	}
+	return len(prev)
+}
+
+// ClearCloudVideoFavorites removes all cached cloud video favorites.
+func (s *Store) ClearCloudVideoFavorites() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.videoFavs) == 0 {
+		return nil
+	}
+	prev := s.videoFavs
+	s.videoFavs = make(map[string]CloudVideoFavorite)
+	if err := s.saveLocked(); err != nil {
+		s.videoFavs = prev
+		return err
+	}
+	return nil
 }
 
 // AddToShelf adds or updates a book on the user's bookshelf.
@@ -1008,15 +1231,16 @@ func (s *Store) ListBookmarks(sourceID, bookID string) []Bookmark {
 	return s.snapshotBookmarksLocked(key)
 }
 
-// ExportJSON returns a versioned JSON backup of all shelf items and bookmarks.
+// ExportJSON returns a versioned JSON backup of all shelf items, bookmarks, and video favorites.
 func (s *Store) ExportJSON() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	exp := ShelfExport{
-		Version:    shelfSchemaVersion,
-		ExportedAt: s.now().UTC(),
-		Items:      s.snapshotItemsLocked(),
-		Bookmarks:  s.snapshotBookmarksLocked(""),
+		Version:        shelfSchemaVersion,
+		ExportedAt:     s.now().UTC(),
+		Items:          s.snapshotItemsLocked(),
+		Bookmarks:      s.snapshotBookmarksLocked(""),
+		VideoFavorites: s.snapshotVideoFavoritesLocked(),
 	}
 	return json.MarshalIndent(exp, "", "  ")
 }
@@ -1042,7 +1266,7 @@ func (s *Store) ImportJSON(data []byte) (importedItems, importedBookmarks int, e
 	if exp.Version != shelfSchemaVersion {
 		return 0, 0, fmt.Errorf("%w: unsupported version %d", ErrNotShelfBackup, exp.Version)
 	}
-	if len(exp.Items) > maxShelfEntries || len(exp.Bookmarks) > maxShelfEntries {
+	if len(exp.Items) > maxShelfEntries || len(exp.Bookmarks) > maxShelfEntries || len(exp.VideoFavorites) > maxShelfEntries {
 		return 0, 0, ErrPayloadTooLarge
 	}
 	for i := range exp.Items {
@@ -1076,6 +1300,10 @@ func (s *Store) ImportJSON(data []byte) (importedItems, importedBookmarks int, e
 	prevBookmarks := make(map[string]Bookmark, len(s.bookmarks))
 	for k, v := range s.bookmarks {
 		prevBookmarks[k] = v
+	}
+	prevVideoFavs := make(map[string]CloudVideoFavorite, len(s.videoFavs))
+	for k, v := range s.videoFavs {
+		prevVideoFavs[k] = v
 	}
 
 	for _, incoming := range exp.Items {
@@ -1116,10 +1344,37 @@ func (s *Store) ImportJSON(data []byte) (importedItems, importedBookmarks int, e
 		}
 	}
 
-	if importedItems > 0 || importedBookmarks > 0 {
+	importedVideoFavs := 0
+	for _, raw := range exp.VideoFavorites {
+		incoming, ok := normalizeVideoFavorite(raw)
+		if !ok {
+			continue
+		}
+		cur, exists := s.videoFavs[incoming.SeriesID]
+		if !exists {
+			s.videoFavs[incoming.SeriesID] = incoming
+			importedVideoFavs++
+			continue
+		}
+		if latestVideoFavTime(incoming).After(latestVideoFavTime(cur)) {
+			merged := incoming
+			fillVideoFavoriteMeta(&merged, cur)
+			if merged.BookType == 0 {
+				merged.BookType = cur.BookType
+			}
+			if merged.CollectedAt.IsZero() {
+				merged.CollectedAt = cur.CollectedAt
+			}
+			s.videoFavs[incoming.SeriesID] = merged
+			importedVideoFavs++
+		}
+	}
+
+	if importedItems > 0 || importedBookmarks > 0 || importedVideoFavs > 0 {
 		if err := s.saveLocked(); err != nil {
 			s.items = prevItems
 			s.bookmarks = prevBookmarks
+			s.videoFavs = prevVideoFavs
 			return 0, 0, err
 		}
 	}

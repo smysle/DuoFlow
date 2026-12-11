@@ -68,10 +68,6 @@ import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 
-private val Paper = Color(0xFF15140F)
-private val Ink = Color(0xFFD9D3C3)
-private val InkDim = Color(0xFF8A8577)
-
 internal fun readerFooterHint(
     isTv: Boolean,
     mode: ReaderMode = ReaderMode.PAGED,
@@ -99,7 +95,7 @@ internal fun readerFooterHint(
 fun ReaderScreen(vm: AppViewModel, state: RemoteState.Reader) {
     val r = vm.reader ?: return
     val isTv = LocalIsTv.current
-    Box(Modifier.fillMaxSize().background(Paper)) {
+    Box(Modifier.fillMaxSize().background(TvColors.readerPaper)) {
         when (val load = r.chapter) {
             Load.Loading -> Hint("正在打开 ${r.book.title}…")
             is Load.Failed -> Hint(
@@ -135,7 +131,7 @@ private fun Hint(text: String, onTap: (() -> Unit)? = null) {
             .then(tapMod),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = MaterialTheme.typography.bodyLarge, color = InkDim, textAlign = TextAlign.Center)
+        Text(text, style = MaterialTheme.typography.bodyLarge, color = TvColors.readerInkDim, textAlign = TextAlign.Center)
     }
 }
 
@@ -178,7 +174,7 @@ private fun ChapterReader(
         Text(
             listOf(r.book.title.ifEmpty { ch.bookTitle }, ch.title).filter { it.isNotEmpty() }.joinToString("  ·  "),
             style = MaterialTheme.typography.labelMedium,
-            color = InkDim,
+            color = TvColors.readerInkDim,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -226,7 +222,7 @@ private fun ChapterReader(
             Text(
                 leftMeta,
                 style = MaterialTheme.typography.labelMedium,
-                color = InkDim,
+                color = TvColors.readerInkDim,
                 maxLines = 1,
             )
             Text(
@@ -238,7 +234,7 @@ private fun ChapterReader(
                     autoScrollPaused = autoScrollPaused,
                 ),
                 style = MaterialTheme.typography.labelMedium,
-                color = InkDim,
+                color = TvColors.readerInkDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.End,
@@ -277,28 +273,31 @@ private fun PagedChapterBody(
     val noticeTopDp = 10.dp
     val endFooterTopDp = 24.dp
 
-    val bodyStyle = remember(fontSp, lineHeight) {
+    val readerInk = TvColors.readerInk
+    val readerInkDim = TvColors.readerInkDim
+    val readerNotice = TvColors.readerNotice
+    val bodyStyle = remember(fontSp, lineHeight, readerInk) {
         TextStyle(
             fontSize = fontSp.sp,
             lineHeight = (fontSp * lineHeight.multiplier).sp,
-            color = Ink,
+            color = readerInk,
             lineBreak = LineBreak.Simple,
         )
     }
-    val titleStyle = remember(fontSp) {
+    val titleStyle = remember(fontSp, readerInk) {
         TextStyle(
             fontSize = (fontSp + 6).sp,
             lineHeight = ((fontSp + 6) * 1.45f).sp,
-            color = Ink,
+            color = readerInk,
             lineBreak = LineBreak.Simple,
         )
     }
     val noticeBaseStyle = MaterialTheme.typography.bodyMedium
-    val noticeStyle = remember(noticeBaseStyle) {
-        noticeBaseStyle.copy(color = Color(0xFFE0A050), lineBreak = LineBreak.Simple)
+    val noticeStyle = remember(noticeBaseStyle, readerNotice) {
+        noticeBaseStyle.copy(color = readerNotice, lineBreak = LineBreak.Simple)
     }
-    val endFooterStyle = remember(noticeBaseStyle) {
-        noticeBaseStyle.copy(color = InkDim)
+    val endFooterStyle = remember(noticeBaseStyle, readerInkDim) {
+        noticeBaseStyle.copy(color = readerInkDim)
     }
     val endFooterText = if (ch.nextId.isEmpty()) "全书完" else "本章完 · 再翻一页进入下一章"
 
@@ -520,12 +519,15 @@ private fun ScrollChapterBody(
     val autoScrollSpeed = vm.readerAutoScrollSpeed
     val antiMistouch = vm.readerAntiMistouch
 
+    val readerInk = TvColors.readerInk
+    val readerInkDim = TvColors.readerInkDim
+    val readerNotice = TvColors.readerNotice
     val linePx = with(density) { (fontSp * lineHeight.multiplier).sp.toPx() }
-    val bodyStyle = remember(fontSp, lineHeight) {
+    val bodyStyle = remember(fontSp, lineHeight, readerInk) {
         TextStyle(
             fontSize = fontSp.sp,
             lineHeight = (fontSp * lineHeight.multiplier).sp,
-            color = Ink,
+            color = readerInk,
             lineBreak = LineBreak.Simple,
         )
     }
@@ -609,13 +611,13 @@ private fun ScrollChapterBody(
             Column(Modifier.padding(top = 12.dp, bottom = 20.dp)) {
                 Text(
                     ch.title,
-                    style = TextStyle(fontSize = (fontSp + 6).sp, lineHeight = ((fontSp + 6) * 1.45f).sp, color = Ink),
+                    style = TextStyle(fontSize = (fontSp + 6).sp, lineHeight = ((fontSp + 6) * 1.45f).sp, color = readerInk),
                 )
                 if (ch.notice.isNotEmpty()) {
                     Text(
                         ch.notice,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFFE0A050),
+                        color = readerNotice,
                         modifier = Modifier.padding(top = 10.dp),
                     )
                 }
@@ -635,7 +637,7 @@ private fun ScrollChapterBody(
             Text(
                 if (ch.nextId.isEmpty()) "全书完" else "本章完 · 继续翻页进入下一章",
                 style = MaterialTheme.typography.bodyMedium,
-                color = InkDim,
+                color = readerInkDim,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp),
             )
         }

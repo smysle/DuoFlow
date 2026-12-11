@@ -994,6 +994,30 @@ func (s *Service) RemoveCloudShelf(ctx context.Context, bookID string) error {
 	return s.web.removeCloudShelf(ctx, bookID)
 }
 
+func (s *Service) ListVideoFavorites() []CloudVideoFavorite {
+	return s.store.ListVideoFavorites()
+}
+
+func (s *Service) FetchCloudVideoShelf(ctx context.Context) ([]CloudVideoFavorite, error) {
+	items, _, err := s.web.fetchCloudVideoShelf(ctx)
+	return items, err
+}
+
+func (s *Service) SyncCloudVideoShelf(ctx context.Context) ([]CloudVideoFavorite, error) {
+	items, _, err := s.web.fetchCloudVideoShelf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.store.ReplaceCloudVideoFavorites(items); err != nil {
+		return nil, err
+	}
+	return s.store.ListVideoFavorites(), nil
+}
+
+func (s *Service) HydrateVideoFavorites(patches []CloudVideoFavorite) int {
+	return s.store.HydrateVideoFavorites(patches)
+}
+
 func (s *Service) FetchCloudProgress(ctx context.Context) ([]CloudProgress, error) {
 	return s.web.fetchCloudProgress(ctx)
 }
@@ -1082,7 +1106,9 @@ func (s *Service) SetAuthCookies(cookies map[string]string) (AuthStatus, error) 
 }
 
 func (s *Service) ClearAuth() error {
-	return s.auth.Clear()
+	err := s.auth.Clear()
+	_ = s.store.ClearCloudVideoFavorites()
+	return err
 }
 
 func (s *Service) MarkAuthExpired() error {

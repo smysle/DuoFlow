@@ -850,8 +850,8 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 	a.liveReloadPlatformCells("bilibili")
 
 	// Immediately upgrade/refresh active player stream, subtitles, video relations,
-	// and comments, or reload the currently visible account-scoped view.
-	if bp := b.player; bp != nil {
+	// and comments across the main player and any open child video windows.
+	for _, bp := range b.allPlayers() {
 		cid := bp.currentCID()
 		if cid > 0 {
 			pos := bp.currentPos()
@@ -867,23 +867,26 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 		if bp.comments != nil && bp.comments.aid > 0 {
 			a.biliLoadComments(bp.comments, true)
 		}
-	} else if top := b.top(); top != nil && top.kind == biliPageSpace && top.space != nil {
-		a.biliLoadSpaceProfile(top.space, top)
-		a.biliLoadSpaceVideos(top.space, true)
-	} else if len(b.stack) == 0 {
-		switch b.root {
-		case biliRootHome:
-			if b.partitionID == 0 {
-				a.biliRefreshHome(0)
+	}
+	if b.player == nil {
+		if top := b.top(); top != nil && top.kind == biliPageSpace && top.space != nil {
+			a.biliLoadSpaceProfile(top.space, top)
+			a.biliLoadSpaceVideos(top.space, true)
+		} else if len(b.stack) == 0 {
+			switch b.root {
+			case biliRootHome:
+				if b.partitionID == 0 {
+					a.biliRefreshHome(0)
+				}
+			case biliRootDynamic:
+				a.biliLoadDynamic(true)
+			case biliRootPGC:
+				if b.pgcType == biliPGCMine {
+					a.biliLoadPGCActive(true)
+				}
+			case biliRootMine:
+				a.biliEnsureMineLoaded()
 			}
-		case biliRootDynamic:
-			a.biliLoadDynamic(true)
-		case biliRootPGC:
-			if b.pgcType == biliPGCMine {
-				a.biliLoadPGCActive(true)
-			}
-		case biliRootMine:
-			a.biliEnsureMineLoaded()
 		}
 	}
 }
@@ -903,10 +906,10 @@ func (a *app) biliClearSignedOutViews(b *biliApp) {
 			l.reset()
 		}
 	}
-	if b.player != nil {
-		b.player.rel = bili.VideoRelation{}
-		b.player.relLoaded = false
-		b.player.following = false
+	for _, bp := range b.allPlayers() {
+		bp.rel = bili.VideoRelation{}
+		bp.relLoaded = false
+		bp.following = false
 	}
 }
 
@@ -1013,12 +1016,14 @@ func (a *app) biliRemoveAccount(mid string) {
 	a.toast = "已移除 B 站账号"
 	// If the currently playing stream was borrowed from the removed VIP account,
 	// re-resolve immediately so the player switches to another VIP or active account.
-	if bp := b.player; bp != nil && removedMID > 0 && bp.pb.VIPProviderMID == removedMID {
-		if cid := bp.currentCID(); cid > 0 {
-			pos := bp.currentPos()
-			bp.wantQN = 0
-			bp.releasePlayer()
-			a.biliLoadStream(bp, cid, pos)
+	for _, bp := range b.allPlayers() {
+		if removedMID > 0 && bp.pb.VIPProviderMID == removedMID {
+			if cid := bp.currentCID(); cid > 0 {
+				pos := bp.currentPos()
+				bp.wantQN = 0
+				bp.releasePlayer()
+				a.biliLoadStream(bp, cid, pos)
+			}
 		}
 	}
 }

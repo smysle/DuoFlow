@@ -95,7 +95,8 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
             && !isDynamicAudio
             && !card.isRadioCard
             && !card.isFolder
-            && !card.isReservationOnly else {
+            && !card.isReservationOnly
+            && !card.isDynamicPostCard else {
             return false
         }
         if isShortFeedDefault {
@@ -179,6 +180,13 @@ public enum AnyCodableValue: Hashable, Codable, Sendable {
             }
         default: return nil
         }
+    }
+
+    public var stringArrayValue: [String]? {
+        guard case .array(let items) = self else { return nil }
+        return items
+            .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 
@@ -511,9 +519,39 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         extra["reservationOnly"]?.boolValue == true
     }
 
+    /// True when this card came from Hongguo's 我的预约 tab (已上线 or 待上线).
+    public var isHongguoReservation: Bool {
+        source == .hongguo && extra["isReservation"]?.boolValue == true
+    }
+
+    /// True when a Hongguo reservation card belongs to the 已上线 list.
+    public var hongguoReservationOnline: Bool {
+        extra["reservationOnline"]?.boolValue == true
+    }
+
+    /// Hongguo `UserSubscribeItem.item_id` used for deleting a reservation, falling back to card id.
+    public var hongguoSubscribeItemId: String {
+        if let raw = extra["subscribeItemId"]?.stringValue, !raw.isEmpty {
+            return raw
+        }
+        return id.hasPrefix("reservation:") ? String(id.dropFirst("reservation:".count)) : id
+    }
+
     /// True when this card represents a creator/user search result (`extra["kind"] == "user"` or `"user:..."`).
     public var isUserCard: Bool {
         extra["kind"]?.stringValue == "user" || id.hasPrefix("user:")
+    }
+
+    /// True when this card represents a non-video Bilibili dynamic post (word / draw / forward)
+    /// carried in `extra` that should open the rich post viewer rather than a video detail screen.
+    public var isDynamicPostCard: Bool {
+        extra["kind"]?.stringValue == "dynamic" || id.hasPrefix("dyn:")
+    }
+
+    /// Parsed Bilibili dynamic post payload when `isDynamicPostCard` is true.
+    public var biliDynamicPost: BiliDynamicPost? {
+        guard isDynamicPostCard else { return nil }
+        return BiliDynamicPost(card: self)
     }
 
     /// True when this card represents a live/online radio station (built-in `.radio` or `extra["contentKind"] == "radio"`).
@@ -621,7 +659,9 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         authorId = try c.decodeIfPresent(String.self, forKey: .authorId) ?? ""
         cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
         coverFormat = try c.decodeIfPresent(String.self, forKey: .coverFormat) ?? ""
-        aspect = try c.decodeIfPresent(String.self, forKey: .aspect) ?? "16:9"
+        let decodedIsVertical = try c.decodeIfPresent(Bool.self, forKey: .isVertical) ?? false
+        isVertical = decodedIsVertical
+        aspect = try c.decodeIfPresent(String.self, forKey: .aspect) ?? (decodedIsVertical ? "9:16" : "16:9")
         badge = try c.decodeIfPresent(String.self, forKey: .badge) ?? ""
         score = try c.decodeIfPresent(String.self, forKey: .score) ?? ""
         durationSec = try c.decodeIfPresent(Int.self, forKey: .durationSec) ?? 0
@@ -630,9 +670,156 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         totalEpisodes = try c.decodeIfPresent(Int.self, forKey: .totalEpisodes) ?? 0
         ref = try c.decodeIfPresent(Int64.self, forKey: .ref) ?? 0
         isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
-        isVertical = try c.decodeIfPresent(Bool.self, forKey: .isVertical) ?? false
         watchedAt = try c.decodeIfPresent(String.self, forKey: .watchedAt)
         extra = try c.decodeIfPresent([String: AnyCodableValue].self, forKey: .extra) ?? [:]
+    }
+}
+
+/// Parsed rich content of a Bilibili non-video dynamic post carried in `MediaCard.extra`
+/// (word / draw / forward), aligned with `internal/core/mode_bili.go` `dynamicPostCard`.
+public struct BiliDynamicPost: Equatable, Hashable, Sendable {
+    public let dynamicId: String
+    public let dynamicType: String
+    public let author: String
+    public let authorId: String
+    public let authorAvatar: String
+    public let pubTime: String
+    public let postTitle: String
+    public let text: String
+    public let topic: String
+    public let images: [String]
+    public let forwardText: String
+    public let origAuthor: String
+    public let origAuthorId: String
+    public let origAuthorAvatar: String
+    public let origTitle: String
+    public let origText: String
+    public let origImages: [String]
+    public let origBvid: String
+    public let origCover: String
+    public let link: String
+
+    public init(card: MediaCard) {
+        let ex = card.extra
+        func trimmedField(_ key: String) -> String {
+            ex[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        let rawDynamicType = trimmedField("dynamicType")
+        let rawImages = ex["images"]?.stringArrayValue ?? []
+        let coverTrimmed = card.cover.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedImages: [String] = {
+            if !rawImages.isEmpty { return rawImages }
+            if rawDynamicType != "forward", !coverTrimmed.isEmpty { return [coverTrimmed] }
+            return []
+        }()
+        let resolvedType = rawDynamicType.isEmpty ? (resolvedImages.isEmpty ? "word" : "draw") : rawDynamicType
+        let rawText = trimmedField("text")
+        let rawAuthor = card.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSubtitle = card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTime: String = {
+            if !rawAuthor.isEmpty {
+                let authorPrefix = "\(rawAuthor) · "
+                if rawSubtitle.hasPrefix(authorPrefix) {
+                    return String(rawSubtitle.dropFirst(authorPrefix.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if rawSubtitle == rawAuthor {
+                    return ""
+                }
+            }
+            if let range = rawSubtitle.range(of: " · ", options: .backwards) {
+                return String(rawSubtitle[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return rawSubtitle
+        }()
+        let rawDynamicId = trimmedField("dynamicId")
+        let fallbackId = card.id.hasPrefix("dyn:") ? String(card.id.dropFirst("dyn:".count)) : card.id
+
+        self.dynamicId = rawDynamicId.isEmpty ? fallbackId : rawDynamicId
+        self.dynamicType = resolvedType
+        self.author = rawAuthor
+        self.authorId = card.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authorAvatar = trimmedField("authorAvatar")
+        let rawPubTime = trimmedField("pubTime")
+        self.pubTime = rawPubTime.isEmpty ? fallbackTime : rawPubTime
+        self.postTitle = trimmedField("postTitle")
+        self.text = resolvedType == "forward"
+            ? rawText
+            : (rawText.isEmpty ? card.title.trimmingCharacters(in: .whitespacesAndNewlines) : rawText)
+        self.topic = trimmedField("topic")
+        self.images = resolvedImages
+        self.forwardText = trimmedField("forwardText")
+        self.origAuthor = trimmedField("origAuthor")
+        self.origAuthorId = trimmedField("origAuthorId")
+        self.origAuthorAvatar = trimmedField("origAuthorAvatar")
+        self.origTitle = trimmedField("origTitle")
+        self.origText = trimmedField("origText")
+        self.origImages = ex["origImages"]?.stringArrayValue ?? []
+        self.origBvid = trimmedField("origBvid")
+        self.origCover = trimmedField("origCover")
+        self.link = trimmedField("link")
+    }
+
+    public var isForward: Bool {
+        dynamicType == "forward"
+    }
+
+    public var allImages: [String] {
+        if origImages.isEmpty { return images }
+        if images.isEmpty { return origImages }
+        var seen = Set<String>()
+        var combined: [String] = []
+        combined.reserveCapacity(images.count + origImages.count)
+        for url in images + origImages {
+            if seen.insert(url).inserted {
+                combined.append(url)
+            }
+        }
+        return combined
+    }
+
+    public var kindLabel: String {
+        if isForward && !allImages.isEmpty { return "转发图文" }
+        if isForward { return "转发动态" }
+        if !allImages.isEmpty { return "图文动态" }
+        return "文字动态"
+    }
+
+    public var hasQuotedOriginal: Bool {
+        isForward && (!origAuthor.isEmpty || !origTitle.isEmpty || !origText.isEmpty || !origImages.isEmpty || !origBvid.isEmpty)
+    }
+
+    public var origVideoCard: MediaCard? {
+        guard !origBvid.isEmpty else { return nil }
+        return MediaCard(
+            source: .bili,
+            id: origBvid,
+            title: origTitle.isEmpty ? "原视频" : origTitle,
+            author: origAuthor,
+            authorId: origAuthorId,
+            cover: origCover,
+            aspect: "16:9"
+        )
+    }
+
+    public func cardPreviewText(fallbackTitle: String) -> String {
+        if isForward {
+            var parts: [String] = []
+            if !forwardText.isEmpty {
+                parts.append(forwardText)
+            }
+            let origSummary = origText.isEmpty ? origTitle : origText
+            if !origSummary.isEmpty {
+                parts.append(origAuthor.isEmpty ? origSummary : "@\(origAuthor)：\(origSummary)")
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: "\n")
+            }
+        }
+        if !text.isEmpty { return text }
+        if !postTitle.isEmpty { return postTitle }
+        return fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -1136,15 +1323,35 @@ public struct ProgressReport: Codable, Equatable, Sendable {
     public var positionSec: Int
     public var durationSec: Int
     public var finished: Bool
+    public var flush: Bool
     public var card: MediaCard
 
     public init(
         sessionId: String, source: CoreMode, id: String, episodeIndex: Int,
-        ref: Int64, positionSec: Int, durationSec: Int, finished: Bool, card: MediaCard
+        ref: Int64, positionSec: Int, durationSec: Int, finished: Bool,
+        flush: Bool = false, card: MediaCard
     ) {
         self.sessionId = sessionId; self.source = source; self.id = id
         self.episodeIndex = episodeIndex; self.ref = ref; self.positionSec = positionSec
-        self.durationSec = durationSec; self.finished = finished; self.card = card
+        self.durationSec = durationSec; self.finished = finished; self.flush = flush; self.card = card
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId, source, id, episodeIndex, ref, positionSec, durationSec, finished, flush, card
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        source = try c.decode(CoreMode.self, forKey: .source)
+        id = try c.decode(String.self, forKey: .id)
+        episodeIndex = try c.decodeIfPresent(Int.self, forKey: .episodeIndex) ?? 0
+        ref = try c.decodeIfPresent(Int64.self, forKey: .ref) ?? 0
+        positionSec = try c.decodeIfPresent(Int.self, forKey: .positionSec) ?? 0
+        durationSec = try c.decodeIfPresent(Int.self, forKey: .durationSec) ?? 0
+        finished = try c.decodeIfPresent(Bool.self, forKey: .finished) ?? false
+        flush = try c.decodeIfPresent(Bool.self, forKey: .flush) ?? false
+        card = (try? c.decodeIfPresent(MediaCard.self, forKey: .card)) ?? MediaCard(source: source, id: id)
     }
 }
 
@@ -1702,12 +1909,46 @@ public enum DuoPlaybackLimits {
     }
 }
 
+/// Selectable short-video display scale modes matching Go `Settings.ShortVideoScale` (#519).
+public enum VideoScaleMode: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case fitCenter = "fit_center"
+    case fitTop = "fit_top"
+    case cropZoom = "crop_zoom"
+    case stretchFill = "stretch_fill"
+
+    public static let `default`: VideoScaleMode = .fitCenter
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .fitCenter: return "自适应居中"
+        case .fitTop: return "置顶自适应"
+        case .cropZoom: return "铺满裁剪"
+        case .stretchFill: return "拉伸填满"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = VideoScaleMode(rawValue: raw) ?? .default
+    }
+
+    public func nextMode() -> VideoScaleMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .default }
+        return all[(idx + 1) % all.count]
+    }
+}
+
 public struct CoreSettings: Codable, Equatable, Sendable {
     public var theme: String
     public var oledBlack: Bool
+    public var shortVideoScale: VideoScaleMode
     public var proxyUrl: String
     public var tvboxUseProxy: Bool
     public var skipLive: Bool
+    public var hideDouyinPicks: Bool
     public var autoNext: Bool
     public var danmaku: Bool
     public var danmakuDensity: Double
@@ -1729,9 +1970,11 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     public init(
         theme: String = "dark",
         oledBlack: Bool = false,
+        shortVideoScale: VideoScaleMode = .fitCenter,
         proxyUrl: String = "",
         tvboxUseProxy: Bool = false,
         skipLive: Bool = false,
+        hideDouyinPicks: Bool = false,
         autoNext: Bool = true,
         danmaku: Bool = true,
         danmakuDensity: Double = 1.0,
@@ -1750,9 +1993,10 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         newModesDisabled: Bool = false,
         knownModes: [CoreMode] = []
     ) {
-        self.theme = theme; self.oledBlack = oledBlack; self.proxyUrl = proxyUrl
-        self.tvboxUseProxy = tvboxUseProxy
-        self.skipLive = skipLive; self.autoNext = autoNext; self.danmaku = danmaku
+        self.theme = theme; self.oledBlack = oledBlack; self.shortVideoScale = shortVideoScale
+        self.proxyUrl = proxyUrl; self.tvboxUseProxy = tvboxUseProxy
+        self.skipLive = skipLive; self.hideDouyinPicks = hideDouyinPicks
+        self.autoNext = autoNext; self.danmaku = danmaku
         self.danmakuDensity = danmakuDensity; self.danmakuSize = danmakuSize
         self.danmakuOpacity = danmakuOpacity; self.danmakuArea = danmakuArea
         self.danmakuBlock = danmakuBlock; self.subtitles = subtitles
@@ -1764,7 +2008,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, oledBlack, proxyUrl, tvboxUseProxy, skipLive, autoNext, danmaku
+        case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hideDouyinPicks, autoNext, danmaku
         case danmakuDensity, danmakuSize, danmakuOpacity, danmakuArea, danmakuBlock
         case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro
         case tiktokRegion, defaultMode, preferredQuality, hiddenModes, newModesDisabled, knownModes
@@ -1774,9 +2018,11 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? "dark"
         oledBlack = try c.decodeIfPresent(Bool.self, forKey: .oledBlack) ?? false
+        shortVideoScale = try c.decodeIfPresent(VideoScaleMode.self, forKey: .shortVideoScale) ?? .fitCenter
         proxyUrl = try c.decodeIfPresent(String.self, forKey: .proxyUrl) ?? ""
         tvboxUseProxy = try c.decodeIfPresent(Bool.self, forKey: .tvboxUseProxy) ?? false
         skipLive = try c.decodeIfPresent(Bool.self, forKey: .skipLive) ?? false
+        hideDouyinPicks = try c.decodeIfPresent(Bool.self, forKey: .hideDouyinPicks) ?? false
         autoNext = try c.decodeIfPresent(Bool.self, forKey: .autoNext) ?? true
         danmaku = try c.decodeIfPresent(Bool.self, forKey: .danmaku) ?? true
         danmakuDensity = try c.decodeIfPresent(Double.self, forKey: .danmakuDensity) ?? 1.0

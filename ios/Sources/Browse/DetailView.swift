@@ -1,7 +1,106 @@
 import SwiftUI
 
+public struct DetailEpisodeGroup: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let episodes: [Episode]
+
+    public init(id: String, label: String, episodes: [Episode]) {
+        self.id = id
+        self.label = label
+        self.episodes = episodes
+    }
+}
+
+public struct DetailEpisodeGroupDescriptor: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let startIndex: Int
+    public let endIndex: Int
+
+    public init(id: String, label: String, startIndex: Int, endIndex: Int) {
+        self.id = id
+        self.label = label
+        self.startIndex = startIndex
+        self.endIndex = endIndex
+    }
+}
+
 public struct DetailView: View {
-    private static let episodesPerChunk = 30
+    public static let episodesPerChunk = 30
+
+    /// Lightweight range descriptors for episode chunk pills so `DetailView` avoids copying
+    /// and reversing thousands of unselected episodes on every `body` pass.
+    public static func episodeGroupDescriptors(
+        count episodeCount: Int,
+        reversed: Bool,
+        perGroup: Int = episodesPerChunk
+    ) -> [DetailEpisodeGroupDescriptor] {
+        guard episodeCount > 0, perGroup > 0 else { return [] }
+        let groupCount = (episodeCount + perGroup - 1) / perGroup
+        return (0..<groupCount).map { groupOffset in
+            let origGroup = reversed ? (groupCount - 1 - groupOffset) : groupOffset
+            let start = origGroup * perGroup
+            let end = min(episodeCount - 1, start + perGroup - 1)
+            if reversed {
+                return DetailEpisodeGroupDescriptor(
+                    id: "rev-\(origGroup)",
+                    label: "\(end + 1)-\(start + 1)",
+                    startIndex: start,
+                    endIndex: end
+                )
+            } else {
+                return DetailEpisodeGroupDescriptor(
+                    id: "asc-\(origGroup)",
+                    label: "\(start + 1)-\(end + 1)",
+                    startIndex: start,
+                    endIndex: end
+                )
+            }
+        }
+    }
+
+    /// Slices and optionally reverses only the requested chunk `groupOffset` while keeping
+    /// every `Episode.index` and `Episode.id` untouched.
+    public static func episodeSlice(
+        episodes: [Episode],
+        groupOffset: Int,
+        reversed: Bool,
+        perGroup: Int = episodesPerChunk
+    ) -> [Episode] {
+        guard !episodes.isEmpty, perGroup > 0 else { return [] }
+        let groupCount = (episodes.count + perGroup - 1) / perGroup
+        guard groupOffset >= 0, groupOffset < groupCount else { return [] }
+        let origGroup = reversed ? (groupCount - 1 - groupOffset) : groupOffset
+        let start = origGroup * perGroup
+        let end = min(episodes.count - 1, start + perGroup - 1)
+        let slice = Array(episodes[start...end])
+        return reversed ? slice.reversed() : slice
+    }
+
+    /// Splits `episodes` into range buckets of `perGroup`. When `reversed` is true, both the bucket
+    /// order and the episodes inside each bucket are reversed while keeping every `Episode.index`
+    /// and `Episode.id` untouched (aligned with upstream `DetailScreen.kt` `#559`).
+    public static func buildEpisodeGroups(
+        episodes: [Episode],
+        reversed: Bool,
+        perGroup: Int = episodesPerChunk
+    ) -> [DetailEpisodeGroup] {
+        episodeGroupDescriptors(count: episodes.count, reversed: reversed, perGroup: perGroup)
+            .enumerated()
+            .map { offset, descriptor in
+                DetailEpisodeGroup(
+                    id: descriptor.id,
+                    label: descriptor.label,
+                    episodes: episodeSlice(
+                        episodes: episodes,
+                        groupOffset: offset,
+                        reversed: reversed,
+                        perGroup: perGroup
+                    )
+                )
+            }
+    }
 
     private let card: MediaCard
     private let client: any CoreClientProtocol
@@ -23,9 +122,11 @@ public struct DetailView: View {
     @State private var error: ErrorDetail?
     @State private var selectedRouteId: String = ""
     @State private var selectedChunk: Int = 0
+    @State private var episodesReversed: Bool = false
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
     @State private var loadGeneration: Int = 0
+    @State private var lastScrolledChunkKey: String?
 
     public init(
         card: MediaCard,
@@ -621,6 +722,7 @@ public struct DetailView: View {
                             Button(title) {
                                 selectedRouteId = route.id
                                 selectedChunk = 0
+                                episodesReversed = false
                             }
                             .buttonStyle(DuoPillButtonStyle(active: selected, accent: accent))
                         }
@@ -633,30 +735,67 @@ public struct DetailView: View {
     @ViewBuilder
     private func episodesSection(detail: Detail) -> some View {
         if episodes.count > 1 || (isBook && !episodes.isEmpty) {
-            let chunkCount = max(1, (episodes.count + Self.episodesPerChunk - 1) / Self.episodesPerChunk)
-            let safeChunk = min(selectedChunk, chunkCount - 1)
-            let startIdx = safeChunk * Self.episodesPerChunk
-            let endIdx = min(episodes.count, startIdx + Self.episodesPerChunk)
-            let slice = Array(episodes[startIdx..<endIdx])
+            let descriptors = Self.episodeGroupDescriptors(
+                count: episodes.count,
+                reversed: episodesReversed,
+                perGroup: Self.episodesPerChunk
+            )
+            let safeChunk = min(selectedChunk, max(0, descriptors.count - 1))
+            let slice = Self.episodeSlice(
+                episodes: episodes,
+                groupOffset: safeChunk,
+                reversed: episodesReversed,
+                perGroup: Self.episodesPerChunk
+            )
+            let activeChunkID = descriptors.indices.contains(safeChunk) ? descriptors[safeChunk].id : ""
+            let chunkScrollTrigger = "\(selectedRouteId)|\(episodesReversed)|\(safeChunk)|\(activeChunkID)"
 
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(spacing: 8) {
                     Text(isBook ? "章节目录 · 共 \(episodes.count) 章" : "选集 · 共 \(episodes.count) 集")
                         .font(.headline)
                         .foregroundStyle(DuoTheme.textPrimary)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if episodes.count > 1 {
+                        Button {
+                            episodesReversed.toggle()
+                            selectedChunk = 0
+                        } label: {
+                            Label(
+                                episodesReversed ? "倒序" : "正序",
+                                systemImage: episodesReversed ? "arrow.down" : "arrow.up"
+                            )
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: episodesReversed, accent: accent, compact: true))
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
 
-                if chunkCount > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(0..<chunkCount, id: \.self) { chunk in
-                                let from = chunk * Self.episodesPerChunk + 1
-                                let to = min(episodes.count, (chunk + 1) * Self.episodesPerChunk)
-                                Button("\(from)-\(to)") {
-                                    selectedChunk = chunk
+                if descriptors.count > 1 {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 8) {
+                                ForEach(Array(descriptors.enumerated()), id: \.element.id) { idx, group in
+                                    Button(group.label) {
+                                        selectedChunk = idx
+                                    }
+                                    .buttonStyle(DuoPillButtonStyle(active: idx == safeChunk, accent: accent))
                                 }
-                                .buttonStyle(DuoPillButtonStyle(active: chunk == safeChunk, accent: accent))
+                            }
+                        }
+                        .task(id: chunkScrollTrigger) {
+                            guard !activeChunkID.isEmpty else { return }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            let shouldAnimate = lastScrolledChunkKey != nil && lastScrolledChunkKey != chunkScrollTrigger
+                            lastScrolledChunkKey = chunkScrollTrigger
+                            if shouldAnimate {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    proxy.scrollTo(activeChunkID, anchor: .center)
+                                }
+                            } else {
+                                proxy.scrollTo(activeChunkID, anchor: .center)
                             }
                         }
                     }
@@ -763,6 +902,8 @@ public struct DetailView: View {
         detail = nil
         synopsisExpanded = false
         selectedChunk = 0
+        episodesReversed = false
+        lastScrolledChunkKey = nil
 
         do {
             let fetched = try await client.detail(card: targetCard)

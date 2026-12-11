@@ -3,11 +3,13 @@ package app
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/png"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -331,5 +333,268 @@ func TestCommentHeldForPassportOpensVerification(t *testing.T) {
 	// No window in tests: the verification page cannot open, which shows it was asked for.
 	if !tt.HasText("验证页打不开：窗口还没打开") || sh.draft.buf.String() != "好看" {
 		t.Fatalf("held comment: draft=%q screen=%q", sh.draft.buf.String(), tt.Texts())
+	}
+}
+
+func TestCommentComposeMentionButtonAndSubmitFlow(t *testing.T) {
+	t.Parallel()
+	var sent []dy.PublishCommentReq
+	var openedAuthor string
+	loadCalls := 0
+	a := withRoots(&app{
+		pages:    []*page{stub("推荐", 1)},
+		signedIn: true,
+		me:       dy.User{Name: "我自己", UID: "u99"},
+		posted:   make(chan func(), 16),
+		friendsToShare: func() ([]dy.Sharee, error) {
+			loadCalls++
+			return []dy.Sharee{
+				{ID: "sec-ming", UID: "101", Name: "小明"},
+				{ID: "77", Name: "车友群", Group: true},
+				{ID: "sec-qiang", UID: "102", Name: "阿强"},
+			}, nil
+		},
+		publishComment: func(req dy.PublishCommentReq) (dy.Comment, error) {
+			sent = append(sent, req)
+			return dy.Comment{ID: fmt.Sprintf("c-new-%d", len(sent)), Author: "我自己", Text: req.Text, Time: time.Now()}, nil
+		},
+		openAuthorFn: func(_ *page, _, id string) { openedAuthor = id },
+	})
+	sh := &sheet{v: dy.Video{ID: "vid-m1"}, done: true}
+	a.sheet = sh
+	tt := newTester(a)
+	tt.Frame()
+
+	// Friends should load lazily, not before opening the mention picker.
+	if loadCalls != 0 {
+		t.Fatalf("friends loaded eagerly: %d", loadCalls)
+	}
+	// Check alignment of @好友 button between input and emoji button.
+	inRect, okIn := tt.Find("评论内容")
+	atRect, okAt := tt.Find("@好友")
+	emRect, okEm := tt.Find("选择表情")
+	if !okIn || !okAt || !okEm {
+		t.Fatalf("missing controls: in=%v at=%v emoji=%v", okIn, okAt, okEm)
+	}
+	if inRect.X+inRect.W > atRect.X || atRect.X+atRect.W > emRect.X {
+		t.Fatalf("@ button overlaps composer controls: in=%+v at=%+v emoji=%+v", inRect, atRect, emRect)
+	}
+
+	// Click @好友 button: inserts "@", opens picker, lazily loads friends, skips groups.
+	if err := tt.Click("@好友"); err != nil {
+		t.Fatalf("click @好友: %v", err)
+	}
+	drainPosted(t, a.posted)
+	tt.Frame()
+	if loadCalls != 1 || !sh.draft.mention.open || sh.draft.buf.String() != "@" {
+		t.Fatalf("after @ click: calls=%d open=%v draft=%q", loadCalls, sh.draft.mention.open, sh.draft.buf.String())
+	}
+	if !tt.HasText("小明") || !tt.HasText("阿强") || tt.HasText("车友群") {
+		t.Fatalf("mention picker should list accounts only (no groups): %q", tt.Texts())
+	}
+	popRect, okPop := tt.Find("选择好友")
+	if !okPop || popRect.Y+popRect.H > inRect.Y+2 {
+		t.Fatalf("mention popover should sit above composer: pop=%+v ok=%v in=%+v", popRect, okPop, inRect)
+	}
+
+	// Pick 小明: inserts "@小明 ", positions caret after space, keeps focus in input, closes picker.
+	if err := tt.Click("@小明"); err != nil {
+		t.Fatalf("click @小明: %v", err)
+	}
+	tt.Frame()
+	if sh.draft.mention.open || sh.draft.buf.String() != "@小明 " {
+		t.Fatalf("after picking friend: open=%v draft=%q", sh.draft.mention.open, sh.draft.buf.String())
+	}
+	if !tt.Focused("评论内容") || sh.draft.selStart != 4 || sh.draft.selEnd != 4 {
+		t.Fatalf("input focus/caret not kept after mention insert: focused=%v sel=(%d,%d)", tt.Focused("评论内容"), sh.draft.selStart, sh.draft.selEnd)
+	}
+
+	// Continue typing and submit.
+	tt.Type("快来看")
+	tt.Frame()
+	if err := tt.Click("发送评论"); err != nil {
+		t.Fatalf("click send: %v", err)
+	}
+	drainPosted(t, a.posted)
+	tt.Frame()
+
+	wantMentions := []dy.PublishMention{{UserID: "101", SecUID: "sec-ming", Nickname: "小明"}}
+	if len(sent) != 1 || sent[0].Text != "@小明 快来看" || !slices.Equal(sent[0].Mentions, wantMentions) {
+		t.Fatalf("unexpected publish req: %+v", sent)
+	}
+	if sh.draft.buf.String() != "" || len(sh.draft.mention.selected) != 0 {
+		t.Fatalf("draft not reset after submit: text=%q mentions=%+v", sh.draft.buf.String(), sh.draft.mention.selected)
+	}
+	// Newly prepended comment renders clickable @小明 mention link.
+	if len(sh.items) != 1 || len(sh.items[0].Links) != 1 || sh.items[0].Links[0].Kind != dy.CommentMention || sh.items[0].Links[0].Target != "sec-ming" {
+		t.Fatalf("optimistic comment missing mention link: %+v", sh.items)
+	}
+	if err := tt.Click("@小明"); err != nil {
+		t.Fatalf("click rendered @小明 mention link: %v", err)
+	}
+	if openedAuthor != "sec-ming" {
+		t.Fatalf("clicking @小明 opened author %q, want sec-ming", openedAuthor)
+	}
+
+	// Next plain comment must not carry stale mentions.
+	if err := tt.Click("评论内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("纯文本")
+	tt.Frame()
+	if err := tt.Click("发送评论"); err != nil {
+		t.Fatal(err)
+	}
+	drainPosted(t, a.posted)
+	tt.Frame()
+	if len(sent) != 2 || len(sent[1].Mentions) != 0 {
+		t.Fatalf("stale mentions leaked into next comment: %+v", sent[1])
+	}
+
+	// TikTok hides the Douyin-only @好友 button.
+	a.switchMode(modeTikTok)
+	a.signedIn = true
+	a.sheet = &sheet{v: dy.Video{ID: "tt-1"}, done: true}
+	tt.Frame()
+	if _, ok := tt.Find("@好友"); ok {
+		t.Fatal("TikTok composer should hide Douyin-only @好友 button")
+	}
+}
+
+func TestCommentComposeMentionTypingFilterDismissAndPrune(t *testing.T) {
+	t.Parallel()
+	var sent []dy.PublishCommentReq
+	a := withRoots(&app{
+		pages:    []*page{stub("推荐", 1)},
+		signedIn: true,
+		me:       dy.User{Name: "我", UID: "u1"},
+		posted:   make(chan func(), 16),
+		shareFriends: []dy.Sharee{
+			{ID: "sec-ming", UID: "101", Name: "小明"},
+			{ID: "sec-hong", UID: "102", Name: "小红"},
+			{ID: "sec-qiang", UID: "103", Name: "阿强"},
+		},
+		publishComment: func(req dy.PublishCommentReq) (dy.Comment, error) {
+			sent = append(sent, req)
+			return dy.Comment{ID: "c1", Author: "我", Text: req.Text}, nil
+		},
+	})
+	sh := &sheet{v: dy.Video{ID: "vid-m2"}, done: true}
+	a.sheet = sh
+	tt := newTester(a)
+	tt.Frame()
+
+	// Typing "@" + query auto-opens and filters friends.
+	if err := tt.Click("评论内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("你好 @小")
+	tt.Frame()
+	if !sh.draft.mention.open || !tt.HasText("小明") || !tt.HasText("小红") || tt.HasText("阿强") {
+		t.Fatalf("typing @小 should filter to 小明/小红: open=%v texts=%q", sh.draft.mention.open, tt.Texts())
+	}
+
+	// Escape dismisses picker without closing comment sheet and does not reopen while editing the same @.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if sh.draft.mention.open || a.sheet == nil {
+		t.Fatalf("Escape should close only mention picker: open=%v sheet=%v", sh.draft.mention.open, a.sheet != nil)
+	}
+	tt.Type("明")
+	tt.Frame()
+	if sh.draft.mention.open {
+		t.Fatal("dismissed @ token must not immediately reopen when continuing to type it")
+	}
+
+	// Space clears dismissed state; typing a fresh "@阿" opens and filters to 阿强.
+	tt.Type(" @阿")
+	tt.Frame()
+	if !sh.draft.mention.open || !tt.HasText("阿强") || tt.HasText("小明") {
+		t.Fatalf("typing @阿 should filter to 阿强: open=%v texts=%q", sh.draft.mention.open, tt.Texts())
+	}
+
+	// Space after query closes picker cleanly.
+	tt.Type(" ")
+	tt.Frame()
+	if sh.draft.mention.open {
+		t.Fatal("typing space should dismiss mention picker")
+	}
+
+	// Trigger "@小" again, move highlight with Down arrow to 小红, and press Enter to pick 小红 (must NOT submit the comment).
+	tt.Type("@小")
+	tt.Frame()
+	if !sh.draft.mention.open {
+		t.Fatal("picker should reopen for new @小")
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if len(sent) != 0 || sh.draft.mention.open || sh.draft.buf.String() != "你好 @小明 @阿 @小红 " {
+		t.Fatalf("Down+Enter with open picker should pick 2nd friend without sending: sent=%d open=%v draft=%q", len(sent), sh.draft.mention.open, sh.draft.buf.String())
+	}
+
+	// Backspacing the space and last char of "@小红" prunes the broken mention before submit.
+	tt.Key(0, ui.KeyBackspace)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	if err := tt.Click("发送评论"); err != nil {
+		t.Fatal(err)
+	}
+	drainPosted(t, a.posted)
+	tt.Frame()
+	if len(sent) != 1 || len(sent[0].Mentions) != 0 {
+		t.Fatalf("edited mention should be pruned before submit: %+v", sent)
+	}
+}
+
+func TestCommentComposeMentionLoadingErrorAndEmptyStates(t *testing.T) {
+	t.Parallel()
+	gate := make(chan struct{})
+	attempt := 0
+	a := withRoots(&app{
+		pages:    []*page{stub("推荐", 1)},
+		signedIn: true,
+		posted:   make(chan func(), 16),
+		friendsToShare: func() ([]dy.Sharee, error) {
+			attempt++
+			if attempt == 1 {
+				<-gate
+				return nil, errors.New("网络超时")
+			}
+			// Only a group chat returned: no mentionable accounts.
+			return []dy.Sharee{{ID: "99", Name: "群聊", Group: true}}, nil
+		},
+	})
+	sh := &sheet{v: dy.Video{ID: "vid-m3"}, done: true}
+	a.sheet = sh
+	tt := newTester(a)
+	tt.Frame()
+
+	// Click @好友: shows loading state while request is in flight.
+	if err := tt.Click("@好友"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("正在加载好友…") {
+		t.Fatalf("expected loading message, got: %q", tt.Texts())
+	}
+
+	// Complete first request with error: displays error + retry button.
+	close(gate)
+	drainPosted(t, a.posted)
+	tt.Frame()
+	if !tt.HasText("朋友列表没载入：网络超时") || !tt.HasText("重试") {
+		t.Fatalf("expected error and retry button, got: %q", tt.Texts())
+	}
+
+	// Click retry: succeeds with only a group chat -> graceful empty state.
+	if err := tt.Click("重试"); err != nil {
+		t.Fatal(err)
+	}
+	drainPosted(t, a.posted)
+	tt.Frame()
+	if !tt.HasText("暂无可 @ 的好友") {
+		t.Fatalf("expected empty mentionable state, got: %q", tt.Texts())
 	}
 }

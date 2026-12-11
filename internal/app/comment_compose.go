@@ -10,9 +10,11 @@ import (
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"douyin/internal/dy"
@@ -55,6 +57,26 @@ type draftImage struct {
 	preview  *ui.Bitmap
 }
 
+type mentionTrigger struct {
+	active bool
+	at     int    // rune offset of '@'
+	end    int    // rune offset of caret
+	query  string // substring after '@' up to caret (no whitespace)
+}
+
+type mentionPickerState struct {
+	open        bool
+	hasTrigger  bool
+	triggerAt   int
+	triggerEnd  int
+	query       string
+	dismissed   bool
+	dismissedAt int
+	highlight   int
+	lastVersion uint64
+	selected    []dy.PublishMention
+}
+
 type commentDraft struct {
 	buf          ui.TextBuffer
 	input        ui.Handle
@@ -62,13 +84,85 @@ type commentDraft struct {
 	selEnd       int
 	hasSelection bool
 	wantFocus    bool
-	pendingCaret int // >= 0 moves caret after emoji insertion
+	pendingCaret int // >= 0 moves caret after emoji/mention insertion
 	reply        *replyTarget
 	image        *draftImage
 	emojiOpen    bool
+	mention      mentionPickerState
 	picking      bool
 	sending      bool
 	err          string
+}
+
+func (d *commentDraft) closeMention() {
+	d.mention.open = false
+	d.mention.hasTrigger = false
+	d.mention.triggerAt, d.mention.triggerEnd = 0, 0
+	d.mention.query = ""
+	d.mention.highlight = 0
+}
+
+func (d *commentDraft) dismissMention() {
+	if d.mention.hasTrigger {
+		d.mention.dismissed = true
+		d.mention.dismissedAt = d.mention.triggerAt
+	}
+	d.closeMention()
+}
+
+func (d *commentDraft) resetMention() {
+	d.mention = mentionPickerState{lastVersion: d.buf.Version()}
+}
+
+func findActiveMention(text string, selStart, selEnd int, hasSelection bool) mentionTrigger {
+	runes := []rune(text)
+	caret := len(runes)
+	if hasSelection {
+		if selStart != selEnd {
+			return mentionTrigger{}
+		}
+		caret = min(max(selStart, 0), len(runes))
+	}
+	for i := caret - 1; i >= 0; i-- {
+		r := runes[i]
+		if unicode.IsSpace(r) {
+			return mentionTrigger{}
+		}
+		if r == '@' {
+			return mentionTrigger{
+				active: true,
+				at:     i,
+				end:    caret,
+				query:  string(runes[i+1 : caret]),
+			}
+		}
+	}
+	return mentionTrigger{}
+}
+
+func pruneDraftMentions(d *commentDraft) {
+	if len(d.mention.selected) == 0 {
+		return
+	}
+	text := d.buf.String()
+	if text == "" {
+		d.mention.selected = nil
+		return
+	}
+	counts := map[string]int{}
+	kept := d.mention.selected[:0]
+	for _, m := range d.mention.selected {
+		token := "@" + m.Nickname
+		if counts[token] < strings.Count(text, token) {
+			counts[token]++
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		d.mention.selected = nil
+	} else {
+		d.mention.selected = kept
+	}
 }
 
 // hgEmojiAliases maps Hongguo / Fanqie danmaku emoji shortcodes that differ in
@@ -185,11 +279,145 @@ func (a *app) setReplyTarget(sh *sheet, rootID, replyID, author string) {
 	}
 }
 
-func (a *app) insertCommentEmoji(sh *sheet, name string) {
-	if sh == nil || name == "" {
+func (a *app) ensureMentionFriends() {
+	if a.isTikTok() || !a.signedIn || len(a.shareFriends) > 0 || a.shareLoading {
+		return
+	}
+	if a.friendsToShare == nil && a.c != nil {
+		a.friendsToShare = a.c.ShareFriends
+	}
+	a.loadShareFriends()
+}
+
+func hasMentionableFriend(friends []dy.Sharee) bool {
+	for _, u := range friends {
+		if !u.Group && u.ID != "" && strings.TrimSpace(u.Name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) filteredMentionFriends(query string) []dy.Sharee {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []dy.Sharee
+	for _, u := range a.shareFriends {
+		if u.Group || u.ID == "" || strings.TrimSpace(u.Name) == "" {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(u.Name), q) {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+func (a *app) syncMentionTrigger(sh *sheet, allowMention bool, inputChanged bool) {
+	d := &sh.draft
+	ver := d.buf.Version()
+	bufChanged := inputChanged || ver != d.mention.lastVersion
+	if bufChanged {
+		d.mention.lastVersion = ver
+		pruneDraftMentions(d)
+	}
+	if !allowMention {
+		if d.mention.open {
+			d.closeMention()
+		}
+		return
+	}
+	if !bufChanged && !d.mention.open {
+		return
+	}
+	trig := findActiveMention(d.buf.String(), d.selStart, d.selEnd, d.hasSelection)
+	if !trig.active {
+		d.mention.dismissed = false
+		if d.mention.open {
+			d.closeMention()
+		}
+		return
+	}
+	if !d.mention.open {
+		if d.mention.dismissed && d.mention.dismissedAt == trig.at {
+			return
+		}
+		d.mention.open = true
+		d.emojiOpen = false
+		d.mention.highlight = 0
+		a.ensureMentionFriends()
+	}
+	if d.mention.query != trig.query {
+		d.mention.highlight = 0
+	}
+	d.mention.hasTrigger = true
+	d.mention.triggerAt = trig.at
+	d.mention.triggerEnd = trig.end
+	d.mention.query = trig.query
+}
+
+func (a *app) toggleMentionPicker(sh *sheet) {
+	if sh == nil || a.isTikTok() || sh.draft.sending {
 		return
 	}
 	d := &sh.draft
+	if d.mention.open {
+		d.dismissMention()
+		return
+	}
+	d.emojiOpen = false
+	d.mention.dismissed = false
+	d.err = ""
+	trig := findActiveMention(d.buf.String(), d.selStart, d.selEnd, d.hasSelection)
+	if !trig.active {
+		start, end := draftSelectionRange(d)
+		d.buf.Replace(start, end, "@")
+		caret := start + 1
+		d.selStart, d.selEnd, d.hasSelection = caret, caret, true
+		d.pendingCaret = caret + 1
+		d.mention.lastVersion = d.buf.Version()
+		trig = mentionTrigger{active: true, at: start, end: caret}
+	}
+	d.mention.open = true
+	d.mention.hasTrigger = true
+	d.mention.triggerAt = trig.at
+	d.mention.triggerEnd = trig.end
+	d.mention.query = trig.query
+	d.mention.highlight = 0
+	d.wantFocus = true
+	a.ensureMentionFriends()
+}
+
+func (a *app) selectCommentMention(sh *sheet, u dy.Sharee) {
+	if sh == nil || u.Group || u.ID == "" || strings.TrimSpace(u.Name) == "" {
+		return
+	}
+	d := &sh.draft
+	n := d.buf.Len()
+	start, end := draftSelectionRange(d)
+	if trig := findActiveMention(d.buf.String(), d.selStart, d.selEnd, d.hasSelection); trig.active {
+		start, end = trig.at, trig.end
+	} else if d.mention.hasTrigger && d.mention.triggerAt >= 0 && d.mention.triggerAt <= d.mention.triggerEnd && d.mention.triggerEnd <= n {
+		start, end = d.mention.triggerAt, d.mention.triggerEnd
+	}
+	inserted := "@" + u.Name + " "
+	d.buf.Replace(start, end, inserted)
+	caret := start + utf8.RuneCountInString(inserted)
+	d.selStart, d.selEnd, d.hasSelection = caret, caret, true
+	d.pendingCaret = caret + 1
+	d.wantFocus = true
+	d.err = ""
+	d.mention.dismissed = false
+	d.closeMention()
+	d.mention.lastVersion = d.buf.Version()
+	d.mention.selected = append(d.mention.selected, dy.PublishMention{
+		UserID:   u.UID,
+		SecUID:   u.ID,
+		Nickname: u.Name,
+	})
+}
+
+func draftSelectionRange(d *commentDraft) (int, int) {
 	n := d.buf.Len()
 	start, end := n, n
 	if d.hasSelection {
@@ -197,16 +425,18 @@ func (a *app) insertCommentEmoji(sh *sheet, name string) {
 		if start > end {
 			start, end = end, start
 		}
-		if start < 0 {
-			start = 0
-		}
-		if end > n {
-			end = n
-		}
-		if start > end {
-			start = end
-		}
+		start = min(max(start, 0), n)
+		end = min(max(end, start), n)
 	}
+	return start, end
+}
+
+func (a *app) insertCommentEmoji(sh *sheet, name string) {
+	if sh == nil || name == "" {
+		return
+	}
+	d := &sh.draft
+	start, end := draftSelectionRange(d)
 	d.buf.Replace(start, end, name)
 	caret := start + utf8.RuneCountInString(name)
 	d.selStart, d.selEnd, d.hasSelection = caret, caret, true
@@ -235,6 +465,7 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 	}
 
 	allowImage := !a.isTikTok()
+	allowMention := !a.isTikTok()
 	if allowImage {
 		if wrap.FileDragOver() {
 			wrap.Border(1.5, pal.accent)
@@ -280,8 +511,9 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 		charCount := utf8.RuneCountInString(text)
 		canSend := !d.sending && (text != "" || d.image != nil) && charCount <= commentMaxChars
 
-		var emojiBtn ui.Element
-		ui.Row(c.Key("compose-row")).Gap(4).Padding(5, 6, 5, 10).Radius(10).Background(pal.hover).AlignItems(ui.Center).Children(func() {
+		var composeRow, emojiBtn ui.Element
+		composeRow = ui.Row(c.Key("compose-row")).Gap(4).Padding(5, 6, 5, 10).Radius(10).Background(pal.hover).AlignItems(ui.Center)
+		composeRow.Children(func() {
 			in := ui.TextInputBufferBase(c.Key("comment-input"), &d.buf).Bind(&d.input).
 				Grow(1).Shrink(1).MinWidth(0).Height(28).
 				FontSize(13).TextColor(pal.text).Placeholder(tl(placeholder)).PlaceholderColor(pal.faint).
@@ -310,11 +542,34 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 				s, e := in.TextSelection()
 				d.selStart, d.selEnd, d.hasSelection = s, e, true
 			}
-			if in.Changed() {
+			changed := in.Changed()
+			if changed {
 				d.err = ""
 			}
-			if in.Submitted() && !in.Composing() && canSend {
-				a.sendComment(sh)
+			a.syncMentionTrigger(sh, allowMention, changed)
+			if in.Submitted() && !in.Composing() {
+				if allowMention && d.mention.open {
+					if friends := a.filteredMentionFriends(d.mention.query); len(friends) > 0 {
+						idx := min(max(d.mention.highlight, 0), len(friends)-1)
+						a.selectCommentMention(sh, friends[idx])
+					}
+				} else if canSend {
+					a.sendComment(sh)
+				}
+			}
+
+			if allowMention {
+				mentionBtn := ui.ButtonBase(c.Key("mention-btn")).Size(28, 28).Radius(7).Center().FocusRing(false).Label(tl("@好友")).Disabled(d.sending)
+				mentionColor := onOff(d.mention.open, pal.accent, onOff(mentionBtn.Hovered(), pal.text, pal.muted))
+				if d.mention.open || mentionBtn.Hovered() {
+					mentionBtn.Background(pal.bg.Alpha(0.5))
+				}
+				mentionBtn.Children(func() {
+					ui.Icon(c, iconAt).Size(17, 17).TextColor(mentionColor)
+				})
+				if mentionBtn.Clicked() {
+					a.toggleMentionPicker(sh)
+				}
 			}
 
 			emojiBtn = ui.ButtonBase(c.Key("emoji-btn")).Size(28, 28).Radius(7).Center().FocusRing(false).Label(tl("选择表情"))
@@ -327,8 +582,11 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 			})
 			if emojiBtn.Clicked() {
 				d.emojiOpen = !d.emojiOpen
-				if d.emojiOpen && !a.isTikTok() {
-					a.ensureEmojis()
+				if d.emojiOpen {
+					d.dismissMention()
+					if !a.isTikTok() {
+						a.ensureEmojis()
+					}
 				}
 			}
 
@@ -343,6 +601,7 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 				})
 				if imgBtn.Clicked() {
 					d.emojiOpen = false
+					d.dismissMention()
 					a.pickCommentImage(sh)
 				}
 			}
@@ -361,6 +620,85 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 				a.sendComment(sh)
 			}
 		})
+
+		if allowMention && d.mention.open {
+			friends := a.filteredMentionFriends(d.mention.query)
+			if len(friends) == 0 {
+				d.mention.highlight = 0
+			} else {
+				d.mention.highlight = min(max(d.mention.highlight, 0), len(friends)-1)
+			}
+			pop := ui.PopoverBase(c.Key("comment-mention-popover"), composeRow, &d.mention.open, func(panel ui.Element) {
+				panel.AttachTo(wrap, ui.AnchorTop, ui.AnchorBottom).Margin(8, 0, 8, 0).
+					Width(336).Height(236).Padding(8).Radius(12).
+					Background(pal.raised).Border(1, pal.hover).Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.16)).Label(tl("选择好友"))
+				if len(friends) > 0 {
+					if panel.OverlayShortcut(0, ui.KeyDown) {
+						d.mention.highlight = (d.mention.highlight + 1) % len(friends)
+					}
+					if panel.OverlayShortcut(0, ui.KeyUp) {
+						d.mention.highlight = (d.mention.highlight - 1 + len(friends)) % len(friends)
+					}
+				}
+				ui.Column(c).Fill().Gap(6).Children(func() {
+					ui.Row(c).PaddingX(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tl("选择要 @ 的好友")).FontSize(11.5).TextColor(pal.faint).Grow(1)
+						if d.mention.query != "" {
+							ui.Text(c, tl("@"+d.mention.query)).FontSize(11.5).TextColor(pal.accent).SingleLine()
+						}
+					})
+					if len(friends) == 0 {
+						ui.Box(c).Grow(1).Center().Children(func() {
+							ui.Column(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								msg := "暂无可 @ 的好友"
+								showRetry := false
+								switch {
+								case a.shareLoading:
+									msg = "正在加载好友…"
+								case a.shareMsg != "":
+									msg = a.shareMsg
+									showRetry = true
+								case hasMentionableFriend(a.shareFriends):
+									msg = "没有匹配的好友"
+								}
+								ui.Text(c, tl(msg)).FontSize(12).TextColor(pal.muted)
+								if showRetry {
+									if ui.Button(c.Key("mention-retry"), tl("重试")).Clicked() {
+										a.shareMsg = ""
+										a.loadShareFriends()
+									}
+								}
+							})
+						})
+						return
+					}
+					ui.Scroll(c.Key("mention-list-scroll")).Grow(1).Children(func() {
+						ui.Column(c).Gap(2).Children(func() {
+							for i, u := range friends {
+								rb := ui.ButtonBase(c.Key("mention:" + u.ID)).Height(40).PaddingX(8).Gap(10).Radius(8).
+									AlignItems(ui.Center).FocusRing(false).Label(tl("@" + u.Name))
+								if rb.Hovered() {
+									d.mention.highlight = i
+								}
+								if i == d.mention.highlight || rb.Hovered() {
+									rb.Background(pal.hover)
+								}
+								rb.Children(func() {
+									a.avatar(c, pal, u.Avatar, u.Name, 28)
+									ui.Text(c, tl(u.Name)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+								})
+								if rb.Clicked() {
+									a.selectCommentMention(sh, u)
+								}
+							}
+						})
+					})
+				})
+			})
+			if pop.Dismissed() {
+				d.dismissMention()
+			}
+		}
 
 		if d.emojiOpen {
 			ui.PopoverBase(c.Key("comment-emoji-popover"), emojiBtn, &d.emojiOpen, func(panel ui.Element) {
@@ -629,7 +967,13 @@ func (a *app) sendComment(sh *sheet) {
 
 	sh.draft.sending = true
 	sh.draft.emojiOpen = false
+	sh.draft.closeMention()
 	sh.draft.err = ""
+	var mentions []dy.PublishMention
+	if !a.isTikTok() {
+		pruneDraftMentions(&sh.draft)
+		mentions = slices.Clone(sh.draft.mention.selected)
+	}
 
 	go func() {
 		var uploaded *dy.CommentImage
@@ -666,10 +1010,11 @@ func (a *app) sendComment(sh *sheet) {
 		}
 
 		req := dy.PublishCommentReq{
-			VideoID: videoID,
-			Text:    text,
-			Image:   uploaded,
-			Pasted:  img != nil && img.pasted,
+			VideoID:  videoID,
+			Text:     text,
+			Mentions: mentions,
+			Image:    uploaded,
+			Pasted:   img != nil && img.pasted,
 		}
 		if reply != nil {
 			req.ReplyID = reply.rootID
@@ -688,6 +1033,9 @@ func (a *app) sendComment(sh *sheet) {
 			if cm.Text == "" {
 				cm.Text = text
 			}
+			if len(cm.Links) == 0 && len(mentions) > 0 && cm.Text == text {
+				cm.Links = dy.CommentMentionLinks(cm.Text, mentions)
+			}
 			if cm.Time.IsZero() {
 				cm.Time = time.Now()
 			}
@@ -700,6 +1048,7 @@ func (a *app) sendComment(sh *sheet) {
 			sh.draft.image = nil
 			sh.draft.reply = nil
 			sh.draft.err = ""
+			sh.draft.resetMention()
 			sh.total++
 
 			if reply == nil {

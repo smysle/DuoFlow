@@ -884,6 +884,20 @@ func (e *env) peerMode(m Mode) (adapter, error) {
 	return v.(*Core).modeLocked(m)
 }
 
+// loadedPeerMode returns another mode's adapter on the same Core only if it is
+// already initialized, without triggering lazy construction.
+func (e *env) loadedPeerMode(m Mode) adapter {
+	v, ok := envCores.Load(e)
+	if !ok {
+		return nil
+	}
+	l := v.(*Core).lazyModeOf(m)
+	if l == nil {
+		return nil
+	}
+	return l.loaded()
+}
+
 // addSession keeps s and releases the sessions it pushes out. When s is a live
 // session, older live sessions are released immediately so background FLV/TS/SABR
 // live pullers never stack up across channel switches (#468).

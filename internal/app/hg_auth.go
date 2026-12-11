@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -17,13 +18,15 @@ func (a *app) hgAccountCapsule(c *ui.Context, nameW float32) {
 	au := &h.auth
 	if au.signedIn {
 		name := hgFirstNonEmpty(au.account.Name, "红果账号")
-		btn := ui.ButtonBase(c.Key("hg-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+		btn := ui.ButtonBase(c.Key("hg-account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 			AlignItems(ui.Center).FocusRing(false).Label(tl(name))
 		on := au.accountOpen
 		btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 			Border(1, onOff(on, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 			a.hgAvatar(c, h, au.account.AvatarURL, name, 22)
-			ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			if nameW > 0 {
+				ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+			}
 		})
 		if btn.Clicked() {
 			au.accountOpen = !au.accountOpen
@@ -130,7 +133,7 @@ func (a *app) hgWebLoginBody(c *ui.Context, au *hgAuth) {
 }
 
 func (a *app) hgQRLoginBody(c *ui.Context, au *hgAuth) {
-	ui.Text(c, tl("登录后同步手机上的追剧、观看进度和预约")).FontSize(12).TextColor(pal.muted).TextAlign(ui.Center)
+	ui.Text(c, tl("登录后双向同步追剧、观看进度（含回传官方 App）和预约")).FontSize(12).TextColor(pal.muted).TextAlign(ui.Center)
 	ui.Box(c.Key("hg-qr-frame")).Size(216, 216).Padding(12).Radius(14).
 		Background(white).Border(1, pal.hairline).Center().Children(func() {
 		switch {
@@ -199,7 +202,7 @@ func (a *app) hgAccountDialog(c *ui.Context) {
 				au.accountOpen = false
 			}
 		})
-		if msg := hgFirstNonEmpty(au.profileErr, au.histErr, au.favErr, au.resvErr); msg != "" {
+		if msg := hgFirstNonEmpty(au.profileErr, au.histErr, au.favErr, au.resvErr, hgReportCooldownText(au.api)); msg != "" {
 			ui.Text(c, tl(msg)).FontSize(12).TextColor(ui.Hex("#ff9f43")).MaxLines(3)
 		}
 		ui.Box(c).Height(1).Background(pal.hairline)
@@ -213,6 +216,25 @@ func (a *app) hgAccountDialog(c *ui.Context) {
 			}
 		})
 	})
+}
+
+func hgReportCooldownText(api hgAccountAPI) string {
+	type cooldownReporter interface {
+		ReportCooldownRemaining() time.Duration
+	}
+	cr, ok := api.(cooldownReporter)
+	if !ok {
+		return ""
+	}
+	rem := cr.ReportCooldownRemaining()
+	if rem <= 0 {
+		return ""
+	}
+	secs := int((rem + time.Second - 1) / time.Second)
+	if secs >= 60 {
+		return fmt.Sprintf("进度同步正在限流冷却，约 %d 分钟后自动重试", (secs+59)/60)
+	}
+	return fmt.Sprintf("进度同步正在限流冷却，约 %d 秒后自动重试", secs)
 }
 
 func hgCloudSummary(au *hgAuth) string {

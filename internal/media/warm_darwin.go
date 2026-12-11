@@ -101,11 +101,17 @@ func (w *WarmVideo) OpenContext(ctx context.Context, native bool) (*Live, error)
 	if w == nil {
 		return nil, errors.New("media: nil warm video")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if w.looped {
 		select {
 		case <-w.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		w.mu.Lock()
 		if w.closed || w.opened {
@@ -139,11 +145,15 @@ func (w *WarmVideo) OpenContext(ctx context.Context, native bool) (*Live, error)
 		return l, nil
 	}
 	defer autorelease()()
-	asset := w.asset
-	w.asset = 0
-	if asset == 0 {
+	w.mu.Lock()
+	if w.closed || w.opened || w.asset == 0 {
+		w.mu.Unlock()
 		return nil, errors.New("media: video preload already closed")
 	}
+	w.opened = true
+	asset := w.asset
+	w.asset = 0
+	w.mu.Unlock()
 	defer asset.Send(sel("release"))
 	if status := objc.Send[int](asset, sel("statusOfValueForKey:error:"), nsString("tracks"), uintptr(0)); status >= 3 {
 		return nil, errors.New("media: video preload failed")
@@ -179,11 +189,17 @@ func (w *WarmVideo) Close() {
 		}
 		return
 	}
-	if w.asset == 0 {
+	w.mu.Lock()
+	if w.closed || w.asset == 0 {
+		w.closed = true
+		w.mu.Unlock()
 		return
 	}
-	defer autorelease()()
-	w.asset.Send(sel("cancelLoading"))
-	w.asset.Send(sel("release"))
+	w.closed = true
+	asset := w.asset
 	w.asset = 0
+	w.mu.Unlock()
+	defer autorelease()()
+	asset.Send(sel("cancelLoading"))
+	asset.Send(sel("release"))
 }

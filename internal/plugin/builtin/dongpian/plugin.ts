@@ -1,5 +1,5 @@
 declare const host: {
-  config(): { baseUrl: string; proxyUrl: string; direct: boolean };
+  config(): { baseUrl: string; proxyUrl: string; direct: boolean; hevcAudioProbe?: boolean };
   hmacSHA256Hex(secret: string, message: string): string;
   sha256Hex(message: string): string;
   md5Hex(message: string): string;
@@ -218,6 +218,21 @@ const DEFAULT_DANMAKU_COLOR = 0xffffff;
 const MAX_DANMAKU_WINDOWS = 64;
 const DANMAKU_FETCH_CONCURRENCY = 3;
 const LEGACY_HOST_DANMAKU_CAP = 38000;
+const TS_PACKET_SIZE = 188;
+const LEGACY_TS_SYNC_PEEK = 8192;
+const EXTENDED_TS_SYNC_PEEK = 65536;
+const LEGACY_TS_PROBE_MAX_BYTES = 131072;
+const LEGACY_TS_PROBE_TIMEOUT_MS = 3000;
+const DEMOTED_AD_SPLICE_PROVIDERS = new Set(["yyzy1080"]);
+
+const MP3_RATES_V1 = [44100, 48000, 32000];
+const MP3_RATES_V2 = [22050, 24000, 16000];
+const MP3_RATES_V25 = [11025, 12000, 8000];
+const MP3_BITRATE_L3_V1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MP3_BITRATE_L3_V2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const MP3_BITRATE_L2_V1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0];
+const MP3_BITRATE_L1_V1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0];
+const MP3_BITRATE_L1_V2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0];
 
 const IGNORED_COOKIE_ATTRS = new Set([
   "path",
@@ -1054,6 +1069,512 @@ function isHTTPStreamURL(raw: string): boolean {
   }
 }
 
+function hostSupportsExtendedHEVCProbe(): boolean {
+  return Boolean(host.config().hevcAudioProbe);
+}
+
+function isFourKLine(line: LineOption): boolean {
+  if ((line.quality ?? "").toUpperCase() === "4K") {
+    return true;
+  }
+  const prov = line.provider_id.trim().toLowerCase();
+  return prov === "bytevod-lv5" || prov === "bytevod-cloudflare-4k" || line.label.toUpperCase().includes("4K");
+}
+
+function effectiveLineSortWeight(line: LineOption): number {
+  const base = line.preference_weight ?? 0;
+  if (!line.resolve_required && DEMOTED_AD_SPLICE_PROVIDERS.has(line.provider_id.trim().toLowerCase())) {
+    return Math.min(base, 1) - 500;
+  }
+  return base;
+}
+
+function findTSSyncOffset(data: Uint8Array, maxPeek: number): number {
+  if (data.length < TS_PACKET_SIZE) {
+    return -1;
+  }
+  if (data.length < 3 * TS_PACKET_SIZE) {
+    for (let i = 0; i <= data.length - TS_PACKET_SIZE; i++) {
+      if (
+        data[i] === 0x47 &&
+        (i + TS_PACKET_SIZE >= data.length || data[i + TS_PACKET_SIZE] === 0x47)
+      ) {
+        return i;
+      }
+    }
+    return -1;
+  }
+  const limit = Math.min(data.length - 2 * TS_PACKET_SIZE - 1, maxPeek);
+  for (let i = 0; i <= limit; i++) {
+    if (
+      data[i] === 0x47 &&
+      data[i + TS_PACKET_SIZE] === 0x47 &&
+      data[i + 2 * TS_PACKET_SIZE] === 0x47
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function concatUint8Chunks(chunks: Uint8Array[], maxBytes?: number): Uint8Array {
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (chunks.length === 1) {
+    const single = chunks[0];
+    return maxBytes !== undefined && single.length > maxBytes ? single.subarray(0, maxBytes) : single;
+  }
+  let total = 0;
+  for (const c of chunks) {
+    total += c.length;
+  }
+  if (maxBytes !== undefined && total > maxBytes) {
+    total = maxBytes;
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    if (pos >= total) break;
+    const take = Math.min(c.length, total - pos);
+    out.set(take === c.length ? c : c.subarray(0, take), pos);
+    pos += take;
+  }
+  return out;
+}
+
+function mp3FrameLengthAt(b: Uint8Array, off: number): number {
+  if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) {
+    return 0;
+  }
+  const ver = (b[off + 1] >> 3) & 0x03;
+  const layer = (b[off + 1] >> 1) & 0x03;
+  const brIdx = (b[off + 2] >> 4) & 0x0f;
+  const srIdx = (b[off + 2] >> 2) & 0x03;
+  const pad = (b[off + 2] >> 1) & 0x01;
+  if (ver === 1 || layer === 0 || brIdx === 0 || brIdx === 15 || srIdx === 3) {
+    return 0;
+  }
+  const sr =
+    ver === 3 ? MP3_RATES_V1[srIdx] : ver === 2 ? MP3_RATES_V2[srIdx] : MP3_RATES_V25[srIdx];
+  if (!sr) return 0;
+  let kbps = 0;
+  let frameLen = 0;
+  if (layer === 3) {
+    kbps = ver === 3 ? MP3_BITRATE_L1_V1[brIdx] : MP3_BITRATE_L1_V2[brIdx];
+    frameLen = (Math.trunc((12 * kbps * 1000) / sr) + pad) * 4;
+  } else if (layer === 2) {
+    kbps = ver === 3 ? MP3_BITRATE_L2_V1[brIdx] : MP3_BITRATE_L3_V2[brIdx];
+    frameLen = Math.trunc((144 * kbps * 1000) / sr) + pad;
+  } else {
+    kbps = ver === 3 ? MP3_BITRATE_L3_V1[brIdx] : MP3_BITRATE_L3_V2[brIdx];
+    const mult = ver === 3 ? 144 : 72;
+    frameLen = Math.trunc((mult * kbps * 1000) / sr) + pad;
+  }
+  return kbps > 0 && frameLen >= 4 ? frameLen : 0;
+}
+
+function tsHeadDropsHEVCAudioOnLegacyHost(data: Uint8Array): boolean {
+  const start = findTSSyncOffset(data, EXTENDED_TS_SYNC_PEEK);
+  if (start < 0) {
+    return false;
+  }
+
+  let pmtPID = 0;
+  let havePMT = false;
+  let hasHEVC = false;
+  let videoPID = 0;
+  let audioPID = 0;
+  let audioType = 0;
+  let hasSPS = false;
+  let hasPPS = false;
+  let hasAudioCfg = false;
+  const vChunks: Uint8Array[] = [];
+  const aChunks: Uint8Array[] = [];
+
+  const popPESPayload = (chunks: Uint8Array[]): Uint8Array | null => {
+    if (chunks.length === 0) return null;
+    const pes = concatUint8Chunks(chunks);
+    chunks.length = 0;
+    if (pes.length < 9 || pes[0] !== 0x00 || pes[1] !== 0x00 || pes[2] !== 0x01) {
+      return null;
+    }
+    const payOff = 9 + pes[8];
+    if (payOff >= pes.length) {
+      return null;
+    }
+    return pes.subarray(payOff);
+  };
+
+  const flushVideoPES = (): void => {
+    const payload = popPESPayload(vChunks);
+    if (!payload) return;
+    for (let i = 0; i + 5 <= payload.length; i++) {
+      if (payload[i] === 0x00 && payload[i + 1] === 0x00 && payload[i + 2] === 0x01) {
+        const nalType = (payload[i + 3] >> 1) & 0x3f;
+        if (nalType === 33) hasSPS = true;
+        else if (nalType === 34) hasPPS = true;
+        i += 2;
+      }
+    }
+  };
+
+  const flushAudioPES = (): void => {
+    const payload = popPESPayload(aChunks);
+    if (!payload || hasAudioCfg) return;
+    if (audioType === 0x03 || audioType === 0x04) {
+      for (let off = 0; off + 4 <= payload.length; ) {
+        const frameLen = mp3FrameLengthAt(payload, off);
+        if (frameLen <= 0) {
+          off++;
+          continue;
+        }
+        if (off + frameLen <= payload.length) {
+          hasAudioCfg = true;
+        }
+        break;
+      }
+      return;
+    }
+    for (let off = 0; off + 7 <= payload.length; ) {
+      if (payload[off] !== 0xff || (payload[off + 1] & 0xf0) !== 0xf0) {
+        off++;
+        continue;
+      }
+      const hdrLen = (payload[off + 1] & 0x01) !== 0 ? 7 : 9;
+      const freqIdx = (payload[off + 2] >> 2) & 0x0f;
+      const frameLen =
+        ((payload[off + 3] & 0x03) << 11) |
+        (payload[off + 4] << 3) |
+        ((payload[off + 5] >> 5) & 0x07);
+      if (freqIdx >= 13 || frameLen < hdrLen) {
+        break;
+      }
+      hasAudioCfg = true;
+      break;
+    }
+  };
+
+  for (let off = start; off + TS_PACKET_SIZE <= data.length; off += TS_PACKET_SIZE) {
+    if (data[off] !== 0x47) {
+      const next = findTSSyncOffset(data.subarray(off + 1), EXTENDED_TS_SYNC_PEEK);
+      if (next < 0) break;
+      off += next - (TS_PACKET_SIZE - 1);
+      continue;
+    }
+    const pusi = (data[off + 1] & 0x40) !== 0;
+    const pid = ((data[off + 1] & 0x1f) << 8) | data[off + 2];
+    const afc = (data[off + 3] >> 4) & 0x03;
+    if (afc === 0 || afc === 2) continue;
+    let payOff = 4;
+    if (afc === 3) {
+      payOff = 5 + data[off + 4];
+      if (payOff >= TS_PACKET_SIZE) continue;
+    }
+    const payload = data.subarray(off + payOff, off + TS_PACKET_SIZE);
+
+    if (pid === 0) {
+      let sec = payload;
+      if (pusi) {
+        if (sec.length < 1 || 1 + sec[0] >= sec.length) continue;
+        sec = sec.subarray(1 + sec[0]);
+      }
+      if (sec.length >= 12 && sec[0] === 0x00) {
+        const secLen = ((sec[1] & 0x0f) << 8) | sec[2];
+        const end = Math.min(sec.length, 3 + secLen - 4);
+        for (let p = 8; p + 4 <= end; p += 4) {
+          const progNum = (sec[p] << 8) | sec[p + 1];
+          if (progNum !== 0) {
+            pmtPID = ((sec[p + 2] & 0x1f) << 8) | sec[p + 3];
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (pmtPID !== 0 && pid === pmtPID && !havePMT) {
+      let sec = payload;
+      if (pusi) {
+        if (sec.length < 1 || 1 + sec[0] >= sec.length) continue;
+        sec = sec.subarray(1 + sec[0]);
+      }
+      if (sec.length >= 12 && sec[0] === 0x02) {
+        const secLen = ((sec[1] & 0x0f) << 8) | sec[2];
+        const progInfoLen = ((sec[10] & 0x0f) << 8) | sec[11];
+        const end = Math.min(sec.length, 3 + secLen - 4);
+        let vPID = 0;
+        let aPID = 0;
+        let aTyp = 0;
+        let hevc = false;
+        for (let p = 12 + progInfoLen; p + 5 <= end; ) {
+          const st = sec[p];
+          const elemPID = ((sec[p + 1] & 0x1f) << 8) | sec[p + 2];
+          const esInfoLen = ((sec[p + 3] & 0x0f) << 8) | sec[p + 4];
+          p += 5 + esInfoLen;
+          if (st === 0x1b) {
+            if (vPID === 0) vPID = elemPID;
+          } else if (st === 0x24) {
+            if (!hevc) {
+              vPID = elemPID;
+              hevc = true;
+            }
+          } else if (st === 0x0f || st === 0x03 || st === 0x04) {
+            if (aPID === 0) {
+              aPID = elemPID;
+              aTyp = st;
+            }
+          }
+        }
+        if (vPID !== 0 || aPID !== 0) {
+          havePMT = true;
+          hasHEVC = hevc;
+          videoPID = vPID;
+          audioPID = aPID;
+          audioType = aTyp;
+          if (!hasHEVC) {
+            return false;
+          }
+          if (start > LEGACY_TS_SYNC_PEEK) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!havePMT || !hasHEVC) continue;
+
+    if (pid === videoPID) {
+      if (pusi) {
+        flushVideoPES();
+        vChunks.push(payload);
+      } else if (vChunks.length > 0) {
+        vChunks.push(payload);
+      }
+    } else if (audioPID !== 0 && pid === audioPID) {
+      if (pusi) {
+        flushAudioPES();
+        aChunks.push(payload);
+      } else if (aChunks.length > 0) {
+        aChunks.push(payload);
+      }
+    }
+
+    if (hasSPS && hasPPS && (audioPID === 0 || hasAudioCfg)) {
+      return false;
+    }
+  }
+
+  flushVideoPES();
+  flushAudioPES();
+  if (!havePMT || !hasHEVC) {
+    return false;
+  }
+  if (!hasSPS || !hasPPS) {
+    return true;
+  }
+  return audioPID !== 0 && !hasAudioCfg;
+}
+
+async function fetchTextWithTimeout(
+  rawURL: string,
+  timeoutMs: number,
+): Promise<{ text: string; finalURL: string } | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await fetch(rawURL, {
+      method: "GET",
+      headers: { "User-Agent": DEFAULT_USER_AGENT },
+      signal: ac.signal,
+    });
+    if (!resp.ok) {
+      try {
+        await resp.body?.cancel();
+      } catch {}
+      return null;
+    }
+    const text = await resp.text();
+    return { text, finalURL: resp.url || rawURL };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function firstPotentialHEVCVariantURL(masterText: string, baseURL: string): string {
+  let pending = false;
+  let pureAVC = false;
+  for (const rawLine of masterText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      pending = true;
+      pureAVC = false;
+      const m = /(?:^|,)CODECS="([^"]+)"/.exec(line.slice("#EXT-X-STREAM-INF:".length));
+      if (m && m[1]) {
+        const codecs = m[1];
+        pureAVC =
+          (codecs.startsWith("avc1.") || codecs.includes(",avc1.")) &&
+          !codecs.includes("hvc1") &&
+          !codecs.includes("hev1");
+      }
+    } else if (pending && line !== "" && !line.startsWith("#")) {
+      pending = false;
+      if (!pureAVC) {
+        try {
+          return new URL(line, baseURL).toString();
+        } catch {}
+      }
+    }
+  }
+  return "";
+}
+
+function firstMediaSegmentFromM3U8(
+  mediaText: string,
+  baseURL: string,
+): { segURL: string; brStart: number; brEnd: number; hasBR: boolean; encrypted: boolean } {
+  let pendingBR = "";
+  let encrypted = false;
+  for (const rawLine of mediaText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-KEY:")) {
+      const m = /(?:^|,)METHOD=([^,\s]+)/.exec(line.slice("#EXT-X-KEY:".length));
+      if (m && m[1] && m[1].replace(/^"+|"+$/g, "").toUpperCase() !== "NONE") {
+        encrypted = true;
+      }
+      continue;
+    }
+    if (line.startsWith("#EXT-X-BYTERANGE:")) {
+      pendingBR = line.slice("#EXT-X-BYTERANGE:".length).trim().replace(/^"+|"+$/g, "");
+      continue;
+    }
+    if (line.startsWith("#")) {
+      continue;
+    }
+    let segURL = "";
+    try {
+      segURL = new URL(line, baseURL).toString();
+    } catch {
+      return { segURL: "", brStart: 0, brEnd: 0, hasBR: false, encrypted };
+    }
+    if (pendingBR) {
+      const at = pendingBR.indexOf("@");
+      const lenStr = at >= 0 ? pendingBR.slice(0, at) : pendingBR;
+      const startStr = at >= 0 ? pendingBR.slice(at + 1) : "0";
+      const byteLen = Number.parseInt(lenStr, 10);
+      const byteStart = Number.parseInt(startStr, 10);
+      if (Number.isFinite(byteLen) && byteLen > 0 && Number.isFinite(byteStart) && byteStart >= 0) {
+        return {
+          segURL,
+          brStart: byteStart,
+          brEnd: byteStart + byteLen - 1,
+          hasBR: true,
+          encrypted,
+        };
+      }
+    }
+    return { segURL, brStart: 0, brEnd: 0, hasBR: false, encrypted };
+  }
+  return { segURL: "", brStart: 0, brEnd: 0, hasBR: false, encrypted };
+}
+
+async function fetchSegmentProbeHead(
+  segURL: string,
+  rangeStart: number,
+  rangeEnd: number,
+  maxReadBytes: number,
+  timeoutMs: number,
+): Promise<Uint8Array | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await fetch(segURL, {
+      method: "GET",
+      headers: {
+        "User-Agent": DEFAULT_USER_AGENT,
+        Range: `bytes=${rangeStart}-${rangeEnd}`,
+      },
+      signal: ac.signal,
+    });
+    if (!resp.ok) {
+      try {
+        await resp.body?.cancel();
+      } catch {}
+      return null;
+    }
+    if (!resp.body) {
+      const ab = await resp.arrayBuffer();
+      const view = new Uint8Array(ab);
+      return view.length > maxReadBytes ? view.subarray(0, maxReadBytes) : view;
+    }
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (total < maxReadBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    if (total >= maxReadBytes) {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+    return concatUint8Chunks(chunks, maxReadBytes);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function legacyHostDropsHEVCAudio(m3u8URL: string): Promise<boolean> {
+  const first = await fetchTextWithTimeout(m3u8URL, LEGACY_TS_PROBE_TIMEOUT_MS);
+  if (!first) return false;
+  let mediaText = first.text;
+  let mediaURL = first.finalURL;
+  if (mediaText.includes("#EXT-X-STREAM-INF:")) {
+    const variantURL = firstPotentialHEVCVariantURL(mediaText, mediaURL);
+    if (!variantURL) return false;
+    const second = await fetchTextWithTimeout(variantURL, LEGACY_TS_PROBE_TIMEOUT_MS);
+    if (!second) return false;
+    mediaText = second.text;
+    mediaURL = second.finalURL;
+  }
+  if (!mediaText.includes("#EXTINF:") || mediaText.includes("#EXT-X-MAP:")) {
+    return false;
+  }
+  const seg = firstMediaSegmentFromM3U8(mediaText, mediaURL);
+  if (!seg.segURL || seg.encrypted) {
+    return false;
+  }
+  const rangeStart = seg.hasBR ? seg.brStart : 0;
+  const rangeEnd = seg.hasBR
+    ? Math.min(seg.brEnd, seg.brStart + LEGACY_TS_PROBE_MAX_BYTES - 1)
+    : LEGACY_TS_PROBE_MAX_BYTES - 1;
+  const maxRead = seg.hasBR
+    ? Math.min(LEGACY_TS_PROBE_MAX_BYTES * 2, seg.brEnd - seg.brStart + 1)
+    : LEGACY_TS_PROBE_MAX_BYTES * 2;
+  const head = await fetchSegmentProbeHead(
+    seg.segURL,
+    rangeStart,
+    rangeEnd,
+    maxRead,
+    LEGACY_TS_PROBE_TIMEOUT_MS,
+  );
+  if (!head || head.length < TS_PACKET_SIZE) {
+    return false;
+  }
+  return tsHeadDropsHEVCAudioOnLegacyHost(head);
+}
+
 export async function resolveEpisode(episodeToken: string): Promise<EpisodeResolve> {
   const tok = trimStr(episodeToken);
   if (!tok) {
@@ -1076,7 +1597,7 @@ export async function resolveEpisode(episodeToken: string): Promise<EpisodeResol
       lines.push(lo);
     }
   }
-  lines.sort((a, b) => (b.preference_weight ?? 0) - (a.preference_weight ?? 0));
+  lines.sort((a, b) => effectiveLineSortWeight(b) - effectiveLineSortWeight(a));
 
   const ce = raw?.current_episode || {};
   return {
@@ -1116,7 +1637,7 @@ function isGlobalOfficialBlockError(err: unknown): boolean {
   );
 }
 
-export async function resolveLine(ticket: string): Promise<LineOption> {
+async function resolveLineRaw(ticket: string): Promise<LineOption> {
   let clean = trimStr(ticket);
   if (clean.startsWith("resolve://")) {
     clean = clean.slice("resolve://".length).trim();
@@ -1147,6 +1668,18 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
     lo.url_kind = lo.url.toLowerCase().includes(".m3u8") ? "m3u8" : "mp4";
   }
   lo.resolve_required = false;
+  return lo;
+}
+
+export async function resolveLine(ticket: string): Promise<LineOption> {
+  const lo = await resolveLineRaw(ticket);
+  if (
+    !hostSupportsExtendedHEVCProbe() &&
+    lo.url_kind === "m3u8" &&
+    (await legacyHostDropsHEVCAudio(lo.url))
+  ) {
+    throw new Error("dongpian: 当前客户端版本暂不支持该 4K 切片音轨，已切换备用线路");
+  }
   return lo;
 }
 
@@ -1215,7 +1748,22 @@ export async function resolvePlayable(
     }
   }
 
-  const official = [...officialHealthy, ...officialDemoted];
+  const legacyHost = !hostSupportsExtendedHEVCProbe();
+  let orderedHealthyOfficial = officialHealthy;
+  if (legacyHost && !prefLower) {
+    const non4K: LineOption[] = [];
+    const fourK: LineOption[] = [];
+    for (const line of officialHealthy) {
+      if (isFourKLine(line)) {
+        fourK.push(line);
+      } else {
+        non4K.push(line);
+      }
+    }
+    orderedHealthyOfficial = [...non4K, ...fourK];
+  }
+
+  const official = [...orderedHealthyOfficial, ...officialDemoted];
   const preferred = [...exactPreferred, ...providerPreferred];
   const preferredSet = new Set<LineOption>(preferred);
   const candidates =
@@ -1224,6 +1772,7 @@ export async function resolvePlayable(
       : [...preferred, ...official, ...direct];
 
   let lastErr: unknown = null;
+  let legacySilentFallback: ResolvedStream | null = null;
   let skipRemainingOfficial = false;
   let officialFailures = 0;
   for (const cand of candidates) {
@@ -1234,12 +1783,13 @@ export async function resolvePlayable(
     let resolved = cand;
     if (needsTicketResolve) {
       try {
-        const line = await resolveLine(cand.url);
+        const line = await resolveLineRaw(cand.url);
         clearProviderDead(cand.provider_id);
         resolved = {
           ...line,
           provider_id: line.provider_id || cand.provider_id,
           label: line.label || cand.label,
+          quality: line.quality || cand.quality,
         };
       } catch (err) {
         lastErr = err;
@@ -1265,7 +1815,7 @@ export async function resolvePlayable(
     if (kind !== "mp4" && kind !== "m3u8") {
       kind = resolved.url.toLowerCase().includes(".m3u8") ? "m3u8" : "mp4";
     }
-    return {
+    const outStream: ResolvedStream = {
       stream_url: resolved.url,
       url_kind: kind,
       provider_id: resolved.provider_id,
@@ -1277,6 +1827,21 @@ export async function resolvePlayable(
       next_episode_token: ep.next_episode_token,
       lines: ep.lines,
     };
+    if (
+      legacyHost &&
+      kind === "m3u8" &&
+      (needsTicketResolve || isFourKLine(resolved)) &&
+      (await legacyHostDropsHEVCAudio(resolved.url))
+    ) {
+      if (!legacySilentFallback) {
+        legacySilentFallback = outStream;
+      }
+      continue;
+    }
+    return outStream;
+  }
+  if (legacySilentFallback) {
+    return legacySilentFallback;
   }
   if (lastErr instanceof Error) {
     throw lastErr;

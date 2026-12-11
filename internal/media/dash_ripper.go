@@ -184,6 +184,12 @@ func (a *DASHAccel) client(base *http.Client) *http.Client {
 		p.SetHTTP1(true)
 		t.Protocols = &p
 		t.ForceAttemptHTTP2 = false
+		t.TLSNextProto = nil
+		if t.TLSClientConfig != nil && len(t.TLSClientConfig.NextProtos) > 0 {
+			t.TLSClientConfig.NextProtos = slices.DeleteFunc(slices.Clone(t.TLSClientConfig.NextProtos), func(proto string) bool {
+				return proto != "http/1.1"
+			})
+		}
 		t.MaxConnsPerHost = 0
 		t.MaxIdleConnsPerHost = max(t.MaxIdleConnsPerHost, 2*a.conns)
 		cc := *base

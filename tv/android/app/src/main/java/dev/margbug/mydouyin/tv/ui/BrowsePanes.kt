@@ -47,6 +47,7 @@ import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.Shelf
 import dev.margbug.mydouyin.tv.core.WebLoginSite
+import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -124,10 +125,11 @@ private fun FeedPane(vm: AppViewModel, tab: ChannelTab) {
 fun HeroBackdrop(vm: AppViewModel) {
     val hero = vm.hero ?: return
     Crossfade(hero, label = "backdrop") { card ->
+        val ground = TvColors.ground
         Box(Modifier.fillMaxSize()) {
-            Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.68f).fillMaxHeight(0.62f).align(Alignment.TopEnd), alpha = 0.55f)
-            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.25f to Color.Black, 0.6f to Color(0x99000000), 1f to Color.Transparent)))
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to Color.Transparent, 0.62f to Color.Black)))
+            Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.68f).fillMaxHeight(0.62f).align(Alignment.TopEnd), alpha = if (TvColors.isDark) 0.55f else 0.28f)
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.25f to ground, 0.6f to ground.copy(alpha = 0.6f), 1f to Color.Transparent)))
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to Color.Transparent, 0.62f to ground)))
         }
     }
 }
@@ -215,18 +217,27 @@ private fun ShelfRow(vm: AppViewModel, key: String, shelf: Shelf, first: Boolean
     }
 }
 
+internal fun gridFeedAspect(
+    mode: Mode,
+    isVerticalMode: Boolean,
+    tab: ChannelTab,
+    items: List<MediaCard>,
+): Aspect = when {
+    mode == Mode.DOUYIN && tab.id == "picks" -> Aspect.LANDSCAPE
+    items.isNotEmpty() && items.all { it.aspect == Aspect.LANDSCAPE } -> Aspect.LANDSCAPE
+    isVerticalMode -> Aspect.VERTICAL
+    items.isNotEmpty() -> items.first().aspect
+    else -> Aspect.LANDSCAPE
+}
+
 /** Filterable, paging grid: 4 landscape or 6 portrait cards per row. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedPage, state: FeedState) {
     val items = page.items.ifEmpty { page.shelves.flatMap { it.items } }
-    val aspect = when {
-        vm.modeInfo().isVertical -> Aspect.VERTICAL
-        items.isNotEmpty() -> items.first().aspect
-        else -> Aspect.LANDSCAPE
-    }
     val isTv = LocalIsTv.current
     val mode = vm.mode
+    val aspect = gridFeedAspect(mode, vm.modeInfo().isVertical, tab, items)
     Column(Modifier.fillMaxSize()) {
         if (page.filters.isNotEmpty()) {
             Column(Modifier.padding(bottom = 8.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -243,20 +254,29 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                 }
             }
         }
+        if (mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "reservations" && items.isNotEmpty()) {
+            Text(
+                text = if (isTv) "按菜单键或长按确定键可移除「已上线」或取消预约" else "长按卡片可移除「已上线」或取消预约",
+                style = MaterialTheme.typography.labelMedium,
+                color = TvColors.textDim,
+                modifier = Modifier.padding(start = 6.dp, bottom = 4.dp),
+            )
+        }
         // A page left with less than a row once live rooms and 图文 are dropped fetches the next
         // at once: a TV loads more only as focus nears the end, which one card never asks for (#377).
         if (page.hasMore && items.size < 6) LaunchedEffect(key, page.nextCursor) { vm.loadMore(mode, tab.id) }
         if (items.isEmpty()) {
-            if (mode == Mode.FANQIE && tab.id == "shelf" && !vm.isSignedIn(Mode.FANQIE)) {
+            val empty = gridEmptyState(mode, tab.id, state.filter, vm.isSignedIn(Mode.FANQIE))
+            if (empty.showFanqieLoginActions) {
                 StatusMessage(
-                    "书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。",
+                    empty.message,
                     actionLabel = if (!isTv && WebLoginSite.forMode(Mode.FANQIE) != null) "网页登录" else "登录番茄小说",
                     onAction = { vm.startLogin(Mode.FANQIE, preferWeb = !isTv) },
                     secondLabel = "桌面伴侣同步",
                     onSecond = { vm.showPage(Page.COMPANION) },
                 )
             } else {
-                StatusMessage("这里还没有内容")
+                StatusMessage(empty.message)
             }
             return@Column
         }
@@ -286,11 +306,19 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                 ) {
                     itemsIndexed(items, key = { i, c -> "${c.source.id}:${c.id}:$i" }) { i, card ->
                         val focusKey = "$key/grid/${card.id}/$i"
+                        val cardLongClick: (() -> Unit)? = when {
+                            card.isHongguoReservation -> ({ vm.openCardMenu(card, focusKey, items, key) })
+                            mode == Mode.HONGGUO && tab.id == "track" && state.filter["track"] == "recent" -> ({
+                                vm.openCardMenu(card, focusKey, items, key)
+                            })
+                            else -> null
+                        }
                         MediaCardView(
                             card = card,
                             aspect = aspect,
                             width = null,
                             onClick = { vm.openCard(card, items, key) },
+                            onLongClick = cardLongClick,
                             onFocused = {
                                 vm.onCardFocused(card, focusKey, items, key)
                                 if (isTv && nearGridEnd(i, items.size, columns)) vm.loadMore(mode, tab.id)
@@ -303,6 +331,40 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
             }
         }
     }
+}
+
+internal data class GridEmptyState(
+    val message: String,
+    val showFanqieLoginActions: Boolean = false,
+)
+
+internal fun gridEmptyState(
+    mode: Mode,
+    tabId: String,
+    filter: Map<String, String>,
+    fanqieSignedIn: Boolean,
+): GridEmptyState {
+    if (mode == Mode.FANQIE && tabId == "shelf") {
+        val comic = filter["kind"] == "comic"
+        return when {
+            comic && !fanqieSignedIn -> GridEmptyState(
+                message = "还没有同步番茄漫剧收藏。登录番茄小说账号可同步云端漫剧收藏。",
+                showFanqieLoginActions = true,
+            )
+            comic -> GridEmptyState(message = "暂无番茄漫剧收藏")
+            !fanqieSignedIn -> GridEmptyState(
+                message = "书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。",
+                showFanqieLoginActions = true,
+            )
+            else -> GridEmptyState(message = "这里还没有内容")
+        }
+    }
+    if (mode == Mode.BILI && tabId == "dynamic") {
+        return GridEmptyState(
+            message = if (filter["type"] == "video") "暂无关注 UP 主的新视频" else "暂无关注 UP 主的新动态",
+        )
+    }
+    return GridEmptyState(message = "这里还没有内容")
 }
 
 internal fun tabletColumns(width: Dp, cardWidth: Dp, spacing: Dp): Int =

@@ -23,13 +23,14 @@ import (
 func init() { constructors[ModeTVBox] = newTVBoxMode }
 
 const (
-	tvboxRequestTimeout = 20 * time.Second
-	tvboxSpiderTimeout  = 45 * time.Second // a T3 engine may wait on a netdisk login
-	tvboxConfigTimeout  = 30 * time.Second
-	tvboxSearchTimeout  = 15 * time.Second
-	tvboxSearchSites    = 24
-	tvboxCacheTTL       = 15 * time.Minute
-	tvboxDetailCache    = 32
+	tvboxRequestTimeout    = 20 * time.Second
+	tvboxSpiderTimeout     = 45 * time.Second // a T3 engine may wait on a netdisk login
+	tvboxSpiderInitTimeout = 90 * time.Second // cold JAR download + dex2jar + unidbg init on Home
+	tvboxConfigTimeout     = 30 * time.Second
+	tvboxSearchTimeout     = 15 * time.Second
+	tvboxSearchSites       = 24
+	tvboxCacheTTL          = 15 * time.Minute
+	tvboxDetailCache       = 32
 
 	// Card ids are the desktop hub's siteKey::vodID. A site key with one of
 	// these prefixes is not a site: a netdisk library (the desktop's own
@@ -309,7 +310,11 @@ func (t *tvboxMode) home(ctx context.Context, site tvbox.Site) (*tvbox.HomeResul
 	if ok && time.Since(h.at) < tvboxCacheTTL {
 		return h.res, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, siteTimeout(site))
+	homeTimeout := siteTimeout(site)
+	if site.Type == tvbox.SiteSpider {
+		homeTimeout = tvboxSpiderInitTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, homeTimeout)
 	defer cancel()
 	res, err := t.svc.Home(ctx, site)
 	if err != nil {

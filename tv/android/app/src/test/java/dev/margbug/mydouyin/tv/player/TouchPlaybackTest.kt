@@ -1,20 +1,28 @@
 package dev.margbug.mydouyin.tv.player
 
 import android.content.ContextWrapper
+import androidx.annotation.OptIn
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
 import dev.margbug.mydouyin.tv.core.InteractAction
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QualityOption
 import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.ui.SleepTimerPreset
 import dev.margbug.mydouyin.tv.ui.SleepTimerState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TouchPlaybackTest {
@@ -32,34 +40,97 @@ class TouchPlaybackTest {
         assertEquals(DpSize(1920.dp, 1080.dp), fittedVideoSize(1920.dp, 1080.dp, wide))
     }
 
+    @OptIn(UnstableApi::class)
     @Test
-    fun portraitShortDramaFillsTallPhonesEdgeToEdgeWhileWiderVideosStayLetterboxed() {
+    fun videoScaleModesMapToExpectedResizeModeAndCoverScale() {
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, VideoScaleMode.FIT_CENTER.playerResizeMode())
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, VideoScaleMode.FIT_TOP.playerResizeMode())
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, VideoScaleMode.CROP_ZOOM.playerResizeMode())
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, VideoScaleMode.STRETCH_FILL.playerResizeMode())
+
+        assertEquals(ContentScale.Fit, VideoScaleMode.FIT_CENTER.coverContentScale())
+        assertEquals(ContentScale.Fit, VideoScaleMode.FIT_TOP.coverContentScale())
+        assertEquals(ContentScale.Crop, VideoScaleMode.CROP_ZOOM.coverContentScale())
+        assertEquals(ContentScale.FillBounds, VideoScaleMode.STRETCH_FILL.coverContentScale())
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun resolveTouchStageLayoutCoversPortraitLandscapeClampingAndDegenerateInputs() {
         val vertical = 9f / 16f
-        // Standard 9:16 vertical video on 9:16..9:21 portrait phones fills edge-to-edge without black bars (#407).
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 640.dp, vertical))
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 720.dp, vertical))
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(390.dp, 844.dp, vertical))
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(412.dp, 915.dp, vertical))
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(412.dp, 960.dp, vertical))
-        // Slightly taller vertical clip on a 9:18 phone also fills without skinny side bars.
-        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 720.dp, 9f / 19.5f))
 
-        // Wider videos (16:9, 4:3, 1:1, 3:4) in portrait stay letterboxed and readable.
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 16f / 9f))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 4f / 3f))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 1f))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 3f / 4f))
+        // 9:20 portrait phone (412x915dp, 36dp top cutout/status inset) with 9:16 short drama.
+        val pFitCenter = resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 412.dp, 915.dp, vertical, topSafeInset = 36.dp)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, pFitCenter.resizeMode)
+        assertEquals(ContentScale.Fit, pFitCenter.coverScale)
+        assertEquals(Alignment.Center, pFitCenter.alignment)
+        assertEquals(0.dp, pFitCenter.topPadding)
+        assertEquals(fittedVideoSize(412.dp, 915.dp, vertical), pFitCenter.stageSize)
+        assertFalse(pFitCenter.fillsParent)
 
-        // Wide portrait tablets (3:4) and landscape screens stay FIT to avoid vertical cropping.
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(768.dp, 1024.dp, vertical))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(915.dp, 412.dp, vertical))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(915.dp, 412.dp, 16f / 9f))
+        val pFitTop = resolveTouchStageLayout(VideoScaleMode.FIT_TOP, 412.dp, 915.dp, vertical, topSafeInset = 36.dp)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, pFitTop.resizeMode)
+        assertEquals(ContentScale.Fit, pFitTop.coverScale)
+        assertEquals(Alignment.TopCenter, pFitTop.alignment)
+        assertEquals(36.dp, pFitTop.topPadding)
+        assertEquals(fittedVideoSize(412.dp, 879.dp, vertical), pFitTop.stageSize)
+        assertFalse(pFitTop.fillsParent)
 
-        // Degenerate dimensions or aspects degrade safely to FIT.
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(0.dp, 915.dp, vertical))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 0.dp, vertical))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 0f))
-        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, Float.NaN))
+        val pCrop = resolveTouchStageLayout(VideoScaleMode.CROP_ZOOM, 412.dp, 915.dp, vertical, topSafeInset = 36.dp)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, pCrop.resizeMode)
+        assertEquals(ContentScale.Crop, pCrop.coverScale)
+        assertEquals(Alignment.Center, pCrop.alignment)
+        assertEquals(0.dp, pCrop.topPadding)
+        assertNull(pCrop.stageSize)
+        assertTrue(pCrop.fillsParent)
+
+        val pStretch = resolveTouchStageLayout(VideoScaleMode.STRETCH_FILL, 412.dp, 915.dp, vertical, topSafeInset = 36.dp)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, pStretch.resizeMode)
+        assertEquals(ContentScale.FillBounds, pStretch.coverScale)
+        assertEquals(Alignment.Center, pStretch.alignment)
+        assertEquals(0.dp, pStretch.topPadding)
+        assertNull(pStretch.stageSize)
+        assertTrue(pStretch.fillsParent)
+
+        // 20:9 landscape phone (915x412dp, 24dp top inset): FIT_TOP drops portrait top inset.
+        val lFitCenter = resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 915.dp, 412.dp, vertical, topSafeInset = 24.dp)
+        assertEquals(Alignment.Center, lFitCenter.alignment)
+        assertEquals(0.dp, lFitCenter.topPadding)
+        assertEquals(fittedVideoSize(915.dp, 412.dp, vertical), lFitCenter.stageSize)
+        assertFalse(lFitCenter.fillsParent)
+
+        val lFitTop = resolveTouchStageLayout(VideoScaleMode.FIT_TOP, 915.dp, 412.dp, vertical, topSafeInset = 24.dp)
+        assertEquals(Alignment.TopCenter, lFitTop.alignment)
+        assertEquals(0.dp, lFitTop.topPadding)
+        assertEquals(fittedVideoSize(915.dp, 412.dp, vertical), lFitTop.stageSize)
+        assertFalse(lFitTop.fillsParent)
+
+        val lCrop = resolveTouchStageLayout(VideoScaleMode.CROP_ZOOM, 915.dp, 412.dp, vertical, topSafeInset = 24.dp)
+        assertNull(lCrop.stageSize)
+        assertTrue(lCrop.fillsParent)
+
+        val lStretch = resolveTouchStageLayout(VideoScaleMode.STRETCH_FILL, 915.dp, 412.dp, vertical, topSafeInset = 24.dp)
+        assertNull(lStretch.stageSize)
+        assertTrue(lStretch.fillsParent)
+
+        // Short portrait clamping: FIT_TOP fits inside remaining height below topSafeInset without overflowing.
+        val shortFitTop = resolveTouchStageLayout(VideoScaleMode.FIT_TOP, 412.dp, 700.dp, vertical, topSafeInset = 100.dp)
+        assertEquals(100.dp, shortFitTop.topPadding)
+        assertEquals(fittedVideoSize(412.dp, 600.dp, vertical), shortFitTop.stageSize)
+
+        // Top inset exceeding stage height clamps safely without negative size.
+        val clampedInset = resolveTouchStageLayout(VideoScaleMode.FIT_TOP, 412.dp, 700.dp, vertical, topSafeInset = 900.dp)
+        assertEquals(700.dp, clampedInset.topPadding)
+        assertNull(clampedInset.stageSize)
+
+        // Degenerate dimensions or aspects degrade safely.
+        assertNull(resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 0.dp, 915.dp, vertical).stageSize)
+        assertNull(resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 412.dp, 0.dp, vertical).stageSize)
+        assertNull(resolveTouchStageLayout(VideoScaleMode.FIT_TOP, -10.dp, 915.dp, vertical, topSafeInset = (-5).dp).stageSize)
+        val badAspect = resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 412.dp, 915.dp, Float.NaN)
+        assertEquals(fittedVideoSize(412.dp, 915.dp, 16f / 9f), badAspect.stageSize)
+        val zeroAspect = resolveTouchStageLayout(VideoScaleMode.FIT_CENTER, 412.dp, 915.dp, 0f)
+        assertEquals(fittedVideoSize(412.dp, 915.dp, 16f / 9f), zeroAspect.stageSize)
     }
 
     @Test
@@ -139,6 +210,30 @@ class TouchPlaybackTest {
         assertEquals("倍速 1.0×", playbackOptionsText(session(), 1f))
         assertEquals("live has no speed", "画质 1080p", playbackOptionsText(session(qualities = qualities, live = true), 1f))
         assertEquals(listOf("定时", "清屏"), shortFeedButtons(session(live = true), clean = false).map { it.label })
+
+        // Touch mode includes video scale and keeps the picker available even on live streams without qualities.
+        assertEquals(
+            "画质 1080p · 倍速 1.5× · 置顶自适应",
+            playbackOptionsText(session(qualities = qualities), 1.5f, VideoScaleMode.FIT_TOP),
+        )
+        assertEquals(
+            "倍速 1.0× · 自适应居中",
+            playbackOptionsText(session(), 1f, VideoScaleMode.FIT_CENTER),
+        )
+        assertEquals(
+            "画质 1080p · 铺满裁剪",
+            playbackOptionsText(session(qualities = qualities, live = true), 1f, VideoScaleMode.CROP_ZOOM),
+        )
+        assertEquals(
+            "画面 拉伸填满",
+            playbackOptionsText(session(live = true), 1f, VideoScaleMode.STRETCH_FILL),
+        )
+        val liveTouchPicker = shortFeedButtons(
+            session(live = true),
+            clean = false,
+            videoScale = VideoScaleMode.STRETCH_FILL,
+        ).single { it.action == DockAction.PlaybackOptions }
+        assertEquals("画面 拉伸填满", liveTouchPicker.text)
     }
 
     @Test

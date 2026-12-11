@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/png"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,14 +36,22 @@ type fakeHGAccount struct {
 	upcoming  []hg.CloudReservation
 	online    []hg.CloudReservation
 
-	uploads   []hg.CloudProgress
-	uploadGo  chan struct{} // when set, each upload waits for a value
-	favWrites []string
-	favErr    error
-	reserves  []string
+	uploads       []hg.CloudProgress
+	uploadGo      chan struct{} // when set, each upload waits for a value
+	favWrites     []string
+	favErr        error
+	reserves      []string
+	resvDeletes   []fakeHGResvDelete
+	resvDeleteErr error
+	uploadErr     error
 
 	sentDanmaku []hg.Danmaku // with At and Text as sent, ID the series and episode
 	danmakuErr  error
+}
+
+type fakeHGResvDelete struct {
+	itemIDs []string
+	online  bool
 }
 
 func qrPNG(t *testing.T) []byte {
@@ -126,14 +135,16 @@ func (f *fakeHGAccount) UploadCloudProgress(ctx context.Context, p hg.CloudProgr
 	f.mu.Lock()
 	f.uploads = append(f.uploads, p)
 	gate := f.uploadGo
+	err := f.uploadErr
 	f.mu.Unlock()
 	if gate != nil {
 		select {
 		case <-gate:
 		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	return nil
+	return err
 }
 func (f *fakeHGAccount) CloudFavorites(context.Context) ([]hg.CloudFavorite, error) {
 	f.mu.Lock()
@@ -162,8 +173,32 @@ func (f *fakeHGAccount) CloudReserve(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reserves = append(f.reserves, id)
-	f.upcoming = append(f.upcoming, hg.CloudReservation{Series: hg.Series{ID: id, Title: "新季"}})
+	f.upcoming = append(f.upcoming, hg.CloudReservation{ItemID: id, Series: hg.Series{ID: id, Title: "新季"}})
 	return nil
+}
+
+func (f *fakeHGAccount) DeleteCloudReservations(_ context.Context, itemIDs []string, online bool) ([]hg.CloudReservation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resvDeletes = append(f.resvDeletes, fakeHGResvDelete{itemIDs: slices.Clone(itemIDs), online: online})
+	if f.resvDeleteErr != nil {
+		return nil, f.resvDeleteErr
+	}
+	drop := make(map[string]bool, len(itemIDs))
+	for _, id := range itemIDs {
+		drop[id] = true
+	}
+	target := &f.upcoming
+	if online {
+		target = &f.online
+	}
+	*target = slices.DeleteFunc(*target, func(r hg.CloudReservation) bool {
+		if r.ItemID != "" && drop[r.ItemID] {
+			return true
+		}
+		return drop[strings.TrimPrefix(r.Series.ID, "reservation:")]
+	})
+	return slices.Clone(*target), nil
 }
 
 func (f *fakeHGAccount) SendDanmaku(_ context.Context, seriesID, episodeID string, at time.Duration, text string) (hg.Danmaku, error) {
@@ -516,7 +551,7 @@ func TestHGTrackMergesDeviceAndAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if _, ok := h.res.Get(cloudSoon); !ok || !tt.HasText("取消提醒") {
+	if _, ok := h.res.Get(cloudSoon); !ok || tt.HasText("开启本机提醒") {
 		t.Fatalf("local reminder not added: %q", tt.Texts())
 	}
 

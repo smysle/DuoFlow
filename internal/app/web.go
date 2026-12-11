@@ -580,6 +580,34 @@ func (w *web) captchaState(ctx context.Context) captchaState {
 	return s
 }
 
+type passportVerifyState string
+
+const (
+	passportVerifyPassed      passportVerifyState = "passed"
+	passportVerifyFailed      passportVerifyState = "failed"
+	passportVerifyUnavailable passportVerifyState = "unavailable"
+)
+
+type passportVerifyResult struct {
+	State   passportVerifyState `json:"state"`
+	Message string              `json:"message"`
+}
+
+func (w *web) runPassportVerify(ctx context.Context, decision string) (passportVerifyResult, error) {
+	b, err := w.Eval(ctx, dy.PassportVerifyJS(decision))
+	if err != nil {
+		return passportVerifyResult{}, err
+	}
+	var res passportVerifyResult
+	if err := json.Unmarshal(b, &res); err != nil {
+		return passportVerifyResult{State: passportVerifyUnavailable, Message: err.Error()}, nil
+	}
+	if res.State == "" {
+		res.State = passportVerifyUnavailable
+	}
+	return res, nil
+}
+
 // sessionID is the session cookie of cs, or "".
 func sessionID(cs []dy.Cookie) string {
 	for _, c := range cs {

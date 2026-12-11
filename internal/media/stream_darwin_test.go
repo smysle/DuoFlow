@@ -2,11 +2,14 @@ package media
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,6 +189,71 @@ func TestDiscardedPreloadCancelsRequest(t *testing.T) {
 	}
 	if live, err := warm.OpenContext(t.Context(), true); err == nil || live != nil {
 		t.Fatal("discarded preload could still open a player")
+	}
+}
+
+// #558: rapid swipe cancellations must not spin up a throwaway AVPlayer from
+// a WarmVideo when ctx is already canceled, nor race with concurrent Close.
+func TestWarmVideoCanceledContextAndConcurrentClose(t *testing.T) {
+	t.Parallel()
+	path, err := filepath.Abs("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, path)
+	}))
+	defer srv.Close()
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// 1) Direct AVURLAsset preload with already-canceled context.
+	direct := PreloadVideo(srv.URL+"/clip.mp4", nil)
+	if direct == nil {
+		t.Fatal("PreloadVideo returned nil")
+	}
+	if live, err := direct.OpenContext(canceled, true); !errors.Is(err, context.Canceled) || live != nil {
+		if live != nil {
+			live.Close()
+		}
+		t.Fatalf("direct OpenContext(canceled) = (%v, %v), want (nil, context.Canceled)", live, err)
+	}
+	direct.Close()
+
+	// 2) Loopback-proxy preload with already-canceled context.
+	looped := PreloadStream(t.Context(), srv.URL+"/clip", StreamOptions{SplitMP4Audio: true})
+	if looped == nil {
+		t.Fatal("PreloadStream returned nil")
+	}
+	if live, err := looped.OpenContext(canceled, true); !errors.Is(err, context.Canceled) || live != nil {
+		if live != nil {
+			live.Close()
+		}
+		t.Fatalf("looped OpenContext(canceled) = (%v, %v), want (nil, context.Canceled)", live, err)
+	}
+	looped.Close()
+
+	// 3) Concurrent OpenContext and Close on direct WarmVideo must never double-release or leak.
+	for range 8 {
+		w := PreloadVideo(srv.URL+"/clip.mp4", nil)
+		if w == nil {
+			t.Fatal("PreloadVideo returned nil")
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if live, err := w.OpenContext(t.Context(), true); err == nil && live != nil {
+				live.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			w.Close()
+		}()
+		wg.Wait()
+		w.Close()
 	}
 }
 

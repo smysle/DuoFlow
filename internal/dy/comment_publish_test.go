@@ -179,11 +179,15 @@ func TestUploadToImageXEndToEnd(t *testing.T) {
 	}
 }
 
-// #260: a comment held for identity verification is ErrVerifyPassport, sent
-// once; resent once passed, it is the comment Douyin made.
+// #260, #555: a comment held for identity verification is ErrVerifyPassport
+// with the raw gateway decision preserved for Douyin's verification SDK; the
+// resent script posts the same comment without the hidden-page captcha abort
+// guard or 15s timeout that breaks Resend on a visible verification page.
 func TestPublishCommentHeldForPassportVerification(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	w := &fakeWeb{replies: []string{`{"http":200,"code":null,"text":"","passport":"{\"account_flow\":\"verify\"}"}`,
+	decision := `{"account_flow":"verify","url":"https://lf-douyin-pc-web.douyinstatic.com/obj/passport-fe/verify.js","event_params":{"verify_reason":"gateway_biz_verify","verify_scene":"/aweme/v1/web/comment/publish"},"verify_way_name_list":"mobile_sms_verify,qr_code_verify"}`
+	held, _ := json.Marshal(map[string]any{"http": 200, "code": nil, "text": "", "passport": decision})
+	w := &fakeWeb{replies: []string{string(held),
 		`{"http":200,"code":0,"text":"{\"status_code\":0,\"comment\":{\"cid\":\"c9\",\"text\":\"hi\"}}"}`}}
 	c := &Client{}
 	c.SetWeb(w)
@@ -192,11 +196,157 @@ func TestPublishCommentHeldForPassportVerification(t *testing.T) {
 	if !errors.As(err, &pe) || len(w.scripts) != 1 {
 		t.Fatalf("held comment: %v after %d sends", err, len(w.scripts))
 	}
+	if pe.Scene != "/aweme/v1/web/comment/publish" || pe.Decision != decision {
+		t.Fatalf("passport error scene=%q decision=%q, want %q", pe.Scene, pe.Decision, decision)
+	}
 	b, err := pe.Resend(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cm, err := PublishedComment(b); err != nil || cm.ID != "c9" || cm.Text != "hi" || w.scripts[1] != w.scripts[0] {
+	if cm, err := PublishedComment(b); err != nil || cm.ID != "c9" || cm.Text != "hi" {
 		t.Fatalf("resent comment: %+v %v", cm, err)
+	}
+	if parsePublishForm(t, w.scripts[1]).Encode() != parsePublishForm(t, w.scripts[0]).Encode() {
+		t.Fatalf("resent form body changed: got %s, want %s", parsePublishForm(t, w.scripts[1]).Encode(), parsePublishForm(t, w.scripts[0]).Encode())
+	}
+	if strings.Contains(w.scripts[1], "hasCaptcha") || strings.Contains(w.scripts[1], "setTimeout") {
+		t.Fatalf("resent comment script must not keep hidden-page captcha abort or timeout: %s", w.scripts[1])
+	}
+}
+
+func parsePublishForm(t *testing.T, js string) url.Values {
+	t.Helper()
+	start := strings.Index(js, `["`)
+	end := strings.Index(js, `"]`)
+	var arr []string
+	if start < 0 || end < start || json.Unmarshal([]byte(js[start:end+2]), &arr) != nil || len(arr) != 1 {
+		t.Fatalf("cannot parse bodyStr from publish script")
+	}
+	form, err := url.ParseQuery(arr[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return form
+}
+
+func TestPublishCommentMentionsUTF16AndRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// Leading/trailing whitespace is trimmed before computing UTF-16 offsets.
+	// Trimmed text: "👋 @阿🧈 和 @小明，快看"
+	// UTF-16 indices: 👋(0..2) ' '(2..3) @阿🧈(3..7) ' '(7..8) 和(8..9) ' '(9..10) @小明(10..13)
+	w := &fakeWeb{
+		replies: []string{
+			// Server omits text_extra in publish response; PublishComment fills local Links.
+			reply(`{"status_code":0,"comment":{"cid":"c10","text":"👋 @阿🧈 和 @小明，快看","create_time":1700000000,"user":{"nickname":"我"}}}`),
+		},
+		cookies: []Cookie{{Name: "sessionid", Value: "s"}},
+	}
+	c := &Client{}
+	c.SetWeb(w)
+
+	cm, err := c.PublishComment(PublishCommentReq{
+		VideoID: "v42",
+		Text:    "  👋 @阿🧈 和 @小明，快看  ",
+		Mentions: []PublishMention{
+			{UserID: "202", SecUID: "sec-ming", Nickname: "小明"},
+			{UserID: "101", SecUID: "sec-abu", Nickname: "阿🧈"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	form := parsePublishForm(t, w.scripts[0])
+	if got := form.Get("text"); got != "👋 @阿🧈 和 @小明，快看" {
+		t.Fatalf("text = %q", got)
+	}
+	rawExtra := form.Get("text_extra")
+	var gotExtras []publishTextExtra
+	if err := json.Unmarshal([]byte(rawExtra), &gotExtras); err != nil {
+		t.Fatalf("unmarshal text_extra %q: %v", rawExtra, err)
+	}
+	wantExtras := []publishTextExtra{
+		{Start: 3, End: 7, UserID: "101", SecUID: "sec-abu", Type: 0},
+		{Start: 10, End: 13, UserID: "202", SecUID: "sec-ming", Type: 0},
+	}
+	if !slices.Equal(gotExtras, wantExtras) {
+		t.Fatalf("text_extra = %+v, want %+v (raw=%s)", gotExtras, wantExtras, rawExtra)
+	}
+
+	// Verify round-trip decoding through Douyin's comment parser and optimistic Links.
+	var decoded []commentExtra
+	if err := json.Unmarshal([]byte(rawExtra), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	rt := (comment{Text: form.Get("text"), Extra: decoded}).comment()
+	for name, gotLinks := range map[string][]CommentLink{"round-trip": rt.Links, "returned": cm.Links} {
+		if len(gotLinks) != 2 {
+			t.Fatalf("%s links = %+v, want 2 mentions", name, gotLinks)
+		}
+		if gotLinks[0].Kind != CommentMention || gotLinks[0].Target != "sec-abu" || cm.Text[gotLinks[0].Start:gotLinks[0].End] != "@阿🧈" {
+			t.Fatalf("%s link[0] = %+v (%q)", name, gotLinks[0], cm.Text[gotLinks[0].Start:gotLinks[0].End])
+		}
+		if gotLinks[1].Kind != CommentMention || gotLinks[1].Target != "sec-ming" || cm.Text[gotLinks[1].Start:gotLinks[1].End] != "@小明" {
+			t.Fatalf("%s link[1] = %+v (%q)", name, gotLinks[1], cm.Text[gotLinks[1].Start:gotLinks[1].End])
+		}
+	}
+}
+
+func TestPublishCommentMentionsDuplicatesPrefixAndOrphanPruning(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	w := &fakeWeb{
+		replies: []string{
+			reply(`{"status_code":0,"comment":{"cid":"c11","text":"@小明 @小 和 @小明"}}`),
+			reply(`{"status_code":0,"comment":{"cid":"c12","text":"删掉了 @小"}}`),
+		},
+		cookies: []Cookie{{Name: "sessionid", Value: "s"}},
+	}
+	c := &Client{}
+	c.SetWeb(w)
+
+	// Prefix nickname ("小") listed before longer ("小明"), duplicate "@小明"
+	// where only 2 exist in text (3rd orphaned), plus edited/deleted "@已删".
+	if _, err := c.PublishComment(PublishCommentReq{
+		VideoID: "v42",
+		Text:    "@小明 @小 和 @小明",
+		Mentions: []PublishMention{
+			{UserID: "1", SecUID: "sec-short", Nickname: "小"},
+			{UserID: "2", SecUID: "sec-m1", Nickname: "小明"},
+			{UserID: "3", SecUID: "sec-m2", Nickname: "小明"},
+			{UserID: "4", SecUID: "sec-extra", Nickname: "小明"},
+			{UserID: "5", SecUID: "sec-del", Nickname: "已删"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	form1 := parsePublishForm(t, w.scripts[0])
+	var got []publishTextExtra
+	if err := json.Unmarshal([]byte(form1.Get("text_extra")), &got); err != nil {
+		t.Fatal(err)
+	}
+	// "@小明"(0..3) ' '(3..4) "@小"(4..6) ' '(6..7) '和'(7..8) ' '(8..9) "@小明"(9..12)
+	want := []publishTextExtra{
+		{Start: 0, End: 3, UserID: "2", SecUID: "sec-m1", Type: 0},
+		{Start: 4, End: 6, UserID: "1", SecUID: "sec-short", Type: 0},
+		{Start: 9, End: 12, UserID: "3", SecUID: "sec-m2", Type: 0},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("text_extra = %+v, want %+v", got, want)
+	}
+
+	// When the user edits "@小明" down to "@小", the orphaned mention is dropped
+	// and text_extra falls back to "[]".
+	if _, err := c.PublishComment(PublishCommentReq{
+		VideoID: "v42",
+		Text:    "删掉了 @小",
+		Mentions: []PublishMention{
+			{UserID: "2", SecUID: "sec-m1", Nickname: "小明"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	form2 := parsePublishForm(t, w.scripts[1])
+	if got := form2.Get("text_extra"); got != "[]" {
+		t.Fatalf("orphaned text_extra = %q, want []", got)
 	}
 }

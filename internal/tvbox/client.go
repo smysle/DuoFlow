@@ -102,7 +102,15 @@ func isDirectHost(host string) bool {
 // so a global-mode proxy cannot geo-block domestic sites.
 func overseasOnlyHost(host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	for _, d := range []string{"themoviedb.org", "tmdb.org"} {
+	for _, d := range []string{
+		"themoviedb.org",
+		"tmdb.org",
+		"every.film",
+		"wecollege.net",
+		"movy.sx",
+		"wyzie.io",
+		"subf2m.co",
+	} {
 		if host == d || strings.HasSuffix(host, "."+d) {
 			return true
 		}
@@ -595,9 +603,45 @@ func parseRequestByteRange(hdr string) (int64, int64) {
 type statusError struct {
 	Code int
 	Host string
+	// Blocked tells that the firewall in front of Host refused the address
+	// the request left from (firewallBlocked), not the request itself.
+	Blocked bool
 }
 
-func (e *statusError) Error() string { return fmt.Sprintf("tvbox: HTTP %d from %s", e.Code, e.Host) }
+func (e *statusError) Error() string {
+	if e.Blocked {
+		return fmt.Sprintf("tvbox: HTTP %d from %s (firewall block page)", e.Code, e.Host)
+	}
+	return fmt.Sprintf("tvbox: HTTP %d from %s", e.Code, e.Host)
+}
+
+func (e *statusError) Unwrap() error {
+	if e.Blocked {
+		return ErrFirewallBlocked
+	}
+	return nil
+}
+
+// newStatusError is the error of resp, a status >= 400 answering req. It
+// reads the body of a 403 from Cloudflare, which the caller drops anyway.
+func newStatusError(resp *http.Response, req *http.Request) *statusError {
+	return &statusError{Code: resp.StatusCode, Host: responseHost(resp, req), Blocked: firewallBlocked(resp)}
+}
+
+// firewallBlocked reports whether resp is Cloudflare refusing the client's
+// address: its block page (cf-error-details, as "Sorry, you have been
+// blocked" and "Access denied" carry), or a challenge only a browser passes
+// (cf-mitigated). A 403 the site behind it gives has neither.
+func firewallBlocked(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusForbidden || !strings.EqualFold(resp.Header.Get("Server"), "cloudflare") {
+		return false
+	}
+	if resp.Header.Get("Cf-Mitigated") != "" {
+		return true
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	return bytes.Contains(body, []byte("cf-error-details"))
+}
 
 func responseHost(resp *http.Response, req *http.Request) string {
 	if resp != nil && resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != "" {
@@ -775,7 +819,7 @@ func roundTrip(ctx context.Context, api *http.Client, method, target string, bod
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, "", &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
+		return nil, "", newStatusError(resp, req)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -1290,7 +1334,7 @@ func (c *Client) fetchDwnzControl(ctx context.Context, controlURL string, header
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, &statusError{Code: resp.StatusCode, Host: responseHost(resp, req)}
+		return "", nil, newStatusError(resp, req)
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))

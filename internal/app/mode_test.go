@@ -18,6 +18,7 @@ import (
 	"douyin/internal/bili"
 	"douyin/internal/dy"
 	"douyin/internal/hg"
+	livepkg "douyin/internal/live"
 	"douyin/internal/rr"
 	"douyin/internal/tvbox"
 	"douyin/internal/xm"
@@ -695,6 +696,114 @@ func TestBrandMenuQuits(t *testing.T) {
 	}
 }
 
+func TestSingleVisibleModeShowsBrandActionsDirectly(t *testing.T) {
+	a, tt := allModesApp(t)
+	for _, mode := range a.modes.shown() {
+		if mode != modeDouyin {
+			a.modes.hide(mode, true)
+		}
+	}
+	a.upd.found = &release{Version: "9.9.9"}
+	tt = newTesterSized(a, 960, 760)
+	tt.Frame()
+	tt.Frame()
+	quits := 0
+	a.quit = func() { quits++ }
+	a.brandMenuOpen = true
+	tt.Frame()
+	if _, found := tt.Find("切换模式"); found || a.brandMenuOpen {
+		t.Fatalf("single mode still shows the switcher: open=%v texts=%q", a.brandMenuOpen, tt.Texts())
+	}
+	split, hasSplit := tt.Find("分屏")
+	window, hasWindow := tt.Find("副屏独立窗口")
+	quit, hasQuit := tt.Find("退出 MyDouyin")
+	if !hasSplit || !hasWindow || !hasQuit || split.Y != window.Y || window.Y != quit.Y || split.X >= window.X || window.X >= quit.X {
+		t.Fatalf("expected three inline actions in order, got split=%+v window=%+v quit=%+v", split, window, quit)
+	}
+	assertSingleModeSearchFits(t, tt, quit)
+	if err := tt.Click("退出 MyDouyin"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if quits != 0 || !tt.HasText("确定退出 MyDouyin？") {
+		t.Fatalf("expected confirmation before quitting, got %d quits and texts %q", quits, tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if quits != 0 || a.quitConfirmOpen {
+		t.Fatalf("cancel: quit %d times, confirmation open %v", quits, a.quitConfirmOpen)
+	}
+	if err := tt.Click("退出 MyDouyin"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("退出"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if quits != 1 || a.quitConfirmOpen {
+		t.Fatalf("confirm: quit %d times, confirmation open %v", quits, a.quitConfirmOpen)
+	}
+
+	a.modes.hide(modeTikTok, false)
+	tt.Frame()
+	if _, found := tt.Find("切换模式"); !found {
+		t.Fatalf("switcher missing with two visible modes in the same group: %q", tt.Texts())
+	}
+	if _, found := tt.Find("退出 MyDouyin"); found {
+		t.Fatalf("quit action shown outside the multi-mode menu: %q", tt.Texts())
+	}
+}
+
+func assertSingleModeSearchFits(t *testing.T, tt *ui.Tester, lastAction ui.Rect) {
+	t.Helper()
+	search, hasSearch := tt.Access("搜索")
+	searchButton, hasSearchButton := tt.Find("搜索按钮")
+	pill, hasPill := tt.Find("有新版本 v9.9.9")
+	if !hasSearch || !hasSearchButton || !hasPill || search.Bounds.W < 120 ||
+		lastAction.X+lastAction.W > search.Bounds.X || searchButton.X+searchButton.W > pill.X {
+		t.Fatalf("single-mode top bar: action=%+v search=%+v search button=%+v update=%+v texts=%q", lastAction, search.Bounds, searchButton, pill, tt.Texts())
+	}
+}
+
+func TestSingleVisibleModeKeepsSplitExitInFirstActionSlot(t *testing.T) {
+	a, tt := allModesApp(t)
+	for _, mode := range a.modes.shown() {
+		if mode != modeDouyin {
+			a.modes.hide(mode, true)
+		}
+	}
+	tt = newTesterSized(a, 960, 760)
+	tt.Frame()
+	tt.Frame()
+	split, ok := tt.Find("分屏")
+	if !ok {
+		t.Fatalf("split action missing: %q", tt.Texts())
+	}
+
+	a.split.on = true
+	tt.Frame()
+	exit, hasExit := tt.Find("退出分屏")
+	window, hasWindow := tt.Find("弹出独立窗口")
+	if !hasExit || !hasWindow || exit.X != split.X || exit.X >= window.X {
+		t.Fatalf("split exit should take the original split slot, got exit=%+v window=%+v texts=%q", exit, window, tt.Texts())
+	}
+
+	a.split.detached = true
+	a.upd.found = &release{Version: "9.9.9"}
+	tt.Frame()
+	tt.Frame()
+	closeWindow, hasClose := tt.Find("关闭副窗")
+	dock, hasDock := tt.Find("收回分屏")
+	badge, hasBadge := tt.Find("副屏窗口")
+	if !hasClose || !hasDock || !hasBadge || closeWindow.X != split.X || closeWindow.X >= dock.X || dock.X >= badge.X {
+		t.Fatalf("detached actions: close=%+v dock=%+v badge=%+v texts=%q", closeWindow, dock, badge, tt.Texts())
+	}
+	assertSingleModeSearchFits(t, tt, badge)
+}
+
 func TestModeGroupsBrandMenuTabsAndMemory(t *testing.T) {
 	a, tt := allModesApp(t)
 
@@ -1079,4 +1188,232 @@ func TestMultiPluginVODGroupCyclingBrandMenuAndHideByStringID(t *testing.T) {
 	if !ok || !slices.Equal(vodAfter.modes, []appMode{modeRenren, modeTVBox, dpMode}) {
 		t.Fatalf("VOD group after hiding novavod = %+v", vodAfter.modes)
 	}
+}
+
+// #538: search and sub-pages across modes hide the top-left brandSwitcher, so
+// resting the pointer on the left edge slides out edgeDock while root
+// non-playing pages, modals, brandMenuOpen, and dockOff keep it closed.
+func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
+	a, tt := allModesApp(t)
+	a.picks.grid = true
+
+	dwell := func(x, y float32, d time.Duration) {
+		tt.Move(x, y)
+		tt.Frame()
+		tt.Advance(d)
+		tt.Frame()
+	}
+	resetPointer := func() {
+		dwell(600, 380, 500*time.Millisecond)
+	}
+
+	cases := []struct {
+		name       string
+		mode       appMode
+		enterRoot  func()
+		openSearch func()
+	}{
+		{
+			name:       "douyin",
+			mode:       modeDouyin,
+			enterRoot:  func() { a.root(a.picks) },
+			openSearch: func() { a.open(&page{title: "搜索：猫", query: "猫", grid: true, done: true}) },
+		},
+		{
+			name: "tiktok",
+			mode: modeTikTok,
+			enterRoot: func() {
+				a.ttFollow = &page{title: "关注", grid: true, done: true}
+				a.root(a.ttFollow)
+			},
+			openSearch: func() { a.open(&page{title: "搜索：cat", query: "cat", grid: true, done: true}) },
+		},
+		{
+			name:       "hongguo",
+			mode:       modeHongguo,
+			enterRoot:  func() { a.hgSelectRoot(hgRootDiscover) },
+			openSearch: func() { a.hgSearch("测试") },
+		},
+		{
+			name:       "bili",
+			mode:       modeBili,
+			enterRoot:  func() { a.biliSelectRoot(biliRootHome) },
+			openSearch: func() { a.biliSearch("测试") },
+		},
+		{
+			name:       "youtube",
+			mode:       modeYouTube,
+			enterRoot:  func() { a.ytSelectRoot(ytRootHome) },
+			openSearch: func() { a.ytSearch("test") },
+		},
+		{
+			name:       "renren",
+			mode:       modeRenren,
+			enterRoot:  func() { a.rrSelectRoot(rrRootHome) },
+			openSearch: func() { a.rrSearch("测试") },
+		},
+		{
+			name:       "mytv",
+			mode:       modeTVBox,
+			enterRoot:  func() { a.tvSelectRoot(tvRootDiscover) },
+			openSearch: func() { a.tvSearch("测试") },
+		},
+		{
+			name:       "fanqie",
+			mode:       modeFanqie,
+			enterRoot:  func() { a.fqSelectRoot(fqRootShelf) },
+			openSearch: func() { a.fqSearch("测试") },
+		},
+		{
+			name:       "ximalaya",
+			mode:       modeXimalaya,
+			enterRoot:  func() { a.xmSelectRoot(xmRootRecommend) },
+			openSearch: func() { a.xmSearch("测试") },
+		},
+		{
+			name:       "plugin",
+			mode:       pluginMode("dongpian"),
+			enterRoot:  func() { a.pluginSelectRootFor(a.activePlugin(), pluginRootHome) },
+			openSearch: func() { a.pluginSearchFor(a.activePlugin(), "测试") },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a.switchMode(tc.mode)
+			tc.enterRoot()
+			resetPointer()
+			tt.Frame()
+
+			if a.showsPlayer() {
+				t.Fatalf("%s root unexpectedly reported showsPlayer=true", tc.name)
+			}
+			if _, ok := tt.Find("切换模式"); !ok {
+				t.Fatalf("%s root missing brandSwitcher: %q", tc.name, tt.Texts())
+			}
+			dwell(2, 380, 200*time.Millisecond)
+			if a.edge.open {
+				t.Fatalf("%s non-playing root unexpectedly opened edgeDock", tc.name)
+			}
+			resetPointer()
+
+			tc.openSearch()
+			tt.Frame()
+			if a.showsPlayer() {
+				t.Fatalf("%s search unexpectedly reported showsPlayer=true", tc.name)
+			}
+			if _, ok := tt.Find("切换模式"); ok {
+				t.Fatalf("%s search page still rendered brandSwitcher", tc.name)
+			}
+			dwell(2, 380, 200*time.Millisecond)
+			if !a.edge.open {
+				t.Fatalf("%s search page did not open edgeDock on left-edge dwell", tc.name)
+			}
+			if _, ok := tt.Find("切换到 MyHongguo"); !ok {
+				t.Fatalf("%s search edgeDock missing mode tile: %q", tc.name, tt.Texts())
+			}
+			resetPointer()
+			if a.edge.open {
+				t.Fatalf("%s search edgeDock stayed open after pointer moved away", tc.name)
+			}
+		})
+	}
+
+	t.Run("live search keeps brandSwitcher and fullscreen offers edgeDock", func(t *testing.T) {
+		a.switchMode(modeLive)
+		resetPointer()
+		l := a.ensureLive()
+		l.discoverOpen = true
+		l.discoverKeyword = "测试"
+		tt.Frame()
+		if _, ok := tt.Find("切换模式"); !ok {
+			t.Fatalf("live sidebar search missing brandSwitcher: %q", tt.Texts())
+		}
+		dwell(2, 380, 200*time.Millisecond)
+		if a.edge.open {
+			t.Fatal("idle live page with visible brandSwitcher unexpectedly opened edgeDock")
+		}
+		resetPointer()
+
+		l.cells[0].platform = livepkg.PlatformDouyu
+		l.cells[0].roomID = "288016"
+		a.setFullScreen(true)
+		tt.Frame()
+		if _, ok := tt.Find("切换模式"); ok {
+			t.Fatal("live fullscreen unexpectedly showed brandSwitcher")
+		}
+		dwell(2, 380, 200*time.Millisecond)
+		if !a.edge.open {
+			t.Fatal("live fullscreen did not open edgeDock on left-edge dwell")
+		}
+		resetPointer()
+		l.cells[0].platform = ""
+		l.cells[0].roomID = ""
+		a.setFullScreen(false)
+	})
+
+	t.Run("douyin mine sub-page without brandSwitcher offers edgeDock", func(t *testing.T) {
+		a.switchMode(modeDouyin)
+		a.mine = map[string]*page{"喜欢": {title: "喜欢", grid: true, done: true}}
+		a.root(a.picks)
+		a.showMine("喜欢")
+		resetPointer()
+		tt.Frame()
+		if _, ok := tt.Find("切换模式"); ok {
+			t.Fatal("douyin mine opened from another page unexpectedly showed brandSwitcher")
+		}
+		dwell(2, 380, 200*time.Millisecond)
+		if !a.edge.open {
+			t.Fatal("douyin mine without brandSwitcher did not open edgeDock")
+		}
+		resetPointer()
+	})
+
+	t.Run("search edgeDock switches modes and respects dockOff modals brandMenu", func(t *testing.T) {
+		a.switchMode(modeFanqie)
+		a.fqSearch("三体")
+		resetPointer()
+		tt.Frame()
+
+		for name, toggle := range map[string]func(bool){
+			"dockOff":       func(on bool) { a.dockOff = on },
+			"settingsModal": func(on bool) { a.settingsOpen = on },
+			"brandMenu":     func(on bool) { a.brandMenuOpen = on },
+		} {
+			toggle(true)
+			dwell(2, 380, 250*time.Millisecond)
+			open := a.edge.open
+			toggle(false)
+			resetPointer()
+			if open {
+				t.Fatalf("search edgeDock opened while %s was active", name)
+			}
+		}
+
+		// Fanqie reader offers edgeDock unless the left TOC drawer is open over the edge.
+		a.fq.stack = append(a.fq.stack, &fqPage{kind: fqPageReader, title: "阅读"})
+		tt.Frame()
+		dwell(2, 380, 200*time.Millisecond)
+		if !a.edge.open {
+			t.Fatal("fanqie reader did not open edgeDock")
+		}
+		a.fq.reader.tocOpen = true
+		tt.Frame()
+		if a.edge.open {
+			t.Fatal("fanqie reader TOC drawer did not dismiss edgeDock")
+		}
+		a.fq.reader.tocOpen = false
+		a.fqPop()
+		resetPointer()
+
+		// Clicking a tile in search-page edgeDock switches mode and closes the dock.
+		dwell(2, 380, 200*time.Millisecond)
+		if err := tt.Click("切换到 MyHongguo"); err != nil {
+			t.Fatalf("click mode from search edgeDock: %v", err)
+		}
+		tt.Frame()
+		if a.mode != modeHongguo || a.edge.open {
+			t.Fatalf("after clicking mode from search edgeDock: mode=%v open=%v", a.mode, a.edge.open)
+		}
+	})
 }

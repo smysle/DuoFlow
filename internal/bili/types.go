@@ -293,6 +293,9 @@ type Video struct {
 	// Link is the page of a 关注动态 post that is no video (图文), opened in
 	// the browser; "" for a video, which plays.
 	Link string
+	// Dynamic holds the full text, images, and optional forwarded post when
+	// this item came from a Bilibili dynamic feed.
+	Dynamic *DynamicPost
 	// PayBadge marks a video that plays in full only to some viewers, as
 	// bilibili.com labels it: "充电专属" (UP 主充电), "付费" (UGC 付费) or
 	// "付费合集"; "" for a free video or a list that does not say.
@@ -511,13 +514,34 @@ type HotWord struct {
 
 // --- Phase 3 Types: Dynamic, Library, Space, Live, and PGC ---
 
+// DynamicPost holds the full body, pictures, and forwarded content of one
+// Bilibili dynamic feed post.
+type DynamicPost struct {
+	ID           string
+	Kind         string // "draw", "word", "forward"
+	Title        string
+	Text         string
+	Topic        string
+	Pictures     []string
+	ForwardText  string
+	OrigAuthor   Author
+	OrigTitle    string
+	OrigText     string
+	OrigPictures []string
+	OrigBVID     string
+	OrigCover    string
+	OrigLink     string
+}
+
 // DynamicQuery picks a page of 关注动态: from Offset on, every post that
 // makes a card (All, 综合) or videos only (视频), of one followed uploader
-// when MID is set.
+// when MID is set. IncludeText also retains text-only posts (DYNAMIC_TYPE_WORD)
+// and forwarded text posts when All is true.
 type DynamicQuery struct {
-	Offset string
-	All    bool
-	MID    int64
+	Offset      string
+	All         bool
+	IncludeText bool
+	MID         int64
 }
 
 // DynamicUp is a followed uploader of 动态's side panel; Updated when they
@@ -753,6 +777,7 @@ type Service interface {
 	Related(ctx context.Context, bvid string) ([]Video, error)
 	PlayURL(ctx context.Context, bvid string, cid int64, qn int) (Playback, error)
 	Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]Danmaku, error)
+	VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error)
 	Comments(ctx context.Context, aid int64, offset string, sortMode int) (CommentPage, error)
 	Replies(ctx context.Context, aid, rootRPID int64, page int) (CommentPage, error)
 	FetchImage(ctx context.Context, rawURL string) ([]byte, error)

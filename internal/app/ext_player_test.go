@@ -18,6 +18,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/bili"
+	"douyin/internal/dy"
 	"douyin/internal/hg"
 	"douyin/internal/media"
 	"douyin/internal/rr"
@@ -593,4 +594,255 @@ func extFits(t *testing.T, tt *ui.Tester, timed bool) {
 			}
 		}
 	}
+}
+
+// #546: composable TV picture enhancement flags (super resolution, picture
+// enhancement, 60/90/120fps and SVP 4 interpolation) merge cleanly without
+// conflicting flags, respect OS capabilities, and only attach to mpv.
+func TestComposeExtEnhanceArgs(t *testing.T) {
+	t.Parallel()
+	if got := composeExtEnhanceArgs("windows", extEnhance{}); len(got) != 0 {
+		t.Fatalf("zero enhance = %q, want empty", got)
+	}
+	if got := composeExtEnhanceArgs("darwin", extEnhance{Upscale: "bogus", Picture: "bad", Interp: "240"}); len(got) != 0 {
+		t.Fatalf("invalid enhance = %q, want empty", got)
+	}
+
+	for _, fps := range []string{"60", "90", "120"} {
+		got := composeExtEnhanceArgs("darwin", extEnhance{Upscale: "hq", Picture: "vivid", Interp: fps})
+		want := []string{
+			"--vo=gpu-next",
+			"--scale=ewa_lanczossharp", "--cscale=ewa_lanczossharp", "--dscale=mitchell",
+			"--sharpen=0.25", "--contrast=4", "--saturation=8", "--deband=yes",
+			"--video-sync=display-resample", "--interpolation", "--tscale=oversample", "--display-fps-override=" + fps,
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("darwin hq+vivid+%sfps:\ngot  %q\nwant %q", fps, got, want)
+		}
+	}
+
+	winMerged := composeExtEnhanceArgs("windows", extEnhance{Upscale: "rtx", Picture: "rtx_hdr", Interp: "120"})
+	wantWinMerged := []string{
+		"--vo=gpu-next",
+		"--hwdec=d3d11va", "--gpu-api=d3d11",
+		"--vf=d3d11vpp=scale=2:scaling-mode=nvidia:nvidia-true-hdr",
+		"--video-sync=display-resample", "--interpolation", "--tscale=oversample", "--display-fps-override=120",
+	}
+	if !slices.Equal(winMerged, wantWinMerged) {
+		t.Fatalf("windows rtx+rtx_hdr+120:\ngot  %q\nwant %q", winMerged, wantWinMerged)
+	}
+
+	winSVP := composeExtEnhanceArgs("windows", extEnhance{Upscale: "rtx", Interp: "svp"})
+	if !slices.Contains(winSVP, "--hwdec=d3d11va-copy") || slices.Contains(winSVP, "--hwdec=auto-copy") || !slices.Contains(winSVP, "--input-ipc-server=mpvpipe") {
+		t.Fatalf("windows rtx+svp should use d3d11va-copy and mpvpipe, got %q", winSVP)
+	}
+
+	macRTX := composeExtEnhanceArgs("darwin", extEnhance{Upscale: "rtx", Picture: "rtx_hdr", Interp: "svp"})
+	for _, flag := range macRTX {
+		if strings.Contains(flag, "d3d11") {
+			t.Fatalf("macOS must omit d3d11 flags: %q", macRTX)
+		}
+	}
+	if !slices.Contains(macRTX, "--input-ipc-server=/tmp/mpvsocket") {
+		t.Fatalf("macOS svp missing /tmp/mpvsocket: %q", macRTX)
+	}
+
+	// Non-mpv players keep only manual args, never mpv-specific enhancement flags.
+	a := &app{}
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{
+		{ID: "vlc", Name: "VLC", Path: "/usr/bin/vlc"},
+		{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"},
+	}, true
+	a.ext.id = "vlc"
+	a.ext.args = "--fullscreen"
+	a.ext.enhance = extEnhance{Upscale: "hq", Picture: "cinema", Interp: "90"}
+	p, ok := a.extPlayer()
+	if !ok || !slices.Equal(p.Args, []string{"--fullscreen"}) {
+		t.Fatalf("vlc player args = %q (ok=%v), want [--fullscreen]", p.Args, ok)
+	}
+	a.ext.id = "mpv"
+	p, ok = a.extPlayer()
+	if !ok || !slices.Contains(p.Args, "--display-fps-override=90") || p.Args[len(p.Args)-1] != "--fullscreen" {
+		t.Fatalf("mpv player args = %q (ok=%v), want enhance args before --fullscreen", p.Args, ok)
+	}
+}
+
+// #546: TV enhancement choices in Settings persist to settings.json and
+// compose into mpv launch arguments without breaking manual 启动参数.
+func TestExtEnhanceSettingsPersistenceAndMpvArgs(t *testing.T) {
+	t.Parallel()
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
+	a.loadSettings(cfgPath)
+	a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}, true
+	tt := newTester(a)
+
+	a.openSettings(settingsWatch)
+	tt.Frame()
+	if err := tt.Click("外部播放器高级选项（4K 超分 / 插帧）"); err != nil {
+		t.Fatalf("expand ext-adv: %v", err)
+	}
+	tt.Frame()
+	// Scroll the settings body down enough to bring the three TV enhancement rows into view.
+	for range 3 {
+		tt.Scroll(640, 420, 0, 100)
+		tt.Frame()
+	}
+	for _, label := range []string{"画质超分", "清晰增强", "120 帧"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %q: %v; texts=%q", label, err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	want := extEnhance{Upscale: "hq", Picture: "vivid", Interp: "120"}
+	if a.ext.enhance != want {
+		t.Fatalf("a.ext.enhance = %+v, want %+v", a.ext.enhance, want)
+	}
+	if a.saved.ExtEnhance != want {
+		t.Fatalf("saved.ExtEnhance = %+v, want %+v", a.saved.ExtEnhance, want)
+	}
+	flushTestSettings(t, a)
+
+	reloaded := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
+	reloaded.loadSettings(cfgPath)
+	if reloaded.ext.enhance != want {
+		t.Fatalf("reloaded.ext.enhance = %+v, want %+v", reloaded.ext.enhance, want)
+	}
+}
+
+// #546: Douyin short videos (VOD, local file, live room) expose 外部播放 on the
+// player control bar, hand off with composed mpv enhancement flags, pause the
+// built-in player, and hide the button on image albums.
+func TestDouyinHandoffVODLocalLiveAndAlbum(t *testing.T) {
+	t.Parallel()
+	t.Run("vod_with_enhance_and_fit", func(t *testing.T) {
+		p := stub("推荐", 1)
+		p.list[0].v.Desc = "航拍延时测试\n第二行简介"
+		p.list[0].v.Author = "航拍君"
+		p.list[0].v.PlayURL = "https://cdn.douyin.example/v1080.mp4"
+		p.list[0].v.Qualities = []dy.Quality{{Name: "1080P", URL: "https://cdn.douyin.example/v1080.mp4", BackupURLs: []string{"https://bak.douyin.example/v1080.mp4"}}}
+		p.list[0].vp = &fakeHGVideoPlayer{playing: true}
+		p.list[0].resume = 42 * time.Second
+		p.list[0].v.Duration = 90 * time.Second
+
+		a := withRoots(&app{pages: []*page{p}, quality: "1080P", posted: make(chan func(), 16)})
+		a.ext.enhance = extEnhance{Upscale: "hq", Picture: "vivid", Interp: "60"}
+		h := recordHandoffs(a)
+		tt := newTester(a)
+		tt.SetSize(1400, 760)
+		tt.Move(700, 400)
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+		tt.Frame()
+		extFits(t, tt, true)
+
+		got := h.click(t, a, tt, 1)
+		if got.src != "https://cdn.douyin.example/v1080.mp4" || !got.vod {
+			t.Fatalf("handoff src=%q vod=%v", got.src, got.vod)
+		}
+		if !slices.Equal(got.opts.FallbackSources, []string{"https://bak.douyin.example/v1080.mp4"}) {
+			t.Fatalf("fallback sources = %q", got.opts.FallbackSources)
+		}
+		if got.opts.Headers["Referer"] != videoHeaders["Referer"] {
+			t.Fatalf("headers = %v", got.opts.Headers)
+		}
+		wantPrefix := append([]string{"--start=42"}, composeExtEnhanceArgs(runtime.GOOS, a.ext.enhance)...)
+		wantArgs := append(wantPrefix, "--force-media-title=航拍延时测试", "--", "http://127.0.0.1:5000/s/tok0/stream.m3u8")
+		if !slices.Equal(got.args, wantArgs) {
+			t.Fatalf("mpv args:\ngot  %q\nwant %q", got.args, wantArgs)
+		}
+		if !a.paused {
+			t.Fatal("built-in Douyin player did not pause on external handoff")
+		}
+	})
+
+	t.Run("local_file_direct_without_proxy", func(t *testing.T) {
+		localFile := filepath.Join(t.TempDir(), "clip.mp4")
+		localHTTP := "http://127.0.0.1:41234/local/clip.mp4"
+		p := stub("本地", 1)
+		p.list[0].v = dy.Video{ID: localIDPrefix + localFile, PlayURL: localHTTP, Duration: 60 * time.Second}
+		p.list[0].vp = &fakeHGVideoPlayer{playing: true}
+		p.list[0].resume = 15 * time.Second
+
+		a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+		a.ext.players, a.ext.scanned = []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}, true
+		var (
+			mu          sync.Mutex
+			proxyCalled bool
+			launchedURL string
+			launchedArg []string
+		)
+		a.exposeStream = func(context.Context, string, media.StreamOptions, bool) (string, func(), error) {
+			mu.Lock()
+			proxyCalled = true
+			mu.Unlock()
+			return "", nil, errors.New("unexpected proxy")
+		}
+		a.launchExternalPlayer = func(pl tvbox.ExternalPlayer, u, title string, _ map[string]string) error {
+			_, args, err := tvbox.BuildExternalPlayerArgs(pl, u, title, nil)
+			mu.Lock()
+			launchedURL, launchedArg = u, args
+			mu.Unlock()
+			return err
+		}
+		tt := newTester(a)
+		a.dyHandoff()
+		waitUntil(t, a, tt, "local mpv launched", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return launchedURL != ""
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		if proxyCalled {
+			t.Fatal("local file should bypass loopback HTTP proxy")
+		}
+		if launchedURL != localHTTP {
+			t.Fatalf("launchedURL = %q, want %q", launchedURL, localHTTP)
+		}
+		if !slices.Contains(launchedArg, "--start=15") || !slices.Contains(launchedArg, "--force-media-title=clip.mp4") {
+			t.Fatalf("unexpected local args: %q", launchedArg)
+		}
+	})
+
+	t.Run("live_room_and_album_hidden", func(t *testing.T) {
+		p := stub("直播", 2)
+		p.list[0].v = dy.Video{
+			ID: "live1", Author: "测试主播",
+			Live: &dy.Live{
+				RoomID: "1001", Viewers: "1.2万",
+				HLS: "https://pull.douyin.example/room1001.m3u8",
+			},
+		}
+		p.list[0].vp = &fakeHGVideoPlayer{playing: true}
+		p.list[1].v = dy.Video{ID: "alb1", Author: "图文作者", Album: &dy.PhotoAlbum{Photos: []dy.Photo{{URL: "https://img.example/1.jpg"}}}}
+
+		a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+		h := recordHandoffs(a)
+		tt := newTester(a)
+		tt.SetSize(1400, 760)
+		got := h.click(t, a, tt, 1)
+		if got.src != "https://pull.douyin.example/room1001.m3u8" || got.vod {
+			t.Fatalf("live handoff src=%q vod=%v", got.src, got.vod)
+		}
+		if got.opts.Headers["Referer"] != liveHeaders["Referer"] {
+			t.Fatalf("live headers = %v", got.opts.Headers)
+		}
+		wantMpv(t, got.args, "", "测试主播 直播", "http://127.0.0.1:5000/s/tok0/stream.m3u8")
+
+		// Switch to image album: external video handoff button must not appear.
+		p.idx = 1
+		a.paused = false
+		tt.Move(700, 400)
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+		tt.Frame()
+		if _, ok := tt.Access("用 mpv 打开"); ok {
+			t.Fatal("image album should not show 外部播放 button")
+		}
+		a.dyHandoff()
+		if len(h.calls) != 1 {
+			t.Fatalf("dyHandoff on album triggered handoff: %d calls", len(h.calls))
+		}
+	})
 }

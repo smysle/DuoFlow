@@ -43,6 +43,7 @@ func contractFixtures() map[string]any {
 	settings := defaultSettings
 	settings.DanmakuBlock = []string{"剧透"}
 	settings.PreferredQuality = "1080P"
+	settings.HideDouyinPicks = true
 	settings.HiddenModes = []Mode{ModeTikTok}
 	settings.NewModesDisabled = true
 	settings.KnownModes = append([]Mode(nil), AllModes...)

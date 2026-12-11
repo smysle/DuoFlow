@@ -76,6 +76,7 @@ func (a *app) fqSyncAuthTransition(f *fqApp) {
 			st.syncing = false
 			st.resyncAfterWrite = false
 			st.syncGen++
+			f.videoHydrateTried = nil
 		}
 	case auth.Expired:
 		// Preserve explicit session-expired error banner so the user sees why sync stopped,
@@ -95,6 +96,7 @@ func (a *app) fqSyncAuthTransition(f *fqApp) {
 			st.syncing = false
 			st.resyncAfterWrite = false
 			st.syncGen++
+			f.videoHydrateTried = nil
 		}
 	}
 }
@@ -162,6 +164,9 @@ func (a *app) fqSyncCloudShelf(manual bool) {
 			}
 			st.syncing = false
 			f.reloadLocal()
+			if a.hg != nil {
+				a.hg.trackRev++
+			}
 			if err != nil {
 				if errors.Is(err, fq.ErrSessionExpired) {
 					st.err = "登录态已过期，请重新登录"
@@ -172,6 +177,7 @@ func (a *app) fqSyncCloudShelf(manual bool) {
 				}
 				return
 			}
+			a.fqMaybeHydrateVideoFavorites(f)
 			st.lastSyncAt = fqShelfNow(f)
 			if manual {
 				f.progressSync.dismissed = nil
@@ -354,13 +360,19 @@ func (a *app) fqShelfSyncBanner(c *ui.Context, f *fqApp, inset float32) {
 			if !st.syncing {
 				onRetry = func() { a.fqSyncCloudShelf(true) }
 			}
+			hasMeta := strings.Contains(st.warning, "multidetail:") || strings.Contains(st.warning, "simple/info:")
+			hasHist := strings.Contains(st.warning, "read_history:")
+			hasVideo := strings.Contains(st.warning, "video_shelf:")
 			warnMsg := fmt.Sprintf("云书架部分元数据加载失败：%s", st.warning)
-			if strings.Contains(st.warning, "read_history:") {
-				if strings.Contains(st.warning, "multidetail:") || strings.Contains(st.warning, "simple/info:") {
-					warnMsg = fmt.Sprintf("云书架及阅读进度部分同步失败：%s", st.warning)
-				} else {
-					warnMsg = fmt.Sprintf("云端阅读进度同步失败：%s", st.warning)
-				}
+			switch {
+			case hasVideo && !hasMeta && !hasHist:
+				warnMsg = fmt.Sprintf("云端漫剧收藏同步失败：%s", st.warning)
+			case hasVideo:
+				warnMsg = fmt.Sprintf("云书架及漫剧收藏部分同步失败：%s", st.warning)
+			case hasHist && hasMeta:
+				warnMsg = fmt.Sprintf("云书架及阅读进度部分同步失败：%s", st.warning)
+			case hasHist:
+				warnMsg = fmt.Sprintf("云端阅读进度同步失败：%s", st.warning)
 			}
 			a.fqErrorBanner(c, "shelf-sync-warn", tl(warnMsg), onRetry)
 		})

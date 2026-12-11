@@ -63,7 +63,24 @@ public final class AppStore: ObservableObject {
     /// Monotonically incremented whenever `destination` is pushed, replaced, or handed off
     /// so SwiftUI player/detail/reader stages never reuse stale `@State` across transitions.
     @Published public private(set) var destinationTransitionID: Int = 0
-    @Published public var loginSheet: LoginSheetRequest?
+    @Published public var loginSheet: LoginSheetRequest? {
+        didSet {
+            if loginSheet != nil, activeDynamicPost != nil {
+                activeDynamicPost = nil
+            }
+        }
+    }
+    @Published public var activeDynamicPost: MediaCard? {
+        didSet {
+            if activeDynamicPost != nil {
+                activeDynamicPostToken = UUID()
+                if loginSheet != nil {
+                    loginSheet = nil
+                }
+            }
+        }
+    }
+    @Published public private(set) var activeDynamicPostToken = UUID()
     @Published public var pendingCrashReport: CoreCrashReport?
 
     public let toastState = ToastHostState()
@@ -93,6 +110,9 @@ public final class AppStore: ObservableObject {
     private var deferredSuspendBgTask: BackgroundTaskHandle?
     private var inlineSettingsTask: Task<Void, Never>?
     private var delayedHistoryRefreshTask: Task<Void, Never>?
+    private var hongguoCloudSyncTask: Task<Void, Never>?
+    private var hongguoCloudSyncGeneration: UInt64 = 0
+    private var lastHongguoCloudSyncAt: Date?
     private var lastConfirmedSettings: CoreSettings = CoreSettings()
     private var isCoreSuspended = false
     private var isInBackground = false
@@ -102,6 +122,7 @@ public final class AppStore: ObservableObject {
 
     private static let lastModeKey = "duoflow.ios.lastMode"
     private static let groupMemoryKey = "duoflow.ios.groupMemory"
+    private static let hongguoCloudSyncCooldownSec: TimeInterval = 45
 
     public init() {
         let defaults = UserDefaults.standard
@@ -299,6 +320,9 @@ public final class AppStore: ObservableObject {
 
         if let auth = try? await authTask {
             authStatus = auth
+            if auth.modes[CoreMode.hongguo.id]?.signedIn == true {
+                triggerHongguoCloudSync(force: true)
+            }
         }
         if let comp = try? await compTask {
             companionStatus = comp
@@ -354,10 +378,75 @@ public final class AppStore: ObservableObject {
             || previous.tiktokRegion != newSettings.tiktokRegion
             || previous.skipLive != newSettings.skipLive {
             feedCache.invalidateAll()
-        } else if previous.tvboxUseProxy != newSettings.tvboxUseProxy {
-            feedCache.invalidate(mode: .tvbox)
+        } else {
+            if previous.tvboxUseProxy != newSettings.tvboxUseProxy {
+                feedCache.invalidate(mode: .tvbox)
+            }
+            if previous.hideDouyinPicks != newSettings.hideDouyinPicks {
+                if newSettings.hideDouyinPicks {
+                    feedCache.clearSelectedChannelIfMatches(mode: .douyin, channelId: "picks", fallback: "recommend")
+                }
+                feedCache.invalidate(mode: .douyin)
+            }
         }
         showToast("设置已保存")
+    }
+
+    /// Triggers background two-way Hongguo cloud sync (`POST /api/v1/hongguo/sync`), then refreshes
+    /// watch history and the active Hongguo `track` tab if currently displayed.
+    public func triggerHongguoCloudSync(force: Bool = false) {
+        guard let client, !isCoreSuspended, authStatus.modes[CoreMode.hongguo.id]?.signedIn == true else { return }
+        if !force {
+            if hongguoCloudSyncTask != nil { return }
+            if let last = lastHongguoCloudSyncAt,
+               Date().timeIntervalSince(last) < Self.hongguoCloudSyncCooldownSec {
+                return
+            }
+        } else {
+            hongguoCloudSyncTask?.cancel()
+        }
+        hongguoCloudSyncGeneration &+= 1
+        let gen = hongguoCloudSyncGeneration
+        hongguoCloudSyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.hongguoCloudSyncGeneration == gen {
+                    self.hongguoCloudSyncTask = nil
+                }
+            }
+            guard (try? await client.syncHongguo()) != nil, !Task.isCancelled, let self else { return }
+            guard self.hongguoCloudSyncGeneration == gen,
+                  !self.isCoreSuspended,
+                  self.authStatus.modes[CoreMode.hongguo.id]?.signedIn == true else {
+                return
+            }
+            self.lastHongguoCloudSyncAt = Date()
+            self.historyRefreshToken &+= 1
+            if self.currentMode == .hongguo && self.feedCache.selectedChannel(for: .hongguo)?.id == "track" {
+                await self.feedCache.refreshFeed(mode: .hongguo, channelId: "track", client: client)
+            }
+        }
+    }
+
+    public func notifyHistoryMutated(source: CoreMode?, id: String?) {
+        if let source, let id {
+            if source == .hongguo {
+                feedCache.removeItems(
+                    mode: .hongguo,
+                    channelId: "track",
+                    requiredFilter: (key: "track", value: "recent")
+                ) { $0.id == id }
+            }
+        } else {
+            feedCache.removeItems(
+                mode: .hongguo,
+                channelId: "track",
+                requiredFilter: (key: "track", value: "recent")
+            ) { _ in true }
+        }
+    }
+
+    public func notifyHistoryChangedFromFeed() {
+        historyRefreshToken &+= 1
     }
 
     public func saveInlineSettings(_ updated: CoreSettings) {
@@ -412,18 +501,39 @@ public final class AppStore: ObservableObject {
             modeInfos = modes
         }
         if let auth = try? await authTask {
+            let wasSignedIn = authStatus.modes[CoreMode.hongguo.id]?.signedIn == true
             authStatus = auth
+            let isSignedIn = auth.modes[CoreMode.hongguo.id]?.signedIn == true
+            if !wasSignedIn && isSignedIn {
+                triggerHongguoCloudSync(force: true)
+            } else if !isSignedIn {
+                hongguoCloudSyncGeneration &+= 1
+                hongguoCloudSyncTask?.cancel()
+                hongguoCloudSyncTask = nil
+                lastHongguoCloudSyncAt = nil
+            }
         }
         if let comp = try? await compTask {
             companionStatus = comp
         }
         if let loadedSettings = try? await settingsTask {
-            let proxyChanged = loadedSettings.proxyUrl != settings.proxyUrl
+            let previousConfirmed = lastConfirmedSettings
+            let previousSettings = settings
+            let proxyChanged = loadedSettings.proxyUrl != previousConfirmed.proxyUrl
+                || loadedSettings.proxyUrl != previousSettings.proxyUrl
+            let picksVisibilityChanged = loadedSettings.hideDouyinPicks != previousConfirmed.hideDouyinPicks
+                || loadedSettings.hideDouyinPicks != previousSettings.hideDouyinPicks
             settings = loadedSettings
             lastConfirmedSettings = loadedSettings
             playbackController?.applySettings(loadedSettings)
             if proxyChanged {
                 applyEffectiveWebViewProxy()
+            }
+            if loadedSettings.hideDouyinPicks {
+                feedCache.clearSelectedChannelIfMatches(mode: .douyin, channelId: "picks", fallback: "recommend")
+            }
+            if picksVisibilityChanged && !invalidateAllFeeds && invalidateMode != .douyin {
+                feedCache.invalidate(mode: .douyin)
             }
             reconcileCurrentMode()
         }
@@ -455,6 +565,9 @@ public final class AppStore: ObservableObject {
     }
 
     public func pushDestination(_ next: AppDestination) {
+        if activeDynamicPost != nil {
+            activeDynamicPost = nil
+        }
         if isPlayerDestination(next) {
             suspendedPiPDestination = nil
         } else if isPlayerDestination(destination) {
@@ -483,6 +596,9 @@ public final class AppStore: ObservableObject {
     }
 
     public func openSettingsTab() {
+        if activeDynamicPost != nil {
+            activeDynamicPost = nil
+        }
         handleExitingPlayerDestination()
         destinationStack.removeAll()
         destinationTransitionID &+= 1
@@ -517,7 +633,7 @@ public final class AppStore: ObservableObject {
         queue: [MediaCard],
         modeInfos: [ModeInfo]
     ) -> AppDestination? {
-        if card.isReservationOnly || card.isUserCard {
+        if card.isReservationOnly || card.isUserCard || card.isDynamicPostCard {
             return nil
         }
 
@@ -544,14 +660,26 @@ public final class AppStore: ObservableObject {
         // Live rooms (ModeLive / Douyin Live / Bili Live / YouTube Live / IPTV):
         if card.isLive || card.source == .live {
             let req = PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
-            let liveQueue = queue.filter { $0.source == card.source && ($0.isLive || $0.source == .live) && !$0.isFolder }
+            let liveQueue = queue.filter {
+                $0.source == card.source
+                    && ($0.isLive || $0.source == .live)
+                    && !$0.isFolder
+                    && !$0.isUserCard
+                    && !$0.isDynamicPostCard
+            }
             return .longPlayer(card: card, initialRequest: req, queue: liveQueue, startAtSec: nil)
         }
 
         // Douyin & TikTok non-live videos (including landscape Douyin clips): stay in ShortFeedStage.
         if card.source == .douyin || card.source == .tiktok {
             let filtered = queue.filter {
-                $0.source == card.source && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
+                $0.source == card.source
+                    && !$0.isLive
+                    && !$0.isReservationOnly
+                    && !$0.isFolder
+                    && !$0.isUserCard
+                    && !$0.isDynamicPostCard
+                    && $0.totalEpisodes <= 1
             }
             let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
@@ -579,11 +707,15 @@ public final class AppStore: ObservableObject {
         if card.source == .youtube {
             let req = PlayRequest(source: .youtube, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
             if card.isVertical {
-                let shortsQueue = queue.filter { $0.source == .youtube && $0.isVertical && !$0.isLive }
+                let shortsQueue = queue.filter {
+                    $0.source == .youtube && $0.isVertical && !$0.isLive && !$0.isUserCard && !$0.isDynamicPostCard
+                }
                 let selection = resolveQueueSelection(for: card, in: shortsQueue)
                 return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
             }
-            let videoQueue = queue.filter { $0.source == .youtube && !$0.isFolder && !$0.isVertical }
+            let videoQueue = queue.filter {
+                $0.source == .youtube && !$0.isFolder && !$0.isVertical && !$0.isUserCard && !$0.isDynamicPostCard
+            }
             return .longPlayer(card: card, initialRequest: req, queue: videoQueue, startAtSec: startSec)
         }
 
@@ -597,7 +729,14 @@ public final class AppStore: ObservableObject {
         // Vertical plugin short dramas (e.g. `dongpian`): single-ep goes straight to ShortFeedStage; multi-ep goes to Detail.
         if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo) && card.totalEpisodes <= 1 {
             let filtered = queue.filter {
-                $0.source == card.source && $0.isVertical && !$0.isLive && !$0.isReservationOnly && !$0.isFolder && $0.totalEpisodes <= 1
+                $0.source == card.source
+                    && $0.isVertical
+                    && !$0.isLive
+                    && !$0.isReservationOnly
+                    && !$0.isFolder
+                    && !$0.isUserCard
+                    && !$0.isDynamicPostCard
+                    && $0.totalEpisodes <= 1
             }
             let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
@@ -616,6 +755,10 @@ public final class AppStore: ObservableObject {
         }
         if card.isUserCard {
             showToast("创作者主页功能敬请期待")
+            return
+        }
+        if card.isDynamicPostCard {
+            activeDynamicPost = card
             return
         }
         guard let target = Self.resolveCardDestination(card, queue: queue, modeInfos: modeInfos) else {
@@ -824,6 +967,9 @@ public final class AppStore: ObservableObject {
     // MARK: - Login Sheets
 
     public func openPreferredLogin(for mode: CoreMode) {
+        if activeDynamicPost != nil {
+            activeDynamicPost = nil
+        }
         let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
         let status = authStatus.modes[mode.id]
 
@@ -846,6 +992,9 @@ public final class AppStore: ObservableObject {
     }
 
     public func openWebLogin(for mode: CoreMode) {
+        if activeDynamicPost != nil {
+            activeDynamicPost = nil
+        }
         if let webSite = WebLoginSite.site(for: mode) {
             loginSheet = .web(webSite)
         } else {
@@ -854,6 +1003,9 @@ public final class AppStore: ObservableObject {
     }
 
     public func openQRLogin(for mode: CoreMode) {
+        if activeDynamicPost != nil {
+            activeDynamicPost = nil
+        }
         let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
         loginSheet = .qr(mode: mode, label: label)
     }
@@ -863,6 +1015,26 @@ public final class AppStore: ObservableObject {
     private func endDeferredSuspendBgTask() {
         deferredSuspendBgTask?.endIfNeeded()
         deferredSuspendBgTask = nil
+    }
+
+    private nonisolated static func awaitWithTimeout(
+        nanoseconds: UInt64,
+        task: Task<Void, Never>
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
     }
 
     private func performBackgroundSuspend(finishBgTaskAfterSuspend: Bool = true) {
@@ -893,7 +1065,7 @@ public final class AppStore: ObservableObject {
         }
 
         // Pause AVPlayer cleanly before closing loopback listeners so it doesn't hit ECONNREFUSED.
-        playbackController?.pauseForBackgroundSuspend()
+        let flushTask: Task<Void, Never>? = playbackController?.pauseForBackgroundSuspend()
 
         isCoreSuspended = true
         lifecycleGeneration &+= 1
@@ -901,6 +1073,9 @@ public final class AppStore: ObservableObject {
         eventLoopGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
+        hongguoCloudSyncGeneration &+= 1
+        hongguoCloudSyncTask?.cancel()
+        hongguoCloudSyncTask = nil
         reverseBridge?.stop()
 
         let previous = lifecycleTask
@@ -912,6 +1087,12 @@ public final class AppStore: ObservableObject {
             }
             guard let self, self.lifecycleGeneration == generation, self.isCoreSuspended else {
                 return
+            }
+            if finishBgTaskAfterSuspend, let flushTask {
+                await Self.awaitWithTimeout(nanoseconds: 800_000_000, task: flushTask)
+                guard self.lifecycleGeneration == generation, self.isCoreSuspended else {
+                    return
+                }
             }
             await Task.detached(priority: .utility) {
                 runtime.suspend()
@@ -971,6 +1152,7 @@ public final class AppStore: ObservableObject {
                 Task { [weak self] in
                     _ = await self?.proxyMonitor.reportCurrentProxy()
                 }
+                triggerHongguoCloudSync(force: false)
                 return
             }
 
@@ -1023,6 +1205,7 @@ public final class AppStore: ObservableObject {
                         }
                         self.pendingResumePortsChanged = false
                         self.pendingResumeSessionsInvalidated = false
+                        self.triggerHongguoCloudSync(force: false)
                     }
                 } catch {
                     if self.lifecycleGeneration == generation && !self.isCoreSuspended {
@@ -1057,7 +1240,13 @@ public final class AppStore: ObservableObject {
         case .companionStatus(_, _, _):
             await refreshCompanionAndAuth(invalidateAllFeeds: true)
             historyRefreshToken &+= 1
+            if authStatus.modes[CoreMode.hongguo.id]?.signedIn == true {
+                triggerHongguoCloudSync(force: false)
+            }
         case .companionHandoff(let handoff):
+            if activeDynamicPost != nil {
+                activeDynamicPost = nil
+            }
             if handoff.card.source.isReaderMode {
                 var targetItemId = ""
                 if handoff.episode > 0, let client {
@@ -1098,6 +1287,9 @@ public final class AppStore: ObservableObject {
             let resolvedId = !id.isEmpty ? id : url
             if let source, !resolvedId.isEmpty {
                 let card = MediaCard(source: source, id: resolvedId, title: resolvedId)
+                if !card.isDynamicPostCard && activeDynamicPost != nil {
+                    activeDynamicPost = nil
+                }
                 openCard(card)
             }
         case .toast(let message, _):

@@ -41,6 +41,8 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     public var requestedChannelKind: String?
     public var onConsumeRequestedChannelKind: (() -> Void)?
     public var historyRefreshToken: Int
+    public var onHistoryChanged: (() -> Void)?
+    public var onHistoryMutated: ((CoreMode?, String?) -> Void)?
     public var onToast: ((String) -> Void)?
     private let onSelectMode: (CoreMode) -> Void
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
@@ -71,6 +73,8 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         requestedChannelKind: String? = nil,
         onConsumeRequestedChannelKind: (() -> Void)? = nil,
         historyRefreshToken: Int = 0,
+        onHistoryChanged: (() -> Void)? = nil,
+        onHistoryMutated: ((CoreMode?, String?) -> Void)? = nil,
         onToast: ((String) -> Void)? = nil,
         onSelectMode: @escaping (CoreMode) -> Void,
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
@@ -95,6 +99,8 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         self.requestedChannelKind = requestedChannelKind
         self.onConsumeRequestedChannelKind = onConsumeRequestedChannelKind
         self.historyRefreshToken = historyRefreshToken
+        self.onHistoryChanged = onHistoryChanged
+        self.onHistoryMutated = onHistoryMutated
         self.onToast = onToast
         self.onSelectMode = onSelectMode
         self.onOpenCard = onOpenCard
@@ -243,6 +249,8 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         onLaunchShortFeed: onLaunchShortFeed,
                         onOpenLogin: onOpenLogin,
                         onOpenSettings: openSettings,
+                        onHistoryChanged: onHistoryChanged,
+                        onToast: onToast,
                         sourcesContent: sourcesContent,
                         diskContent: diskContent,
                         liveContent: liveContent
@@ -289,6 +297,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     onOpenCard: onOpenCard,
                     onOpenLogin: onOpenLogin,
                     onOpenSettings: openSettings,
+                    onHistoryMutated: onHistoryMutated,
                     onToast: onToast
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -652,6 +661,8 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
     let onLaunchShortFeed: (([MediaCard], Int) -> Void)?
     let onOpenLogin: (CoreMode) -> Void
     let onOpenSettings: () -> Void
+    let onHistoryChanged: (() -> Void)?
+    let onToast: ((String) -> Void)?
     let sourcesContent: () -> SourcesContent
     let diskContent: () -> DiskContent
     let liveContent: () -> LiveContent
@@ -762,7 +773,9 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                 onLaunchShortFeed: onLaunchShortFeed,
                 onOpenLogin: onOpenLogin,
                 onOpenSettings: onOpenSettings,
-                onOpenSources: openSourcesChannelIfAvailable
+                onOpenSources: openSourcesChannelIfAvailable,
+                onHistoryChanged: onHistoryChanged,
+                onToast: onToast
             )
         }
     }

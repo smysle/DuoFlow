@@ -450,12 +450,23 @@ func TestHongguoPlayRejectsByteVC2OnlyAsUnsupported(t *testing.T) {
 type fakeHGSyncAccount struct {
 	hgAccount
 
-	mu            sync.Mutex
-	signedIn      atomic.Bool
-	cloudHistory  []hg.CloudProgress
-	historyCalls  int
-	uploads       []hg.CloudProgress
-	uploadErrFn   func(hg.CloudProgress) error
+	mu           sync.Mutex
+	signedIn     atomic.Bool
+	cloudHistory []hg.CloudProgress
+	cloudFavs    []hg.CloudFavorite
+	resvUpcoming []hg.CloudReservation
+	resvOnline   []hg.CloudReservation
+	historyCalls int
+	favCalls     int
+	uploads      []hg.CloudProgress
+	uploadErrFn  func(hg.CloudProgress) error
+	historyFn    func() ([]hg.CloudProgress, error)
+	favsFn       func() ([]hg.CloudFavorite, error)
+	resvDeletes  []struct {
+		itemIDs []string
+		online  bool
+	}
+	resvDeleteErr error
 	cooldownRem   time.Duration
 }
 
@@ -467,14 +478,95 @@ func (a *fakeHGSyncAccount) Logout() error {
 	a.signedIn.Store(false)
 	return nil
 }
-func (a *fakeHGSyncAccount) CloudHistory(_ context.Context, bookType, offset, _ int) (hg.CloudHistoryPage, error) {
+func (a *fakeHGSyncAccount) CloudFavorites(_ context.Context) ([]hg.CloudFavorite, error) {
+	a.mu.Lock()
+	a.favCalls++
+	fn := a.favsFn
+	items := append([]hg.CloudFavorite(nil), a.cloudFavs...)
+	a.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return items, nil
+}
+func (a *fakeHGSyncAccount) SetCloudFavorite(_ context.Context, seriesID string, add bool) ([]hg.CloudFavorite, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var next []hg.CloudFavorite
+	found := false
+	for _, f := range a.cloudFavs {
+		if f.Series.ID == seriesID {
+			if add {
+				found = true
+				next = append(next, f)
+			}
+			continue
+		}
+		next = append(next, f)
+	}
+	if add && !found {
+		next = append(next, hg.CloudFavorite{Series: hg.Series{ID: seriesID}})
+	}
+	a.cloudFavs = next
+	return append([]hg.CloudFavorite(nil), a.cloudFavs...), nil
+}
+func (a *fakeHGSyncAccount) CloudReservations(_ context.Context, online bool) ([]hg.CloudReservation, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if online {
+		return append([]hg.CloudReservation(nil), a.resvOnline...), nil
+	}
+	return append([]hg.CloudReservation(nil), a.resvUpcoming...), nil
+}
+func (a *fakeHGSyncAccount) DeleteCloudReservations(_ context.Context, itemIDs []string, online bool) ([]hg.CloudReservation, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.resvDeletes = append(a.resvDeletes, struct {
+		itemIDs []string
+		online  bool
+	}{itemIDs: append([]string(nil), itemIDs...), online: online})
+	if a.resvDeleteErr != nil {
+		return nil, a.resvDeleteErr
+	}
+	drop := make(map[string]bool, len(itemIDs))
+	for _, id := range itemIDs {
+		drop[id] = true
+	}
+	target := &a.resvUpcoming
+	if online {
+		target = &a.resvOnline
+	}
+	var kept []hg.CloudReservation
+	for _, r := range *target {
+		key := r.ItemID
+		if key == "" {
+			key = strings.TrimPrefix(r.Series.ID, "reservation:")
+		}
+		if drop[key] || drop[strings.TrimPrefix(r.Series.ID, "reservation:")] {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	*target = kept
+	return append([]hg.CloudReservation(nil), *target...), nil
+}
+func (a *fakeHGSyncAccount) CloudHistory(_ context.Context, bookType, offset, _ int) (hg.CloudHistoryPage, error) {
+	a.mu.Lock()
 	if bookType != hg.BookTypeSeries || offset > 0 {
+		a.mu.Unlock()
 		return hg.CloudHistoryPage{}, nil
 	}
 	a.historyCalls++
+	fn := a.historyFn
 	items := append([]hg.CloudProgress(nil), a.cloudHistory...)
+	a.mu.Unlock()
+	if fn != nil {
+		res, err := fn()
+		if err != nil {
+			return hg.CloudHistoryPage{}, err
+		}
+		return hg.CloudHistoryPage{Items: res}, nil
+	}
 	return hg.CloudHistoryPage{Items: items}, nil
 }
 func (a *fakeHGSyncAccount) UploadCloudProgress(_ context.Context, p hg.CloudProgress) error {
@@ -533,7 +625,7 @@ func TestHongguoCloudSyncHydratesDetailPlayHubHistoryAndPersists(t *testing.T) {
 
 	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
 	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
-	c := startCore(t, Config{})
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
 
 	// Entering Detail while signed in hydrates ep 30 @ 47s from cloud into local history.
 	var d Detail
@@ -608,7 +700,7 @@ func TestHongguoReportRetriesThrottledAndCoolingUploadsAndPersistsDisk(t *testin
 	swap(t, &hgUploadRetryDelay, 25*time.Millisecond)
 	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
 	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
-	c := startCore(t, Config{})
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
 
 	adapter, err := c.mode(ModeHongguo)
 	if err != nil {
@@ -671,5 +763,1040 @@ func TestHongguoReportRetriesThrottledAndCoolingUploadsAndPersistsDisk(t *testin
 	ups = acct.uploadList()
 	if ups[len(ups)-1].Position != 60*time.Second {
 		t.Fatalf("cooling progress 60s was never retried: %+v", ups)
+	}
+}
+
+func TestHongguoReservationDeleteSyncFlushAndHistoryRemoval(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300010": {ID: "7300010", EpisodeCount: 2},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300010": {
+				{ID: "ep-1", Index: 1, Duration: 90 * time.Second},
+				{ID: "ep-2", Index: 2, Duration: 95 * time.Second},
+			},
+		},
+	}
+	acct := &fakeHGSyncAccount{
+		resvOnline: []hg.CloudReservation{
+			{ItemID: "990010", Series: hg.Series{ID: "7300010", Title: "已上线完播剧", EpisodeCount: 2}, Online: true, Playable: true},
+		},
+		resvUpcoming: []hg.CloudReservation{
+			{ItemID: "990011", Series: hg.Series{ID: "reservation:990011", Title: "待播剧", ReleaseStatus: hg.ReleaseUpcoming}, PublishText: "下月上线"},
+		},
+		cloudFavs: []hg.CloudFavorite{
+			{Series: hg.Series{ID: "7300099", Title: "云端追剧"}},
+		},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &hgUploadEvery, 10*time.Second)
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	// 1. Report with Flush: true bypasses the 10s throttle immediately and backfills Title/Cover from Card.
+	card := MediaCard{Source: ModeHongguo, ID: "7300010", Title: "已上线完播剧", Cover: "https://p.example/10.jpg"}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300010", EpisodeIndex: 0, PositionSec: 15, DurationSec: 90, Card: card}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300010", EpisodeIndex: 0, PositionSec: 40, DurationSec: 90, Flush: true, Card: card}); err != nil {
+		t.Fatal(err)
+	}
+	ups := acct.uploadList()
+	if len(ups) != 2 || ups[1].Position != 40*time.Second || ups[1].Series.Title != "已上线完播剧" || ups[1].Series.CoverURL != "https://p.example/10.jpg" {
+		t.Fatalf("flush report uploads = %+v", ups)
+	}
+
+	// 2. Last episode Finished: true with PositionSec: 0 marks local Finished and uploads full episode duration.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300010", EpisodeIndex: 1, PositionSec: 0, DurationSec: 95, Finished: true, Card: card}); err != nil {
+		t.Fatal(err)
+	}
+	ups = acct.uploadList()
+	if len(ups) != 3 || ups[2].EpisodeIndex != 2 || ups[2].Position != 95*time.Second {
+		t.Fatalf("finished last-ep upload = %+v", ups)
+	}
+	if e, ok := h.hist.Get("7300010"); !ok || !e.Finished {
+		t.Fatalf("local entry after last-ep finish = %+v, ok=%v", e, ok)
+	}
+
+	// 3. Reservations tab exposes isReservation, reservationOnline, subscribeItemId, and 已看完 subtitle.
+	var resPage FeedPage
+	if code := call(t, c, "GET", "/api/v1/modes/hongguo/feed?channel=track&filter=track%3Dreservations", nil, &resPage); code != http.StatusOK {
+		t.Fatalf("reservations feed HTTP %d", code)
+	}
+	if len(resPage.Items) != 2 {
+		t.Fatalf("reservations len = %d, want 2", len(resPage.Items))
+	}
+	onlineCard := resPage.Items[0]
+	if onlineCard.Subtitle != "已看完" || onlineCard.Extra["isReservation"] != true || onlineCard.Extra["reservationOnline"] != true || onlineCard.Extra["subscribeItemId"] != "990010" {
+		t.Fatalf("online reservation card = %+v", onlineCard)
+	}
+
+	// 4. DELETE /api/v1/hongguo/reservations removes online and upcoming reservations.
+	if code := call(t, c, "DELETE", "/api/v1/hongguo/reservations?itemId=990010&seriesId=7300010&online=true", nil, nil); code != http.StatusOK {
+		t.Fatalf("delete online reservation HTTP %d", code)
+	}
+	if code := call(t, c, "DELETE", "/api/v1/hongguo/reservations?itemId=990011&seriesId=reservation:990011&online=false", nil, nil); code != http.StatusOK {
+		t.Fatalf("delete upcoming reservation HTTP %d", code)
+	}
+	acct.mu.Lock()
+	dels := append([]struct {
+		itemIDs []string
+		online  bool
+	}(nil), acct.resvDeletes...)
+	acct.mu.Unlock()
+	if len(dels) != 2 || !dels[0].online || dels[0].itemIDs[0] != "990010" || dels[1].online || dels[1].itemIDs[0] != "990011" {
+		t.Fatalf("resvDeletes = %+v", dels)
+	}
+
+	// 5. POST /api/v1/hongguo/sync flushes throttled upload and refreshes cloud favorites.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300010", EpisodeIndex: 0, PositionSec: 55, DurationSec: 90, Card: card}); err != nil {
+		t.Fatal(err)
+	}
+	if code := call(t, c, "POST", "/api/v1/hongguo/sync", nil, nil); code != http.StatusOK {
+		t.Fatalf("hongguo sync HTTP %d", code)
+	}
+	ups = acct.uploadList()
+	if ups[len(ups)-1].Position != 55*time.Second {
+		t.Fatalf("sync did not flush throttled progress 55s: %+v", ups)
+	}
+	if !h.isFavorited("7300099") {
+		t.Fatal("sync did not refresh cloud favorites")
+	}
+
+	// 6. DELETE /api/v1/hub/history removes Hongguo history from h.hist too.
+	if code := call(t, c, "DELETE", "/api/v1/hub/history?source=hongguo&id=7300010", nil, nil); code != http.StatusOK {
+		t.Fatalf("delete hub history HTTP %d", code)
+	}
+	if rec := h.hist.Recent(); len(rec) != 0 {
+		t.Fatalf("hongguo local recent history not removed on hub delete: %+v", rec)
+	}
+}
+
+func TestHongguoFlushPendingUploadsRequeueRescheduleAndSerialize(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300020": {ID: "7300020", Title: "同步重试测试剧", EpisodeCount: 5},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300020": {{ID: "ep-1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+
+	var (
+		failMode   atomic.Int32 // 0=ok, 1=cooling, 2=transient, 3=block, 4=logout-and-fail
+		inFlight   atomic.Int32
+		maxInFlt   atomic.Int32
+		enteredBlk = make(chan struct{}, 1)
+		releaseBlk = make(chan struct{})
+	)
+	var acct *fakeHGSyncAccount
+	acct = &fakeHGSyncAccount{
+		uploadErrFn: func(p hg.CloudProgress) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlt.Load()
+				if cur <= prev || maxInFlt.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			switch failMode.Load() {
+			case 1:
+				return hg.ErrReportCooling
+			case 2:
+				return errors.New("temporary network error")
+			case 3:
+				if p.Position == 10*time.Second {
+					select {
+					case enteredBlk <- struct{}{}:
+					default:
+					}
+					<-releaseBlk
+				}
+				return nil
+			case 4:
+				_ = acct.Logout()
+				return errors.New("session expired")
+			default:
+				return nil
+			}
+		},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &hgUploadEvery, 25*time.Millisecond)
+	swap(t, &hgUploadRetryDelay, 25*time.Millisecond)
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	waitForPos := func(want time.Duration, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			ups := acct.uploadList()
+			if len(ups) > 0 && ups[len(ups)-1].Position == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for uploaded position %v; uploads=%+v", want, acct.uploadList())
+	}
+
+	// 1. flushPendingUploads requeues and reschedules when UploadCloudProgress hits ErrReportCooling.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 5, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Inside hgUploadEvery: queued as pending.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 20, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	failMode.Store(1)
+	h.flushPendingUploads(context.Background())
+
+	h.mu.Lock()
+	_, stillPending := h.pendingUpload["7300020"]
+	timerArmed := h.uploadTimer != nil
+	busyAfterFlush := h.uploadBusy
+	h.mu.Unlock()
+	if !stillPending || !timerArmed || busyAfterFlush {
+		t.Fatalf("after cooling flush: pending=%v timerArmed=%v busy=%v; want true, true, false", stillPending, timerArmed, busyAfterFlush)
+	}
+	failMode.Store(0)
+	waitForPos(20*time.Second, 2*time.Second)
+
+	// 2. flushPendingUploads requeues and reschedules on transient error and canceled context.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 30, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	failMode.Store(2)
+	h.flushPendingUploads(context.Background())
+	failMode.Store(0)
+	waitForPos(30*time.Second, 2*time.Second)
+
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 40, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.flushPendingUploads(canceledCtx)
+	waitForPos(40*time.Second, 2*time.Second)
+
+	// 3. Serialization with uploadBusy + urgent flag preservation across non-urgent tick.
+	swap(t, &hgUploadEvery, 10*time.Second)
+	h.mu.Lock()
+	clear(h.lastUpload)
+	h.mu.Unlock()
+
+	failMode.Store(3)
+	reportDone := make(chan error, 1)
+	go func() {
+		reportDone <- h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90})
+	}()
+	select {
+	case <-enteredBlk:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight upload to block")
+	}
+
+	// Queue an urgent flush report while uploadBusy is true, then overwrite with a non-urgent tick.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 50, DurationSec: 90, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 55, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	queued := h.pendingUpload["7300020"]
+	h.mu.Unlock()
+	if queued.progress.Position != 55*time.Second || !queued.urgent {
+		t.Fatalf("queued pending = %+v, want pos=55s urgent=true", queued)
+	}
+
+	// Concurrent flushPendingUploads must NOT run UploadCloudProgress concurrently or steal pendingUpload.
+	h.flushPendingUploads(context.Background())
+	h.mu.Lock()
+	stillQueued := h.pendingUpload["7300020"]
+	h.mu.Unlock()
+	if stillQueued.progress.Position != 55*time.Second || !stillQueued.urgent {
+		t.Fatalf("flushPendingUploads stole pending while uploadBusy: %+v", stillQueued)
+	}
+
+	// Unblock first upload: pos=55s must upload immediately (well under 10s hgUploadEvery) because urgent was preserved.
+	close(releaseBlk)
+	if err := <-reportDone; err != nil {
+		t.Fatal(err)
+	}
+	waitForPos(55*time.Second, 1*time.Second)
+	if got := maxInFlt.Load(); got != 1 {
+		t.Fatalf("max concurrent UploadCloudProgress = %d, want 1", got)
+	}
+
+	// 4. Logout mid-flush must NOT requeue stale progress or re-arm uploadTimer.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300020", EpisodeIndex: 0, PositionSec: 70, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	failMode.Store(4)
+	h.flushPendingUploads(context.Background())
+	h.mu.Lock()
+	pendingLen := len(h.pendingUpload)
+	timerAfterLogout := h.uploadTimer
+	h.mu.Unlock()
+	if pendingLen != 0 || timerAfterLogout != nil {
+		t.Fatalf("after logout mid-flush: pendingLen=%d timer=%v; want 0, nil", pendingLen, timerAfterLogout)
+	}
+}
+
+func TestHongguoBulkDeleteHistoryClearsRecentAndPreservesFavorites(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300101": {ID: "7300101", Title: "追剧且看过", EpisodeCount: 10},
+			"7300102": {ID: "7300102", Title: "仅看过未追剧", EpisodeCount: 10},
+			"7300103": {ID: "7300103", Title: "离线历史剧", EpisodeCount: 10},
+			"7300104": {ID: "7300104", Title: "离线追剧收藏", EpisodeCount: 10},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300101": {{ID: "ep-101-1", Index: 1, Duration: 90 * time.Second}},
+			"7300102": {{ID: "ep-102-1", Index: 1, Duration: 90 * time.Second}},
+			"7300103": {{ID: "ep-103-1", Index: 1, Duration: 90 * time.Second}},
+			"7300104": {{ID: "ep-104-1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+	older := time.Now().Add(-10 * time.Minute)
+	acct := &fakeHGSyncAccount{
+		cloudHistory: []hg.CloudProgress{
+			{Series: svc.seriesByID["7300101"], EpisodeID: "ep-101-1", EpisodeIndex: 1, Position: 30 * time.Second, Duration: 90 * time.Second, UpdatedAt: older},
+			{Series: svc.seriesByID["7300102"], EpisodeID: "ep-102-1", EpisodeIndex: 1, Position: 45 * time.Second, Duration: 90 * time.Second, UpdatedAt: older},
+		},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	// Record watch history for two Hongguo series and favorite one of them; also add a Bili hub entry.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300101", EpisodeIndex: 0, PositionSec: 30, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300102", EpisodeIndex: 0, PositionSec: 45, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Interact(context.Background(), Interaction{Source: ModeHongguo, ID: "7300101", Action: "collect", On: true}); err != nil {
+		t.Fatal(err)
+	}
+	call(t, c, "POST", "/api/v1/play/progress", ProgressReport{
+		Card: MediaCard{Source: ModeBili, ID: "BV1bulktest", Title: "B站记录"}, PositionSec: 50, DurationSec: 300,
+	}, nil)
+
+	// 1. Bulk clear all (DELETE /api/v1/hub/history) clears Hongguo recent history, records HiddenAt,
+	// preserves Hongguo favorites, and clears non-Hongguo hub items too.
+	if code := call(t, c, "DELETE", "/api/v1/hub/history", nil, nil); code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/hub/history HTTP %d", code)
+	}
+	if rec := h.hist.Recent(); len(rec) != 0 {
+		t.Fatalf("hongguo recent after bulk clear = %+v, want empty", rec)
+	}
+	if !h.hist.IsFavorited("7300101") {
+		t.Fatal("bulk clear dropped Hongguo favorite 7300101")
+	}
+	if _, ok := h.hist.HiddenAt("7300101"); !ok {
+		t.Fatal("HiddenAt not recorded for 7300101 after bulk clear")
+	}
+	if _, ok := h.hist.HiddenAt("7300102"); !ok {
+		t.Fatal("HiddenAt not recorded for 7300102 after bulk clear")
+	}
+
+	// Cloud history with older timestamps must NOT resurrect cleared entries when refreshing track=recent.
+	var recentPage FeedPage
+	if code := call(t, c, "GET", "/api/v1/modes/hongguo/feed?channel=track&filter=track%3Drecent", nil, &recentPage); code != http.StatusOK {
+		t.Fatalf("hongguo track=recent HTTP %d", code)
+	}
+	if len(recentPage.Items) != 0 {
+		t.Fatalf("cloud history resurrected cleared items: %+v", recentPage.Items)
+	}
+	var hubHist struct {
+		Items []MediaCard `json:"items"`
+	}
+	if code := call(t, c, "GET", "/api/v1/hub/history", nil, &hubHist); code != http.StatusOK {
+		t.Fatalf("GET /api/v1/hub/history HTTP %d", code)
+	}
+	if len(hubHist.Items) != 0 {
+		t.Fatalf("hub/history after bulk clear = %+v, want empty", hubHist.Items)
+	}
+
+	// 2. Source-scoped bulk clear (DELETE /api/v1/hub/history?source=hongguo) works even when
+	// ModeHongguo has not yet been lazily loaded in a fresh Core instance, leaving other sources intact.
+	configDir := t.TempDir()
+	profileDir := filepath.Join(configDir, "Douyin")
+	seedStore, err := hg.NewHistoryStore(filepath.Join(profileDir, "hongguo-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.RecordProgress(svc.seriesByID["7300103"], svc.episodesByID["7300103"][0], 20*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.RecordProgress(svc.seriesByID["7300104"], svc.episodesByID["7300104"][0], 35*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedStore.ToggleFavorite(svc.seriesByID["7300104"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, err := Start(t.TempDir(), t.TempDir(), Config{ConfigDir: configDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c2.Stop)
+
+	call(t, c2, "POST", "/api/v1/play/progress", ProgressReport{
+		Card: MediaCard{Source: ModeBili, ID: "BV1keepme", Title: "保留的B站记录"}, PositionSec: 80, DurationSec: 300,
+	}, nil)
+	if l := c2.lazyModeOf(ModeHongguo); l != nil && l.loaded() != nil {
+		t.Fatal("expected ModeHongguo to be unloaded before source-scoped bulk clear")
+	}
+
+	if code := call(t, c2, "DELETE", "/api/v1/hub/history?source=hongguo", nil, nil); code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/hub/history?source=hongguo HTTP %d", code)
+	}
+
+	reopened, err := hg.NewHistoryStore(filepath.Join(profileDir, "hongguo-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := reopened.Recent(); len(rec) != 0 {
+		t.Fatalf("reopened hongguo recent after source-scoped clear = %+v, want empty", rec)
+	}
+	if !reopened.IsFavorited("7300104") {
+		t.Fatal("source-scoped clear dropped Hongguo favorite 7300104")
+	}
+	if _, ok := reopened.HiddenAt("7300103"); !ok {
+		t.Fatal("HiddenAt not persisted for 7300103")
+	}
+	if _, ok := reopened.HiddenAt("7300104"); !ok {
+		t.Fatal("HiddenAt not persisted for 7300104")
+	}
+
+	hubHist.Items = nil
+	if code := call(t, c2, "GET", "/api/v1/hub/history", nil, &hubHist); code != http.StatusOK {
+		t.Fatalf("GET /api/v1/hub/history on c2 HTTP %d", code)
+	}
+	if len(hubHist.Items) != 1 || hubHist.Items[0].Source != ModeBili || hubHist.Items[0].ID != "BV1keepme" {
+		t.Fatalf("hub/history after hongguo-only clear = %+v, want only BV1keepme", hubHist.Items)
+	}
+}
+
+func TestHongguoDeleteAndClearHistoryPurgeQueuedAndInFlightPendingUploads(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300201": {ID: "7300201", Title: "删除测试剧A", EpisodeCount: 10},
+			"7300202": {ID: "7300202", Title: "删除测试剧B", EpisodeCount: 10},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300201": {{ID: "ep-a1", Index: 1, Duration: 90 * time.Second}},
+			"7300202": {{ID: "ep-b1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+
+	var (
+		hookMu   sync.Mutex
+		onUpload func(hg.CloudProgress) error
+	)
+	acct := &fakeHGSyncAccount{
+		uploadErrFn: func(p hg.CloudProgress) error {
+			hookMu.Lock()
+			fn := onUpload
+			hookMu.Unlock()
+			if fn != nil {
+				return fn(p)
+			}
+			return nil
+		},
+	}
+	acct.signedIn.Store(true)
+
+	swap(t, &hgUploadEvery, 10*time.Second)
+	swap(t, &hgUploadRetryDelay, 10*time.Second)
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	// 1. RemoveHistory purges queued pendingUpload and stops/nils uploadTimer when empty.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 25, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RemoveHistory("7300201"); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	_, hasA := h.pendingUpload["7300201"]
+	timerAfterRemove := h.uploadTimer
+	h.mu.Unlock()
+	if hasA || timerAfterRemove != nil {
+		t.Fatalf("after RemoveHistory(A): hasA=%v timer=%v; want false, nil", hasA, timerAfterRemove)
+	}
+
+	// 2. RemoveHistory(A) while B is also queued only purges A and preserves B + uploadTimer.
+	h.mu.Lock()
+	clear(h.lastUpload)
+	h.mu.Unlock()
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 12, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300202", EpisodeIndex: 0, PositionSec: 14, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Queue throttled updates for both A and B.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 22, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300202", EpisodeIndex: 0, PositionSec: 24, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RemoveHistory("7300201"); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	_, hasA = h.pendingUpload["7300201"]
+	_, hasB := h.pendingUpload["7300202"]
+	timerWithB := h.uploadTimer
+	h.mu.Unlock()
+	if hasA || !hasB || timerWithB == nil {
+		t.Fatalf("after RemoveHistory(A) with B queued: hasA=%v hasB=%v timer=%v; want false, true, non-nil", hasA, hasB, timerWithB)
+	}
+
+	// 3. ClearHistory purges all pendingUpload, stops/nils uploadTimer, and preserves favorites.
+	if _, err := h.Interact(context.Background(), Interaction{Source: ModeHongguo, ID: "7300202", Action: "collect", On: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ClearHistory(); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	pendingAfterClear := len(h.pendingUpload)
+	timerAfterClear := h.uploadTimer
+	h.mu.Unlock()
+	if pendingAfterClear != 0 || timerAfterClear != nil {
+		t.Fatalf("after ClearHistory: pending=%d timer=%v; want 0, nil", pendingAfterClear, timerAfterClear)
+	}
+	if !h.hist.IsFavorited("7300202") {
+		t.Fatal("ClearHistory dropped favorite 7300202")
+	}
+
+	// 4. In-flight Report failure after mid-flight RemoveHistory must NOT requeue or re-arm timer.
+	h.mu.Lock()
+	clear(h.lastUpload)
+	h.mu.Unlock()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	hookMu.Lock()
+	onUpload = func(hg.CloudProgress) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return errors.New("network blip")
+	}
+	hookMu.Unlock()
+
+	repErrCh := make(chan error, 1)
+	go func() {
+		repErrCh <- h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 35, DurationSec: 90})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight Report upload")
+	}
+	if err := h.RemoveHistory("7300201"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-repErrCh; err == nil {
+		t.Fatal("expected in-flight Report to return upload error")
+	}
+	h.mu.Lock()
+	pendingAfterInFlight := len(h.pendingUpload)
+	timerAfterInFlight := h.uploadTimer
+	h.mu.Unlock()
+	if pendingAfterInFlight != 0 || timerAfterInFlight != nil {
+		t.Fatalf("after mid-flight RemoveHistory: pending=%d timer=%v; want 0, nil", pendingAfterInFlight, timerAfterInFlight)
+	}
+
+	// 5. In-flight flushPendingUploads batch with mid-flight ClearHistory: failed item is not
+	// requeued, remaining batch items are skipped before UploadCloudProgress, and timer stays nil.
+	hookMu.Lock()
+	onUpload = nil
+	hookMu.Unlock()
+	h.mu.Lock()
+	clear(h.lastUpload)
+	h.mu.Unlock()
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300202", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Queue throttled updates for both A and B.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 40, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300202", EpisodeIndex: 0, PositionSec: 50, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+
+	flushEntered := make(chan struct{}, 1)
+	flushRelease := make(chan struct{})
+	var flushUploadAttempts atomic.Int32
+	hookMu.Lock()
+	onUpload = func(hg.CloudProgress) error {
+		if flushUploadAttempts.Add(1) == 1 {
+			select {
+			case flushEntered <- struct{}{}:
+			default:
+			}
+			<-flushRelease
+			return hg.ErrReportCooling
+		}
+		return nil
+	}
+	hookMu.Unlock()
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		h.flushPendingUploads(context.Background())
+	}()
+	select {
+	case <-flushEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flushPendingUploads to start first item")
+	}
+	if err := h.ClearHistory(); err != nil {
+		t.Fatal(err)
+	}
+	close(flushRelease)
+	<-flushDone
+
+	if attempts := flushUploadAttempts.Load(); attempts != 1 {
+		t.Fatalf("flushPendingUploads attempted %d uploads after ClearHistory, want 1 (second item skipped)", attempts)
+	}
+	h.mu.Lock()
+	pendingAfterFlush := len(h.pendingUpload)
+	timerAfterFlush := h.uploadTimer
+	h.mu.Unlock()
+	if pendingAfterFlush != 0 || timerAfterFlush != nil {
+		t.Fatalf("after mid-flush ClearHistory: pending=%d timer=%v; want 0, nil", pendingAfterFlush, timerAfterFlush)
+	}
+
+	// 6. In-flight drainPendingUploads failure after mid-flight RemoveHistory must NOT requeue or re-arm timer.
+	hookMu.Lock()
+	onUpload = nil
+	hookMu.Unlock()
+	h.mu.Lock()
+	clear(h.lastUpload)
+	h.mu.Unlock()
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300201", EpisodeIndex: 0, PositionSec: 15, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Put an urgent pending entry ready for immediate drainPendingUploads pick.
+	h.mu.Lock()
+	h.pendingUpload["7300201"] = hgPendingProgress{
+		progress: hg.CloudProgress{
+			Series: svc.seriesByID["7300201"], EpisodeID: "ep-a1", EpisodeIndex: 1,
+			Position: 60 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now(),
+		},
+		urgent: true,
+	}
+	h.mu.Unlock()
+	drainEntered := make(chan struct{}, 1)
+	drainRelease := make(chan struct{})
+	hookMu.Lock()
+	onUpload = func(hg.CloudProgress) error {
+		select {
+		case drainEntered <- struct{}{}:
+		default:
+		}
+		<-drainRelease
+		return errors.New("drain upload failed")
+	}
+	hookMu.Unlock()
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		h.drainPendingUploads()
+	}()
+	select {
+	case <-drainEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drainPendingUploads to start")
+	}
+	if err := h.RemoveHistory("7300201"); err != nil {
+		t.Fatal(err)
+	}
+	close(drainRelease)
+	<-drainDone
+	h.mu.Lock()
+	pendingAfterDrain := len(h.pendingUpload)
+	timerAfterDrain := h.uploadTimer
+	h.mu.Unlock()
+	if pendingAfterDrain != 0 || timerAfterDrain != nil {
+		t.Fatalf("after mid-drain RemoveHistory: pending=%d timer=%v; want 0, nil", pendingAfterDrain, timerAfterDrain)
+	}
+
+	// 7. Pre-delete cloud history must NOT resurrect cleared series on subsequent syncCloudHistory.
+	acct.mu.Lock()
+	acct.cloudHistory = []hg.CloudProgress{
+		{Series: svc.seriesByID["7300201"], EpisodeID: "ep-a1", EpisodeIndex: 1, Position: 40 * time.Second, UpdatedAt: time.Now().Add(-time.Minute)},
+		{Series: svc.seriesByID["7300202"], EpisodeID: "ep-b1", EpisodeIndex: 1, Position: 50 * time.Second, UpdatedAt: time.Now().Add(-time.Minute)},
+	}
+	acct.mu.Unlock()
+	if err := h.syncCloudHistory(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.hist.Recent(); len(rec) != 0 {
+		t.Fatalf("deleted series resurrected after syncCloudHistory: %+v", rec)
+	}
+}
+
+func TestHongguoNonUrgentReportPreservesUrgentFlushScheduleInDrainWindow(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"7300301": {ID: "7300301", Title: "紧急刷新剧A", EpisodeCount: 10},
+			"7300302": {ID: "7300302", Title: "常规上报剧B", EpisodeCount: 10},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"7300301": {{ID: "ep-a1", Index: 1, Duration: 90 * time.Second}},
+			"7300302": {{ID: "ep-b1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+	acct := &fakeHGSyncAccount{}
+	acct.signedIn.Store(true)
+
+	// Long throttle/retry bounds: if urgent flush regresses to throttle wait, the 1s wait will fail deterministically.
+	swap(t, &hgUploadEvery, 10*time.Second)
+	swap(t, &hgUploadRetryDelay, 10*time.Second)
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	waitForUpload := func(seriesID string, want time.Duration, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			for _, u := range acct.uploadList() {
+				if u.Series.ID == seriesID && u.Position == want {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s @ %v; uploads=%+v", seriesID, want, acct.uploadList())
+	}
+
+	// 1. Same-series non-urgent tick in the 10ms post-upload drain window (uploadBusy=false, throttled=true, prev.urgent=true).
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300301", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the exact post-upload 10ms drain window: uploadBusy is false, lastUpload is recent,
+	// and an urgent pending item awaits the 10ms drain timer.
+	h.mu.Lock()
+	h.pendingUpload["7300301"] = hgPendingProgress{
+		progress: hg.CloudProgress{
+			Series: svc.seriesByID["7300301"], EpisodeID: "ep-a1", EpisodeIndex: 1,
+			Position: 50 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now(),
+		},
+		urgent: true,
+	}
+	h.mu.Unlock()
+
+	// Non-urgent Report arrives before the 10ms drain fires; must preserve urgent 10ms schedule, not stall 10s.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300301", EpisodeIndex: 0, PositionSec: 55, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	waitForUpload("7300301", 55*time.Second, 1*time.Second)
+
+	// 2. Cross-series non-urgent throttled tick must also NOT overwrite another series's urgent 10ms drain timer.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300302", EpisodeIndex: 0, PositionSec: 10, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.pendingUpload["7300301"] = hgPendingProgress{
+		progress: hg.CloudProgress{
+			Series: svc.seriesByID["7300301"], EpisodeID: "ep-a1", EpisodeIndex: 1,
+			Position: 70 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now(),
+		},
+		urgent: true,
+	}
+	h.mu.Unlock()
+
+	// Non-urgent throttled report for series B arrives during A's drain window.
+	if err := h.Report(context.Background(), ProgressReport{Source: ModeHongguo, ID: "7300302", EpisodeIndex: 0, PositionSec: 20, DurationSec: 90}); err != nil {
+		t.Fatal(err)
+	}
+	// Urgent series A must still drain promptly (well under 10s), while non-urgent series B stays throttled.
+	waitForUpload("7300301", 70*time.Second, 1*time.Second)
+	for _, u := range acct.uploadList() {
+		if u.Series.ID == "7300302" && u.Position == 20*time.Second {
+			t.Fatalf("throttled non-urgent series B was uploaded prematurely: %+v", acct.uploadList())
+		}
+	}
+}
+
+func TestHongguoLogoutGuardsStaleCloudSyncWritesAndEmptyFavoriteID(t *testing.T) {
+	cdn := fakeCDN(t)
+	svc := &fakeHGMultiSeasonService{
+		cdn: cdn.URL,
+		seriesByID: map[string]hg.Series{
+			"old-series": {ID: "old-series", Title: "旧账号剧", EpisodeCount: 20},
+			"new-series": {ID: "new-series", Title: "新账号剧", EpisodeCount: 20},
+		},
+		episodesByID: map[string][]hg.Episode{
+			"old-series": {{ID: "old-ep1", Index: 1, Duration: 90 * time.Second}},
+			"new-series": {{ID: "new-ep1", Index: 1, Duration: 90 * time.Second}},
+		},
+	}
+	acct := &fakeHGSyncAccount{}
+	acct.signedIn.Store(true)
+
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	swap(t, &newHGAccount, func(hg.Service, string) hgAccount { return acct })
+	c := startCore(t, Config{ConfigDir: t.TempDir()})
+
+	adapter, err := c.mode(ModeHongguo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := adapter.(*hongguoMode)
+
+	// 1. In-flight syncCloudHistory across Logout + re-login must NOT merge stale history or set cloudSyncedAt.
+	histEntered := make(chan struct{}, 1)
+	histRelease := make(chan struct{})
+	acct.mu.Lock()
+	acct.historyFn = func() ([]hg.CloudProgress, error) {
+		select {
+		case histEntered <- struct{}{}:
+		default:
+		}
+		<-histRelease
+		return []hg.CloudProgress{{
+			Series:       hg.Series{ID: "old-series", Title: "旧账号剧", EpisodeCount: 20},
+			EpisodeID:    "old-ep1",
+			EpisodeIndex: 1,
+			Position:     33 * time.Second,
+			Duration:     90 * time.Second,
+			UpdatedAt:    time.Now(),
+		}}, nil
+	}
+	acct.mu.Unlock()
+
+	staleHistDone := make(chan error, 1)
+	go func() {
+		staleHistDone <- h.syncCloudHistory(context.Background(), true)
+	}()
+	select {
+	case <-histEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight syncCloudHistory")
+	}
+
+	// Logout account 1 and re-login as account 2 while account 1's CloudHistory is still in flight.
+	if err := h.Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	acct.mu.Lock()
+	acct.historyFn = nil
+	acct.cloudHistory = []hg.CloudProgress{{
+		Series:       hg.Series{ID: "new-series", Title: "新账号剧", EpisodeCount: 20},
+		EpisodeID:    "new-ep1",
+		EpisodeIndex: 1,
+		Position:     18 * time.Second,
+		Duration:     90 * time.Second,
+		UpdatedAt:    time.Now(),
+	}}
+	acct.mu.Unlock()
+	acct.signedIn.Store(true)
+
+	close(histRelease)
+	if err := <-staleHistDone; err != nil {
+		t.Fatalf("stale syncCloudHistory err = %v", err)
+	}
+
+	h.mu.Lock()
+	syncedAtAfterStale := h.cloudSyncedAt
+	h.mu.Unlock()
+	if !syncedAtAfterStale.IsZero() {
+		t.Fatalf("stale syncCloudHistory overwrote cloudSyncedAt = %v, want zero", syncedAtAfterStale)
+	}
+	if _, ok := h.hist.Get("old-series"); ok {
+		t.Fatal("stale syncCloudHistory merged old account history after Logout")
+	}
+
+	// Non-forced syncCloudHistory for account 2 must run immediately (not suppressed by stale cloudSyncedAt).
+	if err := h.syncCloudHistory(context.Background(), false); err != nil {
+		t.Fatalf("account 2 syncCloudHistory err = %v", err)
+	}
+	if e, ok := h.hist.Get("new-series"); !ok || e.Position != 18*time.Second {
+		t.Fatalf("account 2 history not synced: %+v, ok=%v", e, ok)
+	}
+
+	// 2. In-flight syncCloudFavorites across Logout + re-login must NOT contaminate cloudFavs,
+	// and syncCloudFavorites must skip empty Series.ID.
+	favEntered := make(chan struct{}, 1)
+	favRelease := make(chan struct{})
+	acct.mu.Lock()
+	acct.favsFn = func() ([]hg.CloudFavorite, error) {
+		select {
+		case favEntered <- struct{}{}:
+		default:
+		}
+		<-favRelease
+		return []hg.CloudFavorite{{Series: hg.Series{ID: "old-fav", Title: "旧追剧"}}}, nil
+	}
+	acct.mu.Unlock()
+
+	staleFavDone := make(chan error, 1)
+	go func() {
+		staleFavDone <- h.syncCloudFavorites(context.Background())
+	}()
+	select {
+	case <-favEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight syncCloudFavorites")
+	}
+
+	if err := h.Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	acct.mu.Lock()
+	acct.favsFn = nil
+	acct.cloudFavs = []hg.CloudFavorite{
+		{Series: hg.Series{ID: "", Title: "空ID脏数据"}},
+		{Series: hg.Series{ID: "new-fav", Title: "新账号追剧"}},
+	}
+	acct.mu.Unlock()
+	acct.signedIn.Store(true)
+
+	close(favRelease)
+	if err := <-staleFavDone; err != nil {
+		t.Fatalf("stale syncCloudFavorites err = %v", err)
+	}
+	if h.isFavorited("old-fav") {
+		t.Fatal("stale syncCloudFavorites leaked old-fav into new session")
+	}
+
+	if err := h.syncCloudFavorites(context.Background()); err != nil {
+		t.Fatalf("account 2 syncCloudFavorites err = %v", err)
+	}
+	if !h.isFavorited("new-fav") {
+		t.Fatal("account 2 syncCloudFavorites missing new-fav")
+	}
+	h.mu.Lock()
+	hasEmptyFav := h.cloudFavs[""]
+	h.mu.Unlock()
+	if hasEmptyFav {
+		t.Fatal("syncCloudFavorites stored empty Series.ID in cloudFavs")
+	}
+
+	// 3. In-flight trackFavorites across Logout + re-login must NOT contaminate cloudFavs or return old cloud items.
+	trackEntered := make(chan struct{}, 1)
+	trackRelease := make(chan struct{})
+	acct.mu.Lock()
+	acct.favsFn = func() ([]hg.CloudFavorite, error) {
+		select {
+		case trackEntered <- struct{}{}:
+		default:
+		}
+		<-trackRelease
+		return []hg.CloudFavorite{{Series: hg.Series{ID: "old-track-fav", Title: "旧追剧列表"}}}, nil
+	}
+	acct.mu.Unlock()
+
+	type trackRes struct {
+		cards []MediaCard
+		err   error
+	}
+	staleTrackDone := make(chan trackRes, 1)
+	go func() {
+		cards, _, err := h.trackFavorites(context.Background(), true, "")
+		staleTrackDone <- trackRes{cards: cards, err: err}
+	}()
+	select {
+	case <-trackEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight trackFavorites")
+	}
+
+	if err := h.Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	acct.mu.Lock()
+	acct.favsFn = nil
+	acct.mu.Unlock()
+	acct.signedIn.Store(true)
+
+	close(trackRelease)
+	res := <-staleTrackDone
+	if res.err != nil {
+		t.Fatalf("stale trackFavorites err = %v", res.err)
+	}
+	if h.isFavorited("old-track-fav") {
+		t.Fatal("stale trackFavorites leaked old-track-fav into new session")
+	}
+	for _, card := range res.cards {
+		if card.ID == "old-track-fav" {
+			t.Fatalf("stale trackFavorites returned logged-out account card: %+v", card)
+		}
 	}
 }

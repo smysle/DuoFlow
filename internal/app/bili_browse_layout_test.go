@@ -41,6 +41,7 @@ func TestBiliFeedWideLayoutAndDensityColumns(t *testing.T) {
 		{2560, "compact", 5},
 		{3200, "compact", 5},
 		{900, "", 2},
+		{500, "", 1},
 	}
 	for _, tc := range cases {
 		cols, _ := biliGridLayout(tc.winW, tc.density)

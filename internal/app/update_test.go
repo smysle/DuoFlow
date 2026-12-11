@@ -2,9 +2,14 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 // A newer version shows as a compact pill in the top-right bar (never over the
@@ -101,6 +106,18 @@ func TestUpdatePillAndDialog(t *testing.T) {
 	if _, ok := tt.Find("有新版本 v9.9.9"); ok {
 		t.Fatal("dismissed update pill should hide until next check")
 	}
+
+	tt.SetTitleBar(ui.TitleBar{Height: 56, Right: 138, Bottom: 56})
+	tt.Frame()
+	a.upd.dismissed = false
+	tt.Frame()
+	pillRect, ok = tt.Find("有新版本 v9.9.9")
+	if !ok {
+		t.Fatalf("missing top-right update pill with right caption buttons: %q", tt.Texts())
+	}
+	if searchRect, ok := tt.Find("搜索"); ok && searchRect.X+searchRect.W > pillRect.X {
+		t.Fatalf("update pill overlaps search box with right caption buttons: search=%+v pill=%+v", searchRect, pillRect)
+	}
 }
 
 // A download on a slow network is never cut off by a deadline over the whole
@@ -177,5 +194,61 @@ func TestUpdateDownloadsBehindTheVideo(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("v9.9.9 已下载好") || !tt.HasText("立即重启") || !tt.HasText("稍后重启") {
 		t.Fatalf("the dialog should offer the relaunch: %q", tt.Texts())
+	}
+}
+
+// #504: relaunchUpdated and hideToTray must synchronously flush debounced
+// settings before the updated process starts or an installer terminates a
+// tray-hidden app.
+func TestRelaunchUpdatedAndHideToTrayFlushPendingSettings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	factory, _ := fakeTrayFactory()
+	a := withRoots(&app{
+		pages:   []*page{stub("推荐", 1)},
+		newTray: factory,
+	})
+	a.loadSettings(file)
+
+	// Queue a debounced setting change without calling flushSettings manually.
+	a.autoNext = true
+	a.setVolume(0.65, false)
+	a.saveSettings()
+
+	origRelaunch := relaunchApp
+	t.Cleanup(func() { relaunchApp = origRelaunch })
+
+	var sawFlushed bool
+	relaunchApp = func(_ ...string) {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return
+		}
+		var s settings
+		if json.Unmarshal(raw, &s) == nil && s.AutoNext && s.Volume == 0.65 {
+			sawFlushed = true
+		}
+	}
+	a.relaunchUpdated()
+	if !sawFlushed {
+		t.Fatal("relaunchUpdated did not flush pending debounced settings before relaunching")
+	}
+
+	// Queue another debounced setting change and hide to tray.
+	a.closeToTray = true
+	a.setVolume(0.45, false)
+	a.saveSettings()
+	if !a.hideToTray() {
+		t.Fatal("hideToTray returned false")
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read settings after hideToTray: %v", err)
+	}
+	var s settings
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("unmarshal settings after hideToTray: %v", err)
+	}
+	if !s.CloseToTray || s.Volume != 0.45 {
+		t.Fatalf("hideToTray did not flush pending settings: closeToTray=%v volume=%v", s.CloseToTray, s.Volume)
 	}
 }

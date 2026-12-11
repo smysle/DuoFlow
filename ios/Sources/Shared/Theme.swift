@@ -153,24 +153,37 @@ public struct CoverAsyncImage: View {
     let source: CoreMode
     let loader: any CoverImageLoaderProtocol
     var contentMode: ContentMode = .fill
+    public var stretchToFill: Bool = false
 
     @State private var image: UIImage?
     @State private var loadedKey: String = ""
 
-    public init(urlString: String, source: CoreMode, loader: any CoverImageLoaderProtocol, contentMode: ContentMode = .fill) {
+    public init(
+        urlString: String,
+        source: CoreMode,
+        loader: any CoverImageLoaderProtocol,
+        contentMode: ContentMode = .fill,
+        stretchToFill: Bool = false
+    ) {
         self.urlString = urlString
         self.source = source
         self.loader = loader
         self.contentMode = contentMode
+        self.stretchToFill = stretchToFill
     }
 
     public var body: some View {
         DuoTheme.surfaceElevated
             .overlay {
                 if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: contentMode)
+                    if stretchToFill {
+                        Image(uiImage: image)
+                            .resizable()
+                    } else {
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: contentMode)
+                    }
                 } else {
                     Image(systemName: ModeGroup.symbolName(for: source))
                         .font(.title3)

@@ -289,6 +289,8 @@ type tmdbItem struct {
 	MediaType     string   `json:"media_type"`
 	Title         string   `json:"title"`
 	Name          string   `json:"name"`
+	OriginalTitle string   `json:"original_title"`
+	OriginalName  string   `json:"original_name"`
 	PosterPath    string   `json:"poster_path"`
 	VoteAverage   float64  `json:"vote_average"`
 	ReleaseDate   string   `json:"release_date"`

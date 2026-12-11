@@ -3,6 +3,7 @@ package dev.margbug.mydouyin.tv
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -13,21 +14,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.KeyRepeatFilter
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
@@ -39,6 +44,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var isTv by mutableStateOf(false)
+    private var orientation by mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED)
 
     /** Key codes whose DOWN the state machine took; their UP must not reach Compose or onBackPressed. */
     private val swallowed = HashSet<Int>()
@@ -50,6 +56,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isTv = detectIsTvDevice(this)
+        orientation = resources.configuration.orientation
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -72,6 +79,13 @@ class MainActivity : ComponentActivity() {
                 if (ximalayaPlaying && !isTv) {
                     maybeRequestPostNotifications()
                 }
+            }
+            val appDark = vm.themeMode.isDark(isSystemInDarkTheme())
+            val inDarkPlayer = isPlayerRemoteState(vm.remote)
+            val systemBarsDark = appDark || inDarkPlayer
+            val hideSystemBars = shouldHideTouchSystemBars(isTv, orientation, vm.remote)
+            LaunchedEffect(isTv, appDark, systemBarsDark, hideSystemBars) {
+                applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
             }
             CompositionLocalProvider(LocalIsTv provides isTv) {
                 BackHandler {
@@ -108,12 +122,42 @@ class MainActivity : ComponentActivity() {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-            show(WindowInsetsCompat.Type.statusBars())
-        }
+        applyTouchSystemBars(
+            controller = WindowCompat.getInsetsController(window, window.decorView),
+            hideSystemBars = false,
+            systemBarsDark = true,
+        )
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    private fun applyWindowAppearance(appDark: Boolean, systemBarsDark: Boolean, hideSystemBars: Boolean) {
+        window.decorView.setBackgroundColor(if (appDark) Color.BLACK else 0xFFF4F5F7.toInt())
+        if (!isTv) {
+            applyTouchSystemBars(
+                controller = WindowCompat.getInsetsController(window, window.decorView),
+                hideSystemBars = hideSystemBars,
+                systemBarsDark = systemBarsDark,
+            )
+        }
+    }
+
+    private fun syncTouchSystemBars(config: Configuration = resources.configuration) {
+        if (orientation != config.orientation) orientation = config.orientation
+        val systemDark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val appDark = vm.themeMode.isDark(systemDark)
+        val systemBarsDark = appDark || isPlayerRemoteState(vm.remote)
+        val hideSystemBars = shouldHideTouchSystemBars(isTv, config.orientation, vm.remote)
+        applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncTouchSystemBars(newConfig)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) syncTouchSystemBars()
     }
 
     /** Every key passes the remote state machine first; what it does not consume goes to Compose focus. */
@@ -161,6 +205,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         vm.onResumed()
+        syncTouchSystemBars()
     }
 
     private fun maybeRequestPostNotifications() {
@@ -218,6 +263,43 @@ class MainActivity : ComponentActivity() {
             KeyEvent.KEYCODE_MEDIA_PREVIOUS -> RemoteKey.PREVIOUS
             else -> null
         }
+    }
+}
+
+private tailrec fun baseRemoteOf(state: RemoteState): RemoteState =
+    if (state is RemoteState.Modal) baseRemoteOf(state.returnTo) else state
+
+/** True when [state] (unwrapping any modal floating above it) is an active video or live player. */
+internal fun isPlayerRemoteState(state: RemoteState): Boolean =
+    when (baseRemoteOf(state)) {
+        is RemoteState.LongPlayer, is RemoteState.ShortFeed -> true
+        else -> false
+    }
+
+/**
+ * Whether a non-TV window should hide Android system bars (status & navigation bars) during
+ * landscape video or live playback (#568). TV mode keeps its fullscreen theme untouched; touch
+ * portrait and non-player screens always restore system bars.
+ */
+internal fun shouldHideTouchSystemBars(
+    isTv: Boolean,
+    orientation: Int,
+    remote: RemoteState,
+): Boolean = !isTv && orientation == Configuration.ORIENTATION_LANDSCAPE && isPlayerRemoteState(remote)
+
+/** Applies touch system-bar visibility and icon contrast for the current playback & theme state (#568). */
+internal fun applyTouchSystemBars(
+    controller: WindowInsetsControllerCompat,
+    hideSystemBars: Boolean,
+    systemBarsDark: Boolean,
+) {
+    controller.isAppearanceLightStatusBars = !systemBarsDark
+    controller.isAppearanceLightNavigationBars = !systemBarsDark
+    if (hideSystemBars) {
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
     }
 }
 

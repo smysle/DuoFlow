@@ -3,28 +3,124 @@ import MediaPlayer
 import SwiftUI
 import UIKit
 
-// MARK: - Video Aspect Scaling (TouchPlayback.kt parity)
+// MARK: - Video Aspect Scaling (TouchPlayback.kt #519 parity)
 
-internal enum PlayerVideoScale {
-    /// Picks `.resizeAspectFill` vs `.resizeAspect` for portrait short-video stages,
-    /// matching `touchShortVideoScale` in `TouchPlayback.kt`:
-    /// - Portrait short clips (~9:16) fill tall portrait phone stages edge-to-edge.
-    /// - Landscape clips (16:9, 4:3), square/3:4 videos, and wide/landscape stages stay `.resizeAspect`.
-    static func shortFeedGravity(stageSize: CGSize, videoAspect: CGFloat) -> AVLayerVideoGravity {
-        guard stageSize.width > 0, stageSize.height > 0, videoAspect.isFinite, videoAspect > 0 else {
+public struct ShortVideoStageLayout: Equatable, Sendable {
+    public let mode: VideoScaleMode
+    public let videoGravity: AVLayerVideoGravity
+    public let coverContentMode: ContentMode
+    public let coverStretchToFill: Bool
+    /// Frame for mounting `AVPlayerSurface` inside the stage coordinate space.
+    /// Fills the full stage for `.fitCenter`, `.cropZoom`, and `.stretchFill`;
+    /// anchored below `topSafeInset` for `.fitTop`.
+    public let surfaceFrame: CGRect
+    /// Actual rendered video frame inside the stage (used by `CoverAsyncImage` and `DanmakuOverlay` so shutter backdrop & danmaku hug the picture).
+    public let mediaRect: CGRect
+    public let topPadding: CGFloat
+}
+
+public enum PlayerVideoScale {
+    public static func videoGravity(for mode: VideoScaleMode) -> AVLayerVideoGravity {
+        switch mode {
+        case .fitCenter, .fitTop:
             return .resizeAspect
+        case .cropZoom:
+            return .resizeAspectFill
+        case .stretchFill:
+            return .resize
         }
-        let stageAspect = stageSize.width / stageSize.height
-        if stageAspect >= 1.0 || videoAspect >= 0.7 {
-            return .resizeAspect
+    }
+
+    public static func coverContentMode(for mode: VideoScaleMode) -> ContentMode {
+        switch mode {
+        case .fitCenter, .fitTop:
+            return .fit
+        case .cropZoom, .stretchFill:
+            return .fill
         }
-        let zoom: Bool
-        if videoAspect >= stageAspect {
-            zoom = (videoAspect / stageAspect) <= 1.38
+    }
+
+    public static func coverStretchToFill(for mode: VideoScaleMode) -> Bool {
+        mode == .stretchFill
+    }
+
+    /// Computes aspect-fitted dimensions inside `containerSize` for `videoAspect`, matching
+    /// `fittedVideoSize` in `TouchPlayback.kt`.
+    public static func fittedVideoSize(in containerSize: CGSize, videoAspect: CGFloat) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
+        guard videoAspect.isFinite, videoAspect > 0.05 else { return containerSize }
+        let containerAspect = containerSize.width / containerSize.height
+        if videoAspect >= containerAspect {
+            return CGSize(width: containerSize.width, height: containerSize.width / videoAspect)
         } else {
-            zoom = (stageAspect / videoAspect) <= 1.15
+            return CGSize(width: containerSize.height * videoAspect, height: containerSize.height)
         }
-        return zoom ? .resizeAspectFill : .resizeAspect
+    }
+
+    /// Resolves the mobile short-video stage geometry and `AVLayerVideoGravity` for a user-selected
+    /// `VideoScaleMode` (`#519`), matching `resolveTouchStageLayout` in `TouchPlayback.kt`.
+    public static func resolveShortStageLayout(
+        mode: VideoScaleMode,
+        stageSize: CGSize,
+        videoAspect: CGFloat,
+        topSafeInset: CGFloat = 0
+    ) -> ShortVideoStageLayout {
+        let safeW = max(0, stageSize.width)
+        let safeH = max(0, stageSize.height)
+        let fullRect = CGRect(origin: .zero, size: CGSize(width: safeW, height: safeH))
+        let gravity = videoGravity(for: mode)
+        let coverMode = coverContentMode(for: mode)
+        let coverStretch = coverStretchToFill(for: mode)
+
+        switch mode {
+        case .fitCenter:
+            let fitted = fittedVideoSize(in: fullRect.size, videoAspect: videoAspect)
+            let mediaRect = CGRect(
+                x: (safeW - fitted.width) * 0.5,
+                y: (safeH - fitted.height) * 0.5,
+                width: fitted.width,
+                height: fitted.height
+            )
+            return ShortVideoStageLayout(
+                mode: mode,
+                videoGravity: gravity,
+                coverContentMode: coverMode,
+                coverStretchToFill: coverStretch,
+                surfaceFrame: fullRect,
+                mediaRect: mediaRect,
+                topPadding: 0
+            )
+        case .fitTop:
+            let portrait = safeH >= safeW
+            let topPad = portrait ? min(max(0, topSafeInset), safeH) : 0
+            let availH = max(0, safeH - topPad)
+            let fitted = fittedVideoSize(in: CGSize(width: safeW, height: availH), videoAspect: videoAspect)
+            let mediaRect = CGRect(
+                x: (safeW - fitted.width) * 0.5,
+                y: topPad,
+                width: fitted.width,
+                height: fitted.height
+            )
+            return ShortVideoStageLayout(
+                mode: mode,
+                videoGravity: gravity,
+                coverContentMode: coverMode,
+                coverStretchToFill: coverStretch,
+                surfaceFrame: mediaRect,
+                mediaRect: mediaRect,
+                topPadding: topPad
+            )
+        case .cropZoom, .stretchFill:
+            return ShortVideoStageLayout(
+                mode: mode,
+                videoGravity: gravity,
+                coverContentMode: coverMode,
+                coverStretchToFill: coverStretch,
+                surfaceFrame: fullRect,
+                mediaRect: fullRect,
+                topPadding: 0
+            )
+        }
     }
 }
 
@@ -922,6 +1018,27 @@ internal struct PlayerSheetChrome<Content: View>: View {
 
 /// Adaptive episode grid shared across ShortFeedStage and LongPlayerStage.
 internal struct PlayerEpisodeGrid: View {
+    internal struct EpisodeEntry: Identifiable, Sendable {
+        let id: String
+        let episode: Episode
+    }
+
+    nonisolated static func scrollTargetID(for episodeIndex: Int) -> String {
+        "player-episode-\(episodeIndex)"
+    }
+
+    nonisolated static func makeEntries(from episodes: [Episode]) -> [EpisodeEntry] {
+        var counts: [Int: Int] = [:]
+        counts.reserveCapacity(episodes.count)
+        return episodes.map { ep in
+            let seen = counts[ep.index, default: 0]
+            counts[ep.index] = seen + 1
+            let base = scrollTargetID(for: ep.index)
+            let uniqueID = seen == 0 ? base : "\(base)#\(seen)"
+            return EpisodeEntry(id: uniqueID, episode: ep)
+        }
+    }
+
     let episodes: [Episode]
     let currentEpisodeIndex: Int?
     let accent: Color
@@ -929,8 +1046,10 @@ internal struct PlayerEpisodeGrid: View {
     let onSelect: (Int) -> Void
 
     var body: some View {
+        let entries = Self.makeEntries(from: episodes)
         LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
-            ForEach(episodes) { ep in
+            ForEach(entries) { entry in
+                let ep = entry.episode
                 let isCurrent = ep.index == currentEpisodeIndex
                 Button {
                     onSelect(ep.index)
@@ -954,6 +1073,53 @@ internal struct PlayerEpisodeGrid: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+}
+
+// MARK: - Shared Auto-Scroll Modifier
+
+/// Scrolls a `ScrollViewReader` to `target` using structured concurrency (`.task(id:)`) so
+/// pending layout yields auto-cancel on disappear or rapid target changes. Jumps without animation
+/// on initial appear / first resolved target (avoiding animated lazy-list sweeps across off-screen
+/// rows) and animates subsequent in-place target changes.
+internal struct PlayerAutoScrollModifier: ViewModifier {
+    let proxy: ScrollViewProxy
+    let target: String?
+    var anchor: UnitPoint = .center
+
+    @State private var lastScrolledTarget: String?
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: target) {
+                guard let target else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                if lastScrolledTarget == nil {
+                    proxy.scrollTo(target, anchor: anchor)
+                } else if lastScrolledTarget != target {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(target, anchor: anchor)
+                    }
+                }
+                lastScrolledTarget = target
+            }
+    }
+}
+
+internal extension View {
+    func playerAutoScroll(
+        proxy: ScrollViewProxy,
+        target: String?,
+        anchor: UnitPoint = .center
+    ) -> some View {
+        modifier(
+            PlayerAutoScrollModifier(
+                proxy: proxy,
+                target: target,
+                anchor: anchor
+            )
+        )
     }
 }
 

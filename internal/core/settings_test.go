@@ -194,3 +194,80 @@ func TestSettingsPatchHiddenModesValidationAndDefaultFallback(t *testing.T) {
 		t.Fatalf("GET after clearing hiddenModes: %v", fetched.HiddenModes)
 	}
 }
+
+func TestShortVideoScaleDefaultsPersistenceAndValidation(t *testing.T) {
+	// Fresh install defaults to fit_center.
+	freshPath := filepath.Join(t.TempDir(), "tv-settings.json")
+	if got := openSettings(freshPath).Get().ShortVideoScale; got != VideoScaleFitCenter {
+		t.Fatalf("fresh ShortVideoScale = %q, want %q", got, VideoScaleFitCenter)
+	}
+
+	// Legacy file without shortVideoScale normalizes to fit_center.
+	legacyPath := filepath.Join(t.TempDir(), "legacy-settings.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"theme":"dark","defaultMode":"hongguo"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(legacyPath).Get().ShortVideoScale; got != VideoScaleFitCenter {
+		t.Fatalf("legacy ShortVideoScale = %q, want %q", got, VideoScaleFitCenter)
+	}
+
+	// Corrupted/unknown persisted value normalizes to fit_center on open.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-settings.json")
+	if err := os.WriteFile(corruptPath, []byte(`{"shortVideoScale":"bogus_scale"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(corruptPath).Get().ShortVideoScale; got != VideoScaleFitCenter {
+		t.Fatalf("unknown persisted ShortVideoScale = %q, want %q", got, VideoScaleFitCenter)
+	}
+
+	// Valid patch persists across openSettings for all 4 modes.
+	storePath := filepath.Join(t.TempDir(), "persisted-settings.json")
+	st := openSettings(storePath)
+	allModes := []string{
+		VideoScaleFitCenter,
+		VideoScaleFitTop,
+		VideoScaleCropZoom,
+		VideoScaleStretchFill,
+	}
+	for _, mode := range allModes {
+		patch, err := json.Marshal(map[string]any{"shortVideoScale": mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, cur, err := st.Patch(patch)
+		if err != nil {
+			t.Fatalf("Patch(%q) failed: %v", mode, err)
+		}
+		if cur.ShortVideoScale != mode {
+			t.Fatalf("Patch(%q) returned %q", mode, cur.ShortVideoScale)
+		}
+		reloaded := openSettings(storePath).Get()
+		if reloaded.ShortVideoScale != mode {
+			t.Fatalf("reloaded ShortVideoScale = %q, want %q", reloaded.ShortVideoScale, mode)
+		}
+	}
+
+	// Empty string normalizes to fit_center over HTTP PUT /api/v1/settings.
+	c := startCore(t, Config{})
+	var s Settings
+	if status := call(t, c, "PUT", "/api/v1/settings", map[string]any{"shortVideoScale": VideoScaleFitTop}, &s); status != 200 || s.ShortVideoScale != VideoScaleFitTop {
+		t.Fatalf("PUT fit_top: status=%d got=%q", status, s.ShortVideoScale)
+	}
+	if status := call(t, c, "PUT", "/api/v1/settings", map[string]any{"shortVideoScale": ""}, &s); status != 200 || s.ShortVideoScale != VideoScaleFitCenter {
+		t.Fatalf("PUT empty shortVideoScale: status=%d got=%q, want %q", status, s.ShortVideoScale, VideoScaleFitCenter)
+	}
+
+	// Set to stretch_fill, then verify unknown value is rejected with 400 without mutating saved state.
+	if status := call(t, c, "PUT", "/api/v1/settings", map[string]any{"shortVideoScale": VideoScaleStretchFill}, &s); status != 200 || s.ShortVideoScale != VideoScaleStretchFill {
+		t.Fatalf("PUT stretch_fill: status=%d got=%q", status, s.ShortVideoScale)
+	}
+	var env struct{ Error Error }
+	if status := call(t, c, "PUT", "/api/v1/settings", map[string]any{"shortVideoScale": "invalid_zoom"}, &env); status != 400 || env.Error.Code != "bad_request" {
+		t.Fatalf("PUT unknown shortVideoScale: status=%d err=%+v", status, env.Error)
+	}
+	var after Settings
+	call(t, c, "GET", "/api/v1/settings", nil, &after)
+	if after.ShortVideoScale != VideoScaleStretchFill {
+		t.Fatalf("ShortVideoScale mutated after rejected patch: got %q, want %q", after.ShortVideoScale, VideoScaleStretchFill)
+	}
+}

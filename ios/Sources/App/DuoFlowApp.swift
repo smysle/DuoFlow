@@ -195,9 +195,52 @@ private struct ToastMiniBarAwareBanner: View {
     }
 }
 
+private enum RootModalSheet: Identifiable, Equatable {
+    case login(LoginSheetRequest)
+    case dynamicPost(id: UUID, card: MediaCard)
+
+    var id: String {
+        switch self {
+        case .login(let req):
+            return "login-\(req.id)"
+        case .dynamicPost(let token, _):
+            return "dynamic-\(token.uuidString)"
+        }
+    }
+}
+
 private struct RootContentView: View {
     @ObservedObject var store: AppStore
     @State private var activeDisk: SourceEntry?
+
+    private var activeModalSheet: Binding<RootModalSheet?> {
+        Binding(
+            get: {
+                if let req = store.loginSheet {
+                    return .login(req)
+                }
+                if let card = store.activeDynamicPost {
+                    return .dynamicPost(id: store.activeDynamicPostToken, card: card)
+                }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .login(let req):
+                    store.loginSheet = req
+                case .dynamicPost(_, let card):
+                    store.activeDynamicPost = card
+                case nil:
+                    if store.loginSheet != nil {
+                        store.loginSheet = nil
+                    }
+                    if store.activeDynamicPost != nil {
+                        store.activeDynamicPost = nil
+                    }
+                }
+            }
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -230,9 +273,28 @@ private struct RootContentView: View {
                 }
             }
         }
-        .sheet(item: $store.loginSheet) { req in
-            if let client = store.client {
-                loginSheetView(for: req, client: client)
+        .sheet(item: activeModalSheet) { sheet in
+            switch sheet {
+            case .login(let req):
+                if let client = store.client {
+                    loginSheetView(for: req, client: client)
+                }
+            case .dynamicPost(_, let postCard):
+                if let imageLoader = store.imageLoader {
+                    BiliDynamicPostSheet(
+                        card: postCard,
+                        imageLoader: imageLoader,
+                        modeInfos: store.modeInfos,
+                        oledBlack: store.settings.oledBlack,
+                        onOpenVideoCard: { videoCard in
+                            guard store.activeDynamicPost != nil else { return }
+                            store.activeDynamicPost = nil
+                            store.openCard(videoCard)
+                        },
+                        onClose: { store.activeDynamicPost = nil }
+                    )
+                    .presentationDetents([.large])
+                }
             }
         }
         .environment(\.colorScheme, .dark)
@@ -258,6 +320,10 @@ private struct RootContentView: View {
                 requestedChannelKind: store.requestedChannelKind,
                 onConsumeRequestedChannelKind: { store.consumeRequestedChannelKind() },
                 historyRefreshToken: store.historyRefreshToken,
+                onHistoryChanged: { store.notifyHistoryChangedFromFeed() },
+                onHistoryMutated: { source, id in
+                    store.notifyHistoryMutated(source: source, id: id)
+                },
                 onToast: { store.showToast($0) },
                 onSelectMode: { store.selectMode($0) },
                 onOpenCard: { card, queue in

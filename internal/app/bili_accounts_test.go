@@ -274,7 +274,22 @@ func TestBiliLoginDialogCookieImportAndMultiAccount(t *testing.T) {
 		}
 	}
 
-	// Switch to 网页登录 in headless mode (a.win == nil): must show clear fallback and offer Cookie switch.
+	origWebAvail := biliWebViewAvailableFn
+	t.Cleanup(func() { biliWebViewAvailableFn = origWebAvail })
+	biliWebViewAvailableFn = func() bool { return false }
+	if err := tt.Click("网页登录"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("当前环境不支持内置网页登录，请切换至 Cookie 登录或扫码登录") {
+		t.Fatalf("expected no-webview login fallback; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("返回扫码登录"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	biliWebViewAvailableFn = func() bool { return true }
 	if err := tt.Click("网页登录"); err != nil {
 		t.Fatal(err)
 	}

@@ -31,14 +31,28 @@ import (
 )
 
 const (
-	tvRequestTimeout = 20 * time.Second
-	tvConfigTimeout  = 30 * time.Second
-	tvSearchTimeout  = 25 * time.Second
-	tvSearchMaxSites = 24
-	tvHubSearchSites = 8
-	tvProbeTimeout   = 12 * time.Second
-	tvRemotePrefix   = "remote:" // SiteKey of a search hit or history entry from a RemoteLibrary
+	tvRequestTimeout       = 20 * time.Second
+	tvSpiderInitTimeout    = 90 * time.Second // T3 homeContent: cold JAR download + dex2jar + unidbg init
+	tvSpiderRequestTimeout = 45 * time.Second // T3 category/detail/play
+	tvConfigTimeout        = 30 * time.Second
+	tvSearchTimeout        = 25 * time.Second
+	tvSearchMaxSites       = 24
+	tvHubSearchSites       = 8
+	tvProbeTimeout         = 12 * time.Second
+	tvRemotePrefix         = "remote:" // SiteKey of a search hit or history entry from a RemoteLibrary
 )
+
+// tvSiteTimeout returns the request timeout for site; type-3 spiders need more
+// headroom for JVM launch, cold dex2jar conversion, unidbg init, and netdisk QR prompts.
+func tvSiteTimeout(site tvbox.Site, home bool) time.Duration {
+	if site.Type == tvbox.SiteSpider {
+		if home {
+			return tvSpiderInitTimeout
+		}
+		return tvSpiderRequestTimeout
+	}
+	return tvRequestTimeout
+}
 
 // tvRootKind selects which top-level MyTV tab is active in the dock.
 type tvRootKind uint8
@@ -251,6 +265,7 @@ type tvApp struct {
 	discGen      int
 	discList     ui.ListState
 	discHintGone bool
+	tmdbHints    map[string]tvbox.DiscoverItem // (normTitle|isTV) -> clicked TMDB Discover card
 
 	// 网盘: OpenList / WebDAV browsing.
 	remoteLibID        string
@@ -313,6 +328,8 @@ type tvApp struct {
 	compDownloadLoading bool
 	compDownloadURL     string
 	compDownloadErr     string
+	compLatestChecked   bool
+	compLatestVer       string
 
 	// 安卓源引擎（T3 单机）: the cached engine status, the action in flight and
 	// its verdict, and the 配置路径 drafts that mirror the saved paths until edited.
@@ -1154,7 +1171,7 @@ func (a *app) tvLoadHome() {
 	t.homeLoading, t.homeErr = true, ""
 	svc := t.svc
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), tvSiteTimeout(site, true))
 		res, err := svc.Home(ctx, site)
 		cancel()
 		a.post(func() {
@@ -1271,7 +1288,7 @@ func (a *app) tvLoadCategory(reset bool) {
 		filters = nil // a folder is not the category its filters belong to
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), tvSiteTimeout(site, false))
 		res, err := svc.Category(ctx, site, tid, page, filters)
 		cancel()
 		a.post(func() {
@@ -1512,6 +1529,70 @@ func (a *app) tvPickMood(m tvbox.MoodPreset) {
 	a.tvLoadDiscover(true)
 }
 
+func tvTMDBHintKey(title string, isTV bool) string {
+	clean, season, _ := tvbox.ParseVodTitle(title)
+	if clean == "" {
+		clean = title
+	}
+	if season > 0 {
+		isTV = true
+	}
+	norm := tvbox.NormalizeTitle(clean)
+	if norm == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s|%t", norm, isTV)
+}
+
+func (t *tvApp) rememberTMDBHint(item tvbox.DiscoverItem) {
+	if t == nil || !strings.EqualFold(item.Source, "tmdb") || strings.TrimSpace(item.ID) == "" {
+		return
+	}
+	key := tvTMDBHintKey(item.Title, item.IsTV)
+	if key == "" {
+		return
+	}
+	if t.tmdbHints == nil {
+		t.tmdbHints = make(map[string]tvbox.DiscoverItem)
+	}
+	t.tmdbHints[key] = item
+}
+
+func (t *tvApp) lookupTMDBHint(title, year string, isTV bool) *tvbox.EveryfilmMeta {
+	if t == nil || len(t.tmdbHints) == 0 {
+		return nil
+	}
+	_, season, parsedYear := tvbox.ParseVodTitle(title)
+	if year == "" {
+		year = parsedYear
+	}
+	if season > 0 {
+		isTV = true
+	}
+	item, ok := t.tmdbHints[tvTMDBHintKey(title, isTV)]
+	if !ok {
+		return nil
+	}
+	if !isTV && len(year) >= 4 && len(item.Year) >= 4 {
+		y1, err1 := strconv.Atoi(year[:4])
+		y2, err2 := strconv.Atoi(item.Year[:4])
+		if err1 == nil && err2 == nil && (y1-y2 > 1 || y2-y1 > 1) {
+			return nil
+		}
+	}
+	typ := "movie"
+	if item.IsTV {
+		typ = "tv"
+	}
+	return &tvbox.EveryfilmMeta{
+		Type:   typ,
+		Title:  strings.TrimSpace(item.Title),
+		Year:   strings.TrimSpace(item.Year),
+		Rating: strings.TrimSpace(item.Score),
+		TMDBID: strings.TrimSpace(item.ID),
+	}
+}
+
 // tvOpenDiscoverItem searches every source for a 发现 title; with no source
 // yet it opens 订阅管理 and searches once one is added.
 func (a *app) tvOpenDiscoverItem(item tvbox.DiscoverItem) {
@@ -1519,6 +1600,9 @@ func (a *app) tvOpenDiscoverItem(item tvbox.DiscoverItem) {
 	title := strings.TrimSpace(item.Title)
 	if title == "" {
 		return
+	}
+	if strings.EqualFold(item.Source, "tmdb") && strings.TrimSpace(item.ID) != "" {
+		t.rememberTMDBHint(item)
 	}
 	if !t.hasSources() {
 		t.pendingSearch = title
@@ -1953,6 +2037,7 @@ func (a *app) tvRefreshCompanion() {
 	}
 	dir, javaPath, extURL := a.tvEffectiveCompanionConfig(t)
 	st := cs.ConfigureCompanion(dir, javaPath, extURL)
+	t.compLatestChecked = false
 	t.compStatus, t.compPolled = st, time.Now()
 	t.compOK, t.compMsg = st.Err == "", onOff(st.Err == "", "已重新探测安卓源引擎", "")
 }
@@ -2611,7 +2696,7 @@ func (a *app) tvOpenNetdiskLogin(want string, from *tvPlayer) {
 	svc := t.svc
 	go func() {
 		// A spider's first call loads and decrypts its jar: 11 s for 饭太硬's.
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), tvSiteTimeout(site, true))
 		card, found := tvFindLoginCard(ctx, svc, site)
 		cancel()
 		a.post(func() {
@@ -2727,6 +2812,30 @@ func (a *app) tvSaveCompanionConfig(dir, javaPath, extURL string) {
 	effDir, effJava, effURL := a.tvEffectiveCompanionConfig(t)
 	cst := cs.ConfigureCompanion(effDir, effJava, effURL)
 	a.tvCompanionDone(t, cst, cst.Err == "", tvFirst(cst.Err, "已保存引擎配置"), true)
+}
+
+func (a *app) tvCheckCompanionUpdate(t *tvApp) {
+	if t == nil || t.svc == nil || t.compLatestChecked {
+		return
+	}
+	checker, ok := t.svc.(tvbox.CompanionVersionChecker)
+	if !ok {
+		return
+	}
+	t.compLatestChecked = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
+		defer cancel()
+		v, err := checker.CompanionLatestVersion(ctx)
+		if err != nil || strings.TrimSpace(v) == "" {
+			return
+		}
+		a.post(func() {
+			if a.tv == t {
+				t.compLatestVer = strings.TrimSpace(v)
+			}
+		})
+	}()
 }
 
 func (a *app) tvLoadCompanionDownload(t *tvApp) {
@@ -2952,6 +3061,10 @@ func tvErrorText(err error) string {
 		return "这个地址打开的不是 TVBox 订阅（可能是普通网页），请确认复制的是订阅链接"
 	case errors.Is(err, tvbox.ErrRemoteAuth):
 		return "用户名、密码或 Token 不对"
+	case errors.Is(err, tvbox.ErrTMDBNotFound):
+		return "未匹配到这部影片的 TMDB 条目"
+	case errors.Is(err, tvbox.ErrFirewallBlocked):
+		return "对方网站的防火墙拦截了当前网络出口（IP），请换一个代理节点或家宽线路"
 	}
 	var timeout interface{ Timeout() bool }
 	var dns *net.DNSError

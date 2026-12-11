@@ -191,11 +191,12 @@ internal fun SleepTimerModal(vm: AppViewModel) {
         SleepTimerState.EndOfEpisode -> "当前已开启：播完本集后暂停"
         is SleepTimerState.Countdown -> "当前剩余：${formatTime(state.remainingSeconds.toLong())}"
     }
-    OverlayFrame(Color(0xEB000000), vm::closeModal) {
+    OverlayFrame(TvColors.scrim, vm::closeModal) {
         Column(
             Modifier
                 .widthIn(min = 300.dp, max = 560.dp)
                 .background(TvColors.surface, RoundedCornerShape(20.dp))
+                .border(1.dp, TvColors.border, RoundedCornerShape(20.dp))
                 .pointerInput(Unit) { detectTapGestures {} }
                 .verticalScroll(rememberScrollState())
                 .padding(if (isTv) 28.dp else 20.dp),

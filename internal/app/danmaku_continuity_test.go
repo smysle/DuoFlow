@@ -45,7 +45,7 @@ func TestDanmakuSpeedChangeContinuityDouyinAndBili(t *testing.T) {
 				{At: 6 * time.Second, Text: "老弹幕一"},   // 50% across at 10s
 				{At: 6500 * time.Millisecond, Text: "重复刷屏"},
 				{At: 6700 * time.Millisecond, Text: "重复刷屏"},
-				{At: 8 * time.Second, Text: "老弹幕二"},   // 25% across at 10s
+				{At: 8 * time.Second, Text: "老弹幕二"}, // 25% across at 10s
 				{At: 10500 * time.Millisecond, Text: "二倍速新弹幕"},
 				{At: 13500 * time.Millisecond, Text: "切回一倍速新弹幕"},
 			},
@@ -345,8 +345,8 @@ func TestDanmakuSeekContinuityDouyinAndBili(t *testing.T) {
 			dmTo:   32 * time.Second,
 			danmaku: []dy.Danmaku{
 				{At: 6 * time.Second, Text: "飞行中弹幕A"},
-				{At: 9500 * time.Millisecond, Text: "靠右弹幕B"}, // right edge at 10s, guards lane tail
-				{At: 12 * time.Second, Text: "跳过区历史弹幕"},       // in [7s, 15s), must NOT plaster on +5s seek
+				{At: 9500 * time.Millisecond, Text: "靠右弹幕B"},    // right edge at 10s, guards lane tail
+				{At: 12 * time.Second, Text: "跳过区历史弹幕"},         // in [7s, 15s), must NOT plaster on +5s seek
 				{At: 15100 * time.Millisecond, Text: "新位置紧跟弹幕"}, // enters after +5s seek to 15s
 				{At: 25300 * time.Millisecond, Text: "连跳后进场弹幕"},
 			},
@@ -558,6 +558,145 @@ func TestDanmakuSeekContinuityDouyinAndBili(t *testing.T) {
 		}
 		if countNew != 2 {
 			t.Fatalf("after -5s seek and re-passing 15.5s: expected 2 instances (carried + fresh) of 新进场弹幕, got %d (%+v)", countNew, at16Again)
+		}
+	})
+
+	// #475: When a Bilibili +5s seek lands on a keyframe slightly before the
+	// requested target (< dmSeekJump) or frame-latency shifts the first post-seek
+	// timestamp just below seekTo, carried bullets keep their exact positions and
+	// never blink out, and bullets sitting on target do not duplicate.
+	t.Run("Bili_keyframe_landing_before_seek_target_and_child_window_boost", func(t *testing.T) {
+		t.Parallel()
+		a := &app{mode: modeBili, dmMergeOff: true}
+		a.speeds[modeBili] = 1
+		vp := &fakeHGVideoPlayer{pos: 10 * time.Second, dur: 2 * time.Minute}
+		bp := &biliPlayer{
+			pl: players{vp: vp},
+			danmaku: []bili.Danmaku{
+				{At: 6 * time.Second, Text: "已飞一半A"},
+				{At: 9800 * time.Millisecond, Text: "刚进场B"},
+				{At: 13 * time.Second, Text: "跳过区旧弹幕"},
+				{At: 15 * time.Second, Text: "目标点弹幕C"},
+				{At: 15500 * time.Millisecond, Text: "新位置弹幕D"},
+			},
+		}
+
+		// Play at 10s: A (age 4s) and B (age 0.2s) are active.
+		before, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mBefore := indexFlyingByText(before)
+		if len(mBefore) != 2 {
+			t.Fatalf("at 10s: got %d bullets, want 2: %+v", len(mBefore), mBefore)
+		}
+
+		// Tap +5s (10s -> 15s) while player reports seeking.
+		vp.mu.Lock()
+		vp.seeking = true
+		vp.mu.Unlock()
+		a.biliSeek(bp, 15*time.Second)
+
+		// While seeking, biliFly draws at seekTo (15s) and keeps A/B in place.
+		during, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mDuring := indexFlyingByText(during)
+		for _, name := range []string{"已飞一半A", "刚进场B"} {
+			assertNearX(t, "seeking "+name, mDuring[name].x, mBefore[name].x, 0.5)
+			if mDuring[name].y != mBefore[name].y {
+				t.Fatalf("seeking changed lane of %q", name)
+			}
+		}
+
+		// Seek lands on a keyframe 0.6s BEFORE 15s (at 14.4s, < dmSeekJump).
+		vp.mu.Lock()
+		vp.seeking = false
+		vp.pos = 14400 * time.Millisecond
+		vp.mu.Unlock()
+		landed, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mLanded := indexFlyingByText(landed)
+		if _, plastered := mLanded["跳过区旧弹幕"]; plastered {
+			t.Fatalf("keyframe landing before target plastered historical bullet: %+v", mLanded)
+		}
+		for _, name := range []string{"已飞一半A", "刚进场B"} {
+			got, ok := mLanded[name]
+			if !ok {
+				t.Fatalf("keyframe landing at 14.4s blinked out carried bullet %q: %+v", name, mLanded)
+			}
+			if got.y != mBefore[name].y {
+				t.Fatalf("keyframe landing changed lane of %q", name)
+			}
+			assertNearX(t, "keyframe landing "+name, got.x, mBefore[name].x, 0.5)
+		}
+
+		// Advance past 15.0s to 15.6s: carried bullets move left, 目标点弹幕C
+		// appears exactly once (no duplicate from seek freeze frame), and D enters.
+		vp.setPos(15600 * time.Millisecond)
+		at156, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		countC := 0
+		for _, fl := range at156 {
+			if fl.bullet.Text == "目标点弹幕C" {
+				countC++
+			}
+		}
+		if countC != 1 {
+			t.Fatalf("at 15.6s: 目标点弹幕C count = %d, want 1 (%+v)", countC, at156)
+		}
+		m156 := indexFlyingByText(at156)
+		if _, ok := m156["新位置弹幕D"]; !ok {
+			t.Fatalf("at 15.6s: 新位置弹幕D did not enter: %+v", m156)
+		}
+		if m156["已飞一半A"].x >= mLanded["已飞一半A"].x {
+			t.Fatalf("after keyframe landing, carried 已飞一半A did not advance left")
+		}
+
+		// Hold-boost 1x -> 3x -> 1x on a child biliWindow while main window stays 1x:
+		// biliFly must scale and detect implicit seeks using bw.rate() (3x), NOT a.rate() (1x).
+		bw := &biliWindow{app: a, speed: 1}
+		bp.owner = bw
+		a.setBoostRate(3)
+		now := time.Now()
+		a.dmSprites.layerNow = now
+		a.dmSprites.layerMoving = true
+
+		beforeBoost, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mBB := indexFlyingByText(beforeBoost)
+
+		bw.fwd.boosted = true
+		atBoostStart, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mBS := indexFlyingByText(atBoostStart)
+		for name, want := range mBB {
+			got, ok := mBS[name]
+			if !ok {
+				t.Fatalf("3x child-window boost dropped %q", name)
+			}
+			if got.y != want.y {
+				t.Fatalf("3x child-window boost changed lane of %q", name)
+			}
+			assertNearX(t, "3x child-window boost "+name, got.x, want.x, 0.5)
+		}
+
+		// 1.0s wall time at 3x advances video by 3.0s (>= dmSeekJump=1.5s, delta-expected(1x)=2.0s >= 1.5s!):
+		// with rate=3x passed to flyDanmakuAreaForRate, expected=3.0s so implicitSeek MUST stay false.
+		a.dmSprites.layerNow = now.Add(time.Second)
+		vp.setPos(18600 * time.Millisecond)
+		after1sBoost, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mAfter3x := indexFlyingByText(after1sBoost)
+		gotD, ok := mAfter3x["新位置弹幕D"]
+		if !ok {
+			t.Fatalf("at 18.6s (3x): 新位置弹幕D missing")
+		}
+		if gotD.y != mBS["新位置弹幕D"].y {
+			t.Fatalf("at 18.6s (3x): false implicitSeek reset lane of 新位置弹幕D")
+		}
+		// At 3x, 3s of video time is 1/8 of the 24s video flight -> bullet advances left smoothly.
+		twD := a.danmakuText("新位置弹幕D").w
+		wantDX := mBS["新位置弹幕D"].x - float32(3*time.Second)/float32(24*time.Second)*(w+twD)
+		assertNearX(t, "3x child-window advance D", gotD.x, wantDX, 0.5)
+
+		// Release 3x -> 1x: exact position preserved, no lane change, no exited bullet resurrected.
+		bw.fwd.boosted = false
+		afterRelease, _ := a.biliFly(bp, w, h, 0, dmPointer{})
+		mRel := indexFlyingByText(afterRelease)
+		assertNearX(t, "3x->1x release D", mRel["新位置弹幕D"].x, mAfter3x["新位置弹幕D"].x, 0.5)
+		if _, resurrected := mRel["已飞一半A"]; resurrected && mAfter3x["已飞一半A"].bullet.Text == "" {
+			t.Fatalf("3x->1x release resurrected exited bullet 已飞一半A")
 		}
 	})
 }

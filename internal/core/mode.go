@@ -62,6 +62,18 @@ type multiSearcher interface {
 	SearchMulti(ctx context.Context, q, cursor string) ([]SearchSection, error)
 }
 
+// historyRemover is an optional adapter capability for modes that maintain
+// their own watch history store in addition to the unified hub log.
+type historyRemover interface {
+	RemoveHistory(id string) error
+}
+
+// historyClearer is an optional adapter capability for modes that can bulk-clear
+// their own watch history store in addition to the unified hub log.
+type historyClearer interface {
+	ClearHistory() error
+}
+
 // FeedQuery is GET /modes/{mode}/feed.
 type FeedQuery struct {
 	Channel string

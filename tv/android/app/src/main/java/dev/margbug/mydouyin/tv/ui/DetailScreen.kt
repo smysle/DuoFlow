@@ -19,14 +19,17 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +46,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.Detail
+import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.InteractAction
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.remote.KeyInput
@@ -54,6 +58,36 @@ import dev.margbug.mydouyin.tv.ui.theme.TvDims
 
 const val EPISODES_PER_GROUP = 30
 
+internal data class DetailEpisodeGroup(
+    val label: String,
+    val episodes: List<Episode>,
+)
+
+/**
+ * Splits [episodes] into range buckets of [perGroup]. When [reversed] is true, both the bucket
+ * order and the episodes inside each bucket are reversed while preserving every [Episode.index]
+ * and [Episode.id] untouched.
+ */
+internal fun buildDetailEpisodeGroups(
+    episodes: List<Episode>,
+    reversed: Boolean,
+    perGroup: Int = EPISODES_PER_GROUP,
+): List<DetailEpisodeGroup> {
+    if (episodes.isEmpty() || perGroup <= 0) return emptyList()
+    val count = (episodes.size + perGroup - 1) / perGroup
+    return List(count) { g ->
+        val origGroup = if (reversed) count - 1 - g else g
+        val start = origGroup * perGroup
+        val end = minOf(episodes.size - 1, start + perGroup - 1)
+        val slice = episodes.subList(start, end + 1)
+        if (reversed) {
+            DetailEpisodeGroup(label = "${end + 1}-${start + 1}", episodes = slice.asReversed())
+        } else {
+            DetailEpisodeGroup(label = "${start + 1}-${end + 1}", episodes = slice)
+        }
+    }
+}
+
 /** Rich detail: resume CTA, routes, grouped episodes and related titles. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -63,16 +97,18 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
     val card = det?.card ?: ui.card
     val isTv = LocalIsTv.current
     val play = remember { FocusRequester() }
+    var episodesReversed by rememberSaveable(ui.card.source.id, ui.card.id, ui.routeId) { mutableStateOf(false) }
+    val ground = TvColors.ground
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(ground)
             .focusProperties { onEnter = { if (blocked) cancelFocusChange() } }
             .focusGroup(),
     ) {
-        Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.62f).fillMaxHeight(0.75f).align(Alignment.TopEnd), alpha = 0.5f)
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.3f to Color.Black, 0.75f to Color(0x80000000), 1f to Color.Transparent)))
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 0.8f to Color.Black)))
+        Cover(LocalCoverUrl.current(card), Modifier.fillMaxWidth(0.62f).fillMaxHeight(0.75f).align(Alignment.TopEnd), alpha = if (TvColors.isDark) 0.5f else 0.26f)
+        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.3f to ground, 0.75f to ground.copy(alpha = 0.5f), 1f to Color.Transparent)))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 0.8f to ground)))
         CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
             LazyColumn(
                 modifier = if (isTv) Modifier.fillMaxSize().padding(start = TvDims.overscanH + 24.dp, end = TvDims.overscanH)
@@ -106,7 +142,18 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
                 when (val load = ui.load) {
                     Load.Loading -> item("loading") { StatusMessage("加载详情…") }
                     is Load.Failed -> item("error") { ErrorPane(vm, load.error, autoFocus = true) { vm.openDetail(ui.card) } }
-                    is Load.Ready -> detailBody(vm, ui, load.value, play, isTv)
+                    is Load.Ready -> detailBody(
+                        vm = vm,
+                        ui = ui,
+                        det = load.value,
+                        play = play,
+                        isTv = isTv,
+                        episodesReversed = episodesReversed,
+                        onToggleEpisodeOrder = {
+                            episodesReversed = !episodesReversed
+                            vm.selectEpisodeGroup(0)
+                        },
+                    )
                 }
             }
         }
@@ -119,7 +166,15 @@ fun DetailScreen(vm: AppViewModel, blocked: Boolean) {
     }
 }
 
-private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppViewModel, ui: DetailUi, det: Detail, play: FocusRequester, isTv: Boolean) {
+private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
+    vm: AppViewModel,
+    ui: DetailUi,
+    det: Detail,
+    play: FocusRequester,
+    isTv: Boolean,
+    episodesReversed: Boolean,
+    onToggleEpisodeOrder: () -> Unit,
+) {
     val route = det.routes.firstOrNull { it.id == ui.routeId } ?: det.routes.firstOrNull()
     val episodes = route?.episodes.orEmpty()
     val resumeEp = episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
@@ -176,16 +231,31 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppVie
         }
     }
     if (episodes.size > 1) {
-        val groups = (episodes.size + EPISODES_PER_GROUP - 1) / EPISODES_PER_GROUP
-        val safeGroup = ui.group.coerceIn(0, (groups - 1).coerceAtLeast(0))
-        val shown = episodes.drop(safeGroup * EPISODES_PER_GROUP).take(EPISODES_PER_GROUP)
+        val episodeGroups = buildDetailEpisodeGroups(episodes, reversed = episodesReversed)
+        val safeGroup = ui.group.coerceIn(0, (episodeGroups.size - 1).coerceAtLeast(0))
+        val shown = episodeGroups.getOrNull(safeGroup)?.episodes.orEmpty()
         item("episodes_head") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionTitle(if (book) "目录 · 共 ${episodes.size} 章" else "选集 · 共 ${episodes.size} 集")
-                if (groups > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (book) "目录 · 共 ${episodes.size} 章" else "选集 · 共 ${episodes.size} 集",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TvColors.text,
+                    )
+                    PillButton(
+                        text = if (episodesReversed) "倒序" else "正序",
+                        onClick = onToggleEpisodeOrder,
+                        selected = episodesReversed,
+                    )
+                }
+                if (episodeGroups.size > 1) {
                     val groupRowState = rememberLazyListState()
-                    LaunchedEffect(safeGroup, groups) {
-                        if (safeGroup in 0 until groups) groupRowState.scrollToItem(safeGroup)
+                    LaunchedEffect(safeGroup, episodeGroups.size, episodesReversed) {
+                        if (safeGroup in episodeGroups.indices) groupRowState.scrollToItem(safeGroup)
                     }
                     LazyRow(
                         state = groupRowState,
@@ -193,16 +263,23 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(vm: AppVie
                         contentPadding = PaddingValues(4.dp),
                         modifier = Modifier.focusRestorer(),
                     ) {
-                        items((0 until groups).toList()) { g ->
-                            val from = g * EPISODES_PER_GROUP + 1
-                            val to = minOf(episodes.size, (g + 1) * EPISODES_PER_GROUP)
-                            PillButton("$from-$to", { vm.selectEpisodeGroup(g) }, selected = g == safeGroup)
+                        itemsIndexed(episodeGroups, key = { i, g -> "${g.label}:$i" }) { g, group ->
+                            PillButton(group.label, { vm.selectEpisodeGroup(g) }, selected = g == safeGroup)
                         }
                     }
                 }
                 if (isTv || !book) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = Modifier.focusRestorer()) {
-                        itemsIndexed(shown, key = { i, e -> "${e.index}:$i" }) { _, ep ->
+                    val episodeRowState = rememberLazyListState()
+                    LaunchedEffect(safeGroup, episodesReversed, ui.routeId) {
+                        episodeRowState.scrollToItem(0)
+                    }
+                    LazyRow(
+                        state = episodeRowState,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(4.dp),
+                        modifier = Modifier.focusRestorer(),
+                    ) {
+                        itemsIndexed(shown, key = { i, e -> "${e.index}:${e.id}:$i" }) { _, ep ->
                             val here = canResume && ep.index == det.resumeEpisodeIndex
                             PillButton(
                                 ep.title.ifEmpty { "第${ep.index + 1}集" },

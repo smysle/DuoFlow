@@ -134,11 +134,17 @@ func TestControlsAutoHideAndHoverReveal(t *testing.T) {
 	tt.Frame()
 	assertVisible("paused", "第一条测试视频")
 
-	// Switching videos reveals HUD for the timeout window, then auto-hides.
+	// #544: in 沉浸播放, switching videos once idle does not wake the HUD.
 	a.paused = false
 	a.step(1)
+	settle(0)
+	assertHidden("after video switch in immersive mode", "第二条测试视频", true)
+
+	// Moving pointer over the switched video reveals HUD with the new video's caption.
+	tt.Move(videoX+15, videoY)
+	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
-	assertVisible("after video switch", "第二条测试视频")
+	assertVisible("pointer move after video switch", "第二条测试视频")
 	settle(controlsHideAfter + 300*time.Millisecond)
 	assertHidden("idle after video switch", "第二条测试视频", true)
 
@@ -368,5 +374,290 @@ func TestClearScreenPurePictureAndSetting(t *testing.T) {
 	}
 	if _, ok := tt2.Find("进度"); ok {
 		t.Fatal("pressing J on: controls bar should hide immediately")
+	}
+}
+
+// #544: in 沉浸播放 (keepOverlay == false), manually switching videos via wheel
+// or keyboard and auto-next must not wake the bottom bar, caption, right rail,
+// or cursor once idle; pointer movement or pinning still wakes them, and
+// non-immersive mode keeps overlays visible across switches.
+func TestImmersiveVideoSwitchKeepsHUDHidden(t *testing.T) {
+	t.Parallel()
+	p := stub("推荐", 4)
+	descs := []string{"沉浸第一条", "沉浸第二条", "沉浸第三条", "沉浸第四条"}
+	for i, d := range descs {
+		p.list[i].v.Duration = 60 * time.Second
+		p.list[i].v.Desc = d
+	}
+	a := withRoots(&app{pages: []*page{p}, autoNext: true, posted: make(chan func(), 8)})
+	tt := newTester(a)
+
+	settle := func(d time.Duration) {
+		tt.Advance(d)
+		tt.Frame()
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+	}
+	assertHidden := func(ctx, desc string) {
+		t.Helper()
+		for _, name := range []string{"进度", "@作者", "听抖音"} {
+			if _, ok := tt.Find(name); ok {
+				t.Fatalf("%s: %s should stay hidden", ctx, name)
+			}
+		}
+		if tt.HasText(desc) {
+			t.Fatalf("%s: description %q should stay hidden", ctx, desc)
+		}
+		if got := tt.Cursor(); got != ui.CursorNone {
+			t.Fatalf("%s: cursor should stay hidden (CursorNone), got %v", ctx, got)
+		}
+	}
+	assertVisible := func(ctx, desc string) {
+		t.Helper()
+		for _, name := range []string{"进度", "@作者", "听抖音"} {
+			if _, ok := tt.Find(name); !ok {
+				t.Fatalf("%s: %s should be visible", ctx, name)
+			}
+		}
+		if !tt.HasText(desc) {
+			t.Fatalf("%s: description %q should be visible", ctx, desc)
+		}
+		if tt.Cursor() == ui.CursorNone {
+			t.Fatalf("%s: cursor should be visible", ctx)
+		}
+	}
+
+	tt.Frame()
+	bar, ok := tt.Find("进度")
+	if !ok {
+		t.Fatal("controls should show on initial load")
+	}
+	videoX, videoY := bar.X+bar.W/2, bar.Y-200
+	tt.Move(videoX, videoY)
+	settle(controlsHideAfter + 300*time.Millisecond)
+	assertHidden("idle before switch", descs[0])
+
+	// Manual mouse wheel switch keeps HUD hidden without flashing.
+	tt.Wheel(videoX, videoY, 0, 120)
+	tt.Frame()
+	if p.idx != 1 {
+		t.Fatalf("wheel switch: idx=%d, want 1", p.idx)
+	}
+	assertHidden("immediately after wheel switch", descs[1])
+	settle(100 * time.Millisecond)
+	assertHidden("settled after wheel switch", descs[1])
+
+	// Manual keyboard Down and Up switches keep HUD hidden without flashing.
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if p.idx != 2 {
+		t.Fatalf("Down key switch: idx=%d, want 2", p.idx)
+	}
+	assertHidden("immediately after Down key switch", descs[2])
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if p.idx != 1 {
+		t.Fatalf("Up key switch: idx=%d, want 1", p.idx)
+	}
+	assertHidden("immediately after Up key switch", descs[1])
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if p.idx != 2 {
+		t.Fatalf("second Down key switch: idx=%d, want 2", p.idx)
+	}
+	assertHidden("immediately after second Down key switch", descs[2])
+
+	// Auto-next via playback loop keeps HUD hidden without flashing.
+	s2 := p.list[2]
+	ready(t, s2)
+	vp := s2.vp
+	t.Cleanup(func() { vp.Close() })
+	s2.resume = 9 * time.Second
+	tt.Frame()
+	s2.resume = 200 * time.Millisecond
+	tt.Frame()
+	select {
+	case advance := <-a.posted:
+		advance()
+	default:
+		t.Fatal("auto-next did not queue advance after video looped")
+	}
+	tt.Frame()
+	if p.idx != 3 {
+		t.Fatalf("auto-next switch: idx=%d, want 3", p.idx)
+	}
+	assertHidden("immediately after auto-next", descs[3])
+	settle(100 * time.Millisecond)
+	assertHidden("settled after auto-next", descs[3])
+
+	// Moving pointer wakes controls, caption, rail, and cursor.
+	tt.Move(videoX+20, videoY)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	assertVisible("pointer move after switches", descs[3])
+
+	// Non-immersive mode (keepOverlay == true) keeps overlays visible across switches.
+	a.keepOverlay = true
+	a.lastNav = time.Time{}
+	a.step(-1)
+	settle(controlsHideAfter + 500*time.Millisecond)
+	if p.idx != 2 {
+		t.Fatalf("non-immersive switch: idx=%d, want 2", p.idx)
+	}
+	assertVisible("non-immersive after switch", descs[2])
+}
+
+// #549: in Douyin and TikTok 网页全屏, the short-video stage shows a top-left
+// 退出网页全屏 back button that fades with the HUD, pins the HUD while hovered,
+// clears the OS window buttons, respects 清屏, and exits 网页全屏 on click.
+func TestStageTheaterTopLeftBackButton(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		mode appMode
+	}{
+		{"douyin", modeDouyin},
+		{"tiktok", modeTikTok},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := stub("推荐", 2)
+			p.list[0].v.Duration = 60 * time.Second
+			p.list[0].v.Desc = "网页全屏第一条"
+			p.list[1].v.Duration = 60 * time.Second
+			p.list[1].v.Desc = "网页全屏第二条"
+			a := withRoots(&app{pages: []*page{p}, mode: tc.mode, theater: true})
+			tt := newTester(a)
+
+			settle := func(d time.Duration) {
+				tt.Advance(d)
+				tt.Frame()
+				tt.Advance(250 * time.Millisecond)
+				tt.Frame()
+			}
+			findTopBack := func() (ui.Rect, bool) {
+				for _, ai := range tt.AccessAll() {
+					if ai.Name == "退出网页全屏" && ai.Bounds.Y < 100 {
+						return ai.Bounds, true
+					}
+				}
+				return ui.Rect{}, false
+			}
+
+			// macOS title bar: back button clears traffic lights by 16px.
+			tt.SetTitleBar(ui.TitleBar{Height: 56, Left: 80, Bottom: 34})
+			tt.Frame()
+			backMac, ok := findTopBack()
+			if !ok {
+				t.Fatal("macOS theater: top-left 退出网页全屏 button not shown on HUD reveal")
+			}
+			if backMac.X < 80+16 {
+				t.Fatalf("macOS theater: back button at x=%v overlaps traffic lights inset (want >= 96)", backMac.X)
+			}
+
+			// Windows title bar: back button sits at top-left (inset 16) clear of right buttons.
+			tt.SetTitleBar(ui.TitleBar{Height: 56, Right: 138, Bottom: 56})
+			tt.Frame()
+			backWin, ok := findTopBack()
+			if !ok {
+				t.Fatal("Windows theater: top-left 退出网页全屏 button not shown")
+			}
+			if backWin.X < 16 || backWin.X >= 80 {
+				t.Fatalf("Windows theater: back button at unexpected x=%v (want in [16, 80))", backWin.X)
+			}
+
+			// Hovering the top-left back button pins the HUD past controlsHideAfter.
+			tt.Move(backWin.X+backWin.W/2, backWin.Y+backWin.H/2)
+			settle(controlsHideAfter + 500*time.Millisecond)
+			if _, ok := findTopBack(); !ok {
+				t.Fatal("hovering top-left back button: button disappeared before pointer left")
+			}
+			if _, ok := tt.Find("进度"); !ok {
+				t.Fatal("hovering top-left back button: bottom controls should stay pinned")
+			}
+			if tt.Cursor() == ui.CursorNone {
+				t.Fatal("hovering top-left back button: cursor should stay visible")
+			}
+
+			// Idling over the video fades out the back button along with controls and cursor.
+			videoX, videoY := float32(550), float32(380)
+			tt.Move(videoX, videoY)
+			settle(controlsHideAfter + 300*time.Millisecond)
+			if _, ok := findTopBack(); ok {
+				t.Fatal("idle in theater: top-left back button should fade out")
+			}
+			if _, ok := tt.Find("进度"); ok {
+				t.Fatal("idle in theater: bottom controls should fade out")
+			}
+			if tt.Cursor() != ui.CursorNone {
+				t.Fatalf("idle in theater: cursor should be hidden, got %v", tt.Cursor())
+			}
+
+			// Switching videos while idle in 网页全屏 + 沉浸播放 keeps top-left back button hidden (#544 + #549).
+			a.step(1)
+			settle(100 * time.Millisecond)
+			if p.idx != 1 {
+				t.Fatalf("step in theater: idx=%d, want 1", p.idx)
+			}
+			if _, ok := findTopBack(); ok {
+				t.Fatal("video switch while idle in theater: top-left back button should stay hidden")
+			}
+
+			// Clear mode hides the top-left back button even when pointer wakes the bottom bar.
+			a.setClear(true)
+			tt.Move(videoX+15, videoY)
+			tt.Advance(250 * time.Millisecond)
+			tt.Frame()
+			if _, ok := findTopBack(); ok {
+				t.Fatal("clear mode in theater: top-left back button should stay hidden")
+			}
+			if _, ok := tt.Find("进度"); !ok {
+				t.Fatal("clear mode in theater: bottom controls should still wake on pointer move")
+			}
+			a.setClear(false)
+			settle(controlsHideAfter + 300*time.Millisecond)
+			if _, ok := findTopBack(); ok {
+				t.Fatal("idle after disabling clear: top-left back button should stay hidden")
+			}
+
+			// Moving pointer directly to the top-left corner from hidden state wakes
+			// the HUD, reveals the back button, and pins it while hovered.
+			tt.Move(backWin.X+backWin.W/2, backWin.Y+backWin.H/2)
+			settle(controlsHideAfter + 500*time.Millisecond)
+			back, ok := findTopBack()
+			if !ok {
+				t.Fatal("moving pointer to top-left in theater: back button should reappear and stay pinned")
+			}
+			tt.ClickAt(back.X+back.W/2, back.Y+back.H/2)
+			tt.Frame()
+			if a.theater || a.fullScreen() {
+				t.Fatalf("clicking top-left back button: theater=%v fullScreen=%v, want false", a.theater, a.fullScreen())
+			}
+			if a.cur() != p || p.idx != 1 {
+				t.Fatalf("exiting theater changed page state: cur=%p idx=%d, want %p idx=1", a.cur(), p.idx, p)
+			}
+			if _, ok := findTopBack(); ok {
+				t.Fatal("after exiting theater: top-left back button should be gone")
+			}
+
+			// Clicking the top-left back button in OS fullscreen also exits both fullscreen and theater.
+			a.setFullScreen(true)
+			tt.Frame()
+			tt.Move(videoX+45, videoY)
+			tt.Advance(250 * time.Millisecond)
+			tt.Frame()
+			backFS, ok := findTopBack()
+			if !ok {
+				t.Fatal("OS fullscreen: top-left back button should appear on pointer move")
+			}
+			tt.ClickAt(backFS.X+backFS.W/2, backFS.Y+backFS.H/2)
+			tt.Frame()
+			if a.theater || a.fullScreen() {
+				t.Fatalf("clicking top-left back button in fullscreen: theater=%v fullScreen=%v, want false", a.theater, a.fullScreen())
+			}
+		})
 	}
 }

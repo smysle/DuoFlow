@@ -42,6 +42,7 @@ type stubBiliService struct {
 	repliesFn      func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
 	resolveFn      func(ctx context.Context, rawURL string) (string, error)
 	fetchImageFn   func(url string) ([]byte, error)
+	videoShotFn    func(bvid string, cid int64) (*media.Frames, error)
 
 	// Phase 2 auth, subtitles/chapters, and interaction hooks
 	loggedIn        bool
@@ -221,6 +222,16 @@ func (s *stubBiliService) PlayURL(ctx context.Context, bvid string, cid int64, q
 		Duration:     3 * time.Minute,
 		MediaHeaders: map[string]string{"Referer": "https://www.bilibili.com/", "User-Agent": bili.DefaultUA},
 	}, nil
+}
+
+func (s *stubBiliService) VideoShot(ctx context.Context, bvid string, cid int64) (*media.Frames, error) {
+	s.mu.Lock()
+	fn := s.videoShotFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(bvid, cid)
+	}
+	return nil, nil
 }
 
 func (s *stubBiliService) Danmaku(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error) {
@@ -1944,8 +1955,8 @@ func TestBiliWatchPlayerFillsHeight(t *testing.T) {
 	}
 }
 
-// 排行榜 lays its videos two across where the window has room, and in one
-// column where it has not.
+// 排行榜 lays its videos in a multi-column compact grid where the window has room,
+// and collapses to one column when very narrow (#517).
 func TestBiliRankTwoColumns(t *testing.T) {
 	t.Parallel()
 	svc := &stubBiliService{rankingFn: func(context.Context, int) ([]bili.Video, error) {
@@ -1959,7 +1970,7 @@ func TestBiliRankTwoColumns(t *testing.T) {
 	for _, c := range []struct {
 		w       int
 		sideway bool
-	}{{1620, true}, {900, false}} {
+	}{{1620, true}, {500, false}} {
 		tt.SetSize(c.w, 800)
 		tt.Frame()
 		tt.Frame()

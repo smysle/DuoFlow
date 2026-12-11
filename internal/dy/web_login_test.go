@@ -16,6 +16,7 @@ func TestLoginScriptsChrome66CompatibilityAndQRFormats(t *testing.T) {
 		"LoginCheckJS":     LoginCheckJS,
 		"SSOGetQRCodeJS":   SSOGetQRCodeJS,
 		"SSOCheckQRCodeJS": SSOCheckQRCodeJS(`tok"1&2`),
+		"PassportVerifyJS": PassportVerifyJS(`{"account_flow":"verify","url":"https://cdn.example/verify.js"}`),
 	}
 	for name, js := range scripts {
 		if strings.Contains(js, "catch {") || strings.Contains(js, "catch{") {
@@ -38,6 +39,25 @@ func TestLoginScriptsChrome66CompatibilityAndQRFormats(t *testing.T) {
 	}
 	if !strings.Contains(SSOCheckQRCodeJS(`tok"1`), `"tok\"1"`) {
 		t.Errorf("SSOCheckQRCodeJS did not JSON-quote token safely")
+	}
+	pv := PassportVerifyJS(`{"account_flow":"verify","url":"https://cdn.example/v.js"}`)
+	for _, want := range []string{
+		`webpackChunkdouyin_web`,
+		`x-tt-verify-passport-decision`,
+		`"second_verify"`,
+		`parsed.verify_from !== "verify_center"`,
+	} {
+		if !strings.Contains(pv, want) {
+			t.Errorf("PassportVerifyJS missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		`window.fetch =`,
+		`XMLHttpRequest.prototype.open =`,
+	} {
+		if strings.Contains(pv, forbidden) {
+			t.Errorf("PassportVerifyJS must not hook native APIs (%q)", forbidden)
+		}
 	}
 }
 

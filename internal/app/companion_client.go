@@ -1468,6 +1468,10 @@ func (a *app) clearPCFanqieSession() {
 	_ = store.Delete(fq.AuthSecretKey)
 	if a.fq != nil && a.fq.svc != nil {
 		_ = a.fq.svc.ClearAuth()
+		a.fq.reloadLocal()
+		if a.hg != nil {
+			a.hg.trackRev++
+		}
 	}
 }
 

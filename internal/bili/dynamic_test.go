@@ -98,3 +98,59 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
+		case "/x/polymer/web-dynamic/v1/feed/all":
+			w.Write([]byte(`{"code":0,"data":{"has_more":false,"offset":"","items":[
+				{"id_str":"20","type":"DYNAMIC_TYPE_DRAW","modules":{"module_author":{"mid":99,"name":"影视飓风","face":"//i0.hdslb.com/up.jpg","pub_time":"2小时前"},
+					"module_dynamic":{"topic":{"name":"摄影"},"major":{"type":"MAJOR_TYPE_OPUS","opus":{"title":"开箱报告","summary":{"text":"第一行\n第二行"},"pics":[{"url":"http://i0.hdslb.com/p1.jpg"},{"url":"//i0.hdslb.com/p2.jpg"}]}}}}},
+				{"id_str":"21","type":"DYNAMIC_TYPE_WORD","modules":{"module_author":{"mid":100,"name":"文字君","pub_ts":1735000200},
+					"module_dynamic":{"desc":{"text":"纯文字第一行\n纯文字第二行"},"major":null}}},
+				{"id_str":"22","type":"DYNAMIC_TYPE_FORWARD","modules":{"module_author":{"mid":7,"name":"转发者","pub_time":"10分钟前"},
+					"module_dynamic":{"desc":{"text":"说得太好了"},"major":null}},
+					"orig":{"id_str":"23","type":"DYNAMIC_TYPE_DRAW","modules":{"module_author":{"mid":88,"name":"原作者","face":"//i0.hdslb.com/orig.jpg"},
+						"module_dynamic":{"desc":{"text":"原动态正文"},"major":{"type":"MAJOR_TYPE_DRAW","draw":{"items":[{"src":"//i0.hdslb.com/orig1.jpg"}]}}}}}},
+				{"id_str":"24","type":"DYNAMIC_TYPE_LIVE_RCMD","modules":{"module_author":{"mid":99,"name":"影视飓风"},
+					"module_dynamic":{"desc":{"text":"正在直播"},"major":{"type":"MAJOR_TYPE_LIVE_RCMD","live_rcmd":{"content":"{}"}}}}}
+			]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	c.SetSession(Session{SESSDATA: "s", BiliJCT: "j", DedeUserID: "77"})
+
+	page, err := c.DynamicVideos(context.Background(), DynamicQuery{All: true, IncludeText: true})
+	if err != nil {
+		t.Fatalf("DynamicVideos(IncludeText): %v", err)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("want 3 items (draw, word, forward; live skipped), got %d: %+v", len(page.Items), page.Items)
+	}
+
+	draw, word, fwd := page.Items[0], page.Items[1], page.Items[2]
+	if draw.Dynamic == nil || draw.Dynamic.Kind != "draw" || draw.Dynamic.Title != "开箱报告" || draw.Dynamic.Text != "第一行\n第二行" || draw.Dynamic.Topic != "摄影" {
+		t.Fatalf("draw dynamic = %+v", draw.Dynamic)
+	}
+	if len(draw.Dynamic.Pictures) != 2 || draw.Dynamic.Pictures[0] != "https://i0.hdslb.com/p1.jpg" || draw.Dynamic.Pictures[1] != "https://i0.hdslb.com/p2.jpg" {
+		t.Fatalf("draw pictures = %+v", draw.Dynamic.Pictures)
+	}
+
+	if word.Cover != "" || word.TName != "动态" || word.Dynamic == nil || word.Dynamic.Kind != "word" || word.Dynamic.Text != "纯文字第一行\n纯文字第二行" {
+		t.Fatalf("word dynamic = %+v (post=%+v)", word, word.Dynamic)
+	}
+
+	if fwd.Owner.Name != "转发者" || fwd.TName != "转发" || fwd.Cover != "https://i0.hdslb.com/orig1.jpg" || fwd.Dynamic == nil {
+		t.Fatalf("forward item = %+v", fwd)
+	}
+	if fwd.Dynamic.Kind != "forward" || fwd.Dynamic.ForwardText != "说得太好了" || fwd.Dynamic.OrigAuthor.Name != "原作者" || fwd.Dynamic.OrigText != "原动态正文" || len(fwd.Dynamic.OrigPictures) != 1 {
+		t.Fatalf("forward post = %+v", fwd.Dynamic)
+	}
+}

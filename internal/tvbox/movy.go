@@ -53,6 +53,9 @@ var ErrMovyNoMedia = errors.New("tvbox: 4K 海外源没有这部影片")
 // ErrEveryfilmNotFound means every.film has no confident match for the title.
 var ErrEveryfilmNotFound = errors.New("tvbox: every.film 没有匹配的影片")
 
+// ErrTMDBNotFound means no matching TMDB entry was found for the title.
+var ErrTMDBNotFound = errors.New("tvbox: 未匹配到这部影片的 TMDB 条目")
+
 // everyfilmBase is the every.film origin; tests point it at httptest servers.
 var everyfilmBase = "https://every.film"
 
@@ -101,12 +104,18 @@ type everyfilmMedia struct {
 // LookupEveryfilm resolves cross-platform IDs (TMDB / IMDb / Douban), the
 // Chinese title and a rating for title. Results are cached in memory.
 func (c *Client) LookupEveryfilm(ctx context.Context, title, year string, isTV bool) (*EveryfilmMeta, error) {
-	title = strings.TrimSpace(title)
+	cleanTitle, season, parsedYear := ParseVodTitle(title)
 	year = yearOf(strings.TrimSpace(year))
-	if title == "" {
+	if year == "" && parsedYear != "" {
+		year = parsedYear
+	}
+	if season > 0 {
+		isTV = true
+	}
+	if cleanTitle == "" {
 		return nil, ErrEveryfilmNotFound
 	}
-	key := fmt.Sprintf("%s|%s|%t", normTitle(title), year, isTV)
+	key := fmt.Sprintf("%s|%s|%t", normTitle(cleanTitle), year, isTV)
 	now := time.Now()
 	everyfilmCache.Lock()
 	if e, ok := everyfilmCache.m[key]; ok && now.Before(e.expires) {
@@ -119,7 +128,12 @@ func (c *Client) LookupEveryfilm(ctx context.Context, title, year string, isTV b
 	}
 	everyfilmCache.Unlock()
 
-	meta, err := c.everyfilmResolve(ctx, title, year, isTV)
+	meta, err := c.everyfilmResolve(ctx, cleanTitle, year, isTV)
+	if errors.Is(err, ErrEveryfilmNotFound) && isTV && season > 1 && year != "" {
+		// Domestic CMS entries for season N carry season N's release year while
+		// every.film indexes the series under season 1's premiere year.
+		meta, err = c.everyfilmResolve(ctx, cleanTitle, "", true)
+	}
 	if err != nil && !errors.Is(err, ErrEveryfilmNotFound) {
 		return nil, err // network trouble is not cached
 	}
@@ -380,7 +394,10 @@ type movyNodeError struct {
 	node   string
 	status int  // HTTP status when the upstream answered, 0 on network failure
 	seed   bool // the failure was the seed lookup, not the sources lookup
-	text   string
+	// blocked is the upstream's firewall refusing the address: every node
+	// would fail alike.
+	blocked bool
+	text    string
 }
 
 func (e *movyNodeError) Error() string {
@@ -609,12 +626,15 @@ func movyClassify(node string, err error, seed bool) error {
 	var se *statusError
 	if errors.As(err, &se) {
 		ne.status = se.Code
-		switch se.Code {
-		case http.StatusNotFound:
+		ne.blocked = se.Blocked
+		switch {
+		case se.Blocked:
+			ne.text = "被防火墙拦截"
+		case se.Code == http.StatusNotFound:
 			ne.text = "没有这部影片"
-		case http.StatusUnauthorized:
+		case se.Code == http.StatusUnauthorized:
 			ne.text = "鉴权失败"
-		case http.StatusTooManyRequests:
+		case se.Code == http.StatusTooManyRequests:
 			ne.text = "上游限流"
 		default:
 			ne.text = fmt.Sprintf("HTTP %d", se.Code)
@@ -842,6 +862,14 @@ func (c *Client) movyWave(ctx context.Context, nodes []string, in movyInput) mov
 scan:
 	for {
 		out = movyWaveOutcome{}
+		for i := range slots {
+			if e := slots[i].err; e != nil && e.blocked {
+				// The firewall refuses the address, not the node: no
+				// other node can answer.
+				out.errs = []*movyNodeError{e}
+				break scan
+			}
+		}
 		blocked := false
 		decided := false
 		for i := range slots {
@@ -932,7 +960,7 @@ func (c *Client) FetchMovy4K(ctx context.Context, tmdbID int, imdbID, title, yea
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if out.hit || out.seedGone {
+			if out.hit || out.seedGone || movyBlocked(out.errs) != nil {
 				break
 			}
 		}
@@ -976,11 +1004,25 @@ func (c *Client) FetchMovy4K(ctx context.Context, tmdbID int, imdbID, title, yea
 	return res, nil
 }
 
+// movyBlocked returns the failure of errs the upstream's firewall gave, nil
+// when none did.
+func movyBlocked(errs []*movyNodeError) *movyNodeError {
+	for _, e := range errs {
+		if e.blocked {
+			return e
+		}
+	}
+	return nil
+}
+
 // movyWaveError picks the most useful failure sentence: an upstream-wide
 // limit or outage first, then the first node's reason.
 func movyWaveError(errs []*movyNodeError) error {
 	if len(errs) == 0 {
 		return errors.New("tvbox: 4K 海外源连接失败")
+	}
+	if e := movyBlocked(errs); e != nil {
+		return fmt.Errorf("tvbox: 4K 海外源（%s）：%w", movyProviderName(e.node), ErrFirewallBlocked)
 	}
 	all404, any429, anyTimeout := true, false, false
 	for _, e := range errs {
@@ -1075,6 +1117,443 @@ func (c *Client) TestTMDBKey(ctx context.Context, key string) (string, error) {
 		return "", errors.New("TMDB 返回内容异常，未包含 configuration 信息")
 	}
 	return kind, nil
+}
+
+var tmdbMetaCache = struct {
+	sync.Mutex
+	m map[string]everyfilmEntry
+}{m: map[string]everyfilmEntry{}}
+
+// LookupTMDB resolves a movie or TV series TMDB ID directly via the user's
+// configured TMDB v3 API key or v4 Read Access Token when every.film is
+// unreachable or misses.
+func (c *Client) LookupTMDB(ctx context.Context, tmdbKey, title, year string, isTV bool) (*EveryfilmMeta, error) {
+	tmdbKey = strings.TrimSpace(tmdbKey)
+	if tmdbKey == "" {
+		return nil, ErrTMDBNotFound
+	}
+	cleanTitle, season, parsedYear := ParseVodTitle(title)
+	year = yearOf(strings.TrimSpace(year))
+	if year == "" && parsedYear != "" {
+		year = parsedYear
+	}
+	if season > 0 {
+		isTV = true
+	}
+	if cleanTitle == "" {
+		return nil, ErrTMDBNotFound
+	}
+
+	cacheKey := fmt.Sprintf("%s|%s|%t|%d", normTitle(cleanTitle), year, isTV, season)
+	now := time.Now()
+	tmdbMetaCache.Lock()
+	if e, ok := tmdbMetaCache.m[cacheKey]; ok && now.Before(e.expires) {
+		tmdbMetaCache.Unlock()
+		if e.meta == nil {
+			return nil, ErrTMDBNotFound
+		}
+		m := *e.meta
+		return &m, nil
+	}
+	tmdbMetaCache.Unlock()
+
+	meta, err := c.tmdbResolveMeta(ctx, tmdbKey, cleanTitle, year, isTV, season)
+	if err != nil && !errors.Is(err, ErrTMDBNotFound) {
+		return nil, err
+	}
+	ttl := everyfilmHitTTL
+	if meta == nil {
+		ttl = everyfilmMissTTL
+	}
+	tmdbMetaCache.Lock()
+	if len(tmdbMetaCache.m) >= everyfilmMaxKeys {
+		for k, e := range tmdbMetaCache.m {
+			if now.After(e.expires) || len(tmdbMetaCache.m) >= everyfilmMaxKeys {
+				delete(tmdbMetaCache.m, k)
+			}
+		}
+	}
+	tmdbMetaCache.m[cacheKey] = everyfilmEntry{meta: meta, expires: now.Add(ttl)}
+	tmdbMetaCache.Unlock()
+	if meta == nil {
+		return nil, ErrTMDBNotFound
+	}
+	m := *meta
+	return &m, nil
+}
+
+func (c *Client) tmdbResolveMeta(ctx context.Context, tmdbKey, cleanTitle, year string, isTV bool, season int) (*EveryfilmMeta, error) {
+	primaryPath, primaryType := "/search/movie", "movie"
+	if isTV {
+		primaryPath, primaryType = "/search/tv", "tv"
+	}
+	var page tmdbPage
+	if err := c.tmdbGet(ctx, tmdbKey, primaryPath, url.Values{"query": {cleanTitle}}, &page); err != nil {
+		return nil, wrapTMDBLookupErr(err)
+	}
+	for i := range page.Results {
+		if page.Results[i].MediaType == "" {
+			page.Results[i].MediaType = primaryType
+		}
+	}
+	best := pickTMDBHit(page.Results, cleanTitle, year, isTV, season)
+	if best == nil {
+		var multi tmdbPage
+		if err := c.tmdbGet(ctx, tmdbKey, "/search/multi", url.Values{"query": {cleanTitle}}, &multi); err != nil {
+			return nil, wrapTMDBLookupErr(err)
+		}
+		best = pickTMDBHit(multi.Results, cleanTitle, year, isTV, season)
+	}
+	if best == nil || best.ID <= 0 {
+		return nil, ErrTMDBNotFound
+	}
+	meta := &EveryfilmMeta{
+		Type:          firstNonEmpty(best.MediaType, primaryType),
+		Title:         firstNonEmpty(best.Title, best.Name, cleanTitle),
+		OriginalTitle: firstNonEmpty(best.OriginalTitle, best.OriginalName),
+		Year:          yearOf(firstNonEmpty(best.ReleaseDate, best.FirstAirDate)),
+		TMDBID:        strconv.FormatInt(best.ID, 10),
+	}
+	if best.VoteAverage > 0 {
+		meta.Rating = strconv.FormatFloat(best.VoteAverage, 'f', 1, 64)
+	}
+	return meta, nil
+}
+
+func wrapTMDBLookupErr(err error) error {
+	var se *statusError
+	if errors.As(err, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden) {
+		return fmt.Errorf("TMDB 密钥无效（HTTP %d）", se.Code)
+	}
+	return fmt.Errorf("TMDB 连接失败: %w", err)
+}
+
+func pickTMDBHit(items []tmdbItem, title, year string, isTV bool, season int) *tmdbItem {
+	want := "movie"
+	if isTV {
+		want = "tv"
+	}
+	q := normTitle(title)
+	var best *tmdbItem
+	bestScore := 0.0
+	firstOfType := true
+	for i := range items {
+		it := &items[i]
+		if it.ID <= 0 || (it.MediaType != "movie" && it.MediaType != "tv") {
+			continue
+		}
+		disp := normTitle(firstNonEmpty(it.Title, it.Name))
+		orig := normTitle(firstNonEmpty(it.OriginalTitle, it.OriginalName))
+		exactTitle := q != "" && (disp == q || orig == q)
+		prefixTitle := !exactTitle && q != "" &&
+			((disp != "" && (strings.HasPrefix(disp, q) || strings.HasPrefix(q, disp))) ||
+				(orig != "" && (strings.HasPrefix(orig, q) || strings.HasPrefix(q, orig))))
+		hy := yearOf(firstNonEmpty(it.ReleaseDate, it.FirstAirDate))
+		yearHit := year != "" && hy == year
+		seasonYearOK := isTV && season > 1 && year != "" && hy != "" && atoiSafe(hy) <= atoiSafe(year)
+		typeHit := it.MediaType == want
+		accept := exactTitle || prefixTitle || yearHit || (typeHit && firstOfType && (year == "" || seasonYearOK))
+		if typeHit {
+			firstOfType = false
+		}
+		if !accept {
+			continue
+		}
+		score := 1.0 - float64(i)*0.05
+		switch {
+		case exactTitle:
+			score += 6
+		case prefixTitle:
+			score += 3
+		}
+		switch {
+		case yearHit:
+			score += 4
+		case year != "" && hy != "" && absInt(atoiSafe(hy)-atoiSafe(year)) == 1:
+			score++
+		case seasonYearOK:
+			score++
+		case year != "" && hy != "":
+			score -= 3
+		}
+		if typeHit {
+			score += 3
+		} else {
+			score -= 2
+		}
+		if best == nil || score > bestScore {
+			best, bestScore = it, score
+		}
+	}
+	if best == nil || bestScore <= 0 {
+		return nil
+	}
+	return best
+}
+
+var (
+	vodYearOnlyRe      = regexp.MustCompile(`^\s*(19\d{2}|20[0-3]\d)\s*$`)
+	vodCnSeasonRe      = regexp.MustCompile(`第\s*([一二三四五六七八九十百零两\d]{1,4})\s*季`)
+	vodEnSeasonRe      = regexp.MustCompile(`(?i)\bseason\s*0*([1-9]\d?)\b|\b0*([1-9]\d?)(?:st|nd|rd|th)\s+season\b`)
+	vodShortSeasonRe   = regexp.MustCompile(`(?i)(^|[\s._\-:：/]+|\p{Han})s0*([1-9]|[12]\d)(?:e\d{1,3})?(?:\b|[\s._\-]|$)`)
+	vodEpStatusTokenRe = regexp.MustCompile(`^(?:(?:更新至|更至|全)\s*\d+\s*[集期话篇]|完结|全集|正片)$`)
+	vodAttachedNoiseRe = regexp.MustCompile(`(?i)(?:(\p{Han})\s*(?:2160p|1080p|720p|480p|4k|8k|uhd|fhd|hd|bd|tc|ts)|(?:2160p|1080p|720p|480p|4k|8k|uhd|fhd|hd|bd|tc|ts)[+._\-]*(?:中字|国语|粤语|英语|双语|双字|超清|高清|蓝光|未删减版?)[+._\-中字国粤英语双超高清蓝光未删减版]*|(?:国英双语|国粤双语|中英双字|中英双语|双语中字|国语中字|粤语中字|英语中字|未删减版|导演剪辑版|抢先版|国语版|粤语版|(?:更新至|全)\d+[集期话]))$`)
+	vodNoiseTokenRepl  = strings.NewReplacer(
+		"2160p", "", "1080p", "", "720p", "", "480p", "",
+		"hdr10+", "", "hdr10", "", "hdr", "", "dolby", "",
+		"blu-ray", "", "bluray", "", "remux", "", "web-dl", "", "webdl", "", "webrip", "",
+		"dvdscr", "", "dvd", "", "imax", "", "uhd", "", "fhd", "", "hevc", "", "avc", "",
+		"h265", "", "h264", "", "x265", "", "x264", "", "aac", "", "ac3", "", "dts", "",
+		"120fps", "", "60fps", "", "mp4", "", "mkv", "",
+		"4k", "", "8k", "", "hd", "", "bd", "", "sd", "", "dv", "", "tc", "", "ts", "", "cam", "", "hq", "",
+		"国英双语", "", "国粤双语", "", "中英双字", "", "中英双语", "", "中英字幕", "",
+		"双语字幕", "", "简繁字幕", "", "中文字幕", "", "杜比全景声", "", "杜比视界", "",
+		"导演剪辑版", "", "未删减版", "", "加长版", "", "抢先版", "", "高码版", "",
+		"国语版", "", "粤语版", "", "英语版", "", "原声版", "", "蓝光原盘", "",
+		"高码率", "", "高码", "", "原盘", "", "蓝光", "", "超清", "", "高清", "", "清晰", "",
+		"未删减", "", "国语", "", "粤语", "", "英语", "", "台配", "",
+		"中字", "", "双语", "", "双字", "", "无字", "",
+		"内封", "", "内嵌", "", "外挂", "", "特效", "", "字幕", "", "原画", "", "帧享", "",
+		"国英", "", "中英", "", "国粤", "", "简繁", "",
+	)
+)
+
+// ParseVodTitle strips domestic CMS quality, language, edition, and episode
+// decorations from raw while extracting any explicit 1-based season number and
+// bracketed 4-digit release year.
+func ParseVodTitle(raw string) (title string, season int, year string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, ""
+	}
+
+	for prev := ""; prev != s; {
+		prev = s
+		for _, loc := range bracketRe.FindAllStringSubmatchIndex(s, -1) {
+			inner := strings.TrimSpace(s[loc[2]:loc[3]])
+			rest := strings.TrimSpace(s[:loc[0]] + " " + s[loc[1]:])
+			if inner == "" && rest != "" {
+				s = rest
+				break
+			}
+			if n := extractVodSeason(inner, true); n > 0 && rest != "" {
+				if season == 0 {
+					season = n
+				}
+				s = rest
+				break
+			}
+			if ym := vodYearOnlyRe.FindStringSubmatch(inner); ym != nil && rest != "" {
+				if year == "" {
+					year = ym[1]
+				}
+				s = rest
+				break
+			}
+			if isVodBracketNoise(inner) && rest != "" {
+				s = rest
+				break
+			}
+		}
+	}
+
+	for prev := ""; prev != s; {
+		prev = s
+		loc := bracketRe.FindStringSubmatchIndex(s)
+		if loc == nil {
+			break
+		}
+		inner := strings.TrimSpace(s[loc[2]:loc[3]])
+		rest := strings.TrimSpace(s[:loc[0]] + " " + s[loc[1]:])
+		if rest == "" {
+			s = inner
+			continue
+		}
+		if strings.TrimSpace(s[:loc[0]]) != "" {
+			s = rest
+		}
+	}
+
+	if m := vodCnSeasonRe.FindStringSubmatchIndex(s); m != nil {
+		n := parseChineseInt(s[m[2]:m[3]])
+		if cand := trimVodTitlePunct(s[:m[0]] + " " + s[m[1]:]); n > 0 && cand != "" {
+			if season == 0 {
+				season = n
+			}
+			s = cand
+		}
+	}
+	if m := vodEnSeasonRe.FindStringSubmatchIndex(s); m != nil {
+		rawNum := ""
+		if m[2] >= 0 {
+			rawNum = s[m[2]:m[3]]
+		} else if m[4] >= 0 {
+			rawNum = s[m[4]:m[5]]
+		}
+		n := atoiSafe(rawNum)
+		if cand := trimVodTitlePunct(s[:m[0]] + " " + s[m[1]:]); n > 0 && cand != "" {
+			if season == 0 {
+				season = n
+			}
+			s = cand
+		}
+	}
+	if m := vodShortSeasonRe.FindStringSubmatchIndex(s); m != nil {
+		keep := ""
+		if m[2] >= 0 {
+			keep = strings.TrimSpace(s[m[2]:m[3]])
+		}
+		n := atoiSafe(s[m[4]:m[5]])
+		if cand := trimVodTitlePunct(s[:m[0]] + keep + " " + s[m[1]:]); n > 0 && strings.TrimSpace(s[:m[0]]+keep) != "" && cand != "" {
+			if season == 0 {
+				season = n
+			}
+			s = cand
+		}
+	}
+
+	for {
+		s = trimVodTitlePunct(s)
+		changed := false
+		if idx := strings.LastIndexAny(s, " \t\u3000"); idx > 0 {
+			prefix, tok := trimVodTitlePunct(s[:idx]), strings.TrimSpace(s[idx+1:])
+			if prefix != "" && isVodNoiseToken(tok) {
+				s = prefix
+				changed = true
+				continue
+			}
+		}
+		if loc := vodAttachedNoiseRe.FindStringSubmatchIndex(s); loc != nil {
+			keep := ""
+			if loc[2] >= 0 {
+				keep = s[loc[2]:loc[3]]
+			}
+			if cand := trimVodTitlePunct(s[:loc[0]] + keep); cand != "" && cand != s {
+				s = cand
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	s = trimVodTitlePunct(s)
+	if s == "" {
+		return strings.TrimSpace(raw), season, year
+	}
+	return s, season, year
+}
+
+func extractVodSeason(s string, allowBareShort bool) int {
+	if m := vodCnSeasonRe.FindStringSubmatch(s); m != nil {
+		if n := parseChineseInt(m[1]); n > 0 {
+			return n
+		}
+	}
+	if m := vodEnSeasonRe.FindStringSubmatch(s); m != nil {
+		if n := atoiSafe(firstNonEmpty(m[1], m[2])); n > 0 {
+			return n
+		}
+	}
+	if m := vodShortSeasonRe.FindStringSubmatch(s); m != nil && (allowBareShort || strings.TrimSpace(m[1]) != "") {
+		if n := atoiSafe(m[2]); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func isVodBracketNoise(inner string) bool {
+	if isVodNoiseToken(inner) {
+		return true
+	}
+	fields := strings.FieldsFunc(inner, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("+/_-|·,，、", r)
+	})
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		if !isVodNoiseToken(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func isVodNoiseToken(tok string) bool {
+	t := strings.TrimSpace(strings.ToLower(tok))
+	t = strings.Trim(t, "-_:/|·.+")
+	if t == "" {
+		return false
+	}
+	if vodEpStatusTokenRe.MatchString(t) {
+		return true
+	}
+	rem := vodNoiseTokenRepl.Replace(t)
+	rem = strings.Trim(rem, " \t\u3000-_:/|·.+")
+	return rem == ""
+}
+
+func trimVodTitlePunct(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.Trim(s, " \t-_:/|·：")
+}
+
+func chineseDigit(r rune) (int, bool) {
+	switch r {
+	case '零':
+		return 0, true
+	case '一':
+		return 1, true
+	case '二', '两':
+		return 2, true
+	case '三':
+		return 3, true
+	case '四':
+		return 4, true
+	case '五':
+		return 5, true
+	case '六':
+		return 6, true
+	case '七':
+		return 7, true
+	case '八':
+		return 8, true
+	case '九':
+		return 9, true
+	}
+	return 0, false
+}
+
+func parseChineseInt(s string) int {
+	s = strings.TrimSpace(s)
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return n
+	}
+	total, cur := 0, 0
+	for _, r := range s {
+		if d, ok := chineseDigit(r); ok {
+			cur = d
+			continue
+		}
+		unit := 0
+		switch r {
+		case '十':
+			unit = 10
+		case '百':
+			unit = 100
+		default:
+			return 0
+		}
+		if cur == 0 {
+			cur = 1
+		}
+		total += cur * unit
+		cur = 0
+	}
+	return total + cur
 }
 
 // normTitle lowercases title and keeps only letters and digits.

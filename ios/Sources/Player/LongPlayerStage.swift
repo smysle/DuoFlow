@@ -1451,14 +1451,64 @@ public struct LongPlayerStage: View {
 
     // MARK: - Side & Tab Panels
 
+    private struct QueueEntry: Identifiable {
+        let id: String
+        let card: MediaCard
+    }
+
+    nonisolated public static func queueScrollTargetID(for queueOffset: Int) -> String {
+        "player-queue-\(queueOffset)"
+    }
+
+    /// Resolves the active `ScrollViewReader` target ID for the episodes & queue panel.
+    /// Prefers episode target over `queue` only when multi-episode or when `queue` is empty so
+    /// single-part videos in a multi-item queue stay anchored on the active queue item. Returns
+    /// `nil` while a multi-episode item is loading (`episodes.isEmpty && isLoadingSession`) so
+    /// transient `session == nil` during episode switches never yanks down to `queue`.
+    nonisolated public static func resolveAutoScrollTarget(
+        episodes: [Episode],
+        currentEpisodeIndex: Int?,
+        queue: [MediaCard],
+        activeCard: MediaCard,
+        isLoadingSession: Bool = false
+    ) -> String? {
+        if episodes.count > 1 || (!episodes.isEmpty && queue.isEmpty) {
+            guard let currentEpisodeIndex,
+                  episodes.contains(where: { $0.index == currentEpisodeIndex }) else {
+                return nil
+            }
+            return PlayerEpisodeGrid.scrollTargetID(for: currentEpisodeIndex)
+        }
+        if episodes.isEmpty && activeCard.totalEpisodes > 1 && isLoadingSession {
+            return nil
+        }
+        if let queueIndex = queue.firstIndex(where: { $0.id == activeCard.id && $0.source == activeCard.source }) {
+            return queueScrollTargetID(for: queueIndex)
+        }
+        return nil
+    }
+
+    private var activeEpisodeOrQueueScrollTarget: String? {
+        Self.resolveAutoScrollTarget(
+            episodes: controller.session?.episodes ?? [],
+            currentEpisodeIndex: controller.session?.currentEpisodeIndex,
+            queue: queue,
+            activeCard: activeCard,
+            isLoadingSession: controller.isLoading
+        )
+    }
+
     private var episodesAndQueueScrollView: some View {
-        ScrollView {
-            episodesAndQueueContent
-                .padding(14)
+        ScrollViewReader { proxy in
+            ScrollView {
+                episodesAndQueueContent
+                    .padding(14)
+            }
+            .playerAutoScroll(proxy: proxy, target: activeEpisodeOrQueueScrollTarget)
         }
     }
 
-    /// Non-scrolling inner content so `.episodes` sheet never nests a `ScrollView` inside a `ScrollView`.
+    /// Inner content rendered inside `episodesAndQueueScrollView`.
     private var episodesAndQueueContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let episodes = controller.session?.episodes, !episodes.isEmpty {
@@ -1485,8 +1535,12 @@ public struct LongPlayerStage: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textSecondary)
 
+                    let queueEntries = queue.enumerated().map { idx, item in
+                        QueueEntry(id: Self.queueScrollTargetID(for: idx), card: item)
+                    }
                     LazyVStack(spacing: 8) {
-                        ForEach(queue) { item in
+                        ForEach(queueEntries) { entry in
+                            let item = entry.card
                             let isCurrent = item.id == activeCard.id && item.source == activeCard.source
                             Button {
                                 switchToCard(item)
@@ -1722,71 +1776,87 @@ public struct LongPlayerStage: View {
     @ViewBuilder
     private func sheetView(for sheet: ActiveSheet) -> some View {
         PlayerSheetChrome(title: sheetTitle(for: sheet), onDismiss: { activeSheet = nil }) {
-            if sheet == .comments {
+            switch sheet {
+            case .comments:
                 PlayerCommentsPanel(
                     controller: controller,
                     imageLoader: imageLoader,
                     source: activeCard.source,
                     accent: accent
                 )
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        switch sheet {
-                        case .speed:
-                            PlayerSpeedPicker(
-                                speeds: PlaybackController.availableVideoSpeeds,
-                                currentRate: controller.playbackRate,
-                                accent: accent,
-                                minimumItemWidth: 76
-                            ) { rate in
-                                controller.setRate(rate)
-                                activeSheet = nil
-                            }
-                        case .quality:
-                            PlayerOptionPicker(
-                                items: controller.session?.qualities ?? [],
-                                accent: accent,
-                                style: .list,
-                                title: \.label,
-                                isActive: \.active
-                            ) { quality in
-                                Task { await controller.selectQuality(quality.id) }
-                                activeSheet = nil
-                            }
-                        case .route:
-                            PlayerOptionPicker(
-                                items: controller.session?.routes ?? [],
-                                accent: accent,
-                                style: .list,
-                                title: \.name,
-                                isActive: \.active
-                            ) { route in
-                                Task { await controller.selectRoute(route.id) }
-                                activeSheet = nil
-                            }
-                        case .episodes:
-                            episodesAndQueueContent
-                        case .danmaku:
-                            danmakuControlsContent(trackInlineFocus: false)
-                        case .subtitle:
-                            subtitleSettingsContent(tracks: controller.session?.subtitles ?? [])
-                        case .more:
-                            moreActionsSheetContent
-                        case .externalPlayer:
-                            PlayerExternalPlayerPicker(controller: controller, accent: accent) {
-                                activeSheet = nil
-                            }
-                        case .comments:
-                            EmptyView()
-                        }
+            case .episodes:
+                episodesAndQueueScrollView
+            case .speed:
+                scrollableSheetContainer {
+                    PlayerSpeedPicker(
+                        speeds: PlaybackController.availableVideoSpeeds,
+                        currentRate: controller.playbackRate,
+                        accent: accent,
+                        minimumItemWidth: 76
+                    ) { rate in
+                        controller.setRate(rate)
+                        activeSheet = nil
                     }
-                    .padding(16)
                 }
-                .scrollDismissesKeyboard(.interactively)
+            case .quality:
+                scrollableSheetContainer {
+                    PlayerOptionPicker(
+                        items: controller.session?.qualities ?? [],
+                        accent: accent,
+                        style: .list,
+                        title: \.label,
+                        isActive: \.active
+                    ) { quality in
+                        Task { await controller.selectQuality(quality.id) }
+                        activeSheet = nil
+                    }
+                }
+            case .route:
+                scrollableSheetContainer {
+                    PlayerOptionPicker(
+                        items: controller.session?.routes ?? [],
+                        accent: accent,
+                        style: .list,
+                        title: \.name,
+                        isActive: \.active
+                    ) { route in
+                        Task { await controller.selectRoute(route.id) }
+                        activeSheet = nil
+                    }
+                }
+            case .danmaku:
+                scrollableSheetContainer {
+                    danmakuControlsContent(trackInlineFocus: false)
+                }
+            case .subtitle:
+                scrollableSheetContainer {
+                    subtitleSettingsContent(tracks: controller.session?.subtitles ?? [])
+                }
+            case .more:
+                scrollableSheetContainer {
+                    moreActionsSheetContent
+                }
+            case .externalPlayer:
+                scrollableSheetContainer {
+                    PlayerExternalPlayerPicker(controller: controller, accent: accent) {
+                        activeSheet = nil
+                    }
+                }
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func scrollableSheetContainer<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                content()
+            }
+            .padding(16)
+        }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func sheetTitle(for sheet: ActiveSheet) -> String {

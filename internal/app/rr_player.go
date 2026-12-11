@@ -253,16 +253,6 @@ func (rp *rrPlayer) currentEpisodeNo() int {
 	return 0
 }
 
-func (rp *rrPlayer) stageKey() string {
-	if rp == nil {
-		return ""
-	}
-	if rp.playingTrailer {
-		return rp.drama.ID + ":trailer"
-	}
-	return fmt.Sprintf("%s:%s", rp.drama.ID, rp.currentEpisodeSID())
-}
-
 func (rp *rrPlayer) releasePlayer() {
 	if rp == nil {
 		return
@@ -1826,11 +1816,11 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		bounds := box.Bounds()
 		now := c.Now()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, rotationVODBottom))
+		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && rp.hud.overlayHovered
-		pinned := rp.paused || rp.dragging || rp.loading || rp.errMsg != "" ||
+		pinned := rp.paused || rp.dragging || rp.errMsg != "" ||
 			rp.qualityOpen || rp.speedOpen || rp.volumeOpen || rp.subtitleOpen || rp.dmSettingsOpen || overBar || overOverlay
-		wantControls, hideIn := rp.hud.want(rp.stageKey(), now, px, py, over, pinned)
+		wantControls, hideIn := rp.hud.want(now, px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -1897,6 +1887,9 @@ func (a *app) rrStage(c *ui.Context, r *rrApp, rp *rrPlayer, attachFooter bool) 
 		}
 
 		a.rrControls(c, r, rp, at, dur, bounds.W, alpha, wantControls)
+		if !a.clear && rp.pl.vp != nil {
+			a.miniProgress(c, "rr-mini-progress", rp.at, dur, !rp.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -1998,6 +1991,7 @@ const (
 	rrPlayerBarSubtitle
 	rrPlayerBarDanmakuSet
 	rrPlayerBarClear
+	rrPlayerBarRotate
 )
 
 const rrPlayerBarBase = 20 + 32 + 110 + 33 + 32 + 32 + 5*4 + 8
@@ -2021,6 +2015,7 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 		rrPlayerBarSubtitle:   49,
 		rrPlayerBarDanmakuSet: onOff(!rp.playingTrailer, float32(34), 0),
 		rrPlayerBarClear:      73,
+		rrPlayerBarRotate:     onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
 	})
 	col := ui.Column(c.Key("rr-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
@@ -2098,6 +2093,9 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 				a.toggleTheater()
 			}
 			full := a.fullScreen()
+			if show[rrPlayerBarRotate] {
+				a.rotateVideoButton(c)
+			}
 			if iconButton(c.Key("rr-full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏")).Clicked() {
 				a.toggleFullScreen()
 			}
@@ -2105,7 +2103,6 @@ func (a *app) rrControls(c *ui.Context, r *rrApp, rp *rrPlayer, at, dur time.Dur
 				rp.drawerOpen = !rp.drawerOpen
 			}
 		})
-		a.rotateVideoButton(c, rotationVODBottom)
 	})
 }
 
@@ -2177,13 +2174,7 @@ func (a *app) rrProgress(c *ui.Context, rp *rrPlayer, at, dur time.Duration) {
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			tipText := biliClock(hoverAt)
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key("rr-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).PaddingX(8).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(tipText)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // 人人 gives no preview frames
 		})
 	}
 }
@@ -2218,13 +2209,12 @@ func (a *app) rrSubtitleMenu(c *ui.Context, rp *rrPlayer) {
 			rp.qualityOpen, rp.speedOpen, rp.volumeOpen, rp.dmSettingsOpen = false, false, false, false
 		}
 	}
-	key := rp.aiSubKey()
 	barMenu(c, "rr-subtitle-menu", btn, &rp.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			rp.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 		}
-		a.aiSubMenuItems(c, "rr-sub", key, func() { rp.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, "rr-sub", func() { rp.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, "rr-sub-size")
 	})
 }

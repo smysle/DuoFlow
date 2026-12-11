@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -169,10 +170,18 @@ func (a *app) installUpdate() {
 // hub's timeline, by its Key, at where it stopped.
 const resumeFlag = "--resume="
 
+// relaunchApp starts the updated build; tests may replace it to observe
+// pre-relaunch flushing without spawning a subprocess.
+var relaunchApp = mygo.App.Relaunch
+
 // relaunchUpdated starts the installed update, which opens the video the
-// window plays again.
+// window plays again. Flush pending debounced settings before relaunching so
+// a quick exit or stopGrace timeout cannot drop recent changes (#504).
 func (a *app) relaunchUpdated() {
-	mygo.App.Relaunch(a.resumeArgs(os.Args[1:])...)
+	if err := a.flushSettings(); err != nil {
+		log.Printf("settings: flush before relaunch: %v", err)
+	}
+	relaunchApp(a.resumeArgs(os.Args[1:])...)
 }
 
 // resumeArgs are the arguments args become for a relaunch: with resumeFlag

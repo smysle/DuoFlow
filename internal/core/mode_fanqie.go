@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -135,6 +136,11 @@ func (f *fanqieMode) syncCloudShelf(ctx context.Context, force bool) {
 	}
 }
 
+func (f *fanqieMode) videoFavoritesForMerge(ctx context.Context) []fq.CloudVideoFavorite {
+	f.syncCloudShelf(ctx, false)
+	return f.svc.ListVideoFavorites()
+}
+
 func parseFanqieImportCookies(raw []byte) (map[string]string, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
@@ -217,11 +223,13 @@ func (f *fanqieMode) Trim() {
 }
 
 const (
-	fqChShelf    = "shelf"
-	fqChRecent   = "recent"
-	fqChDiscover = "discover"
-	fqChRank     = "rank"
-	fqTOCRoute   = "toc"
+	fqChShelf        = "shelf"
+	fqChRecent       = "recent"
+	fqChDiscover     = "discover"
+	fqChRank         = "rank"
+	fqTOCRoute       = "toc"
+	fqShelfKindNovel = "novel"
+	fqShelfKindComic = "comic"
 )
 
 func (f *fanqieMode) Channels(context.Context) ([]ChannelTab, error) {
@@ -237,9 +245,20 @@ func (f *fanqieMode) Channels(context.Context) ([]ChannelTab, error) {
 func (f *fanqieMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	switch q.Channel {
 	case fqChShelf:
+		filters := []FilterGroup{{
+			Key:   "kind",
+			Label: "分类",
+			Options: []FilterOption{
+				{Value: fqShelfKindNovel, Label: "小说"},
+				{Value: fqShelfKindComic, Label: "漫剧"},
+			},
+		}}
+		if q.Filter.Get("kind") == fqShelfKindComic {
+			return FeedPage{Items: f.comicShelfCards(ctx), Filters: filters}, nil
+		}
 		f.syncCloudShelf(ctx, false)
 		f.svc.EnrichShelfScores(ctx)
-		return FeedPage{Items: f.shelfCards(f.svc.ListShelf())}, nil
+		return FeedPage{Items: f.shelfCards(f.svc.ListShelf()), Filters: filters}, nil
 	case fqChRecent:
 		f.svc.EnrichShelfScores(ctx)
 		return FeedPage{Items: f.shelfCards(f.svc.ListRecent(60))}, nil
@@ -323,6 +342,81 @@ func (f *fanqieMode) shelfCards(items []fq.ShelfItem) []MediaCard {
 			c.WatchedAt = &t
 		}
 		out = append(out, c)
+	}
+	return out
+}
+
+func (f *fanqieMode) comicShelfCards(ctx context.Context) []MediaCard {
+	f.syncCloudShelf(ctx, false)
+	favs := f.svc.ListVideoFavorites()
+	if len(favs) == 0 {
+		return []MediaCard{}
+	}
+	var hm *hongguoMode
+	if a, err := f.e.peerMode(ModeHongguo); err == nil {
+		hm, _ = a.(*hongguoMode)
+	}
+	if hm != nil {
+		favs = hm.hydrateFanqieVideoFavorites(ctx, f.svc, favs)
+	}
+	out := make([]MediaCard, 0, len(favs))
+	for _, vf := range favs {
+		if vf.SeriesID == "" {
+			continue
+		}
+		badge := "番茄"
+		if vf.IsComic() {
+			badge = "漫剧"
+		}
+		totalEps := vf.EpisodeCount
+		subtitle := "番茄收藏"
+		if totalEps > 0 {
+			subtitle = "共" + strconv.Itoa(totalEps) + "集"
+		}
+		var ep, progressSec int
+		var watchedAt *time.Time
+		if hm != nil && hm.hist != nil {
+			if e, ok := hm.hist.Get(vf.SeriesID); ok && e.EpisodeIndex > 0 {
+				ep = e.EpisodeIndex
+				progressSec = int(e.Position.Seconds())
+				subtitle = "看到第" + strconv.Itoa(e.EpisodeIndex) + "集"
+				totalEps = cmp.Or(vf.EpisodeCount, e.EpisodeCount)
+				if !e.UpdatedAt.IsZero() {
+					at := e.UpdatedAt.UTC()
+					watchedAt = &at
+				}
+			}
+		}
+		if watchedAt == nil {
+			ts := vf.UpdatedAt
+			if vf.CollectedAt.After(ts) {
+				ts = vf.CollectedAt
+			}
+			if !ts.IsZero() {
+				at := ts.UTC()
+				watchedAt = &at
+			}
+		}
+		out = append(out, MediaCard{
+			Source:        ModeHongguo,
+			ID:            vf.SeriesID,
+			Title:         firstNonEmptyString(vf.Title, "剧集 "+vf.SeriesID),
+			Subtitle:      subtitle,
+			Cover:         f.e.ImageURL(ModeHongguo, vf.CoverURL),
+			CoverFormat:   hgCoverFormat(vf.CoverURL),
+			Aspect:        Aspect3x4,
+			Badge:         badge,
+			Episode:       ep,
+			TotalEpisodes: totalEps,
+			ProgressSec:   progressSec,
+			WatchedAt:     watchedAt,
+			IsVertical:    true,
+			Extra: map[string]any{
+				"contentType": vf.ContentType,
+				"favSource":   "fanqie",
+				"fanqieOnly":  true,
+			},
+		})
 	}
 	return out
 }

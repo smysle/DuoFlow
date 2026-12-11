@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"douyin/internal/media"
 )
 
 type ReleaseStatus uint8
@@ -44,16 +46,21 @@ const (
 	ContentTypeShortPlay       = 7
 	ContentTypePUGC            = 1001
 	ContentTypeUnrealShortPlay = 1002
+	ContentTypeAlbum           = 1003
 	ContentTypeMotionComic     = 1004
 )
 
 // BookTypeForContent is the cloud history book type a content type is kept
 // under, 0 when it has none of its own.
 func BookTypeForContent(contentType int) int {
-	if contentType == ContentTypePUGC {
+	switch contentType {
+	case ContentTypePUGC:
 		return BookTypeSingle
+	case ContentTypeAlbum:
+		return BookTypeAlbum
+	default:
+		return 0
 	}
-	return 0
 }
 
 type Config struct {
@@ -180,6 +187,8 @@ type Playback struct {
 	AudioBackupURL  string
 	AudioInitRange  string
 	AudioIndexRange string
+
+	Frames *media.Frames // the seek preview's frames (big_thumbs), if the model gave them
 }
 
 type Danmaku struct {

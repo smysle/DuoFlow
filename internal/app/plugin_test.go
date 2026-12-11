@@ -1097,7 +1097,7 @@ func TestPluginDongpianHubSearchResumeSplitCompanionCLIAndEnglishUI(t *testing.T
 	fixtures := []string{
 		"大家都在看", "实时热播剧集与国漫", "凡人修仙传", "漫长的季节", "更新至65集", "全12集",
 		"2020 · 中国大陆 · 动画", "2023 · 中国大陆 · 悬疑", "2024 · 中国大陆", "2026 · 中国大陆",
-		"正片 · 01:15", "2020 · 中国大陆 · 更新至65集", "钱文青", "伍镇焯",
+		"正片 · 01:15", "第8集 · 01:15", "2020 · 中国大陆 · 更新至65集", "钱文青", "伍镇焯",
 		"三体动画精选", "全集", "小苦瓜勇闯东北", "全80集",
 		"周一", "周一更新档", "仙逆", "更新至76集", "周五", "周五黄金档", "吞噬星空", "更新至160集",
 		"第一季", "第二季", "1080P-官方S", "专享4K-Y", "魔都资源", "正片",
@@ -1543,14 +1543,39 @@ func TestPluginPlayerForwardsMediaClientAndAutoFailsOverOnBrokenCDN(t *testing.T
 	if p.player == nil || p.player.pl.vp == nil {
 		t.Fatalf("expected auto-failover to open backup line, errMsg=%q", p.player.errMsg)
 	}
+	a.pluginSelectLine(p, p.player, plugin.LineOption{
+		ID:         "l_md",
+		ProviderID: "mdzy",
+		Label:      "魔都资源",
+		URL:        "https://play.example.com/index.m3u8",
+		URLKind:    "m3u8",
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !p.player.loading && p.player.stream.ProviderID == "mdzy" {
+			break
+		}
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(8 * time.Millisecond):
+		}
+	}
+	if p.player.loading || p.player.stream.ProviderID != "mdzy" {
+		t.Fatalf("expected manual line switch to mdzy, got loading=%v prov=%q", p.player.loading, p.player.stream.ProviderID)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(openedURLs) < 2 {
-		t.Fatalf("openedURLs = %v, want primary failure followed by backup line", openedURLs)
+	if len(openedURLs) < 3 {
+		t.Fatalf("openedURLs = %v, want primary failure, backup line, and manual line switch", openedURLs)
 	}
 	for i, o := range openedOpts {
 		if o.Client != dp.MediaClient() {
 			t.Fatalf("call %d StreamOptions.Client = %p, want dp.MediaClient() %p", i, o.Client, dp.MediaClient())
+		}
+		if !o.FilterAds {
+			t.Fatalf("call %d StreamOptions.FilterAds = false, want true", i)
 		}
 	}
 }

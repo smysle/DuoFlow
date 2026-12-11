@@ -71,3 +71,234 @@ func TestDockAwayWhilePlaying(t *testing.T) {
 		t.Fatal("播放时隐藏侧栏 not read back")
 	}
 }
+
+// #548: in Douyin (and shared TikTok) theater/fullscreen playback, hovering
+// the left edge below topBarHeight slides out the mode's own sidebar rather
+// than edgeDock, keeps the top-left clear, switches pages cleanly (exiting
+// theater/fullscreen for non-playing targets), and leaves non-fullscreen unchanged.
+func TestDouyinFullscreenLeftEdgeShowsDouyinSidebar(t *testing.T) {
+	t.Parallel()
+
+	settle := func(tt *ui.Tester) {
+		tt.Frame()
+		tt.Advance(time.Second)
+		tt.Frame()
+	}
+
+	for _, tc := range []struct {
+		name  string
+		enter func(*app)
+	}{
+		{"theater", func(a *app) { a.theater = true }},
+		{"fullscreen", func(a *app) { a.setFullScreen(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := fullDouyinDockApp(t, true)
+			a.c = nil
+			a.follow.grid = true
+			a.friends.grid = true
+			a.live.grid = true
+			a.drama.grid = true
+			a.lv.page.grid = true
+			ready(t, a.feed.list[0])
+			tt := newTesterSized(a, 1280, 900)
+			settle(tt)
+
+			tc.enter(a)
+			settle(tt)
+
+			if r := railButton(t, tt, "精选"); r.W > 0 {
+				t.Fatalf("at rest in %s: Douyin sidebar still visible at %+v", tc.name, r)
+			}
+
+			// Top-left corner (above topBarHeight) must not open either sidebar or edgeDock (#549 clearance).
+			tt.Move(4, 20)
+			tt.Frame()
+			tt.Advance(300 * time.Millisecond)
+			tt.Frame()
+			if r := railButton(t, tt, "精选"); r.W > 0 {
+				t.Fatalf("top-left hover opened Douyin sidebar at %+v", r)
+			}
+			if a.edge.open {
+				t.Fatal("top-left hover opened mode edgeDock in Douyin fullscreen")
+			}
+
+			// Left edge below topBarHeight slides out Douyin's sidebar and suppresses edgeDock.
+			tt.Move(4, 400)
+			settle(tt)
+			tt.Move(4, 400)
+			tt.Frame()
+			tt.Advance(300 * time.Millisecond)
+			tt.Frame()
+			for _, label := range []string{"引力场", "精选", "推荐", "关注", "朋友", "直播", "短剧", "我的喜欢", "我的收藏", "本地"} {
+				r := railButton(t, tt, label)
+				if r.W == 0 || r.X < dockLeft {
+					t.Fatalf("left-edge hover in %s: Douyin sidebar item %q at %+v", tc.name, label, r)
+				}
+			}
+			if a.edge.open {
+				t.Fatal("left-edge hover in Douyin fullscreen opened cross-mode edgeDock")
+			}
+			if _, found := tt.Find("切换到 MyHongguo"); found {
+				t.Fatal("mode switcher tile appeared in Douyin fullscreen left edge")
+			}
+
+			// Moving away retracts Douyin's sidebar back past the left edge.
+			tt.Move(600, 400)
+			settle(tt)
+			if r := railButton(t, tt, "精选"); r.W > 0 {
+				t.Fatalf("after leaving edge in %s: Douyin sidebar stayed at %+v", tc.name, r)
+			}
+
+			// Disabling cross-mode edgeDock (dockOff) must not disable Douyin's fullscreen sidebar.
+			a.dockOff = true
+			tt.Move(4, 400)
+			settle(tt)
+			tt.Move(4, 400)
+			settle(tt)
+			if r := railButton(t, tt, "精选"); r.W == 0 || r.X < dockLeft {
+				t.Fatalf("dockOff=true in %s hid Douyin sidebar: %+v", tc.name, r)
+			}
+			if a.edge.open {
+				t.Fatal("dockOff=true opened edgeDock")
+			}
+		})
+	}
+
+	t.Run("clicking sidebar items switches pages and exits fullscreen cleanly", func(t *testing.T) {
+		t.Parallel()
+		a := fullDouyinDockApp(t, true)
+		a.c = nil
+		a.follow.grid = true
+		a.friends.grid = true
+		a.live.grid = true
+		a.drama.grid = true
+		a.lv.page.grid = true
+		ready(t, a.feed.list[0])
+		ready(t, a.picks.list[0])
+		tt := newTesterSized(a, 1280, 900)
+		settle(tt)
+
+		openEdgeDock := func() {
+			t.Helper()
+			tt.Move(4, 400)
+			settle(tt)
+			tt.Move(4, 400)
+			settle(tt)
+		}
+
+		// Non-playing targets exit theater/fullscreen and switch to the chosen page.
+		for _, target := range []struct {
+			label string
+			want  *page
+		}{
+			{"精选", a.picks},
+			{"引力场", a.home},
+			{"关注", a.follow},
+			{"朋友", a.friends},
+			{"直播", a.live},
+			{"短剧", a.drama},
+			{"我的喜欢", a.mine["喜欢"]},
+			{"我的收藏", a.mine["收藏"]},
+			{"本地", a.lv.page},
+		} {
+			a.root(a.feed)
+			a.setFullScreen(true)
+			tt.Move(600, 400)
+			settle(tt)
+			openEdgeDock()
+			if err := tt.Click(target.label); err != nil {
+				t.Fatalf("click %s in fullscreen sidebar: %v", target.label, err)
+			}
+			settle(tt)
+			if a.cur() != target.want {
+				t.Fatalf("click %s: cur=%q, want %q", target.label, a.cur().title, target.want.title)
+			}
+			if a.theater || a.fullScreen() {
+				t.Fatalf("click %s: still theater=%v fullScreen=%v", target.label, a.theater, a.fullScreen())
+			}
+		}
+
+		// Playing target (推荐) from a playing 精选 video keeps fullscreen playback active.
+		a.root(a.picks)
+		a.play(a.picks, 0)
+		a.setFullScreen(true)
+		tt.Move(600, 400)
+		settle(tt)
+		openEdgeDock()
+		if err := tt.Click("推荐"); err != nil {
+			t.Fatalf("click 推荐 in fullscreen sidebar: %v", err)
+		}
+		settle(tt)
+		if a.cur() != a.feed || !a.theater || !a.fullScreen() {
+			t.Fatalf("click 推荐 from fullscreen 精选 video: cur=%q theater=%v fs=%v", a.cur().title, a.theater, a.fullScreen())
+		}
+
+		// Clicking 精选 while watching a 精选 video in fullscreen returns to covers and exits fullscreen.
+		a.root(a.picks)
+		a.play(a.picks, 0)
+		a.setFullScreen(true)
+		tt.Move(600, 400)
+		settle(tt)
+		openEdgeDock()
+		if err := tt.Click("精选"); err != nil {
+			t.Fatalf("click 精选 while watching 精选 video: %v", err)
+		}
+		settle(tt)
+		if a.cur() != a.picks || a.picks.playing || a.theater || a.fullScreen() {
+			t.Fatalf("click 精选 while watching 精选: cur=%q playing=%v theater=%v fs=%v", a.cur().title, a.picks.playing, a.theater, a.fullScreen())
+		}
+
+		// Non-fullscreen playing Douyin keeps existing mode edgeDock behavior unchanged.
+		a.root(a.feed)
+		tt.Move(600, 400)
+		settle(tt)
+		if r := railButton(t, tt, "精选"); r.W == 0 {
+			t.Fatalf("non-fullscreen: Douyin sidebar should be visible, got %+v", r)
+		}
+		tt.Move(2, 380)
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		if !a.edge.open {
+			t.Fatal("non-fullscreen playing Douyin no longer opens edgeDock")
+		}
+	})
+
+	t.Run("tiktok fullscreen slides out tiktok sidebar and exits on non-playing root", func(t *testing.T) {
+		t.Parallel()
+		a := fullDouyinDockApp(t, true)
+		a.c = nil
+		a.mode = modeTikTok
+		a.ttFeed = stub("For You", 1)
+		a.ttFollow = &page{title: "关注", grid: true, done: true}
+		a.ttLive = &page{title: "直播", grid: true, done: true}
+		a.pages = []*page{a.ttFeed}
+		ready(t, a.ttFeed.list[0])
+
+		tt := newTesterSized(a, 1280, 900)
+		a.setFullScreen(true)
+		settle(tt)
+
+		tt.Move(4, 400)
+		settle(tt)
+		tt.Move(4, 400)
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+		if r := railButton(t, tt, "For You"); r.W == 0 || r.X < dockLeft {
+			t.Fatalf("TikTok fullscreen left edge did not slide out TikTok sidebar: %+v", r)
+		}
+		if a.edge.open {
+			t.Fatal("TikTok fullscreen left edge opened cross-mode edgeDock")
+		}
+		if err := tt.Click("关注"); err != nil {
+			t.Fatalf("click TikTok 关注: %v", err)
+		}
+		settle(tt)
+		if a.cur() != a.ttFollow || a.theater || a.fullScreen() {
+			t.Fatalf("after clicking TikTok 关注: cur=%q theater=%v fs=%v", a.cur().title, a.theater, a.fullScreen())
+		}
+	})
+}

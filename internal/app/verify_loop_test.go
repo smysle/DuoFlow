@@ -313,3 +313,179 @@ func TestRunVerificationLoopWaitsForCaptchaAfterVerifyJSON(t *testing.T) {
 		t.Fatalf("expected deadline exceeded, got %v", cctx.Err())
 	}
 }
+
+// TestRunPassportVerifyLoopTriggersSDKBeforeResend reproduces #555: Douyin's
+// x-tt-verify-passport-decision is not handled by global fetch/verifyCenter
+// hooks, so passPassport must invoke Douyin's passport verification SDK with
+// pe.Decision to show the SMS/QR overlay, then resend the held write once.
+func TestRunPassportVerifyLoopTriggersSDKBeforeResend(t *testing.T) {
+	t.Parallel()
+	decision1 := `{"account_flow":"verify","url":"https://cdn.example/verify.js","event_params":{"verify_scene":"/aweme/v1/web/comment/publish"}}`
+	decision2 := `{"account_flow":"verify","url":"https://cdn.example/verify2.js","event_params":{"verify_scene":"/aweme/v1/web/comment/publish"}}`
+
+	t.Run("verifies decision via SDK then resends once and succeeds", func(t *testing.T) {
+		var order []string
+		var gotDecision string
+		waitCalled := false
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+		b, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(_ context.Context, d string) (passportVerifyResult, error) {
+				order = append(order, "trigger")
+				gotDecision = d
+				return passportVerifyResult{State: passportVerifyPassed}, nil
+			},
+			func(_ context.Context, cur *dy.PassportError) ([]byte, error) {
+				order = append(order, "resend")
+				return []byte(`{"status_code":0,"comment":{"cid":"c1","text":"ok"}}`), nil
+			},
+			func(context.Context) bool { waitCalled = true; return false },
+			func(context.Context) bool { waitCalled = true; return false },
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotDecision != decision1 {
+			t.Fatalf("decision passed to SDK = %q, want %q", gotDecision, decision1)
+		}
+		if len(order) != 2 || order[0] != "trigger" || order[1] != "resend" {
+			t.Fatalf("call order = %v, want [trigger resend]", order)
+		}
+		if waitCalled {
+			t.Fatal("DOM waitCaptcha fallback should not run when SDK handled verification")
+		}
+		if !strings.Contains(string(b), `"cid":"c1"`) {
+			t.Fatalf("unexpected reply body: %q", b)
+		}
+	})
+
+	t.Run("cancelled verification does not resend write", func(t *testing.T) {
+		resends := 0
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+		_, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(context.Context, string) (passportVerifyResult, error) {
+				return passportVerifyResult{State: passportVerifyFailed, Message: "cancelled"}, nil
+			},
+			func(context.Context, *dy.PassportError) ([]byte, error) {
+				resends++
+				return []byte(`{"status_code":0}`), nil
+			},
+			func(context.Context) bool { return false },
+			func(context.Context) bool { return false },
+		)
+		if err == nil || !strings.Contains(err.Error(), "验证未通过或已取消") {
+			t.Fatalf("err = %v, want cancelled/failed verification error", err)
+		}
+		if resends != 0 {
+			t.Fatalf("resends = %d, want 0 after cancelled verification", resends)
+		}
+	})
+
+	t.Run("second passport challenge uses refreshed decision", func(t *testing.T) {
+		var decisions []string
+		resends := 0
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+		b, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(_ context.Context, d string) (passportVerifyResult, error) {
+				decisions = append(decisions, d)
+				return passportVerifyResult{State: passportVerifyPassed}, nil
+			},
+			func(context.Context, *dy.PassportError) ([]byte, error) {
+				resends++
+				if resends == 1 {
+					return nil, &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision2}
+				}
+				return []byte(`{"status_code":0}`), nil
+			},
+			func(context.Context) bool { return false },
+			func(context.Context) bool { return false },
+		)
+		if err != nil || string(b) != `{"status_code":0}` {
+			t.Fatalf("got (%q, %v), want success", b, err)
+		}
+		if len(decisions) != 2 || decisions[0] != decision1 || decisions[1] != decision2 {
+			t.Fatalf("decisions = %v, want [decision1 decision2]", decisions)
+		}
+	})
+
+	t.Run("empty initial decision resends then triggers SDK with returned decision", func(t *testing.T) {
+		var decisions []string
+		resends := 0
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish"}
+		b, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(_ context.Context, d string) (passportVerifyResult, error) {
+				decisions = append(decisions, d)
+				return passportVerifyResult{State: passportVerifyPassed}, nil
+			},
+			func(context.Context, *dy.PassportError) ([]byte, error) {
+				resends++
+				if resends == 1 {
+					return nil, &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+				}
+				return []byte(`{"status_code":0}`), nil
+			},
+			func(context.Context) bool { return false },
+			func(context.Context) bool { return false },
+		)
+		if err != nil || string(b) != `{"status_code":0}` {
+			t.Fatalf("got (%q, %v), want success", b, err)
+		}
+		if resends != 2 || len(decisions) != 1 || decisions[0] != decision1 {
+			t.Fatalf("resends=%d decisions=%v, want 2 and [decision1]", resends, decisions)
+		}
+	})
+
+	t.Run("SDK unavailable falls back to DOM wait and succeeds once cleared", func(t *testing.T) {
+		triggers, resends, shownChecks, goneChecks := 0, 0, 0, 0
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+		b, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(context.Context, string) (passportVerifyResult, error) {
+				triggers++
+				return passportVerifyResult{State: passportVerifyUnavailable}, nil
+			},
+			func(context.Context, *dy.PassportError) ([]byte, error) {
+				resends++
+				if resends == 1 {
+					return nil, pe
+				}
+				return []byte(`{"status_code":0}`), nil
+			},
+			func(context.Context) bool { shownChecks++; return true },
+			func(context.Context) bool { goneChecks++; return true },
+		)
+		if err != nil || string(b) != `{"status_code":0}` {
+			t.Fatalf("got (%q, %v), want fallback success", b, err)
+		}
+		if triggers != 1 || resends != 2 || shownChecks != 1 || goneChecks != 1 {
+			t.Fatalf("counts triggers=%d resends=%d shown=%d gone=%d", triggers, resends, shownChecks, goneChecks)
+		}
+	})
+
+	t.Run("SDK unavailable and no DOM overlay surfaces clear error", func(t *testing.T) {
+		pe := &dy.PassportError{Scene: "/aweme/v1/web/comment/publish", Decision: decision1}
+		_, err := runPassportVerifyLoop(
+			context.Background(),
+			pe,
+			func(context.Context, string) (passportVerifyResult, error) {
+				return passportVerifyResult{State: passportVerifyUnavailable}, nil
+			},
+			func(context.Context, *dy.PassportError) ([]byte, error) {
+				return nil, pe
+			},
+			func(context.Context) bool { return false },
+			func(context.Context) bool { return false },
+		)
+		if err == nil || !strings.Contains(err.Error(), "抖音的身份验证没有出现") {
+			t.Fatalf("err = %v, want missing verification error", err)
+		}
+	})
+}

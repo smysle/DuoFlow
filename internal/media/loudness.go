@@ -36,6 +36,13 @@ const (
 	// loudnessEnergyTau smooths block energy over about the BS.1770 momentary
 	// window, so the gain follows the programme rather than each beat.
 	loudnessEnergyTau = 0.400
+	// Full-band peak protection keeps K-weighted AGC boost from driving
+	// unweighted low-frequency peaks into softLimit's per-sample waveshaper.
+	// loudnessPeakHold spans a full 20 Hz period (two half-cycles), so steady
+	// bass holds a constant linear gain without intra-cycle modulation.
+	loudnessPeakHold       = 0.050
+	loudnessPeakRelease    = 0.250
+	loudnessAGCPeakRelease = 6.0
 
 	scalarMinGain     = 0.08
 	scalarPeakAttack  = 0.120
@@ -151,11 +158,16 @@ func MeasureLUFSInterleaved(pcm []float32, sampleRate float64, channels int) (lu
 // Process methods are safe to call from a real-time audio thread: they neither
 // allocate nor block. One processor serves one stream, from one thread.
 type LoudnessProcessor struct {
-	sampleRate float64
-	filter     kWeightFilter
-	gainDB     float64
-	energy     float64 // smoothed K-weighted mean square, summed over channels
-	primed     bool    // energy holds a measurement
+	sampleRate     float64
+	filter         kWeightFilter
+	gainDB         float64
+	energy         float64 // smoothed K-weighted mean square, summed over channels
+	primed         bool    // energy holds a measurement
+	agcPeak        float64 // slow full-band peak envelope capping AGC boost
+	peakEnv        float64 // fast-attack, hold-then-release full-band peak envelope
+	peakHold       int     // remaining hold frames before peakEnv releases
+	peakHoldFrames int     // hold duration in frames for sampleRate
+	peakReleaseMul float64 // per-frame decay multiplier for peakEnv
 }
 
 func NewLoudnessProcessor() *LoudnessProcessor {
@@ -173,10 +185,30 @@ func (p *LoudnessProcessor) Reset(sampleRate float64, channels int, meta Loudnes
 	p.filter.init(sampleRate)
 	p.gainDB = linearToDB(MetadataGainLinear(meta, LoudnessTargetLUFS, LoudnessPCMMaxBoostDB, LoudnessPCMMaxCutDB))
 	p.energy, p.primed = 0, false
+	p.agcPeak = 0
+	if meta.Valid && meta.Peak > 0 && !math.IsInf(meta.Peak, 0) {
+		p.agcPeak = meta.Peak
+	}
+	p.peakEnv, p.peakHold = 0, 0
+	p.peakHoldFrames = max(1, int(math.Round(sampleRate*loudnessPeakHold)))
+	p.peakReleaseMul = math.Exp(-1 / (sampleRate * loudnessPeakRelease))
 }
 
 // CurrentGain is the linear gain applied at the end of the last block.
-func (p *LoudnessProcessor) CurrentGain() float64 { return dbToLinear(p.gainDB) }
+func (p *LoudnessProcessor) CurrentGain() float64 {
+	g := dbToLinear(p.gainDB)
+	if p.peakEnv*g > LoudnessLimiterCeiling {
+		return LoudnessLimiterCeiling / p.peakEnv
+	}
+	return g
+}
+
+func finitePCM(v float32) float64 {
+	if v >= -1e6 && v <= 1e6 {
+		return float64(v)
+	}
+	return 0
+}
 
 // ProcessNonInterleaved levels frames samples of each channel slice in place.
 func (p *LoudnessProcessor) ProcessNonInterleaved(chans [][]float32, frames int) {
@@ -186,22 +218,38 @@ func (p *LoudnessProcessor) ProcessNonInterleaved(chans [][]float32, frames int)
 	if frames <= 0 || len(chans) == 0 {
 		return
 	}
-	var ms float64
-	for c, ch := range chans[:min(len(chans), loudnessMaxChannels)] {
+	measured := min(len(chans), loudnessMaxChannels)
+	var ms, blockPeak float64
+	for c, ch := range chans[:measured] {
 		var sum float64
 		for _, v := range ch[:frames] {
-			y := p.filter.process(c, float64(v))
+			fv := finitePCM(v)
+			blockPeak = max(blockPeak, math.Abs(fv))
+			y := p.filter.process(c, fv)
 			sum += y * y
 		}
 		ms += sum / float64(frames)
 	}
-	from, to := p.advance(ms, frames)
-	step := (to - from) / float64(frames)
-	for _, ch := range chans {
-		for i, v := range ch[:frames] {
-			ch[i] = float32(softLimit(float64(v) * (from + step*float64(i+1))))
+	for _, ch := range chans[measured:] {
+		for _, v := range ch[:frames] {
+			blockPeak = max(blockPeak, math.Abs(finitePCM(v)))
 		}
 	}
+	from, to, silent := p.advance(ms, blockPeak, frames)
+	step := (to - from) / float64(frames)
+	var gEnd float64
+	for i := range frames {
+		var rawPeak float64
+		for _, ch := range chans {
+			rawPeak = max(rawPeak, math.Abs(finitePCM(ch[i])))
+		}
+		g := p.frameGain(rawPeak, from+step*float64(i+1), silent)
+		gEnd = g
+		for _, ch := range chans {
+			ch[i] = float32(softLimit(finitePCM(ch[i]) * g))
+		}
+	}
+	p.syncGainAfterLimit(gEnd, to)
 }
 
 // ProcessInterleaved levels frames frames of interleaved PCM in place.
@@ -214,30 +262,44 @@ func (p *LoudnessProcessor) ProcessInterleaved(pcm []float32, frames, channels i
 		return
 	}
 	measured := min(channels, loudnessMaxChannels)
-	var sum float64
+	var sum, blockPeak float64
 	for i := range frames {
+		base := i * channels
 		for c := range measured {
-			y := p.filter.process(c, float64(pcm[i*channels+c]))
+			fv := finitePCM(pcm[base+c])
+			blockPeak = max(blockPeak, math.Abs(fv))
+			y := p.filter.process(c, fv)
 			sum += y * y
 		}
-	}
-	from, to := p.advance(sum/float64(frames), frames)
-	step := (to - from) / float64(frames)
-	for i := range frames {
-		g := from + step*float64(i+1)
-		for c := range channels {
-			k := i*channels + c
-			pcm[k] = float32(softLimit(float64(pcm[k]) * g))
+		for c := measured; c < channels; c++ {
+			blockPeak = max(blockPeak, math.Abs(finitePCM(pcm[base+c])))
 		}
 	}
+	from, to, silent := p.advance(sum/float64(frames), blockPeak, frames)
+	step := (to - from) / float64(frames)
+	var gEnd float64
+	for i := range frames {
+		base := i * channels
+		var rawPeak float64
+		for c := range channels {
+			rawPeak = max(rawPeak, math.Abs(finitePCM(pcm[base+c])))
+		}
+		g := p.frameGain(rawPeak, from+step*float64(i+1), silent)
+		gEnd = g
+		for c := range channels {
+			k := base + c
+			pcm[k] = float32(softLimit(finitePCM(pcm[k]) * g))
+		}
+	}
+	p.syncGainAfterLimit(gEnd, to)
 }
 
-// advance takes one block's K-weighted mean square and moves the gain,
-// returning the linear gain before and after the block.
-func (p *LoudnessProcessor) advance(ms float64, frames int) (from, to float64) {
+// advance takes one block's K-weighted mean square and unweighted peak and
+// moves the AGC gain, returning the linear gain before and after the block.
+func (p *LoudnessProcessor) advance(ms, blockPeak float64, frames int) (from, to float64, silent bool) {
 	from = dbToLinear(p.gainDB)
 	if ms <= 0 || msToLUFS(ms) < LoudnessSilenceGateDBFS {
-		return from, from // silence: hold, so the noise floor is never raised
+		return from, from, true // silence: hold, so the noise floor is never raised
 	}
 	dt := float64(frames) / p.sampleRate
 	if p.primed {
@@ -245,9 +307,49 @@ func (p *LoudnessProcessor) advance(ms float64, frames int) (from, to float64) {
 	} else {
 		p.energy, p.primed = ms, true
 	}
+	if blockPeak >= p.agcPeak {
+		p.agcPeak = blockPeak
+	} else {
+		p.agcPeak *= math.Exp(-dt / loudnessAGCPeakRelease)
+		if blockPeak > p.agcPeak {
+			p.agcPeak = blockPeak
+		}
+	}
 	want := clamp(LoudnessTargetLUFS-msToLUFS(p.energy), -LoudnessPCMMaxCutDB, LoudnessPCMMaxBoostDB)
+	if p.agcPeak > 0 {
+		headroomDB := linearToDB(LoudnessLimiterCeiling / p.agcPeak)
+		want = min(want, max(headroomDB, -LoudnessPCMMaxCutDB))
+	}
 	p.gainDB = smoothDB(p.gainDB, want, dt, loudnessAttack, loudnessRelease)
-	return from, dbToLinear(p.gainDB)
+	return from, dbToLinear(p.gainDB), false
+}
+
+// frameGain bounds agcGain using a stereo-linked peak-hold envelope so
+// full-band bass crests are scaled linearly rather than waveshaped.
+func (p *LoudnessProcessor) frameGain(rawPeak, agcGain float64, silent bool) float64 {
+	if rawPeak >= p.peakEnv {
+		p.peakEnv = rawPeak
+		p.peakHold = p.peakHoldFrames
+	} else if p.peakHold > 0 {
+		p.peakHold--
+	} else if !silent {
+		p.peakEnv *= p.peakReleaseMul
+		if p.peakEnv < 1e-12 {
+			p.peakEnv = 0
+		}
+	}
+	if p.peakEnv*agcGain > LoudnessLimiterCeiling {
+		return LoudnessLimiterCeiling / p.peakEnv
+	}
+	return agcGain
+}
+
+// syncGainAfterLimit pulls gainDB down to the gain actually applied when the
+// peak limiter engaged, avoiding AGC windup and block-boundary steps.
+func (p *LoudnessProcessor) syncGainAfterLimit(gEnd, to float64) {
+	if gEnd < to && gEnd > 0 {
+		p.gainDB = max(linearToDB(gEnd), -LoudnessPCMMaxCutDB)
+	}
 }
 
 // softLimit passes samples up to LoudnessLimiterCeiling untouched and bends

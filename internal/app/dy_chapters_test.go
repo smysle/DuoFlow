@@ -28,12 +28,34 @@ func chapterTestApp(t *testing.T, chaps []dy.Chapter, at time.Duration) (*app, *
 	return a, s, tt
 }
 
+func chapterRadioStates(tt *ui.Tester) map[string]bool {
+	checked := map[string]bool{}
+	for _, node := range tt.AccessAll() {
+		if node.Role == ui.RoleMenuItemRadio {
+			checked[node.Name] = node.Checked
+		}
+	}
+	return checked
+}
+
+func findAccessNode(tt *ui.Tester, name string) (ui.AccessInfo, bool) {
+	for _, node := range tt.AccessAll() {
+		if node.Name == name {
+			return node, true
+		}
+	}
+	return ui.AccessInfo{}, false
+}
+
 func TestDouyinNoChaptersHidesButtonAndShortcut(t *testing.T) {
 	t.Parallel()
 	a, _, tt := chapterTestApp(t, nil, 15*time.Second)
 
 	if _, ok := tt.Find("章节要点"); ok {
 		t.Fatalf("chapters button should not show when video has no chapters; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("下一章"); ok {
+		t.Fatalf("next chapter button should not show when video has no chapters; texts=%q", tt.Texts())
 	}
 	tt.Key(0, ui.KeyO)
 	tt.Frame()
@@ -51,12 +73,15 @@ func TestDouyinChaptersListHighlightSeekAndClose(t *testing.T) {
 	}
 	a, s, tt := chapterTestApp(t, chaps, 45*time.Second)
 
-	// Chip reflects the active chapter at 45s.
+	// Unified split pill shows active "第N章：标题" and enabled "下一章".
 	if _, ok := tt.Find("章节要点"); !ok {
 		t.Fatalf("missing chapters button; texts=%q", tt.Texts())
 	}
-	if !tt.HasText("章节") || !tt.HasText(" · 核心演示与细节") {
-		t.Fatalf("expected active chapter chip text, got %q", tt.Texts())
+	if !tt.HasText("第2章：核心演示与细节") {
+		t.Fatalf("expected active chapter pill text, got %q", tt.Texts())
+	}
+	if nextNode, ok := findAccessNode(tt, "下一章"); !ok || nextNode.Disabled {
+		t.Fatalf("expected enabled 下一章 button, got ok=%v node=%+v", ok, nextNode)
 	}
 
 	if err := tt.Click("章节要点"); err != nil {
@@ -69,14 +94,12 @@ func TestDouyinChaptersListHighlightSeekAndClose(t *testing.T) {
 	if !tt.HasText("章节要点") || !tt.HasText("共 3 章") {
 		t.Fatalf("chapter list header missing: %q", tt.Texts())
 	}
+	if _, ok := tt.Find("关闭章节列表"); !ok {
+		t.Fatalf("missing explicit close button in header; texts=%q", tt.Texts())
+	}
 
 	// All timestamps and titles render, and only the active chapter is checked.
-	checked := map[string]bool{}
-	for _, node := range tt.AccessAll() {
-		if node.Role == ui.RoleMenuItemRadio {
-			checked[node.Name] = node.Checked
-		}
-	}
+	checked := chapterRadioStates(tt)
 	wantRows := []struct {
 		ts, title string
 		active    bool
@@ -99,16 +122,127 @@ func TestDouyinChaptersListHighlightSeekAndClose(t *testing.T) {
 		}
 	}
 
-	// Clicking a chapter seeks to its timestamp and closes the menu.
+	// Clicking a chapter row seeks WITHOUT closing the popover and updates active highlight live (#513).
 	if err := tt.Click("02:00 · 总结与问答"); err != nil {
-		t.Fatalf("click chapter row: %v", err)
+		t.Fatalf("click chapter 3 row: %v", err)
 	}
 	tt.Frame()
-	if a.chaptersOpen {
-		t.Fatal("clicking a chapter did not close menu")
+	if !a.chaptersOpen {
+		t.Fatal("clicking a chapter row should keep chapters popover open")
 	}
 	if got := time.Duration(s.dec.to.Load() - 1); got != 2*time.Minute {
 		t.Fatalf("seek target = %v, want 2m0s", got)
+	}
+	if !tt.HasText("第3章：总结与问答") {
+		t.Fatalf("pill did not update to chapter 3: %q", tt.Texts())
+	}
+	checked = chapterRadioStates(tt)
+	if !checked["02:00 · 总结与问答"] || checked["00:35 · 核心演示与细节"] {
+		t.Fatalf("active highlight did not follow seek to chapter 3: %v", checked)
+	}
+	if nextNode, ok := findAccessNode(tt, "下一章"); !ok || !nextNode.Disabled {
+		t.Fatalf("expected 下一章 disabled on last chapter, got ok=%v node=%+v", ok, nextNode)
+	}
+
+	// Continuous hopping: click chapter 1 directly while popover remains open.
+	if err := tt.Click("00:00 · 片头引入"); err != nil {
+		t.Fatalf("click chapter 1 row: %v", err)
+	}
+	tt.Frame()
+	if !a.chaptersOpen {
+		t.Fatal("continuous chapter hop should keep popover open")
+	}
+	if got := time.Duration(s.dec.to.Load() - 1); got != 0 {
+		t.Fatalf("seek target = %v, want 0s", got)
+	}
+	if !tt.HasText("第1章：片头引入") {
+		t.Fatalf("pill did not update to chapter 1: %q", tt.Texts())
+	}
+	checked = chapterRadioStates(tt)
+	if !checked["00:00 · 片头引入"] || checked["02:00 · 总结与问答"] {
+		t.Fatalf("active highlight did not follow seek to chapter 1: %v", checked)
+	}
+	if nextNode, ok := findAccessNode(tt, "下一章"); !ok || nextNode.Disabled {
+		t.Fatalf("expected 下一章 re-enabled on chapter 1, got ok=%v node=%+v", ok, nextNode)
+	}
+
+	// Clicking the header × button closes the popover.
+	if err := tt.Click("关闭章节列表"); err != nil {
+		t.Fatalf("click close chapters button: %v", err)
+	}
+	tt.Frame()
+	if a.chaptersOpen {
+		t.Fatal("clicking 关闭章节列表 did not close chapters popover")
+	}
+}
+
+func TestDouyinChaptersNextButtonDirectJumpAndPreFirstChapter(t *testing.T) {
+	t.Parallel()
+	chaps := []dy.Chapter{
+		{At: 20 * time.Second, Title: "引言"},
+		{At: time.Minute, Title: "展开"},
+		{At: 2 * time.Minute, Title: "收尾"},
+	}
+	a, s, tt := chapterTestApp(t, chaps, 5*time.Second)
+
+	// Before chapter 1 (which starts at 20s): show "章节" cleanly.
+	if !tt.HasText("章节") {
+		t.Fatalf("expected fallback label 章节 before chapter 1, got %q", tt.Texts())
+	}
+
+	// Clicking 下一章 jumps straight to chapter 1 without opening the popover.
+	if err := tt.Click("下一章"); err != nil {
+		t.Fatalf("click 下一章 before chapter 1: %v", err)
+	}
+	tt.Frame()
+	if a.chaptersOpen {
+		t.Fatal("clicking 下一章 should not open chapters popover")
+	}
+	if got := time.Duration(s.dec.to.Load() - 1); got != 20*time.Second {
+		t.Fatalf("seek target = %v, want 20s", got)
+	}
+	if !tt.HasText("第1章：引言") {
+		t.Fatalf("expected 第1章：引言 after jump, got %q", tt.Texts())
+	}
+
+	// Clicking 下一章 again jumps to chapter 2 without opening the popover.
+	if err := tt.Click("下一章"); err != nil {
+		t.Fatalf("click 下一章 from chapter 1: %v", err)
+	}
+	tt.Frame()
+	if a.chaptersOpen {
+		t.Fatal("second 下一章 click should not open chapters popover")
+	}
+	if got := time.Duration(s.dec.to.Load() - 1); got != time.Minute {
+		t.Fatalf("seek target = %v, want 1m0s", got)
+	}
+	if !tt.HasText("第2章：展开") {
+		t.Fatalf("expected 第2章：展开 after jump, got %q", tt.Texts())
+	}
+
+	// Open popover, then click 下一章 -> jumps to chapter 3 WITHOUT closing the popover, and disables 下一章.
+	if err := tt.Click("章节要点"); err != nil {
+		t.Fatalf("open chapters popover: %v", err)
+	}
+	tt.Frame()
+	if !a.chaptersOpen {
+		t.Fatal("chapters popover did not open")
+	}
+	if err := tt.Click("下一章"); err != nil {
+		t.Fatalf("click 下一章 with popover open: %v", err)
+	}
+	tt.Frame()
+	if !a.chaptersOpen {
+		t.Fatal("clicking 下一章 while popover is open should not close popover")
+	}
+	if got := time.Duration(s.dec.to.Load() - 1); got != 2*time.Minute {
+		t.Fatalf("seek target = %v, want 2m0s", got)
+	}
+	if checked := chapterRadioStates(tt); !checked["02:00 · 收尾"] {
+		t.Fatalf("active highlight did not advance to chapter 3: %v", checked)
+	}
+	if nextNode, ok := findAccessNode(tt, "下一章"); !ok || !nextNode.Disabled {
+		t.Fatalf("expected 下一章 disabled on last chapter, got ok=%v node=%+v", ok, nextNode)
 	}
 }
 
@@ -133,7 +267,7 @@ func TestDouyinChaptersShortcutFocusAndDismissal(t *testing.T) {
 	}
 
 	// Typing into the danmaku input blocks KeyO from toggling the menu.
-	tt.SetSize(1360, 800)
+	tt.SetSize(1400, 800)
 	tt.Frame()
 	tt.Frame()
 	if err := tt.Click("弹幕内容"); err != nil {
@@ -234,7 +368,7 @@ func TestDouyinChaptersNarrowBarAndManyChaptersScroll(t *testing.T) {
 		t.Fatal("missing progress bar in narrow window")
 	}
 	left, right := bar.X-12, bar.X+bar.W+12
-	for _, label := range []string{"暂停", "章节要点", "网页全屏", "全屏"} {
+	for _, label := range []string{"暂停", "章节要点", "下一章", "网页全屏", "全屏"} {
 		r, ok := tt.Find(label)
 		if !ok {
 			t.Fatalf("narrow window missing %q", label)

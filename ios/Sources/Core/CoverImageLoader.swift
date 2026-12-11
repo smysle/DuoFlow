@@ -8,6 +8,7 @@ import UIKit
 public final class CoverImageLoader: CoverImageLoaderProtocol {
     public nonisolated static let memoryCacheLimitBytes = 24 * 1024 * 1024
     public nonisolated static let maxThumbnailPixelSize = 720
+    public nonisolated static let maxLightboxPixelSize = 2048
     public nonisolated static let acceptHeaderValue = "image/heic,image/heif,image/webp,image/*;q=0.8"
 
     private let client: any CoreClientProtocol
@@ -49,11 +50,24 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
     }
 
     public func loadImage(rawURL: String, source: CoreMode) async -> UIImage? {
+        await loadImage(rawURL: rawURL, source: source, maxPixelSize: nil)
+    }
+
+    public func loadImage(rawURL: String, source: CoreMode, maxPixelSize: CGFloat?) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let cacheKey = "\(source.id)|\(trimmed)"
+        let effectiveMaxPixels: Int = {
+            guard let maxPixelSize, maxPixelSize.isFinite, maxPixelSize > 0 else {
+                return Self.maxThumbnailPixelSize
+            }
+            return max(1, Int(maxPixelSize.rounded()))
+        }()
+
+        let cacheKey = effectiveMaxPixels == Self.maxThumbnailPixelSize
+            ? "\(source.id)|\(trimmed)"
+            : "\(source.id)|\(effectiveMaxPixels)|\(trimmed)"
         if let cached = cache.object(forKey: cacheKey as NSString) {
             return cached
         }
@@ -76,7 +90,8 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
                 let decoded = await Self.fetchAndDecode(
                     url: proxyURL,
                     session: activeSession,
-                    bearerToken: isCoreHost ? bearerToken : nil
+                    bearerToken: isCoreHost ? bearerToken : nil,
+                    maxPixelSize: effectiveMaxPixels
                 )
                 if let self, self.inFlight[cacheKey]?.id == entryID {
                     self.inFlight.removeValue(forKey: cacheKey)
@@ -142,7 +157,8 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
     private nonisolated static func fetchAndDecode(
         url: URL,
         session: URLSession,
-        bearerToken: String?
+        bearerToken: String?,
+        maxPixelSize: Int
     ) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
         var request = URLRequest(url: url)
@@ -162,7 +178,7 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
             }
             let decodeTask = Task.detached(priority: .userInitiated) {
                 guard !Task.isCancelled else { return nil as UIImage? }
-                return Self.downsampleImage(from: data, maxPixelSize: Self.maxThumbnailPixelSize)
+                return Self.downsampleImage(from: data, maxPixelSize: maxPixelSize)
             }
             return await withTaskCancellationHandler {
                 await decodeTask.value

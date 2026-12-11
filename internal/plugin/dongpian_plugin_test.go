@@ -1068,7 +1068,258 @@ func TestDongpianGuestBootstrapFastQuotaFallbackMillisecondDanmakuAndStaleDiskUp
 	}
 	defer regUpgrade.Close()
 	mUp, ok := regUpgrade.Manifest("dongpian")
-	if !ok || !mUp.Builtin || CompareVersions(mUp.Version, "0.1.2") < 0 {
+	if !ok || !mUp.Builtin || CompareVersions(mUp.Version, "0.1.3") < 0 {
 		t.Fatalf("stale disk plugin overshadowed newer builtin: %+v", mUp)
+	}
+}
+
+func buildTestHEVCTSSegment(videoBytesBeforeAudio int) []byte {
+	const (
+		pmtPID   = 0x1000
+		videoPID = 0x0100
+		audioPID = 0x0101
+	)
+	var out bytes.Buffer
+	cc := map[uint16]byte{}
+	writePackets := func(pid uint16, payload []byte, psi bool) {
+		first := true
+		for len(payload) > 0 || first {
+			var pkt [188]byte
+			pkt[0] = 0x47
+			pkt[1] = byte((pid >> 8) & 0x1F)
+			if first {
+				pkt[1] |= 0x40
+			}
+			pkt[2] = byte(pid & 0xFF)
+			c := cc[pid] & 0x0F
+			cc[pid] = (c + 1) & 0x0F
+
+			var chunk []byte
+			if psi && first {
+				maxPay := 183
+				if len(payload) <= maxPay {
+					chunk = payload
+					payload = nil
+				} else {
+					chunk = payload[:maxPay]
+					payload = payload[maxPay:]
+				}
+				padLen := 184 - (1 + len(chunk))
+				if padLen == 0 {
+					pkt[3] = 0x10 | c
+					pkt[4] = 0x00
+					copy(pkt[5:], chunk)
+				} else {
+					pkt[3] = 0x30 | c
+					pkt[4] = byte(padLen - 1)
+					for i := 5; i < 4+padLen; i++ {
+						pkt[i] = 0xFF
+					}
+					pkt[4+padLen] = 0x00
+					copy(pkt[5+padLen:], chunk)
+				}
+			} else {
+				if len(payload) >= 184 {
+					chunk = payload[:184]
+					payload = payload[184:]
+					pkt[3] = 0x10 | c
+					copy(pkt[4:], chunk)
+				} else {
+					chunk = payload
+					payload = nil
+					padLen := 184 - len(chunk)
+					pkt[3] = 0x30 | c
+					pkt[4] = byte(padLen - 1)
+					for i := 5; i < 4+padLen; i++ {
+						pkt[i] = 0xFF
+					}
+					copy(pkt[4+padLen:], chunk)
+				}
+			}
+			out.Write(pkt[:])
+			first = false
+			if len(payload) == 0 {
+				break
+			}
+		}
+	}
+
+	pat := []byte{
+		0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0x00, 0x01, byte(0xE0 | ((pmtPID >> 8) & 0x1F)), byte(pmtPID & 0xFF),
+		0x00, 0x00, 0x00, 0x00,
+	}
+	writePackets(0x0000, pat, true)
+
+	pmt := []byte{
+		0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		byte(0xE0 | ((videoPID >> 8) & 0x1F)), byte(videoPID & 0xFF),
+		0xF0, 0x00,
+		0x24, byte(0xE0 | ((videoPID >> 8) & 0x1F)), byte(videoPID & 0xFF), 0xF0, 0x00,
+		0x0F, byte(0xE0 | ((audioPID >> 8) & 0x1F)), byte(audioPID & 0xFF), 0xF0, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	writePackets(pmtPID, pmt, true)
+
+	var vElem bytes.Buffer
+	vElem.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF})
+	vElem.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78})
+	vElem.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89})
+	vElem.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x26, 0x01})
+	for vElem.Len() < videoBytesBeforeAudio {
+		vElem.WriteByte(0x5A)
+	}
+	vPES := append([]byte{0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01}, vElem.Bytes()...)
+	writePackets(videoPID, vPES, false)
+
+	adtsPayload := []byte{0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C}
+	frameLen := 7 + len(adtsPayload)
+	adts := []byte{
+		0xFF, 0xF1,
+		0x4C,
+		byte(0x80 | ((frameLen >> 11) & 0x03)),
+		byte((frameLen >> 3) & 0xFF),
+		byte(((frameLen & 0x07) << 5) | 0x1F),
+		0xFC,
+	}
+	adts = append(adts, adtsPayload...)
+	aPES := append([]byte{0x00, 0x00, 0x01, 0xC0, 0x00, byte(8 + len(adts)), 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01}, adts...)
+	writePackets(audioPID, aPES, false)
+
+	return out.Bytes()
+}
+
+func TestDongpianLegacyHostSkipsSilent4KHEVCAndDemotesAdSpliceDirectLines(t *testing.T) {
+	t.Parallel()
+
+	fanrenSeg := buildTestHEVCTSSegment(310 << 10)
+	guyuSeg := buildTestHEVCTSSegment(16 << 10)
+
+	var (
+		fanrenProbeHits atomic.Int32
+		fanren4KTickets atomic.Int32
+		srvURL          string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			if err := verifyDongpianHMAC(r, testDongpianDefaultHMACSecret); err != nil {
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+				return
+			}
+		}
+		switch r.URL.Path {
+		case "/v1/playback/resolve/tok_fanren_49":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"current_episode": map[string]any{"id": "ep_fanren_49", "token": "tok_fanren_49", "display_name": "第49集"},
+				"line_options": []map[string]any{
+					{"id": "l_4k_y", "provider_id": "bytevod-lv5", "label": "专享4K-Y", "url": "resolve://tk_fanren_4k", "resolve_required": true, "preference_weight": 980, "quality": "4K"},
+					{"id": "l_off_s", "provider_id": "bytevod-lv3", "label": "1080P-官方S", "url": "resolve://tk_fanren_1080", "resolve_required": true, "preference_weight": 960, "quality": "1080P"},
+					{"id": "l_yy", "provider_id": "yyzy1080", "label": "优酷", "url": srvURL + "/cdn/yyzy.m3u8", "url_kind": "m3u8", "resolve_required": false, "preference_weight": 860},
+					{"id": "l_hn", "provider_id": "hongniu", "label": "红牛资源", "url": srvURL + "/cdn/hongniu.m3u8", "url_kind": "m3u8", "resolve_required": false, "preference_weight": 800},
+				},
+			})
+		case "/v1/playback/resolve/tok_guyu_21":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"current_episode": map[string]any{"id": "ep_guyu_21", "token": "tok_guyu_21", "display_name": "第21集"},
+				"line_options": []map[string]any{
+					{"id": "l_4k_y", "provider_id": "bytevod-lv5", "label": "专享4K-Y", "url": "resolve://tk_guyu_4k", "resolve_required": true, "preference_weight": 940, "quality": "4K"},
+					{"id": "l_off_s", "provider_id": "bytevod-lv3", "label": "1080P-官方S", "url": "resolve://tk_fanren_1080", "resolve_required": true, "preference_weight": 960, "quality": "1080P"},
+				},
+			})
+		case "/v1/playback/resolve-line":
+			w.Header().Set("Content-Type", "application/json")
+			var req struct {
+				Ticket string `json:"ticket"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.WriteHeader(http.StatusCreated)
+			switch req.Ticket {
+			case "tk_fanren_4k":
+				fanren4KTickets.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"line": map[string]any{"id": "l_4k_y", "provider_id": "bytevod-lv5", "label": "专享4K-Y", "url": srvURL + "/cdn/fanren_4k.m3u8", "url_kind": "m3u8", "quality": "4K"},
+				})
+			case "tk_guyu_4k":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"line": map[string]any{"id": "l_4k_y", "provider_id": "bytevod-lv5", "label": "专享4K-Y", "url": srvURL + "/cdn/guyu_4k.m3u8", "url_kind": "m3u8", "quality": "4K"},
+				})
+			case "tk_fanren_1080":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"line": map[string]any{"id": "l_off_s", "provider_id": "bytevod-lv3", "label": "1080P-官方S", "url": srvURL + "/cdn/fanren_1080.mp4", "url_kind": "mp4", "quality": "1080P"},
+				})
+			default:
+				http.Error(w, "unknown ticket", http.StatusBadRequest)
+			}
+		case "/cdn/fanren_4k.m3u8":
+			fanrenProbeHits.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\n%s/cdn/fanren_seg0.ts\n#EXT-X-ENDLIST\n", srvURL)
+		case "/cdn/fanren_seg0.ts":
+			fanrenProbeHits.Add(1)
+			http.ServeContent(w, r, "fanren_seg0.ts", time.Time{}, bytes.NewReader(fanrenSeg))
+		case "/cdn/guyu_4k.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\n%s/cdn/guyu_seg0.ts\n#EXT-X-ENDLIST\n", srvURL)
+		case "/cdn/guyu_seg0.ts":
+			http.ServeContent(w, r, "guyu_seg0.ts", time.Time{}, bytes.NewReader(guyuSeg))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	ctx := context.Background()
+
+	legacyInst := newTestDongpianInstance(t, srv.URL, "")
+	legacyInst.(*scriptInstance).legacyHostConfig = true
+
+	epMeta, err := legacyInst.ResolveEpisode(ctx, "tok_fanren_49")
+	if err != nil {
+		t.Fatalf("ResolveEpisode: %v", err)
+	}
+	if len(epMeta.Lines) != 4 || epMeta.Lines[2].ProviderID != "hongniu" || epMeta.Lines[3].ProviderID != "yyzy1080" {
+		t.Fatalf("expected clean direct line hongniu sorted ahead of ad-spliced yyzy1080, got %+v", epMeta.Lines)
+	}
+
+	autoRes, err := legacyInst.ResolvePlayable(ctx, "tok_fanren_49", "")
+	if err != nil {
+		t.Fatalf("legacy auto ResolvePlayable: %v", err)
+	}
+	if autoRes.ProviderID != "bytevod-lv3" || autoRes.URLKind != "mp4" || fanren4KTickets.Load() != 0 {
+		t.Fatalf("legacy auto-select should pick 1080P MP4 before 4K HEVC without burning 4K ticket: res=%+v 4kTickets=%d", autoRes, fanren4KTickets.Load())
+	}
+
+	saved4KRes, err := legacyInst.ResolvePlayable(ctx, "tok_fanren_49", "bytevod-lv5")
+	if err != nil {
+		t.Fatalf("legacy saved-4K ResolvePlayable: %v", err)
+	}
+	if saved4KRes.ProviderID != "bytevod-lv3" || saved4KRes.URLKind != "mp4" || fanrenProbeHits.Load() < 2 {
+		t.Fatalf("legacy host must skip silent-on-v0.3.1 4K HEVC and fall back to audible 1080P-官方S: res=%+v probeHits=%d", saved4KRes, fanrenProbeHits.Load())
+	}
+
+	if _, err := legacyInst.ResolveLine(ctx, "resolve://tk_fanren_4k"); err == nil {
+		t.Fatal("legacy ResolveLine should reject 4K HEVC stream whose first 128 KiB lacks audio frames")
+	}
+
+	audible4KRes, err := legacyInst.ResolvePlayable(ctx, "tok_guyu_21", "bytevod-lv5")
+	if err != nil {
+		t.Fatalf("legacy audible-4K ResolvePlayable: %v", err)
+	}
+	if audible4KRes.ProviderID != "bytevod-lv5" || !strings.HasSuffix(audible4KRes.StreamURL, "/guyu_4k.m3u8") {
+		t.Fatalf("legacy host should keep 4K HEVC when audio arrives within first 128 KiB: got %+v", audible4KRes)
+	}
+
+	modernInst := newTestDongpianInstance(t, srv.URL, "")
+	fanrenProbeHits.Store(0)
+	modern4KRes, err := modernInst.ResolvePlayable(ctx, "tok_fanren_49", "bytevod-lv5")
+	if err != nil {
+		t.Fatalf("modern 4K ResolvePlayable: %v", err)
+	}
+	if modern4KRes.ProviderID != "bytevod-lv5" || !strings.HasSuffix(modern4KRes.StreamURL, "/fanren_4k.m3u8") || fanrenProbeHits.Load() != 0 {
+		t.Fatalf("modern host with hevcAudioProbe should keep 4K HEVC with zero plugin probe overhead: res=%+v probeHits=%d", modern4KRes, fanrenProbeHits.Load())
 	}
 }

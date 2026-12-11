@@ -229,7 +229,7 @@ func (a *app) biliLoadSponsor(bp *biliPlayer) {
 		segs, err := client.Segments(ctx, server, bvid)
 		cancel()
 		a.post(func() {
-			if a.bili == nil || a.bili.player != bp || sp.gen != gen {
+			if a.bili == nil || !a.bili.ownsPlayer(bp) || sp.gen != gen {
 				return
 			}
 			sp.loading = false
@@ -296,7 +296,7 @@ func (a *app) biliSponsorTick(bp *biliPlayer, at, dur time.Duration) bool {
 	}
 	if st.mute != sp.muted {
 		sp.muted = st.mute
-		bp.applyVolume(a.sound(modeBili))
+		bp.applyVolume(a.biliSoundFor(bp))
 	}
 	sp.offer = st.offer
 	if st.skipTo <= 0 {
@@ -330,7 +330,7 @@ func (a *app) biliSponsorUndo(bp *biliPlayer) {
 	a.biliSeek(bp, back)
 	if wasDone {
 		bp.paused = false
-		bp.playMedia(a.sound(modeBili))
+		bp.playMedia(a.biliSoundFor(bp))
 	}
 }
 
@@ -340,7 +340,7 @@ func (a *app) biliSponsorOverlay(c *ui.Context, bp *biliPlayer, at time.Duration
 	sp := &bp.sponsor
 	now := time.Now()
 	sp.hovered = false
-	if !a.sponsor.ready() || a.pipOn {
+	if !a.sponsor.ready() || (bp.owner == nil && a.pipOn) {
 		return
 	}
 	segs := bp.sponsorPart()

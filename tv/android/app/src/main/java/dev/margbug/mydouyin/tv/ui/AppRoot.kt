@@ -6,8 +6,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -77,7 +79,8 @@ import dev.margbug.mydouyin.tv.ui.theme.accentOf
 @Composable
 fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
     val isTv = LocalIsTv.current
-    MyDouyinTvTheme(accentOf(vm.mode, vm.modeInfo())) {
+    val darkTheme = vm.themeMode.isDark(isSystemInDarkTheme())
+    MyDouyinTvTheme(accentOf(vm.mode, vm.modeInfo()), darkTheme = darkTheme) {
         CompositionLocalProvider(LocalImageLoader provides vm.imageLoader, LocalCoverUrl provides vm::coverUrl) {
             Box(Modifier.fillMaxSize().background(TvColors.ground)) {
                 when (val core = vm.core) {
@@ -168,8 +171,8 @@ private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
     if (remote is RemoteState.ModePicker) ModePickerOverlay(vm)
     if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen) }
     if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") { CreatorScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen) }
-    if (base is RemoteState.LongPlayer) LongPlayerScreen(vm, base)
-    if (base is RemoteState.ShortFeed) ShortFeedScreen(vm, base)
+    if (base is RemoteState.LongPlayer) MyDouyinTvTheme(LocalAccent.current, darkTheme = true) { LongPlayerScreen(vm, base) }
+    if (base is RemoteState.ShortFeed) MyDouyinTvTheme(LocalAccent.current, darkTheme = true) { ShortFeedScreen(vm, base) }
     if (base is RemoteState.Reader) ReaderScreen(vm, base)
     if (remote is RemoteState.Modal) {
         when (remote.kind) {
@@ -178,6 +181,7 @@ private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
             ModalKind.LOGOUT -> AccountModal(vm)
             ModalKind.SLEEP_TIMER -> SleepTimerModal(vm)
             ModalKind.CONTEXT_MENU -> ContextMenuModal(vm, remote.returnTo)
+            ModalKind.DYNAMIC_POST -> DynamicPostModal(vm)
         }
     }
     WebLoginDialog(vm)
@@ -329,7 +333,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
         vm.chooseMode(m)
         vm.intent(UiIntent.ModeChosen)
     }
-    OverlayFrame(Color(0xE6000000), { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }) {
+    OverlayFrame(TvColors.ground.copy(alpha = if (TvColors.isDark) 0.90f else 0.95f), { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }) {
         BoxWithConstraints(contentAlignment = Alignment.Center) {
             val padH = if (isTv) 8.dp else 4.dp
             val rows = modePickerGroupRows(groups, maxWidth - padH * 2)
@@ -572,9 +576,10 @@ internal fun OverlayFrame(
 private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     val close = remember { FocusRequester() }
     val isTv = LocalIsTv.current
-    OverlayFrame(Color(0xEB000000), onClose) {
+    OverlayFrame(TvColors.scrim, onClose) {
         Column(
             Modifier.width(620.dp).background(TvColors.surface, RoundedCornerShape(20.dp))
+                .border(1.dp, TvColors.border, RoundedCornerShape(20.dp))
                 .pointerInput(Unit) { detectTapGestures {} }
                 .then(if (isTv) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(if (isTv) 28.dp else 20.dp),

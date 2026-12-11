@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/bili"
+	"douyin/internal/dy"
 	"douyin/internal/hg"
 	"douyin/internal/media"
 	"douyin/internal/tvbox"
@@ -27,12 +29,123 @@ import (
 // stream extension on; on macOS AVPlayerLayer draws the frames itself.
 type extPlayback struct {
 	id, path, args string // kept in the settings: the player chosen, one picked by hand, its options
+	enhance        extEnhance
 	players        []tvbox.ExternalPlayer
 	scanned        bool
 	argsBox        ui.Handle
 	picking        bool
 	release        func() // the loopback proxy the last episode handed over plays through
 	handing        bool   // a handoff is getting its stream ready: another click waits for it
+}
+
+// extEnhance configures composable TV-style picture enhancements for external
+// mpv playback (#546): super resolution, picture sharpening/color/HDR, and
+// 60/90/120fps or SVP 4 frame interpolation. Values are persisted in settings
+// and converted into conflict-free mpv CLI options only when launching mpv.
+type extEnhance struct {
+	Upscale string `json:"upscale,omitempty"` // "" (off), "hq", "rtx" (Windows), "anime4k"
+	Picture string `json:"picture,omitempty"` // "" (off), "vivid", "cinema", "rtx_hdr" (Windows)
+	Interp  string `json:"interp,omitempty"`  // "" (off), "60", "90", "120", "svp"
+}
+
+func (e extEnhance) isZero() bool {
+	return e.Upscale == "" && e.Picture == "" && e.Interp == ""
+}
+
+func normalizeExtEnhance(e extEnhance) extEnhance {
+	switch e.Upscale {
+	case "hq", "rtx", "anime4k":
+	default:
+		e.Upscale = ""
+	}
+	switch e.Picture {
+	case "vivid", "cinema", "rtx_hdr":
+	default:
+		e.Picture = ""
+	}
+	switch e.Interp {
+	case "60", "90", "120", "svp":
+	default:
+		e.Interp = ""
+	}
+	return e
+}
+
+// composeExtEnhanceArgs builds deduplicated, conflict-free mpv arguments for
+// the configured TV enhancement options on goos. Windows-only Direct3D 11 RTX
+// filters are omitted on other operating systems, and RTX VSR + RTX HDR merge
+// into one d3d11vpp filter chain.
+func composeExtEnhanceArgs(goos string, cfg extEnhance) []string {
+	cfg = normalizeExtEnhance(cfg)
+	if cfg.isZero() {
+		return nil
+	}
+	win := goos == "windows"
+	upscale := cfg.Upscale
+	if !win && upscale == "rtx" {
+		upscale = ""
+	}
+	picture := cfg.Picture
+	if !win && picture == "rtx_hdr" {
+		picture = ""
+	}
+	interp := cfg.Interp
+
+	useRTXUpscale := win && upscale == "rtx"
+	useRTXHDR := win && picture == "rtx_hdr"
+	useD3D11 := useRTXUpscale || useRTXHDR
+	useDisplayInterp := interp == "60" || interp == "90" || interp == "120"
+
+	var args []string
+	if upscale == "hq" || useD3D11 || useDisplayInterp {
+		args = append(args, "--vo=gpu-next")
+	}
+	if useD3D11 {
+		if interp == "svp" {
+			args = append(args, "--hwdec=d3d11va-copy")
+		} else {
+			args = append(args, "--hwdec=d3d11va")
+		}
+		args = append(args, "--gpu-api=d3d11")
+		var vpp []string
+		if useRTXUpscale {
+			vpp = append(vpp, "scale=2", "scaling-mode=nvidia")
+		}
+		if useRTXHDR {
+			vpp = append(vpp, "nvidia-true-hdr")
+		}
+		args = append(args, "--vf=d3d11vpp="+strings.Join(vpp, ":"))
+	}
+	switch upscale {
+	case "hq":
+		args = append(args, "--scale=ewa_lanczossharp", "--cscale=ewa_lanczossharp", "--dscale=mitchell")
+	case "anime4k":
+		args = append(args,
+			"--glsl-shaders-append=~~/shaders/Anime4K_Clamp_Highlights.glsl",
+			"--glsl-shaders-append=~~/shaders/Anime4K_Restore_CNN_VL.glsl",
+			"--glsl-shaders-append=~~/shaders/Anime4K_Upscale_CNN_x2_VL.glsl",
+		)
+	}
+	switch picture {
+	case "vivid":
+		args = append(args, "--sharpen=0.25", "--contrast=4", "--saturation=8", "--deband=yes")
+	case "cinema":
+		args = append(args, "--sharpen=0.40", "--contrast=8", "--saturation=14", "--deband=yes")
+	}
+	if useDisplayInterp {
+		args = append(args, "--video-sync=display-resample", "--interpolation", "--tscale=oversample", "--display-fps-override="+interp)
+	} else if interp == "svp" {
+		svp := "/tmp/mpvsocket"
+		if win {
+			svp = "mpvpipe"
+		}
+		args = append(args, "--input-ipc-server="+svp)
+		if !useD3D11 {
+			args = append(args, "--hwdec=auto-copy")
+		}
+		args = append(args, "--hwdec-codecs=all", "--hr-seek-framedrop=no")
+	}
+	return args
 }
 
 // extPreset is options for mpv that a click puts in 启动参数.
@@ -109,7 +222,11 @@ func (a *app) extPlayer() (tvbox.ExternalPlayer, bool) {
 			p = q
 		}
 	}
-	p.Args = splitArgs(a.ext.args)
+	var args []string
+	if p.Kind() == "mpv" {
+		args = append(args, composeExtEnhanceArgs(runtime.GOOS, a.ext.enhance)...)
+	}
+	p.Args = append(args, splitArgs(a.ext.args)...)
 	return p, true
 }
 
@@ -135,11 +252,12 @@ func extStartAt(kind string, at time.Duration) []string {
 // and where the built-in one got to. A live room's player joins it at its
 // head, at nothing.
 type extStream struct {
-	url   string
-	opts  media.StreamOptions
-	live  bool
-	title string
-	at    time.Duration
+	url    string
+	opts   media.StreamOptions
+	live   bool
+	direct bool // local file path: hand directly to the external player without HTTP proxy
+	title  string
+	at     time.Duration
 	// upgrade, when set, is a better stream for the player than url and
 	// opts, fetched off the UI thread first: false hands over url and opts.
 	upgrade func(context.Context) (string, media.StreamOptions, bool)
@@ -179,16 +297,25 @@ func (a *app) extHandoff(s extStream, pause func()) {
 	a.toast = "正在交给 " + player.Name + "…"
 	a.ext.handing = true
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), extHandoffTimeout)
-		if s.upgrade != nil {
-			if u, opts, ok := s.upgrade(ctx); ok {
-				s.url, s.opts = u, opts
+		var (
+			u       string
+			release func()
+			err     error
+		)
+		if s.direct {
+			u = s.url
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), extHandoffTimeout)
+			if s.upgrade != nil {
+				if up, opts, ok := s.upgrade(ctx); ok {
+					s.url, s.opts = up, opts
+				}
 			}
+			u, release, err = expose(ctx, s.url, s.opts, !s.live)
+			cancel()
 		}
-		u, release, err := expose(ctx, s.url, s.opts, !s.live)
-		cancel()
 		if err == nil {
-			if err = launch(player, u, s.title, nil); err != nil {
+			if err = launch(player, u, s.title, nil); err != nil && release != nil {
 				release()
 			}
 		}
@@ -205,6 +332,92 @@ func (a *app) extHandoff(s extStream, pause func()) {
 			a.toast = "已用 " + player.Name + " 打开"
 		})
 	}()
+}
+
+func dyHandoffTitle(v dy.Video) string {
+	if isLocalVideo(v) {
+		if name := strings.TrimSpace(filepath.Base(localVideoPath(v))); name != "" {
+			return name
+		}
+	}
+	if v.Live != nil {
+		if name := strings.TrimSpace(v.Author); name != "" {
+			return name + " 直播"
+		}
+	}
+	if desc := strings.TrimSpace(v.Desc); desc != "" {
+		if i := strings.IndexAny(desc, "\r\n"); i >= 0 {
+			desc = strings.TrimSpace(desc[:i])
+		}
+		if desc != "" {
+			return desc
+		}
+	}
+	if author := strings.TrimSpace(v.Author); author != "" {
+		return "@" + author
+	}
+	return v.ID
+}
+
+// dyHandoff hands the current Douyin / TikTok short video, local video, or
+// live room stream over to the configured external player (#546), pausing the
+// built-in player at the current timestamp.
+func (a *app) dyHandoff() {
+	if len(a.pages) == 0 {
+		return
+	}
+	p := a.cur()
+	if !p.plays() || p.idx >= len(p.list) {
+		return
+	}
+	s := p.list[p.idx]
+	if s.v.IsAlbum() {
+		return
+	}
+	if s.vp == nil {
+		if s.v.Live != nil {
+			a.toast = "直播还没开始播放，等它开始播放后再试"
+		} else {
+			a.toast = "视频还没开始播放，等它开始播放后再试"
+		}
+		return
+	}
+	title := dyHandoffTitle(s.v)
+	var st extStream
+	switch {
+	case isLocalVideo(s.v):
+		localURL := strings.TrimSpace(s.v.PlayURL)
+		if localURL == "" {
+			a.toast = "视频还没开始播放，等它开始播放后再试"
+			return
+		}
+		st = extStream{url: localURL, direct: true, title: title, at: s.at()}
+	case s.v.Live != nil:
+		cands := liveCandidates(s.v, a.liveQuality, media.PreferH264)
+		if len(cands) == 0 {
+			a.toast = "直播还没开始播放，等它开始播放后再试"
+			return
+		}
+		idx := s.liveFrom
+		if idx < 0 || idx >= len(cands) {
+			idx = 0
+		}
+		st = extStream{url: cands[idx], opts: a.liveOptions(), live: true, title: title}
+	default:
+		vq := videoQuality(s.v, a.quality)
+		if strings.TrimSpace(vq.URL) == "" {
+			a.toast = "视频还没开始播放，等它开始播放后再试"
+			return
+		}
+		opts := a.videoOptions(s.v)
+		opts.FallbackSources = vq.BackupURLs
+		st = extStream{url: vq.URL, opts: opts, title: title, at: s.at()}
+	}
+	a.extHandoff(st, func() {
+		if !a.paused {
+			a.toggle()
+		}
+	})
 }
 
 // hgHandoff hands 红果's episode over, decrypted as the built-in player gets it.
@@ -406,12 +619,12 @@ func (a *app) extPlayerButton(c *ui.Context, key string, handoff func()) {
 	}
 }
 
-// extPlayerRow is the unified 外部播放器 row in 设置 → 通用, shared by 红果, B 站,
-// YouTube, 人人 and MyTV. 清空 drops a program picked by hand (#332), back
-// to the first player found.
+// extPlayerRow is the unified 外部播放器 row in 设置 → 通用, shared by 抖音, TikTok,
+// 红果, B 站, YouTube, 人人 and MyTV. 清空 drops a program picked by hand (#332),
+// back to the first player found.
 func (a *app) extPlayerRow(c *ui.Context, row func(string, string, func())) {
 	ps := a.extPlayers()
-	note := "红果、B 站、YouTube、人人与 MyTV 的「外部播放」共用"
+	note := "抖音、TikTok、红果、B 站、YouTube、人人与 MyTV 的「外部播放」共用"
 	if len(ps) == 0 {
 		note = "没找到 mpv、PotPlayer、IINA 或 VLC，点「选择程序」手动指定"
 	}
@@ -448,9 +661,62 @@ func (a *app) extPlayerRow(c *ui.Context, row func(string, string, func())) {
 	})
 }
 
-// extPlayerAdvRows renders the collapsible 外部播放器高级选项 rows in 设置 → 通用:
-// MyTV default-external toggle, launch arguments, and mpv presets.
-func (a *app) extPlayerAdvRows(c *ui.Context, row func(string, string, func())) {
+type extEnhanceChoice struct {
+	id, label string
+}
+
+func extUpscaleChoices(goos string) []extEnhanceChoice {
+	out := []extEnhanceChoice{{"", "关闭"}, {"hq", "画质超分"}}
+	if goos == "windows" {
+		out = append(out, extEnhanceChoice{"rtx", "RTX 超分"})
+	}
+	return append(out, extEnhanceChoice{"anime4k", "Anime4K"})
+}
+
+func extPictureChoices(goos string) []extEnhanceChoice {
+	out := []extEnhanceChoice{{"", "关闭"}, {"vivid", "清晰增强"}, {"cinema", "鲜艳影院"}}
+	if goos == "windows" {
+		out = append(out, extEnhanceChoice{"rtx_hdr", "RTX HDR"})
+	}
+	return out
+}
+
+func extInterpChoices() []extEnhanceChoice {
+	return []extEnhanceChoice{
+		{"", "关闭"},
+		{"60", "60 帧"},
+		{"90", "90 帧"},
+		{"120", "120 帧"},
+		{"svp", "SVP 4"},
+	}
+}
+
+func extChoiceLabels(choices []extEnhanceChoice, cur string) (selected string, labels []string) {
+	selected = choices[0].label
+	labels = make([]string, len(choices))
+	for i, ch := range choices {
+		labels[i] = ch.label
+		if ch.id == cur {
+			selected = ch.label
+		}
+	}
+	return selected, labels
+}
+
+func extChoiceID(choices []extEnhanceChoice, label string) string {
+	for _, ch := range choices {
+		if ch.label == label {
+			return ch.id
+		}
+	}
+	return ""
+}
+
+// extPlayerAdvRows renders the collapsible 外部播放器高级选项 rows in 设置 → 播放与弹幕:
+// MyTV default-external toggle, composable mpv TV enhancements (super
+// resolution, picture enhancement, 60/90/120fps / SVP 4 interpolation),
+// launch arguments, and quick-fill mpv presets.
+func (a *app) extPlayerAdvRows(c *ui.Context, row func(string, string, func()), seg func(key, label, cur string, opts []string, set func(string))) {
 	if a.tv != nil {
 		row("MyTV 默认使用外部播放器打开", "点播影片选集后直接交给外部播放器，直播频道不受影响", func() {
 			on := a.tv.state.DefaultExternalPlayer
@@ -473,6 +739,27 @@ func (a *app) extPlayerAdvRows(c *ui.Context, row func(string, string, func())) 
 			}
 		})
 	}
+	upChoices := extUpscaleChoices(runtime.GOOS)
+	row("超分（mpv）", "自动为外部 mpv 附加超分参数，支持内置画质超分、Windows RTX 超分与 Anime4K", func() {
+		cur, labels := extChoiceLabels(upChoices, a.ext.enhance.Upscale)
+		seg("extUpscale", "mpv 超分模式选择", cur, labels, func(v string) {
+			a.ext.enhance.Upscale = extChoiceID(upChoices, v)
+		})
+	})
+	picChoices := extPictureChoices(runtime.GOOS)
+	row("画面增强（mpv）", "锐化、对比度、饱和度与去色带增强；Windows RTX 显卡可选 RTX HDR", func() {
+		cur, labels := extChoiceLabels(picChoices, a.ext.enhance.Picture)
+		seg("extPicture", "mpv 画面增强模式选择", cur, labels, func(v string) {
+			a.ext.enhance.Picture = extChoiceID(picChoices, v)
+		})
+	})
+	interpChoices := extInterpChoices()
+	row("补帧（mpv）", "使用 mpv 时间插值将画面平滑至 60 / 90 / 120 帧，或接入 SVP 4 运动补帧", func() {
+		cur, labels := extChoiceLabels(interpChoices, a.ext.enhance.Interp)
+		seg("extInterp", "mpv 补帧模式选择", cur, labels, func(v string) {
+			a.ext.enhance.Interp = extChoiceID(interpChoices, v)
+		})
+	})
 }
 
 // extPick lets the user point at a player detection does not find, as a

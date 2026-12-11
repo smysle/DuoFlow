@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -586,5 +587,440 @@ func TestTSHEVCLevelDeclaredForPicture(t *testing.T) {
 		if !bytes.Equal(levels, []byte{tc.want, tc.want, tc.want}) {
 			t.Fatalf("%s: hvcC, VPS, SPS levels = %v, want %d", tc.size, levels, tc.want)
 		}
+	}
+}
+
+type byteCountReadCloser struct {
+	io.ReadCloser
+	total *atomic.Int64
+}
+
+func (r *byteCountReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.total.Add(int64(n))
+	}
+	return n, err
+}
+
+type byteCountTransport struct {
+	base  http.RoundTripper
+	path  string
+	total *atomic.Int64
+}
+
+func (t *byteCountTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.URL.Path == t.path && resp.Body != nil {
+		resp.Body = &byteCountReadCloser{ReadCloser: resp.Body, total: t.total}
+	}
+	return resp, nil
+}
+
+func TestRewritePlaylistStreamsHEVCProbePastLarge4KKeyframeForAudio(t *testing.T) {
+	if !enableHEVCToFMP4 {
+		t.Skip("HEVC-to-fMP4 remux disabled on this GOOS")
+	}
+	t.Parallel()
+
+	var ts bytes.Buffer
+	pat := []byte{
+		0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0x00, 0x01, 0xF0, 0x00, 0, 0, 0, 0,
+	}
+	ts.Write(buildMinimalTSPacket(tsPIDPAT, true, pat))
+	pmt := []byte{
+		0x00, 0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0xE1, 0x00, 0xF0, 0x00,
+		tsStreamHEVC, 0xE1, 0x00, 0xF0, 0x00,
+		tsStreamAAC, 0xE1, 0x01, 0xF0, 0x00,
+		0, 0, 0, 0,
+	}
+	ts.Write(buildMinimalTSPacket(tsPIDPMT, true, pmt))
+
+	writePES := func(pid uint16, pes []byte) {
+		first := true
+		for len(pes) > 0 {
+			n := min(len(pes), 184)
+			ts.Write(buildMinimalTSPacket(pid, first, pes[:n]))
+			pes = pes[n:]
+			first = false
+		}
+	}
+
+	vps := []byte{0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF}
+	sps := buildSyntheticHEVCSPS()
+	pps := []byte{0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89}
+	idr := append([]byte{0x26, 0x01}, bytes.Repeat([]byte{0xAB}, 350<<10)...)
+	var au0 bytes.Buffer
+	for _, nalu := range [][]byte{vps, sps, pps, idr} {
+		au0.Write(annexBStartCode)
+		au0.Write(nalu)
+	}
+	writePES(tsPIDVideo, buildSyntheticPES(0xE0, 93600, 90000, au0.Bytes()))
+
+	rawA0 := bytes.Repeat([]byte{0x5A}, 32)
+	rawA1 := bytes.Repeat([]byte{0x6B}, 36)
+	var audioPay bytes.Buffer
+	audioPay.Write(buildSyntheticADTSFrame(rawA0))
+	audioPay.Write(buildSyntheticADTSFrame(rawA1))
+	writePES(tsPIDAudio, buildSyntheticPES(0xC0, 90000, 90000, audioPay.Bytes()))
+
+	trail := append([]byte{0x02, 0x01}, bytes.Repeat([]byte{0xCD}, 150<<10)...)
+	for i := range 6 {
+		var au bytes.Buffer
+		au.Write(annexBStartCode)
+		au.Write(trail)
+		dts := int64(93600 + i*3600)
+		writePES(tsPIDVideo, buildSyntheticPES(0xE0, dts+3600, dts, au.Bytes()))
+	}
+	seg0 := ts.Bytes()
+	if len(seg0) < 1250<<10 {
+		t.Fatalf("seg0 size = %d, want >= 1.25 MiB", len(seg0))
+	}
+
+	playlist := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.000,\nseg0.ts\n#EXT-X-ENDLIST\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, playlist)
+		case "/seg0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			http.ServeContent(w, r, "seg0.ts", time.Time{}, bytes.NewReader(seg0))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var probeBytes atomic.Int64
+	baseClient := srv.Client()
+	rt := baseClient.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	client := &http.Client{
+		Transport: &byteCountTransport{
+			base:  rt,
+			path:  "/seg0.ts",
+			total: &probeBytes,
+		},
+	}
+
+	pu, release, err := localProxy.registerOptions(t.Context(), srv.URL+"/index.m3u8", StreamOptions{Client: client}, true)
+	if err != nil {
+		t.Fatalf("registerOptions: %v", err)
+	}
+	defer release()
+
+	readDuringPreflight := probeBytes.Load()
+	if readDuringPreflight <= tsProbeMaxBytes || readDuringPreflight >= 600<<10 {
+		t.Fatalf("preflight probe read %d bytes, want in (%d, %d)", readDuringPreflight, tsProbeMaxBytes, 600<<10)
+	}
+
+	route := localProxy.routeOf(pu)
+	if route == nil || route.hevcRemux == nil {
+		t.Fatalf("expected route.hevcRemux != nil, route=%v", route)
+	}
+	if !route.hevcRemux.hasAudio || route.hevcRemux.sampleRate != 48000 || route.hevcRemux.channels != 2 {
+		t.Fatalf("unexpected hevcRemux audio plan: %+v", route.hevcRemux)
+	}
+
+	presp, err := http.Get(pu)
+	if err != nil {
+		t.Fatalf("GET rewritten playlist: %v", err)
+	}
+	pbody, _ := io.ReadAll(presp.Body)
+	presp.Body.Close()
+	ptext := string(pbody)
+
+	var initURL, segURL string
+	for _, line := range strings.Split(ptext, "\n") {
+		line = strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(line, `#EXT-X-MAP:URI="`); ok {
+			initURL = strings.TrimSuffix(after, `"`)
+		} else if strings.HasPrefix(line, "http://") && strings.Contains(line, "/seg.m4s") {
+			segURL = line
+		}
+	}
+	if initURL == "" || segURL == "" {
+		t.Fatalf("missing init.mp4 or seg.m4s in rewritten playlist:\n%s", ptext)
+	}
+
+	iresp, err := http.Get(initURL)
+	if err != nil {
+		t.Fatalf("GET init.mp4: %v", err)
+	}
+	initBytes, _ := io.ReadAll(iresp.Body)
+	iresp.Body.Close()
+	if !bytes.Contains(initBytes, []byte("hvc1")) || !bytes.Contains(initBytes, []byte("mp4a")) || !bytes.Contains(initBytes, []byte("esds")) {
+		t.Fatal("init.mp4 missing hvc1 or mp4a/esds boxes")
+	}
+
+	sresp, err := http.Get(segURL)
+	if err != nil {
+		t.Fatalf("GET seg.m4s: %v", err)
+	}
+	fragBytes, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK {
+		t.Fatalf("GET seg.m4s status = %d", sresp.StatusCode)
+	}
+	fragBoxes, err := parseBoxes(fragBytes, 0)
+	if err != nil || len(fragBoxes) != 2 || fragBoxes[0].typ != fourCC("moof") || fragBoxes[1].typ != fourCC("mdat") {
+		t.Fatalf("unexpected seg.m4s boxes: %+v, err=%v", fragBoxes, err)
+	}
+	mdat := fragBytes[fragBoxes[1].payloadOffset():]
+	wantVideoLen := (4 + len(idr)) + 6*(4+len(trail))
+	wantAudio := append(append([]byte(nil), rawA0...), rawA1...)
+	if len(mdat) != wantVideoLen+len(wantAudio) {
+		t.Fatalf("mdat payload len = %d, want %d", len(mdat), wantVideoLen+len(wantAudio))
+	}
+	if !bytes.Equal(mdat[wantVideoLen:], wantAudio) {
+		t.Fatal("mdat audio payload mismatch")
+	}
+}
+
+func TestRemuxHEVCTSReassemblesSplitADTSAcrossPESAndIgnoresFalseSync(t *testing.T) {
+	t.Parallel()
+
+	var ts bytes.Buffer
+	pat := []byte{
+		0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0x00, 0x01, 0xF0, 0x00, 0, 0, 0, 0,
+	}
+	ts.Write(buildMinimalTSPacket(tsPIDPAT, true, pat))
+	pmt := []byte{
+		0x00, 0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00,
+		0xE1, 0x00, 0xF0, 0x00,
+		tsStreamHEVC, 0xE1, 0x00, 0xF0, 0x00,
+		tsStreamAAC, 0xE1, 0x01, 0xF0, 0x00,
+		0, 0, 0, 0,
+	}
+	ts.Write(buildMinimalTSPacket(tsPIDPMT, true, pmt))
+
+	writePES := func(pid uint16, pes []byte) {
+		first := true
+		for len(pes) > 0 {
+			n := min(len(pes), 184)
+			ts.Write(buildMinimalTSPacket(pid, first, pes[:n]))
+			pes = pes[n:]
+			first = false
+		}
+	}
+
+	vps := []byte{0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF}
+	sps := buildSyntheticHEVCSPS()
+	pps := []byte{0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89}
+	idr := []byte{0x26, 0x01, 0xAF, 0x01, 0x02, 0x03, 0x04}
+	var au0 bytes.Buffer
+	for _, nalu := range [][]byte{vps, sps, pps, idr} {
+		au0.Write(annexBStartCode)
+		au0.Write(nalu)
+	}
+	writePES(tsPIDVideo, buildSyntheticPES(0xE0, 93600, 90000, au0.Bytes()))
+
+	raw0 := bytes.Repeat([]byte{0x21}, 33)
+	raw1 := make([]byte, 0, 60)
+	raw1 = append(raw1, bytes.Repeat([]byte{0x32}, 24)...)
+	raw1 = append(raw1, 0xFF, 0xF1, 0xFF, 0x99, 0xFF, 0xF1, 0x4C, 0x80, 0x03, 0x00, 0xFC, 0xAA)
+	raw1 = append(raw1, bytes.Repeat([]byte{0x34}, 24)...)
+	raw2 := bytes.Repeat([]byte{0x45}, 45)
+	raw3 := bytes.Repeat([]byte{0x56}, 51)
+	raw4 := append([]byte{0x67, 0xFF, 0xF1, 0xFF, 0x00, 0x68, 0x69, 0x6A}, bytes.Repeat([]byte{0x6B}, 31)...)
+
+	adts0 := buildSyntheticADTSFrame(raw0)
+	adts1 := buildSyntheticADTSFrame(raw1)
+	adts2 := buildSyntheticADTSFrame(raw2)
+	adts3 := buildSyntheticADTSFrame(raw3)
+	adts4 := buildSyntheticADTSFrame(raw4)
+
+	orphan := []byte{
+		0x11, 0x22, 0xFF, 0xF1, 0xFF, 0x00, 0x77, 0x88,
+		0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x00, 0xFC, 0x33, 0x44, 0x55,
+	}
+
+	var pes1, pes2, pes3 bytes.Buffer
+	pes1.Write(orphan)
+	pes1.Write(adts0)
+	pes1.Write(adts1[:25])
+
+	pes2.Write(adts1[25:])
+	pes2.Write(adts2)
+	pes2.Write(adts3[:3])
+
+	pes3.Write(adts3[3:])
+	pes3.Write(adts4)
+
+	writePES(tsPIDAudio, buildSyntheticPES(0xC0, 90000, 90000, pes1.Bytes()))
+	writePES(tsPIDAudio, buildSyntheticPES(0xC0, 93840, 93840, pes2.Bytes()))
+	writePES(tsPIDAudio, buildSyntheticPES(0xC0, 97680, 97680, pes3.Bytes()))
+
+	tsData := ts.Bytes()
+	plan, hasHEVC, err := probeTSHasHEVC(tsData)
+	if err != nil || !hasHEVC || plan == nil || !plan.hasAudio || plan.sampleRate != 48000 || plan.channels != 2 {
+		t.Fatalf("probeTSHasHEVC failed: plan=%+v hasHEVC=%v err=%v", plan, hasHEVC, err)
+	}
+
+	demuxed, err := demuxTS(tsData, false)
+	if err != nil {
+		t.Fatalf("demuxTS: %v", err)
+	}
+	wantFrames := [][]byte{raw0, raw1, raw2, raw3, raw4}
+	if len(demuxed.audioSamps) != len(wantFrames) {
+		t.Fatalf("demuxed audio sample count = %d, want %d", len(demuxed.audioSamps), len(wantFrames))
+	}
+	for i, want := range wantFrames {
+		if !bytes.Equal(demuxed.audioSamps[i].data, want) {
+			t.Fatalf("audio sample %d len=%d, want len=%d", i, len(demuxed.audioSamps[i].data), len(want))
+		}
+	}
+
+	frag, err := remuxTSToFMP4(tsData, 1, plan)
+	if err != nil {
+		t.Fatalf("remuxTSToFMP4: %v", err)
+	}
+	fragBoxes, err := parseBoxes(frag, 0)
+	if err != nil || len(fragBoxes) != 2 || fragBoxes[0].typ != fourCC("moof") || fragBoxes[1].typ != fourCC("mdat") {
+		t.Fatalf("unexpected fragment boxes: %+v, err=%v", fragBoxes, err)
+	}
+	var wantAllAudio bytes.Buffer
+	for _, f := range wantFrames {
+		wantAllAudio.Write(f)
+	}
+	mdat := frag[fragBoxes[1].payloadOffset():]
+	wantVideoLen := 4 + len(idr)
+	if len(mdat) != wantVideoLen+wantAllAudio.Len() {
+		t.Fatalf("mdat len = %d, want %d", len(mdat), wantVideoLen+wantAllAudio.Len())
+	}
+	if !bytes.Equal(mdat[wantVideoLen:], wantAllAudio.Bytes()) {
+		t.Fatal("remuxed mdat audio frames do not match expected reassembled frames")
+	}
+}
+
+func TestPlaylistHasEncryptionAndBypassHEVCProbe(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{
+			name: "plain playlist",
+			text: "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+			want: false,
+		},
+		{
+			name: "method none only",
+			text: "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4.0,\nseg0.ts\n",
+			want: false,
+		},
+		{
+			name: "method none lowercase",
+			text: "#EXTM3U\n#EXT-X-KEY:method=none\n#EXTINF:4.0,\nseg0.ts\n",
+			want: false,
+		},
+		{
+			name: "aes-128",
+			text: "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg0.ts\n",
+			want: true,
+		},
+		{
+			name: "mixed clear then encrypted",
+			text: "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg1.ts\n",
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		if got := playlistHasEncryption(tc.text); got != tc.want {
+			t.Errorf("%s: playlistHasEncryption = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	if !enableHEVCToFMP4 {
+		t.Skip("HEVC-to-fMP4 remux disabled on this GOOS")
+	}
+
+	hevcTS := buildSyntheticTS(tsStreamHEVC)
+	for _, tc := range []struct {
+		name     string
+		playlist string
+	}{
+		{
+			name: "fully encrypted AES-128 playlist",
+			playlist: "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n" +
+				"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n" +
+				"#EXTINF:4.000,\nseg0.ts\n#EXT-X-ENDLIST\n",
+		},
+		{
+			name: "mixed clear HEVC seg0 plus encrypted seg1",
+			playlist: "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n" +
+				"#EXTINF:4.000,\nseg0.ts\n" +
+				"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n" +
+				"#EXTINF:4.000,\nseg1.ts\n#EXT-X-ENDLIST\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var segFetches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/index.m3u8":
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+					_, _ = io.WriteString(w, tc.playlist)
+				case "/seg0.ts", "/seg1.ts":
+					segFetches.Add(1)
+					w.Header().Set("Content-Type", "video/mp2t")
+					_, _ = w.Write(hevcTS)
+				case "/key.bin":
+					w.Header().Set("Content-Type", "application/octet-stream")
+					_, _ = w.Write(bytes.Repeat([]byte{0x42}, 16))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			pu, release, err := localProxy.registerOptions(t.Context(), srv.URL+"/index.m3u8", StreamOptions{Client: srv.Client()}, true)
+			if err != nil {
+				t.Fatalf("registerOptions: %v", err)
+			}
+			defer release()
+
+			resp, err := http.Get(pu)
+			if err != nil {
+				t.Fatalf("GET rewritten playlist: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("playlist status = %d", resp.StatusCode)
+			}
+			pl := string(body)
+
+			if got := segFetches.Load(); got != 0 {
+				t.Fatalf("upstream segment fetches = %d, want 0", got)
+			}
+			route := localProxy.routeOf(pu)
+			if route == nil {
+				t.Fatal("route not found")
+			}
+			if route.hevcRemux != nil {
+				t.Fatal("expected route.hevcRemux == nil for encrypted playlist")
+			}
+			if !route.hasEncryption.Load() {
+				t.Fatal("expected route.hasEncryption == true")
+			}
+			if strings.Contains(pl, "/init.mp4") || strings.Contains(pl, "/seg.m4s") {
+				t.Fatalf("encrypted playlist was unexpectedly remuxed to fMP4:\n%s", pl)
+			}
+			if !strings.Contains(pl, `#EXT-X-KEY:METHOD=AES-128,URI="http://`) {
+				t.Fatalf("rewritten playlist missing proxied EXT-X-KEY URI:\n%s", pl)
+			}
+		})
 	}
 }

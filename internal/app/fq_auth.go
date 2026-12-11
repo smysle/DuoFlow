@@ -1114,7 +1114,10 @@ func (a *app) fqLogout() {
 			return
 		}
 		au.cookieInput = ""
-		f.authStatus = svc.AuthStatus()
+		f.reloadLocal()
+		if a.hg != nil {
+			a.hg.trackRev++
+		}
 		au.reloginExpanded = true
 		au.authInfo = "已退出登录并清除本机凭证"
 		a.toast = "已退出番茄小说网页账号"

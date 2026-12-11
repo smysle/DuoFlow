@@ -966,6 +966,27 @@ public struct AudioPlayerStage: View {
         .background(DuoTheme.surface)
     }
 
+    private struct ChapterEntry: Identifiable {
+        let id: String
+        let episode: Episode
+    }
+
+    nonisolated public static func chapterScrollTargetID(for episodeIndex: Int) -> String {
+        "audio-chapter-\(episodeIndex)"
+    }
+
+    /// Resolves the active `ScrollViewReader` target ID for the audio chapter playlist.
+    nonisolated public static func resolveChapterScrollTarget(
+        episodes: [Episode],
+        currentEpisodeIndex: Int?
+    ) -> String? {
+        guard let currentEpisodeIndex,
+              episodes.contains(where: { $0.index == currentEpisodeIndex }) else {
+            return nil
+        }
+        return chapterScrollTargetID(for: currentEpisodeIndex)
+    }
+
     private func chapterPlaylistPanel(showHeader: Bool) -> some View {
         VStack(spacing: 0) {
             if showHeader {
@@ -996,9 +1017,16 @@ public struct AudioPlayerStage: View {
             }
 
             if let episodes = controller.session?.episodes, !episodes.isEmpty {
-                ScrollView {
-                    chapterRows(episodes)
-                        .padding(14)
+                let currentTarget = Self.resolveChapterScrollTarget(
+                    episodes: episodes,
+                    currentEpisodeIndex: controller.session?.currentEpisodeIndex
+                )
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        chapterRows(episodes)
+                            .padding(14)
+                    }
+                    .playerAutoScroll(proxy: proxy, target: currentTarget)
                 }
             } else {
                 VStack(spacing: 10) {
@@ -1016,8 +1044,18 @@ public struct AudioPlayerStage: View {
     }
 
     private func chapterRows(_ episodes: [Episode]) -> some View {
-        LazyVStack(spacing: 8) {
-            ForEach(episodes) { ep in
+        var counts: [Int: Int] = [:]
+        counts.reserveCapacity(episodes.count)
+        let entries: [ChapterEntry] = episodes.map { ep in
+            let seen = counts[ep.index, default: 0]
+            counts[ep.index] = seen + 1
+            let base = Self.chapterScrollTargetID(for: ep.index)
+            let uniqueID = seen == 0 ? base : "\(base)#\(seen)"
+            return ChapterEntry(id: uniqueID, episode: ep)
+        }
+        return LazyVStack(spacing: 8) {
+            ForEach(entries) { entry in
+                let ep = entry.episode
                 let isCurrent = ep.index == controller.session?.currentEpisodeIndex
                 Button {
                     Task { await controller.selectEpisode(ep.index) }

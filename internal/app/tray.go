@@ -294,32 +294,175 @@ func (a *app) bossKey() {
 	}
 }
 
-// applyBossKey takes 老板键's key system wide, as bound, in place of the
-// one it took before.
+// globalPlayKeyNote is what 快捷键 says of 全局播放 / 暂停's key.
+const globalPlayKeyNote = "暂停或继续当前播放，不隐藏窗口；在别的程序里也能按"
+
+type globalShortcutHost interface {
+	Register(acc string, fn func()) error
+	Unregister(acc string)
+}
+
+func (a *app) globalShortcuts() globalShortcutHost {
+	if a.globalKeys != nil {
+		return a.globalKeys
+	}
+	if a.win != nil {
+		return mygo.GlobalShortcut
+	}
+	return nil
+}
+
+func (a *app) boundAccelerator(id keyActionID) string {
+	if ks := a.bound(id).combos; len(ks) > 0 {
+		return ks[0].accelerator()
+	}
+	return ""
+}
+
+func (a *app) mainPlayControl() (toggle func(), playing bool) {
+	if ls, lcell := a.livePipCell(); lcell != nil {
+		return func() { a.liveToggleCellPlay(ls) }, !lcell.paused
+	}
+	switch {
+	case a.isShortVideo():
+		if p := a.cur(); p != nil && p.plays() {
+			return a.toggle, !a.paused
+		}
+	case a.hgPlaying():
+		hp := a.hg.player
+		return a.hgTogglePlay, hp != nil && !hp.paused && !hp.finished
+	case a.biliPlaying():
+		bp := a.bili.player
+		return a.biliTogglePlay, bp != nil && !bp.paused && !bp.finished
+	case a.biliLivePlaying():
+		lp := a.bili.live
+		return a.biliToggleLivePlay, lp != nil && !lp.paused
+	case a.ytPlaying():
+		yp := a.yt.player
+		return a.ytTogglePlay, yp != nil && !yp.paused && !yp.finished
+	case a.rrPlaying():
+		rp := a.rr.player
+		return a.rrTogglePlay, rp != nil && !rp.paused && !rp.finished
+	case a.tvPlaying() || a.tvLivePlaying():
+		tp := a.tv.player
+		return a.tvTogglePlay, tp != nil && !tp.paused && !tp.finished
+	case a.pluginPlaying():
+		p := a.activePlugin()
+		return a.pluginTogglePlay, p != nil && p.player != nil && !p.player.paused && !p.player.finished
+	case a.mode == modeLive && a.livePlaying():
+		playing := false
+		if a.ml != nil {
+			if idx := a.ml.focusedPlaySlot(); idx >= 0 && idx < len(a.ml.cells) {
+				playing = !a.ml.cells[idx].paused
+			}
+		}
+		return a.liveToggleFocusedPlay, playing
+	case a.mode == modeXimalaya && a.xmPlaying():
+		return a.xmTogglePlay, !a.xm.player.paused
+	}
+	if a.xmPlaying() {
+		return a.xmTogglePlay, !a.xm.player.paused
+	}
+	if a.fq != nil && a.fq.tts.engine != nil && a.fq.tts.state.Active {
+		return a.fq.tts.engine.Toggle, !a.fq.tts.state.Paused
+	}
+	return nil, false
+}
+
+// globalPlayPause pauses or resumes active playback across the main window,
+// 小窗, and split playback without hiding or focusing any window (#531).
+func (a *app) globalPlayPause() {
+	if a.bossHidden {
+		return
+	}
+	a.blurResume = nil
+	mainToggle, mainPlaying := a.mainPlayControl()
+	var sideToggle func()
+	sidePlaying := false
+	if sp, ok := a.sidePlayback(); ok && sp.toggle != nil {
+		sideToggle, sidePlaying = sp.toggle, !sp.paused
+	}
+	switch {
+	case mainPlaying && sidePlaying:
+		a.globalPausedBoth, a.globalPausedSide = true, false
+		mainToggle()
+		sideToggle()
+	case mainPlaying:
+		a.globalPausedBoth, a.globalPausedSide = false, false
+		mainToggle()
+	case sidePlaying:
+		a.globalPausedBoth, a.globalPausedSide = false, true
+		sideToggle()
+	case a.globalPausedBoth && mainToggle != nil && sideToggle != nil:
+		a.globalPausedBoth = false
+		mainToggle()
+		sideToggle()
+	case a.globalPausedSide && sideToggle != nil:
+		a.globalPausedSide = false
+		sideToggle()
+	case mainToggle != nil:
+		mainToggle()
+	case sideToggle != nil:
+		sideToggle()
+	default:
+		return
+	}
+	a.syncFollowAway()
+	a.syncAwake()
+	a.redraw()
+}
+
+// applyBossKey syncs 老板键 and 全局播放 / 暂停's system-wide shortcuts,
+// unregistering changed bindings first so swapping keys between global actions
+// never collides with an old registration (#48, #531).
 func (a *app) applyBossKey() {
-	if a.win == nil {
+	gs := a.globalShortcuts()
+	if gs == nil {
 		return
 	}
-	want := ""
-	if ks := a.bound(actBoss).combos; len(ks) > 0 {
-		want = ks[0].accelerator()
+	wantBoss := a.boundAccelerator(actBoss)
+	wantPlay := a.boundAccelerator(actGlobalPlay)
+	if a.bossAcc != "" && a.bossAcc != wantBoss {
+		gs.Unregister(a.bossAcc)
+		a.bossAcc = ""
 	}
-	if want == a.bossAcc && a.bossErr == "" {
+	if a.globalPlayAcc != "" && a.globalPlayAcc != wantPlay {
+		gs.Unregister(a.globalPlayAcc)
+		a.globalPlayAcc = ""
+	}
+	sync := func(want string, acc, keyErr *string, label string, fn func()) {
+		if want == *acc && *keyErr == "" {
+			return
+		}
+		if *acc != "" {
+			gs.Unregister(*acc)
+		}
+		*acc, *keyErr = "", ""
+		if want == "" {
+			return
+		}
+		if err := gs.Register(want, fn); err != nil {
+			log.Printf("douyin: %s %s: %v", label, want, err)
+			*keyErr = "这个键被别的程序占用了，换一个"
+			return
+		}
+		*acc = want
+	}
+	sync(wantBoss, &a.bossAcc, &a.bossErr, "老板键", a.bossKey)
+	sync(wantPlay, &a.globalPlayAcc, &a.globalPlayErr, "全局播放 / 暂停", a.globalPlayPause)
+}
+
+func (a *app) unregisterGlobalKeys() {
+	gs := a.globalShortcuts()
+	if gs == nil {
 		return
 	}
-	if a.bossAcc != "" {
-		mygo.GlobalShortcut.Unregister(a.bossAcc)
+	for _, acc := range []*string{&a.bossAcc, &a.globalPlayAcc, &a.stealth.acc} {
+		if *acc != "" {
+			gs.Unregister(*acc)
+			*acc = ""
+		}
 	}
-	a.bossAcc, a.bossErr = "", ""
-	if want == "" {
-		return
-	}
-	if err := mygo.GlobalShortcut.Register(want, a.bossKey); err != nil {
-		log.Printf("douyin: 老板键 %s: %v", want, err)
-		a.bossErr = "这个键被别的程序占用了，换一个"
-		return
-	}
-	a.bossAcc = want
 }
 
 // trayHandle is the subset of *mygo.Tray used by desktop tray lifecycle and
@@ -390,6 +533,11 @@ func (a *app) hideToTray() bool {
 	if a.win != nil {
 		a.win.Hide()
 		mygo.App.Dock.Hide()
+	}
+	// Persist debounced settings when hiding to tray so an installer closing
+	// the main window and later terminating the tray process cannot lose them (#504).
+	if err := a.flushSettings(); err != nil {
+		log.Printf("settings: flush on hide to tray: %v", err)
 	}
 	a.inTray = true
 	a.releaseIdleWebViews()

@@ -86,6 +86,7 @@ import dev.margbug.mydouyin.tv.core.SearchResponse
 import dev.margbug.mydouyin.tv.core.SearchSection
 import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.TvUpdate
+import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
@@ -735,6 +736,7 @@ internal enum class SettingsCategory(val title: String) {
 internal data class PlatformSettingsVisibility(
     val showShortVideoQuality: Boolean,
     val showShortVideoSkipLive: Boolean,
+    val showDouyinPicks: Boolean,
     val showTikTokRegion: Boolean,
     val accountModes: List<Mode>,
 )
@@ -743,11 +745,14 @@ internal fun platformSettingsVisibility(
     hiddenModes: Set<Mode>,
     modeInfos: List<ModeInfo> = emptyList(),
 ): PlatformSettingsVisibility {
-    val shortVideoVisible = Mode.DOUYIN !in hiddenModes || Mode.TIKTOK !in hiddenModes
+    val douyinVisible = Mode.DOUYIN !in hiddenModes
+    val tiktokVisible = Mode.TIKTOK !in hiddenModes
+    val shortVideoVisible = douyinVisible || tiktokVisible
     return PlatformSettingsVisibility(
         showShortVideoQuality = shortVideoVisible,
         showShortVideoSkipLive = shortVideoVisible,
-        showTikTokRegion = Mode.TIKTOK !in hiddenModes,
+        showDouyinPicks = douyinVisible,
+        showTikTokRegion = tiktokVisible,
         accountModes = accountSettingsModes(hiddenModes, modeInfos),
     )
 }
@@ -833,7 +838,7 @@ fun SettingsPane(vm: AppViewModel) {
                     contentPadding = PaddingValues(top = 4.dp, bottom = if (isTv) 120.dp else 20.dp),
                 ) {
                     when (category) {
-                        SettingsCategory.GENERAL -> generalSettingsItems(vm, s, hidden, ::set)
+                        SettingsCategory.GENERAL -> generalSettingsItems(vm, s, hidden, isTv, ::set)
                         SettingsCategory.DANMAKU_SUBTITLE -> danmakuSubtitleSettingsItems(s, ::set)
                         SettingsCategory.PLATFORMS -> platformManagementItems(vm, s, hidden, ::set)
                         SettingsCategory.PLATFORM_ACCOUNTS -> platformAccountSettingsItems(vm, s, hidden, isTv, ::set)
@@ -848,6 +853,7 @@ private fun LazyListScope.generalSettingsItems(
     vm: AppViewModel,
     s: TvSettings,
     hidden: Set<Mode>,
+    isTv: Boolean,
     set: ((TvSettings) -> TvSettings) -> Unit,
 ) {
     val effectiveDefault = if (s.defaultMode in hidden) ModeGroup.visibleModes(hidden, vm.modes).firstOrNull() ?: s.defaultMode else s.defaultMode
@@ -868,7 +874,20 @@ private fun LazyListScope.generalSettingsItems(
             vm.openSleepTimerModal()
         }
     }
+    item { SettingsHeader("外观") }
+    item {
+        SettingRow("外观主题", vm.themeMode.label) {
+            vm.cycleThemeMode()
+        }
+    }
     item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
+    if (!isTv) {
+        item {
+            SettingRow("短视频画面缩放", s.shortVideoScale.label) {
+                set { it.copy(shortVideoScale = cycle(VideoScaleMode.entries, it.shortVideoScale)) }
+            }
+        }
+    }
     item { SettingsHeader("版本与更新") }
     item { SettingRow("当前版本", appVersionLine()) { vm.checkUpdate() } }
     item { SettingRow("检查更新", updateLabel(vm.update)) { if (vm.update.release == null) vm.checkUpdate() } }
@@ -933,7 +952,7 @@ private fun LazyListScope.platformAccountSettingsItems(
     set: ((TvSettings) -> TvSettings) -> Unit,
 ) {
     val vis = platformSettingsVisibility(hidden, vm.modes)
-    if (vis.showShortVideoQuality || vis.showShortVideoSkipLive || vis.showTikTokRegion) {
+    if (vis.showShortVideoQuality || vis.showShortVideoSkipLive || vis.showDouyinPicks || vis.showTikTokRegion) {
         item { SettingsHeader(shortVideoSettingsHeader(hidden)) }
         if (vis.showShortVideoQuality) {
             item {
@@ -944,6 +963,13 @@ private fun LazyListScope.platformAccountSettingsItems(
         }
         if (vis.showShortVideoSkipLive) {
             item { SettingRow("刷视频时跳过直播", onOff(s.skipLive)) { set { it.copy(skipLive = !it.skipLive) } } }
+        }
+        if (vis.showDouyinPicks) {
+            item {
+                SettingRow("抖音「精选」栏目", onOff(!s.hideDouyinPicks)) {
+                    set { it.copy(hideDouyinPicks = !it.hideDouyinPicks) }
+                }
+            }
         }
         if (vis.showTikTokRegion) {
             item {
@@ -1142,7 +1168,7 @@ internal fun SettingRow(
             Text(
                 label,
                 style = if (focused) labelStyle.copy(fontWeight = FontWeight.SemiBold) else labelStyle,
-                color = if (focused) Color.White else TvColors.text,
+                color = if (focused) TvColors.focusText else TvColors.text,
                 modifier = Modifier.weight(1f),
             )
             Text(

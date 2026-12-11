@@ -200,8 +200,19 @@ func TestCommentMovingPicturesPlay(t *testing.T) {
 	for i, m := range mids {
 		before[i] = at(m[0], m[1])
 	}
+	waitFrame := func(cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !cond() && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+			tt.Frame()
+		}
+	}
 	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
+	waitFrame(func() bool {
+		return green(at(mids[0][0], mids[0][1])) && green(at(mids[2][0], mids[2][1]))
+	})
 	for i, name := range []string{"animated WebP", "still PNG", "GIF sticker"} {
 		now := at(mids[i][0], mids[i][1])
 		if moves := i != 1; moves != (now != before[i]) || moves && !green(now) {
@@ -221,7 +232,10 @@ func TestCommentMovingPicturesPlay(t *testing.T) {
 	was := at(cx, cy)
 	tt.Advance(100 * time.Millisecond)
 	tt.Frame()
-	if now := at(cx, cy); now == was {
+	waitFrame(func() bool {
+		return at(cx, cy) != was
+	})
+	if now := at(cx, cy); now == was || !green(now) {
 		t.Errorf("the lightbox's animated WebP stays at %v", now)
 	}
 }

@@ -23,6 +23,12 @@ import (
 	"github.com/coder/websocket"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func buildRealisticObfuscatedEncJS(ver, salt string) string {
 	return fmt.Sprintf(`
 var vdwdae325w_64we = ["2","8","c","a","4","f","1","9","0","e","7","b","3","d","5","6"];
@@ -288,7 +294,32 @@ func TestResolveRealRIDVanityShortURLAndCheckStatus(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	client := NewClient(srv.Client(), nil)
+	parsedSrv, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRT := srv.Client().Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == parsedSrv.Host {
+				return baseRT.RoundTrip(req)
+			}
+			host := strings.ToLower(req.URL.Hostname())
+			if host == "douyu.com" || strings.HasSuffix(host, ".douyu.com") {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = parsedSrv.Scheme
+				cloned.URL.Host = parsedSrv.Host
+				cloned.Host = req.URL.Host
+				return baseRT.RoundTrip(cloned)
+			}
+			return nil, fmt.Errorf("unexpected external dial in unit test: %s", req.URL.String())
+		}),
+	}
+
+	client := NewClient(httpClient, nil)
 	client.WebBaseURL = srv.URL
 	client.MobileBaseURL = srv.URL
 

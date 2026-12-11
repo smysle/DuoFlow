@@ -2,13 +2,17 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"douyin/internal/aisub"
 	"douyin/internal/dy"
+	"douyin/internal/tiktok"
 )
 
 type fakeAISubEngine struct {
@@ -197,6 +201,11 @@ func TestAISubPlayerMenuRedirectAndBilingualOverlay(t *testing.T) {
 		Bilingual: true,
 	}
 	a.settingsOpen = false
+	// Advance past the 4s unconfigured-warning toast before re-interacting with the bottom bar.
+	tt.Advance(5 * time.Second)
+	tt.Frame()
+	tt.Move(500, 400)
+	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
 
 	if err := tt.Click("字幕：字幕"); err != nil {
@@ -242,5 +251,224 @@ func TestAISubPlayerMenuRedirectAndBilingualOverlay(t *testing.T) {
 	}
 	if tt.HasText("愿原力与你同在") {
 		t.Fatal("AI subtitle cue should disappear after turning off")
+	}
+}
+
+func TestAISubWarningVisibleWithActiveCueAndVerticalOffset(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	p := stub("推荐", 1)
+	s := p.list[0]
+	s.v = dy.Video{ID: "vid-hardsub-1", PlayURL: "https://example.com/hardsub.mp4", Duration: 3 * time.Minute}
+	ready(t, s)
+
+	const warnText = "字幕翻译暂不可用，请检查翻译服务设置"
+	eng := &fakeAISubEngine{
+		status: aisub.Status{
+			Kind:     aisub.StatusRunning,
+			Detail:   warnText,
+			CueCount: 1,
+		},
+		cue: aisub.Cue{
+			Start: 0,
+			End:   10 * time.Second,
+			Text:  "Original foreign subtitle",
+		},
+		hasCue: true,
+	}
+
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	a.aiSub.engine = eng
+	a.loadSettings(file)
+	a.aiSub.cfg = aisub.Config{
+		BaseURL: "http://127.0.0.1:8080/v1",
+		Model:   "whisper-1",
+	}
+	a.setAISubEnabled(true)
+
+	tt := newTester(a)
+	tt.Frame()
+
+	if !tt.HasText("Original foreign subtitle") || !tt.HasText(warnText) {
+		t.Fatalf("expected active cue and translation warning both visible, texts=%q", tt.Texts())
+	}
+	baseRect, ok := tt.Find("Original foreign subtitle")
+	if !ok {
+		t.Fatal("failed to locate subtitle cue bounds")
+	}
+
+	// Open AI subtitle settings and switch subtitle position to avoid burnt-in hard subtitles.
+	a.openAISubSettings()
+	tt.Frame()
+	tvClickScrolled(t, a, tt, "AI 字幕位置")
+	tt.Frame()
+	if err := tt.Click("上移避让硬字幕"); err != nil {
+		t.Fatal(err)
+	}
+	a.settingsOpen = false
+	tt.Frame()
+
+	if a.aiSub.cfg.VerticalOffset != 64 {
+		t.Fatalf("expected VerticalOffset=64, got %d", a.aiSub.cfg.VerticalOffset)
+	}
+	shiftedRect, ok := tt.Find("Original foreign subtitle")
+	if !ok {
+		t.Fatal("failed to locate shifted subtitle cue bounds")
+	}
+	if baseRect.Y-shiftedRect.Y < 50 {
+		t.Fatalf("expected subtitle to shift upward by ~64px, baseY=%.1f shiftedY=%.1f", baseRect.Y, shiftedRect.Y)
+	}
+
+	// Changing vertical position must not tear down or restart the active ASR session.
+	eng.mu.Lock()
+	starts := len(eng.starts)
+	eng.mu.Unlock()
+	if starts != 1 {
+		t.Fatalf("changing display offset restarted session %d times, want 1", starts)
+	}
+
+	flushTestSettings(t, a)
+	reloaded := &app{}
+	reloaded.loadSettings(file)
+	if reloaded.aiSub.cfg.VerticalOffset != 64 {
+		t.Fatalf("VerticalOffset did not persist: %+v", reloaded.aiSub.cfg)
+	}
+}
+
+func TestAISubManualToggleSurvivesFeedNavigation(t *testing.T) {
+	p := stub("推荐", 4)
+	for i, s := range p.list {
+		s.v.ID = fmt.Sprintf("clip-%d", i)
+		ready(t, s)
+	}
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 16)})
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a.loadSettings(file)
+	a.aiSub.cfg = aisub.Config{BaseURL: "http://localhost:8080/v1", Model: "whisper-1"}
+	eng := &fakeAISubEngine{hasCue: true, cue: aisub.Cue{Text: "测试字幕"}}
+	a.aiSub.engine = eng
+	t.Cleanup(a.closeAISubSession)
+	tt := newTester(a)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	next := func(want int) {
+		t.Helper()
+		a.lastNav = time.Time{} // bypass the navigation debounce between synthetic key presses
+		tt.Key(0, ui.KeyDown)
+		tt.Frame()
+		if p.idx != want {
+			t.Fatalf("clip %d, want %d", p.idx, want)
+		}
+	}
+	tt.Frame()
+	if a.aiSub.on || len(eng.starts) != 0 {
+		t.Fatal("configuring an API must not start a subtitle session")
+	}
+	a.setAISubAuto(true)
+	tt.Frame()
+	if len(eng.starts) != 1 || !tt.HasText("测试字幕") {
+		t.Fatal("automatic subtitles did not start")
+	}
+	click("字幕：AI 字幕")
+	click("关闭字幕")
+	next(1)
+	if len(eng.starts) != 1 || !eng.sessions[0].closed || a.aiSub.on || tt.HasText("测试字幕") {
+		t.Fatal("disabled subtitles restarted on the next clip")
+	}
+	toggleAutoSetting := func() {
+		t.Helper()
+		a.openAISubSettings()
+		tt.Frame()
+		tvClickScrolled(t, a, tt, "无字幕时自动开启 AI 字幕")
+		tt.Frame()
+		a.settingsOpen = false
+		tt.Frame()
+	}
+	yt := &ytPlayer{}
+	yt.video.ID = "other-player"
+	ui.NewTester(func(c *ui.Context) {
+		a.syncAndDrawAISubtitle(c, "yt", yt.aiSubSource(), 0, false, false, 0, 720)
+	}, 960, 720).Frame()
+	if a.aiSub.on || len(eng.starts) != 1 {
+		t.Fatal("closing subtitles in Douyin restarted the engine in YouTube")
+	}
+	flushTestSettings(t, a)
+	restarted := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
+	restarted.loadSettings(file)
+	restartedEngine := &fakeAISubEngine{}
+	restarted.aiSub.engine = restartedEngine
+	restartedSlot := restarted.pages[0].list[0]
+	restartedSlot.v.ID = "after-restart"
+	ready(t, restartedSlot)
+	newTester(restarted).Frame()
+	if !restarted.aiSub.cfg.Ready() || restarted.aiSub.autoEnable || len(restartedEngine.starts) != 0 {
+		t.Fatal("closing captions should keep automatic AI subtitles off after restarting")
+	}
+	click("字幕：字幕")
+	click("AI 实时字幕")
+	next(2)
+	if len(eng.starts) != 3 || eng.starts[2].Key != "dy:clip-2" || !tt.HasText("测试字幕") {
+		t.Fatalf("manual on did not follow the clip: %+v", eng.starts)
+	}
+	click("字幕：AI 字幕")
+	click("AI 实时字幕")
+	next(3)
+	if len(eng.starts) != 3 || a.aiSub.on || tt.HasText("测试字幕") {
+		t.Fatal("the AI toggle did not keep subtitles off")
+	}
+
+	// Re-enabling the global preference overrides the last manual OFF.
+	toggleAutoSetting()
+	if !a.aiSub.on || len(eng.starts) != 4 || !tt.HasText("测试字幕") {
+		t.Fatal("Settings did not restore automatic subtitles")
+	}
+}
+
+func TestAISubAutomaticYieldsToNativeOnNextClip(t *testing.T) {
+	p := stub("推荐", 3)
+	for i, s := range p.list {
+		s.v.ID = fmt.Sprintf("native-%d", i)
+		ready(t, s)
+	}
+	s := p.list[1]
+	s.v.Subtitles = []dy.SubtitleTrack{{Lang: "zh", Label: "中文", URL: "https://example.test/track.vtt", Format: "webvtt"}}
+	s.subPicked = true
+	s.subLoadedURL = s.v.Subtitles[0].URL
+	s.subRawCues = []tiktok.SubtitleCue{{End: 10 * time.Second, Text: "原生字幕"}}
+	a := withRoots(&app{mode: modeTikTok, pages: []*page{p}, posted: make(chan func(), 16)})
+	a.aiSub.cfg = aisub.Config{BaseURL: "http://localhost:8080/v1", Model: "whisper-1"}
+	a.aiSub.autoEnable = true
+	eng := &fakeAISubEngine{hasCue: true, cue: aisub.Cue{Text: "自动字幕"}}
+	a.aiSub.engine = eng
+	t.Cleanup(a.closeAISubSession)
+	tt := newTester(a)
+	tt.Frame()
+	if !tt.HasText("自动字幕") {
+		t.Fatal("missing auto captions")
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if p.idx != 1 || !tt.HasText("原生字幕") || tt.HasText("自动字幕") || len(eng.starts) != 1 || !eng.sessions[0].closed {
+		t.Fatalf("native clip did not release AI: %q", tt.Texts())
+	}
+	for _, label := range []string{"字幕：中文字幕", "AI 实时字幕", "字幕：AI 字幕", "中文"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	if a.aiSub.on || !tt.HasText("原生字幕") || len(eng.starts) != 2 || !eng.sessions[1].closed {
+		t.Fatal("selecting the native track did not release manual AI")
+	}
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if p.idx != 2 || !tt.HasText("自动字幕") || len(eng.starts) != 3 {
+		t.Fatal("automatic subtitles did not resume on the uncaptained clip")
 	}
 }

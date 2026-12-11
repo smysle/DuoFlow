@@ -143,6 +143,10 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func readChapter(bookId: String, itemId: String) async throws -> ReadChapter
     func saveReadProgress(_ progress: ReadProgress) async throws
 
+    // Hongguo Cloud Sync & Reservations
+    func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws
+    func syncHongguo() async throws
+
     // Auth
     func authStatus() async throws -> AuthStatus
     func qrStart(mode: CoreMode) async throws -> QRStart
@@ -237,7 +241,14 @@ public extension CoreClientProtocol {
 @MainActor
 public protocol CoverImageLoaderProtocol: AnyObject {
     func loadImage(rawURL: String, source: CoreMode) async -> UIImage?
+    func loadImage(rawURL: String, source: CoreMode, maxPixelSize: CGFloat?) async -> UIImage?
     func trimMemory()
+}
+
+public extension CoverImageLoaderProtocol {
+    func loadImage(rawURL: String, source: CoreMode, maxPixelSize: CGFloat?) async -> UIImage? {
+        await loadImage(rawURL: rawURL, source: source)
+    }
 }
 
 // MARK: - Interactive WebView Login Site Registry

@@ -701,16 +701,25 @@ func (l *Live) Seek(at time.Duration) {
 		l.split.pacedDiag = false
 		l.split.audioEnded = false
 		l.split.tailSince = time.Time{}
-		if l.split.p != nil && (l.split.mp4 != nil || l.split.parked) {
-			if l.split.parked {
+		if l.split.split != nil {
+			l.split.split.setPlayhead(at)
+		}
+		if l.split.p != nil {
+			switch {
+			case l.split.parked:
 				l.split.parkedEnded = false
 				l.split.seek(at, now)
 				if !l.paused {
 					l.split.p.Play()
 				}
-			} else {
+			case l.split.mp4 != nil:
 				l.split.p.Pause()
 				l.split.seek(at, now)
+			default:
+				l.split.p.Pause()
+				if l.split.dec != nil && l.split.dec.canSeekBuffered(at) {
+					l.split.seek(at, now)
+				}
 			}
 		}
 	}

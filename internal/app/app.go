@@ -222,6 +222,7 @@ type page struct {
 	msg          string
 	paused       bool       // playback state while another page is open
 	authorID     string     // an author's works, where is_top is meaningful
+	worksFeed    *sheetFeed // TA的作品 feed backing this page, for bidirectional newer-works paging (#567)
 	covers       coverShape // the shape of the covers Douyin serves this list, which its cards take
 
 	restart func() dy.Pager[dy.Video] // a root's list from the top, as refresh takes it; nil goes on with next
@@ -252,9 +253,12 @@ type page struct {
 }
 
 // stageHUD tracks auto-hide state for the video stage overlays (controls,
-// caption, rail) and cursor.
+// caption, rail, top back button) and cursor. Overlays show once when the
+// stage first opens (unless 清屏 is active); after that, switching videos does
+// not wake the HUD in 沉浸播放 so manual switches and auto-next stay
+// unobstructed until the pointer moves or the HUD is pinned (#247, #544).
 type stageHUD struct {
-	slot           *slot
+	opened         bool
 	activeAt       time.Time
 	pointerX       float32
 	pointerY       float32
@@ -262,13 +266,11 @@ type stageHUD struct {
 	overlayHovered bool
 }
 
-// want updates stage pointer activity for s and reports whether the HUD should
-// be visible and how long until it should auto-hide. In clear screen mode (#247),
-// switching videos does not wake the bottom controls bar so browsing stays
-// picture-only until the user moves the pointer or hovers the bar.
-func (h *stageHUD) want(s *slot, now time.Time, px, py float32, over, pinned, clear bool) (show bool, hideIn time.Duration) {
-	if h.slot != s {
-		h.slot = s
+// want updates stage pointer activity and reports whether the HUD should be
+// visible and how long until it should auto-hide.
+func (h *stageHUD) want(now time.Time, px, py float32, over, pinned, clear bool) (show bool, hideIn time.Duration) {
+	if !h.opened {
+		h.opened = true
 		if !clear {
 			h.activeAt = now
 		}
@@ -497,6 +499,7 @@ type app struct {
 	volumeHeld     bool         // the volume slider pressed: it stays open while the drag strays
 	pip            *mygo.Window // 小窗, which shows the current video over other windows
 	pipOn          bool
+	pipUnpinned    bool      // false keeps 小窗 pinned over other windows by default (#531)
 	pipRatio       float64   // the width/height 小窗 was last shaped to (fitPip), 0 for none yet
 	pipShape       string    // 小窗方向, a pipShapes value: "" follows the picture (#371)
 	pipNavAt       time.Time // 小窗's last wheel or ↑/↓ step (pipStep)
@@ -516,11 +519,12 @@ type app struct {
 	// quitting is set once a quit is under way, which closes it all the same.
 	closeToTray  bool
 	quitting     bool
-	uiScale      float32   // 界面大小, one of uiScales; 0 for 100% (#37)
-	uiFont       string    // 界面字体, "" for default, preset value, or custom family list (#498)
-	uiFontDraft  string    // draft text in 设置 → 外观与窗口's 自定义字体 input
-	uiFontCustom bool      // whether the 自定义字体 input row is open in Settings
-	uiFontBox    ui.Handle // focus handle for 自定义字体 input
+	uiScale      float32         // 界面大小, one of uiScales; 0 for 100% (#37)
+	uiFont       string          // 界面字体, "" for default, preset value, or custom family list (#498)
+	uiFontDraft  string          // draft text in 设置 → 外观与窗口's 自定义字体 input
+	uiFontCustom bool            // whether the 自定义字体 input row is open in Settings
+	uiFontBox    ui.Handle       // focus handle for 自定义字体 input
+	uiFontListFn func() []string // optional installed-font provider for tests; nil uses cached ui.FontFamilies()
 	tray         trayHandle
 	newTray      func() (trayHandle, error) // nil uses mygo.NewTray when a.win != nil
 
@@ -532,13 +536,16 @@ type app struct {
 	// 老板键 (#48): bossHidden while it hid the window, bossResume plays
 	// on what it paused; bossAcc is the key it took system wide, bossErr
 	// why it could not.
-	bossHidden       bool
-	bossResume       func()
-	bossAcc, bossErr string
-	dmText           string // the bullet comment being written
-	dmBox            ui.Handle
-	later            map[string]bool // the videos in 稍后再看, by ID, as far as known
-	laterBusy        map[string]bool // those with a change on its way
+	bossHidden                         bool
+	bossResume                         func()
+	bossAcc, bossErr                   string
+	globalPlayAcc, globalPlayErr       string
+	globalPausedSide, globalPausedBoth bool
+	globalKeys                         globalShortcutHost // nil uses mygo.GlobalShortcut when a.win != nil
+	dmText                             string             // the bullet comment being written
+	dmBox                              ui.Handle
+	later                              map[string]bool // the videos in 稍后再看, by ID, as far as known
+	laterBusy                          map[string]bool // those with a change on its way
 	// sendDanmaku and setLater write to Douyin; a test puts its own.
 	sendDanmaku func(id string, at time.Duration, text string) error
 	setLater    func(id string, on bool) error
@@ -549,10 +556,12 @@ type app struct {
 	dragging bool    // the progress pressed, being dragged
 	dragAt   float32 // where along it, 0 to 1
 
-	commentsBelow bool    // 互动面板位置 下方: every mode's comments and live chat open under the video (#207, #325)
-	commentsH     float32 // their height there; 0 until first laid out
-	commentsW     float32 // 抖音's comments' width beside the video, as the divider left it; 0 for sideW's (#226)
-	biliDrawerW   float32 // MyBili video's side panel's, as its edge left it; 0 for sideW's (#349)
+	commentsBelow  bool    // 互动面板位置 下方: every mode's comments and live chat open under the video (#207, #325)
+	commentsH      float32 // their height there; 0 until first laid out
+	commentsW      float32 // 抖音's comments' width beside the video, as the divider left it; 0 for sideW's (#226)
+	biliDrawerW    float32 // MyBili video's side panel's, as its edge left it; 0 for sideW's (#349)
+	commentsDrag   sideDrag
+	biliDrawerDrag sideDrag
 
 	// 播放时隐藏侧栏: while a video plays the dock waits past the window's
 	// left edge, and the page takes its room (dockAway, #331).
@@ -664,6 +673,7 @@ type app struct {
 	brandMenuOpen       bool
 	brandMenuDown       bool
 	brandMenuHover      [modeGroupCount]bool
+	quitConfirmOpen     bool
 	brandHoverAt        time.Time               // last pointer hover over brand-cluster for quick sibling tab linger
 	groupLast           [modeGroupCount]appMode // last active mode remembered per mode group
 	groupLastSet        [modeGroupCount]bool
@@ -974,6 +984,7 @@ func (a *app) backMine() {
 	a.sheet = nil
 	a.pages = pages
 	a.paused = pages[len(pages)-1].paused
+	a.exitTheaterIfNotPlaying()
 	a.fill()
 }
 
@@ -1378,12 +1389,12 @@ func (a *app) applyLoginRecheck(what string, st loginCheck) {
 }
 
 // verifyPassport, for a write Douyin held for the account's identity
-// verification (dy.ErrVerifyPassport, #260), shows douyinHome over the
-// window and has it send the held write again: on that answer Douyin's SDK
-// brings its 短信 / 扫码 verification up over the page, and once the user is
-// through the write goes once more. landed runs with Douyin's answer when
-// it took the write; nothing else sends it again, so it lands at most once.
-// It tells whether err was such a write.
+// verification (dy.ErrVerifyPassport, #260, #555), shows douyinHome over the
+// window, triggers Douyin's bundled passport verification SDK with the
+// gateway's x-tt-verify-passport-decision payload so its 短信 / 扫码 overlay
+// appears on the page, and resends the held write once verification passes.
+// landed runs with Douyin's answer when it took the write; nothing else sends
+// it again, so it lands at most once. It tells whether err was such a write.
 func (a *app) verifyPassport(err error, landed func([]byte)) bool {
 	var pe *dy.PassportError
 	if !errors.As(err, &pe) {
@@ -1432,27 +1443,82 @@ func (a *app) verifyPassport(err error, landed func([]byte)) bool {
 	return true
 }
 
-// passPassport sends pe's write from the laid-out page until Douyin takes
-// it: held again, it waits for Douyin's verification to come up over the
-// page and go, then sends it once more, three times at most.
+// passPassport runs Douyin's passport verification UI on the laid-out page
+// using pe.Decision, then resends pe's write until Douyin accepts it (three
+// rounds at most). If Douyin's bundled verification dispatcher cannot be found,
+// it falls back to resending and watching the page DOM for verification UI.
 func (a *app) passPassport(ctx context.Context, pe *dy.PassportError) ([]byte, error) {
 	if _, err := a.web.Eval(ctx, `while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
 while (document.readyState !== "complete") await new Promise(r => setTimeout(r, 100));
 return true;`); err != nil {
 		return nil, err
 	}
-	for round := 1; ; round++ {
-		b, err := pe.Resend(ctx)
-		if !errors.Is(err, dy.ErrVerifyPassport) || round == 3 {
+	return runPassportVerifyLoop(
+		ctx,
+		pe,
+		a.web.runPassportVerify,
+		func(ctx context.Context, cur *dy.PassportError) ([]byte, error) {
+			return cur.Resend(ctx)
+		},
+		func(ctx context.Context) bool {
+			return a.web.waitCaptcha(ctx, true, 15*time.Second)
+		},
+		func(ctx context.Context) bool {
+			return a.web.waitCaptcha(ctx, false, 0)
+		},
+	)
+}
+
+func runPassportVerifyLoop(
+	ctx context.Context,
+	pe *dy.PassportError,
+	trigger func(context.Context, string) (passportVerifyResult, error),
+	resend func(context.Context, *dy.PassportError) ([]byte, error),
+	waitShown func(context.Context) bool,
+	waitGone func(context.Context) bool,
+) ([]byte, error) {
+	cur := pe
+	sdkUnavailable := false
+	for round := 1; round <= 3; round++ {
+		if cur != nil && cur.Decision != "" && !sdkUnavailable && trigger != nil {
+			res, err := trigger(ctx, cur.Decision)
+			if err != nil {
+				return nil, err
+			}
+			switch res.State {
+			case passportVerifyPassed:
+				b, err := resend(ctx, cur)
+				var next *dy.PassportError
+				if !errors.As(err, &next) || round == 3 {
+					return b, err
+				}
+				cur = next
+				continue
+			case passportVerifyFailed:
+				return nil, errors.New("验证未通过或已取消")
+			default:
+				sdkUnavailable = true
+			}
+		}
+
+		b, err := resend(ctx, cur)
+		var next *dy.PassportError
+		if !errors.As(err, &next) || round == 3 {
 			return b, err
 		}
-		if !a.web.waitCaptcha(ctx, true, 15*time.Second) {
+		if (cur == nil || cur.Decision == "") && next.Decision != "" && !sdkUnavailable && trigger != nil {
+			cur = next
+			continue
+		}
+		if !waitShown(ctx) {
 			return nil, errors.New("抖音的身份验证没有出现，可在抖音 App 里完成验证后再试")
 		}
-		if !a.web.waitCaptcha(ctx, false, 0) {
+		if !waitGone(ctx) {
 			return nil, ctx.Err()
 		}
+		cur = next
 	}
+	return nil, dy.ErrVerifyPassport
 }
 
 // waitCaptcha waits, up to within (none: as long as ctx), until the page
@@ -1789,7 +1855,7 @@ func (a *app) setPip(on bool) {
 		BackgroundColor: "#000000",
 		Content:         ui.View(a.pipView),
 	})
-	a.pip.SetAlwaysOnTop(true)
+	a.pip.SetAlwaysOnTop(!a.pipUnpinned)
 	a.pip.SetOpacity(1 - a.seeThrough)
 	w := a.pip
 	w.OnClosed(func() {
@@ -1906,8 +1972,11 @@ func (a *app) syncAlwaysOnTop() {
 			a.win.SetOpacity(a.mainWindowOpacity())
 		}
 	}
-	if a.pip != nil && !a.stealth.hides(a.pip) {
-		a.pip.SetOpacity(1 - a.seeThrough)
+	if a.pip != nil {
+		a.pip.SetAlwaysOnTop(!a.pipUnpinned)
+		if !a.stealth.hides(a.pip) {
+			a.pip.SetOpacity(1 - a.seeThrough)
+		}
 	}
 }
 
@@ -1944,6 +2013,20 @@ func (a *app) toggleAlwaysOnTop() {
 	a.alwaysOnTop = !a.alwaysOnTop
 	a.syncAlwaysOnTop()
 	a.toast = onOff(a.alwaysOnTop, "已置顶窗口，"+seeThroughKeyName+" 调透明度", "已取消置顶")
+}
+
+func (a *app) pipPinned() bool {
+	return !a.pipUnpinned
+}
+
+// togglePipAlwaysOnTop pins 小窗 over other windows, or lets other windows
+// cover it (#531).
+func (a *app) togglePipAlwaysOnTop() {
+	a.pipUnpinned = !a.pipUnpinned
+	if a.pip != nil {
+		a.pip.SetAlwaysOnTop(!a.pipUnpinned)
+	}
+	a.redraw()
 }
 
 // minSpeed and maxSpeed bound the speed; the menus' speeds are presets in it.
@@ -2209,10 +2292,31 @@ type sheetFeed struct {
 
 	// TA的作品's 正在播放 pressed: the video playing is looked for until it
 	// shows (locatePlaying), and how many pages that has fetched.
-	seeking   bool
-	seekPages int
-	recenter  int  // the row to centre again once the page after it loads, or 0
-	located   bool // 正在播放 located the video in TA的作品: player up/down steps this feed (#499)
+	seeking    bool
+	seekPages  int
+	recenterID string // video ID to centre again once an adjacent page loads, or ""
+	located    bool   // 正在播放 located the video in TA的作品: player up/down steps this feed (#499)
+
+	// TA的作品's upward (newer) pagination after jumpWorks: prepends contiguous
+	// batches above items until the author's newest works and pinned posts are
+	// reached (#567).
+	gen            int
+	headItems      []dy.Video // initial prefix loaded from max_cursor=0, stitched back at the top
+	prev           func() ([]dy.Video, bool, error)
+	prevBusy       bool
+	prevDone       bool
+	prevUseHead    bool
+	prevMsg        string
+	prevWaitLayout bool // skip reading stale Visible() for one frame after ScrollTo or prepend
+	justJumped     bool // jumpWorks just landed; recenter once if viewport still hits row 0
+	prevAutoBatch  int  // consecutive top-edge auto-loads without leaving rows 0..1
+	stepUp         bool // pending player Up step waiting for newer works to prepend
+	stepUpPage     *page
+	stepUpFrom     string
+}
+
+func (f *sheetFeed) canLoadNewer() bool {
+	return f != nil && f.prev != nil && !f.prevDone
 }
 
 // feed is the videos of tab t, made empty the first time.
@@ -2337,6 +2441,7 @@ func (a *app) showSheetTab(sh *sheet, t sheetTab) {
 		t = sheetTabComments
 	}
 	sh.tab, sh.fading, sh.draft.emojiOpen = t, false, false
+	sh.draft.closeMention()
 	if t == sheetTabComments {
 		if len(sh.items) == 0 && sh.next != nil {
 			a.moreComments(sh)
@@ -2516,6 +2621,187 @@ func (a *app) feedPager(sh *sheet, t sheetTab, start int64) dy.Pager[dy.Video] {
 	return nil
 }
 
+// newerWorksPager pages upward from afterMs toward newer videos of sh's author
+// on Douyin; nil on TikTok or without a client.
+func (a *app) newerWorksPager(sh *sheet, afterMs, ceilMs, hintSpanMs int64) func() ([]dy.Video, bool, error) {
+	if a.isTikTok() || a.c == nil || sh == nil || sh.v.AuthorID == "" {
+		return nil
+	}
+	if sh.v.AuthorID == a.me.ID {
+		return a.c.MyPostsNewer(sh.v.AuthorID, afterMs, ceilMs, hintSpanMs)
+	}
+	return a.c.PostsNewer(sh.v.AuthorID, afterMs, ceilMs, hintSpanMs)
+}
+
+const worksPreloadNewer = 4
+
+// worksHeadBounds returns the oldest non-pinned publish time (ms) and total
+// non-pinned span (ms) of an initial max_cursor=0 author works prefix.
+func worksHeadBounds(items []dy.Video) (oldestMs, spanMs int64) {
+	var newestMs int64
+	for _, v := range items {
+		if v.Pinned || v.Created.IsZero() {
+			continue
+		}
+		ms := v.Created.UnixMilli()
+		if newestMs == 0 || ms > newestMs {
+			newestMs = ms
+		}
+		if oldestMs == 0 || ms < oldestMs {
+			oldestMs = ms
+		}
+	}
+	if newestMs > oldestMs {
+		spanMs = newestMs - oldestMs
+	}
+	return oldestMs, spanMs
+}
+
+// mergeNewerWorks prepends newer before older, omitting any ID already in older
+// or repeated within newer while preserving order.
+func mergeNewerWorks(newer, older []dy.Video) []dy.Video {
+	if len(newer) == 0 {
+		return older
+	}
+	seen := make(map[string]bool, len(older)+len(newer))
+	for _, v := range older {
+		if v.ID != "" {
+			seen[v.ID] = true
+		}
+	}
+	fresh := make([]dy.Video, 0, len(newer))
+	for _, v := range newer {
+		if v.ID != "" {
+			if seen[v.ID] {
+				continue
+			}
+			seen[v.ID] = true
+		}
+		fresh = append(fresh, v)
+	}
+	if len(fresh) == 0 {
+		return older
+	}
+	out := make([]dy.Video, 0, len(fresh)+len(older))
+	out = append(out, fresh...)
+	out = append(out, older...)
+	return out
+}
+
+// moreNewerWorks fetches the next contiguous batch of newer works above f's
+// jumped window and prepends it to f (and to f.page if one is playing it),
+// preserving scroll anchor and fulfilling any pending Up step at index 0.
+func (a *app) moreNewerWorks(f *sheetFeed) {
+	if f == nil || f.prev == nil || f.prevBusy || f.prevDone {
+		return
+	}
+	f.prevBusy, f.prevMsg = true, ""
+	prev, gen := f.prev, f.gen
+	go func() {
+		batch, more, err := prev()
+		a.post(func() {
+			if gen != f.gen {
+				return
+			}
+			f.prevBusy = false
+			if err != nil {
+				f.prevMsg = err.Error()
+				f.stepUp, f.stepUpPage, f.stepUpFrom = false, nil, ""
+				return
+			}
+			if !more {
+				f.prevDone = true
+				if f.prevUseHead {
+					batch = mergeNewerWorks(f.headItems, batch)
+					f.prevUseHead = false
+				}
+				f.startCursor = 0
+			}
+			added := a.prependWorks(f, batch)
+			if f.stepUp {
+				stepPage, stepFrom := f.stepUpPage, f.stepUpFrom
+				f.stepUp, f.stepUpPage, f.stepUpFrom = false, nil, ""
+				if added > 0 && len(a.pages) > 0 && a.cur() == stepPage {
+					cur := a.cur()
+					if cur.plays() && cur.idx >= 0 && cur.idx < len(cur.list) && cur.list[cur.idx].v.ID == stepFrom {
+						if cur == f.page {
+							if cur.idx > 0 {
+								a.moveVideo(cur, cur.idx-1, -1, time.Now())
+							}
+						} else {
+							a.stepLocatedWorks(cur, -1, time.Now())
+						}
+					}
+				}
+			}
+		})
+	}()
+}
+
+// prependWorks inserts unseen newer videos at the front of f (and f.page,
+// shifting f.page.idx so playback stays on the same video) while keeping the
+// TA的作品 grid anchored to the rows already in view.
+func (a *app) prependWorks(f *sheetFeed, batch []dy.Video) int {
+	vs, _, _, _ := f.videos()
+	existing := make(map[string]bool, len(vs))
+	for _, v := range vs {
+		if v.ID != "" {
+			existing[v.ID] = true
+		}
+	}
+	fresh := make([]dy.Video, 0, len(batch))
+	for _, v := range batch {
+		if v.ID != "" {
+			if existing[v.ID] {
+				continue
+			}
+			existing[v.ID] = true
+		}
+		fresh = append(fresh, v)
+	}
+	if len(fresh) == 0 {
+		return 0
+	}
+	first, last := f.list.Visible()
+	merged := make([]dy.Video, 0, len(fresh)+len(vs))
+	merged = append(merged, fresh...)
+	merged = append(merged, vs...)
+	f.items = merged
+	if p := f.page; p != nil {
+		slots := make([]*slot, len(fresh), len(fresh)+len(p.list))
+		author := strings.TrimPrefix(p.title, "@")
+		for i, v := range fresh {
+			if v.AuthorID == "" {
+				v.AuthorID = p.authorID
+			}
+			if v.Author == "" && author != "" {
+				v.Author = author
+			}
+			slots[i] = &slot{v: v}
+		}
+		hadItems := len(p.list) > 0
+		p.list = append(slots, p.list...)
+		if hadItems {
+			p.idx += len(fresh)
+		}
+	}
+	switch {
+	case f.recenterID != "":
+		if at := workIndex(f.items, f.recenterID); at >= 0 {
+			f.list.ScrollTo(1+at/3, ui.Center)
+		}
+		f.recenterID = ""
+	case last >= first && (first == 0 || len(fresh)%3 != 0):
+		oldIdx := 0
+		if first >= 1 {
+			oldIdx = 3 * (first - 1)
+		}
+		f.list.ScrollTo(1+(oldIdx+len(fresh))/3, ui.Start)
+	}
+	f.prevWaitLayout = true
+	return len(fresh)
+}
+
 // ttPostsHeldBack is what an author's videos say when TikTok answers them
 // empty, as it does a device it has flagged: its own web page shows the
 // profile with no videos and no captcha to pass, past five minutes and a
@@ -2592,24 +2878,26 @@ func (a *app) earlierEpisodes(sh *sheet) {
 // with more as it nears their end. 相关推荐 opens its page without the panel.
 func (a *app) playSheetVideo(sh *sheet, t sheetTab, i int) {
 	f := sh.feed(t)
+	f.stepUp, f.stepUpPage, f.stepUpFrom = false, nil, ""
 	if p := a.cur(); p == f.page && p.plays() && i < len(p.list) {
 		p.idx, p.emptyBatches, a.paused = i, 0, false
 		a.followSheet(p.list[i], sh)
 		a.fill()
 		return
 	}
+	vs, _, _, _ := f.videos()
 	p := &page{title: "相关推荐", idx: i, next: f.next, done: f.done || f.next == nil, fetching: f.busy}
 	if q := f.page; q != nil { // played before, from a page since left
 		p.next, p.done, p.fetching = q.next, q.done || q.next == nil, q.fetching
 	}
-	for _, v := range f.items {
+	for _, v := range vs {
 		p.list = append(p.list, &slot{v: v})
 	}
 	switch t {
 	case sheetTabMix:
 		p.title = mixTitle + sh.v.Mix.Name
 	case sheetTabAuthor:
-		p.title, p.authorID = "@"+sh.v.Author, sh.v.AuthorID
+		p.title, p.authorID, p.worksFeed = "@"+sh.v.Author, sh.v.AuthorID, f
 	}
 	a.open(p)
 	if t == sheetTabRelated {
@@ -2847,8 +3135,9 @@ func (a *app) escape() {
 		a.relations.open = false
 		return
 	}
-	if a.sheet != nil && a.sheet.draft.emojiOpen {
+	if a.sheet != nil && (a.sheet.draft.emojiOpen || a.sheet.draft.mention.open) {
 		a.sheet.draft.emojiOpen = false
+		a.sheet.draft.dismissMention()
 		return
 	}
 	if a.theater { // out of 网页全屏 or full screen first
@@ -2890,6 +3179,9 @@ func (a *app) autoStep(p *page) int { return onOff(a.reverseNext && p.ordered(),
 // hasAutoNext reports whether p has a video for 连播 to go to next.
 func (a *app) hasAutoNext(p *page) bool {
 	i := p.idx + a.autoStep(p)
+	if i < 0 && p.worksFeed != nil && p.worksFeed.page == p && p.worksFeed.canLoadNewer() {
+		return true
+	}
 	return i >= 0 && i < len(p.list)
 }
 
@@ -3072,6 +3364,7 @@ func (a *app) post(fn func()) {
 		if a.splitWin != nil {
 			a.splitWin.Invalidate()
 		}
+		a.biliInvalidateWindows()
 	})
 }
 
@@ -3256,6 +3549,9 @@ func (a *app) fill() {
 	if p.idx >= len(p.list)-2 || len(p.list)-p.idx <= ahead+2 {
 		a.more(p)
 	}
+	if f := p.worksFeed; f != nil && f.page == p && p.idx <= worksPreloadNewer && f.canLoadNewer() && f.prevMsg == "" {
+		a.moreNewerWorks(f)
+	}
 	a.sync()
 }
 
@@ -3291,6 +3587,7 @@ func (a *app) open(p *page) {
 	a.chaptersOpen = false
 	a.scaleOpen = false
 	a.paused = false
+	a.exitTheaterIfNotPlaying()
 	a.fill()
 }
 
@@ -3435,7 +3732,14 @@ func (a *app) root(r *page) {
 	a.emojiCache = nil
 	a.dmShapes = danmakuShapeCache{}
 	a.clearDanmakuCanvases()
+	a.exitTheaterIfNotPlaying()
 	a.fill()
+}
+
+func (a *app) exitTheaterIfNotPlaying() {
+	if a.theater && (len(a.pages) == 0 || !a.cur().plays()) {
+		a.setFullScreen(false)
+	}
 }
 
 // refresh empties p and loads it anew, from the top where it has a restart:
@@ -3584,6 +3888,7 @@ func (a *app) back() {
 			a.hold(p.list[p.idx])
 		}
 		p.playing, a.sheet = false, nil
+		a.exitTheaterIfNotPlaying()
 		a.fill()
 		return
 	}
@@ -3597,6 +3902,7 @@ func (a *app) back() {
 	a.pages = a.pages[:len(a.pages)-1]
 	a.sheet = nil
 	a.paused = a.cur().paused
+	a.exitTheaterIfNotPlaying()
 	a.fill()
 }
 
@@ -4121,7 +4427,22 @@ func (a *app) release(s *slot) {
 			s.resume = s.seekTarget
 		}
 	}
-	s.players.close()
+	if sp, ok := s.vp.(*streamPlayer); ok && a.mainVideo.retire(sp) {
+		if s.live != nil && s.live != sp.live {
+			s.live.Close()
+		}
+		if s.ap != nil {
+			s.ap.Close()
+		}
+		if s.music != nil {
+			s.music.Close()
+		}
+		if s.file != nil {
+			s.file.Close()
+		}
+	} else {
+		s.players.close()
+	}
 	s.players = players{}
 	s.clock.stop(a.clockNow())
 	if a.clip != nil && a.clip.s == s {
@@ -4214,6 +4535,9 @@ func (a *app) syncAwake() {
 	if sp, ok := a.sidePlayback(); !on && ok && sp.vp != nil && sp.vp.Playing() { // 分屏's side plays on
 		on, display = true, true
 	}
+	if !on && a.biliAnyWindowPlaying() {
+		on, display = true, true
+	}
 	if on == (a.awake != nil) && (!on || display == a.awakeDisplay) {
 		return
 	}
@@ -4288,14 +4612,21 @@ func (a *app) stepVideo(p *page, d int, now time.Time) {
 	i := p.idx + d
 	if p.plays() && i >= 0 && i < len(p.list) {
 		a.moveVideo(p, i, d, now)
+	} else if p.plays() && i < 0 {
+		if f := p.worksFeed; f != nil && f.page == p && f.canLoadNewer() {
+			if p.idx >= 0 && p.idx < len(p.list) {
+				f.stepUp, f.stepUpPage, f.stepUpFrom = true, p, p.list[p.idx].v.ID
+			}
+			a.moreNewerWorks(f)
+		}
 	} else if p.plays() && i >= len(p.list) && !p.done && !p.fetching && p.next != nil {
 		a.more(p)
 	}
 }
 
 // stepLocatedWorks continues up/down player navigation along TA的作品 after
-// 正在播放 locates the current video there (#499). Returns true when TA的作品
-// handled (or bounded) the step so the underlying feed does not advance.
+// 正在播放 locates the current video there (#499, #567). Returns true when
+// TA的作品 handled (or bounded) the step so the underlying feed does not advance.
 func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 	sh := a.sheet
 	if d == 0 || sh == nil || sh.tab != sheetTabAuthor || sh.author == nil || !sh.author.located || !p.plays() {
@@ -4313,6 +4644,10 @@ func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 	}
 	target := curIdx + d
 	if target < 0 {
+		if f.canLoadNewer() {
+			f.stepUp, f.stepUpPage, f.stepUpFrom = true, p, sh.v.ID
+			a.moreNewerWorks(f)
+		}
 		return true
 	}
 	if target >= len(vs) {
@@ -4321,6 +4656,7 @@ func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 		}
 		return true
 	}
+	f.stepUp, f.stepUpPage, f.stepUpFrom = false, nil, ""
 	var fromPoster string
 	if p.idx >= 0 && p.idx < len(p.list) {
 		fromPoster = p.list[p.idx].v.Poster
@@ -4331,12 +4667,13 @@ func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 		f.next = next
 	}
 	wp := &page{
-		title:    "@" + sh.v.Author,
-		authorID: sh.v.AuthorID,
-		idx:      target,
-		next:     next,
-		done:     f.done || next == nil,
-		fetching: f.busy,
+		title:     "@" + sh.v.Author,
+		authorID:  sh.v.AuthorID,
+		worksFeed: f,
+		idx:       target,
+		next:      next,
+		done:      f.done || next == nil,
+		fetching:  f.busy,
 	}
 	if q := f.page; q != nil {
 		wp.next, wp.done, wp.fetching = q.next, q.done || q.next == nil, q.fetching
@@ -4368,10 +4705,14 @@ func syncWorksScroll(f *sheetFeed, idx int) {
 	first, last := f.list.Visible()
 	if last < first || row < first || row > last {
 		f.list.ScrollTo(row, ui.Center)
+		f.prevWaitLayout = true
 	}
 }
 
 func (a *app) moveVideo(p *page, i, d int, now time.Time) {
+	if p.worksFeed != nil && p.worksFeed.page == p {
+		p.worksFeed.stepUp, p.worksFeed.stepUpPage, p.worksFeed.stepUpFrom = false, nil, ""
+	}
 	a.lastNav = now
 	a.chaptersOpen = false
 	a.scaleOpen = false
@@ -4459,6 +4800,9 @@ func (a *app) windowAway() bool {
 	if a.splitWin != nil && (a.awaySideMin || a.awaySideOff || a.splitWin.IsMinimized()) {
 		return true
 	}
+	if a.biliAnyWindowAway() {
+		return true
+	}
 	return false
 }
 
@@ -4466,6 +4810,9 @@ func (a *app) windowAway() bool {
 // loading its next episode/video) and needs periodic background ticks.
 func (a *app) awayPlaybackActive() bool {
 	if sp, ok := a.sidePlayback(); ok && !sp.paused {
+		return true
+	}
+	if a.biliAnyWindowPlaybackActive() {
 		return true
 	}
 	switch {
@@ -4539,6 +4886,7 @@ func (a *app) followVideo() {
 	if sp, ok := a.sidePlayback(); ok && !sp.paused && sp.tick != nil {
 		sp.tick()
 	}
+	a.biliFollowWindows(follow)
 	switch {
 	case a.hgPlaying():
 		if hp := a.hg.player; hp != nil && !hp.paused {
@@ -4598,7 +4946,7 @@ func (a *app) advanceAfterFrame(p *page, s *slot) {
 			return
 		}
 		d := a.autoStep(p)
-		if p.idx+d < 0 { // 倒序连播 at the top: the video plays again
+		if p.idx+d < 0 && (p.worksFeed == nil || p.worksFeed.page != p || !p.worksFeed.canLoadNewer()) { // 倒序连播 at the top: the video plays again
 			a.toast = "倒序连播已到第一个视频"
 			return
 		}
@@ -5086,6 +5434,7 @@ func Run() error {
 	a.ytWeb.a = a
 	c.SetWeb(&a.web)
 	a.loadSettings(settingsFile())
+	log.Printf("settings: mode=%s path=%s", runtimeProfileMode(), a.settingsFile)
 	if applySoftwareRenderEnv(runtime.GOOS, a.softwareRender) {
 		log.Print("douyin: software UI rendering enabled (MYGO_GPU=0)")
 	}
@@ -5139,6 +5488,10 @@ func Run() error {
 		stopReleases := a.hgWatchReleases()
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 			a.quitting = true
+			if err := a.flushSettings(); err != nil {
+				log.Printf("settings: flush before quit: %v", err)
+			}
+			a.unregisterGlobalKeys()
 			a.destroyTray()
 		})
 		a.quit = mygo.App.Quit
@@ -5178,6 +5531,11 @@ func Run() error {
 		a.followWhileMinimized(a.win)
 		a.win.OnMinimize(func() { a.post(a.minimizedToTray) }) // out of the minimize's own messages
 		a.win.OnClosed(func() {
+			// Flush settings immediately before closing players and WebViews
+			// so a slow teardown hitting stopGrace cannot drop pending changes (#504).
+			if err := a.flushSettings(); err != nil {
+				log.Printf("settings: flush on close: %v", err)
+			}
 			stopReleases()
 			a.hgClose()
 			a.biliClose()
@@ -5213,6 +5571,7 @@ func Run() error {
 					a.release(s)
 				}
 			}
+			a.mainVideo.hide()
 			a.closeAISubSession()
 			a.setPip(false)
 			a.closeSplitWindow()

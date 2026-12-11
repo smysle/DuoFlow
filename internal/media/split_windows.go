@@ -597,6 +597,23 @@ func (d *splitDecoder) Len() int64 {
 	return int64(d.split.length().Seconds() * sampleRate)
 }
 
+// canSeekBuffered reports whether SetPosition(at) can reposition purely in
+// memory without opening a new audio.ts HTTP stream. It uses TryLock so a
+// caller on the UI thread (Live.Seek) never blocks behind an active Read (#475).
+func (d *splitDecoder) canSeekBuffered(at time.Duration) bool {
+	if d == nil || at < 0 || !d.mu.TryLock() {
+		return false
+	}
+	defer d.mu.Unlock()
+	if d.dec == nil {
+		return false
+	}
+	frame := int64(at.Seconds() * sampleRate)
+	// Leave a small margin below splitSkipMax so minor duration-to-frame
+	// rounding differences in audio.Player.Seek never cross into openLocked.
+	return frame >= d.histAt && frame <= d.decNext+splitSkipMax-sampleRate/10
+}
+
 func (d *splitDecoder) SetPosition(frame int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

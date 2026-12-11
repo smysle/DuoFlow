@@ -114,8 +114,8 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
             .fillMaxHeight()
             .width(overscanH + width)
             .background(
-                if (expanded) Brush.horizontalGradient(listOf(Color(0xF7000000), Color(0xF0000000), Color(0xCC000000)))
-                else Brush.horizontalGradient(listOf(Color(0xCC000000), Color.Transparent)),
+                if (expanded) Brush.horizontalGradient(TvColors.railGradientExpanded)
+                else Brush.horizontalGradient(TvColors.railGradientCollapsed),
             )
             .padding(start = overscanH, top = overscanV, bottom = overscanV)
             .then(interaction),
@@ -136,7 +136,7 @@ fun Rail(vm: AppViewModel, requester: FocusRequester, content: FocusRequester, m
                 afterPointerClick = ::leaveRailAfterPointerClick,
                 onModeSwitched = ::enterContent,
             )
-            Box(Modifier.padding(vertical = 4.dp, horizontal = 12.dp).fillMaxWidth().height(1.dp).background(Color(0x22FFFFFF)))
+            Box(Modifier.padding(vertical = 4.dp, horizontal = 12.dp).fillMaxWidth().height(1.dp).background(TvColors.border))
             val channels = vm.channels.valueOrNull.orEmpty()
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 itemsIndexed(channels, key = { i, tab -> "${tab.id}:$i" }) { _, tab ->
@@ -258,7 +258,7 @@ private fun RailItem(
     var focused by remember { mutableStateOf(false) }
     val touchLabel = if (isTv) Modifier else Modifier.semantics { contentDescription = label }
     val itemInk = when {
-        focused -> Color.White
+        focused -> TvColors.focusText
         selected -> accent
         else -> TvColors.text
     }
@@ -305,7 +305,7 @@ private fun RailItem(
                 Text(
                     label,
                     style = if (focused) labelStyle.copy(fontWeight = FontWeight.Bold) else labelStyle,
-                    color = if (focused) Color.White else TvColors.text,
+                    color = if (focused) TvColors.focusText else TvColors.text,
                     maxLines = 1,
                 )
             }

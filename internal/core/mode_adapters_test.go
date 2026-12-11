@@ -81,6 +81,8 @@ type searchPage struct {
 type fakeBili struct {
 	bili.Service // what the test does not reach panics
 	cdn          string
+	commentAIDs  []int64
+	commentModes []int
 }
 
 var fakeBV = "BV1xx411c7mD"
@@ -133,6 +135,37 @@ func (f *fakeBili) Search(context.Context, string, int) ([]bili.Video, bool, err
 func (f *fakeBili) SearchPGC(context.Context, string, int) ([]bili.PGCSeason, bool, error) {
 	return []bili.PGCSeason{{SeasonID: 33, Title: "番剧"}}, false, nil
 }
+func (f *fakeBili) PGCSeasonDetail(_ context.Context, _, _ int64) (bili.PGCSeason, error) {
+	return bili.PGCSeason{
+		SeasonID: 33,
+		Title:    "番剧",
+		Episodes: []bili.PGCEpisode{
+			{EPID: 101, AID: 1001, CID: 5001, Title: "1"},
+			{EPID: 102, AID: 1002, CID: 5002, Title: "2"},
+			{EPID: 103, AID: 0, CID: 5003, Title: "3"},
+		},
+	}, nil
+}
+func (f *fakeBili) Comments(_ context.Context, aid int64, offset string, sortMode int) (bili.CommentPage, error) {
+	f.commentAIDs = append(f.commentAIDs, aid)
+	f.commentModes = append(f.commentModes, sortMode)
+	if offset == "" {
+		return bili.CommentPage{
+			Items: []bili.Comment{
+				{RPID: aid*10 + 1, Author: "热评用户", Content: fmt.Sprintf("热评-%d", aid), Likes: 42, ReplyCount: 3},
+			},
+			NextOffset: fmt.Sprintf("cursor-%d-2", aid),
+			HasMore:    true,
+		}, nil
+	}
+	return bili.CommentPage{
+		Items: []bili.Comment{
+			{RPID: aid*10 + 2, Author: "翻页用户", Content: fmt.Sprintf("第二页-%d-%s", aid, offset), Likes: 7},
+		},
+		NextOffset: "",
+		HasMore:    false,
+	}, nil
+}
 
 func TestBiliFeedDetailPlayDanmakuSearch(t *testing.T) {
 	cdn := fakeCDN(t)
@@ -179,6 +212,69 @@ func TestBiliFeedDetailPlayDanmakuSearch(t *testing.T) {
 	call(t, c, "GET", "/api/v1/search?mode=bili&q="+url.QueryEscape("测试"), nil, &sr)
 	if len(sr.Sections) != 1 || len(sr.Sections[0].Items) != 2 || sr.Sections[0].Items[0].ID != "ss33" {
 		t.Fatalf("search = %+v", sr.Sections)
+	}
+}
+
+func TestBiliCommentsResolutionAndPagination(t *testing.T) {
+	fake := &fakeBili{}
+	swap(t, &newBiliService, func(bili.Config) tvBiliService { return fake })
+	c := startCore(t, Config{})
+
+	// 1. BVID hot comments + cursor pagination.
+	var page1 CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id="+fakeBV, nil, &page1); code != http.StatusOK {
+		t.Fatalf("bvid comments page1 HTTP %d", code)
+	}
+	if len(page1.Items) != 1 || page1.Items[0].Text != "热评-7" || !page1.HasMore || page1.NextCursor != "cursor-7-2" {
+		t.Fatalf("bvid page1 = %+v", page1)
+	}
+	var page2 CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id="+fakeBV+"&cursor="+url.QueryEscape(page1.NextCursor), nil, &page2); code != http.StatusOK {
+		t.Fatalf("bvid comments page2 HTTP %d", code)
+	}
+	if len(page2.Items) != 1 || page2.Items[0].Text != "第二页-7-cursor-7-2" || page2.HasMore {
+		t.Fatalf("bvid page2 = %+v", page2)
+	}
+
+	// 2. PGC ep id matches that episode's AID instead of always taking episode 0.
+	var epPage CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id=ep102", nil, &epPage); code != http.StatusOK {
+		t.Fatalf("ep102 comments HTTP %d", code)
+	}
+	if len(epPage.Items) != 1 || epPage.Items[0].Text != "热评-1002" {
+		t.Fatalf("ep102 comments = %+v", epPage)
+	}
+
+	// 3. Unmatched ep id and ep with zero AID fall back to episode 0's AID (1001).
+	var unmatchedPage CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id=ep999", nil, &unmatchedPage); code != http.StatusOK {
+		t.Fatalf("ep999 comments HTTP %d", code)
+	}
+	if len(unmatchedPage.Items) != 1 || unmatchedPage.Items[0].Text != "热评-1001" {
+		t.Fatalf("ep999 comments = %+v", unmatchedPage)
+	}
+	var zeroAidPage CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id=ep103", nil, &zeroAidPage); code != http.StatusOK {
+		t.Fatalf("ep103 comments HTTP %d", code)
+	}
+	if len(zeroAidPage.Items) != 1 || zeroAidPage.Items[0].Text != "热评-1001" {
+		t.Fatalf("ep103 comments = %+v", zeroAidPage)
+	}
+
+	// 4. Season id (ss33) uses episode 0's AID (1001).
+	var ssPage CommentPage
+	if code := call(t, c, "GET", "/api/v1/modes/bili/comments?id=ss33", nil, &ssPage); code != http.StatusOK {
+		t.Fatalf("ss33 comments HTTP %d", code)
+	}
+	if len(ssPage.Items) != 1 || ssPage.Items[0].Text != "热评-1001" {
+		t.Fatalf("ss33 comments = %+v", ssPage)
+	}
+
+	if want := []int64{7, 7, 1002, 1001, 1001, 1001}; !slices.Equal(fake.commentAIDs, want) {
+		t.Fatalf("comment AIDs = %v, want %v", fake.commentAIDs, want)
+	}
+	if want := []int{3, 3, 3, 3, 3, 3}; !slices.Equal(fake.commentModes, want) {
+		t.Fatalf("comment sort modes = %v, want %v", fake.commentModes, want)
 	}
 }
 
@@ -381,9 +477,13 @@ func (*fakeHGTrackAccount) CloudHistory(_ context.Context, bookType, offset, _ i
 
 func (*fakeHGTrackAccount) CloudReservations(_ context.Context, online bool) ([]hg.CloudReservation, error) {
 	if online {
-		return []hg.CloudReservation{{Series: hg.Series{ID: "s4", Title: "已上线的短剧"}, Playable: true, Online: true}}, nil
+		return []hg.CloudReservation{{ItemID: "s4", Series: hg.Series{ID: "s4", Title: "已上线的短剧"}, Playable: true, Online: true}}, nil
 	}
-	return []hg.CloudReservation{{Series: hg.Series{ID: "reservation:5", Title: "未上线的短剧"}, PublishText: "12月8日上线"}}, nil
+	return []hg.CloudReservation{{ItemID: "5", Series: hg.Series{ID: "reservation:5", Title: "未上线的短剧"}, PublishText: "12月8日上线"}}, nil
+}
+
+func (*fakeHGTrackAccount) DeleteCloudReservations(_ context.Context, _ []string, _ bool) ([]hg.CloudReservation, error) {
+	return nil, nil
 }
 
 func TestHongguoTrackShowsSignedInTabsAndAccountItems(t *testing.T) {

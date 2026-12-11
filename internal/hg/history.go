@@ -28,6 +28,10 @@ func ShouldPreferCloudProgress(local WatchEntry, hasLocal bool, cloud CloudProgr
 	if !hasLocal || !hasWatchHistory(local) {
 		return true
 	}
+	if cloud.UpdatedAt.IsZero() {
+		return cloud.EpisodeIndex > local.EpisodeIndex ||
+			(cloud.EpisodeIndex == local.EpisodeIndex && cloud.Position > local.Position)
+	}
 	if !cloud.UpdatedAt.After(local.UpdatedAt) {
 		return false
 	}
@@ -310,7 +314,9 @@ func (s *HistoryStore) ToggleFavorite(series Series) (bool, error) {
 	entry.SeriesID = series.ID
 	mergeSeriesMeta(&entry, series)
 	entry.Favorited = !entry.Favorited
-	entry.UpdatedAt = s.now()
+	if !hasWatchHistory(entry) || entry.UpdatedAt.IsZero() {
+		entry.UpdatedAt = s.now()
+	}
 
 	if !entry.Favorited && !hasWatchHistory(entry) {
 		delete(s.entries, series.ID)
@@ -395,13 +401,7 @@ func (s *HistoryStore) RemoveHistory(seriesID string) error {
 	s.mu.Lock()
 	s.hidden[seriesID] = s.now()
 	if entry := s.entries[seriesID]; entry.Favorited {
-		entry.EpisodeID = ""
-		entry.EpisodeIndex = 0
-		entry.Duration = 0
-		entry.Position = 0
-		entry.Finished = false
-		entry.Positions = map[string]time.Duration{}
-		s.entries[seriesID] = entry
+		s.entries[seriesID] = clearEntryProgress(entry)
 	} else {
 		delete(s.entries, seriesID)
 	}
@@ -409,6 +409,50 @@ func (s *HistoryStore) RemoveHistory(seriesID string) error {
 	s.mu.Unlock()
 
 	return s.flushOnce()
+}
+
+// ClearHistory clears watch progress from all history entries under a single
+// lock and flushes once, preserving favorites and stamping HiddenAt on every
+// cleared series so older cloud records cannot resurrect them.
+func (s *HistoryStore) ClearHistory() error {
+	if s == nil {
+		return nil
+	}
+
+	s.mu.Lock()
+	now := s.now()
+	changed := false
+	for id, entry := range s.entries {
+		if !hasWatchHistory(entry) {
+			continue
+		}
+		s.hidden[id] = now
+		if entry.Favorited {
+			s.entries[id] = clearEntryProgress(entry)
+		} else {
+			delete(s.entries, id)
+		}
+		changed = true
+	}
+	if changed {
+		s.dirty = true
+	}
+	s.mu.Unlock()
+
+	if !changed {
+		return nil
+	}
+	return s.flushOnce()
+}
+
+func clearEntryProgress(entry WatchEntry) WatchEntry {
+	entry.EpisodeID = ""
+	entry.EpisodeIndex = 0
+	entry.Duration = 0
+	entry.Position = 0
+	entry.Finished = false
+	entry.Positions = map[string]time.Duration{}
+	return entry
 }
 
 // Flush waits for any in-flight asynchronous save and writes any remaining

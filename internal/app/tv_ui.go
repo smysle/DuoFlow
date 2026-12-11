@@ -1705,6 +1705,9 @@ var (
 func tvCompanionLine(t *tvApp) (ui.Color, string, []string) {
 	st := t.compStatus
 	var tags []string
+	if st.PackageVersion != "" {
+		tags = append(tags, "v"+st.PackageVersion)
+	}
 	if st.HasUnidbg {
 		tags = append(tags, "加固解密")
 	}
@@ -1745,6 +1748,9 @@ func (a *app) tvEngineSetting(c *ui.Context, t *tvApp) {
 		t.compDirDraft, t.compJavaDraft, t.compURLDraft = t.state.CompanionDir, t.state.CompanionJavaPath, t.state.CompanionURL
 	}
 	st := t.compStatus
+	if compReady(st) && st.EngineDir != "" && st.PackageVersion != "" {
+		a.tvCheckCompanionUpdate(t)
+	}
 	dot, line, tags := tvCompanionLine(t)
 	revealDownload := false
 	ui.Column(c.Key("tv-set-engine")).Gap(10).Padding(12, 16, 14, 16).AlignItems(ui.Stretch).Children(func() {
@@ -1837,6 +1843,11 @@ func (a *app) tvEngineSetting(c *ui.Context, t *tvApp) {
 					a.tvSaveCompanionConfig(t.compDirDraft, t.compJavaDraft, t.compURLDraft)
 				}
 			})
+		}
+		if compReady(st) && st.EngineDir != "" && st.PackageVersion != "" &&
+			t.compLatestVer != "" && tvbox.CompareEngineVersion(t.compLatestVer, st.PackageVersion) > 0 {
+			ui.Text(c, tl(fmt.Sprintf("发现新版安卓源引擎（v%s），请点击「更新引擎」升级", t.compLatestVer))).
+				FontSize(12).FontWeight(600).TextColor(tvWarnColor).MaxLines(2)
 		}
 		msg, ok := t.compMsg, t.compOK
 		if msg == "" && st.Err != "" {

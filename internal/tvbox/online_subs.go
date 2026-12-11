@@ -29,6 +29,10 @@ type OnlineSubQuery struct {
 	// keyless requests and forbids shipping a key inside a desktop app, so
 	// the Wyzie channel only runs when the user supplies one.
 	WyzieKey string
+	// TMDBKey optionally supplies the user's TMDB v3 key or v4 token so
+	// metadata fallback still resolves IDs and original titles when every.film
+	// misses or is unreachable.
+	TMDBKey string
 }
 
 // Online subtitle origins; tests point them at httptest servers.
@@ -53,13 +57,33 @@ var subf2mLangs = []struct{ code, lang, label string }{
 // SearchOnlineSubtitles searches public online subtitle sources and returns
 // downloadable tracks ordered with Chinese subtitles first.
 func (c *Client) SearchOnlineSubtitles(ctx context.Context, q OnlineSubQuery) ([]SubtitleTrack, error) {
-	q.Title = strings.TrimSpace(q.Title)
+	cleanTitle, season, parsedYear := ParseVodTitle(q.Title)
+	if cleanTitle != "" {
+		q.Title = cleanTitle
+	} else {
+		q.Title = strings.TrimSpace(q.Title)
+	}
+	if q.Year == "" && parsedYear != "" {
+		q.Year = parsedYear
+	}
+	if season > 0 {
+		q.IsTV = true
+		if q.Season <= 0 {
+			q.Season = season
+		}
+	}
 	q.TMDBID, q.IMDbID = strings.TrimSpace(q.TMDBID), strings.TrimSpace(q.IMDbID)
 	// subf2m only knows original (mostly English) titles, so a Chinese title
-	// is resolved through every.film even when the IDs are already known.
+	// is resolved through every.film (or TMDB fallback) even when IDs are known.
 	searchTitle := q.Title
 	if q.Title != "" && ((q.TMDBID == "" && q.IMDbID == "") || hasHan(q.Title)) {
-		if m, err := c.LookupEveryfilm(ctx, q.Title, q.Year, q.IsTV); err == nil {
+		m, err := c.LookupEveryfilm(ctx, q.Title, q.Year, q.IsTV)
+		if (err != nil || (m.TMDBID == "" && m.OriginalTitle == "")) && strings.TrimSpace(q.TMDBKey) != "" {
+			if tm, terr := c.LookupTMDB(ctx, q.TMDBKey, q.Title, q.Year, q.IsTV); terr == nil {
+				m, err = tm, nil
+			}
+		}
+		if err == nil && m != nil {
 			q.TMDBID, q.IMDbID = firstNonEmpty(q.TMDBID, m.TMDBID), firstNonEmpty(q.IMDbID, m.IMDbID)
 			if q.Year == "" {
 				q.Year = m.Year

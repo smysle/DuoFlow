@@ -170,54 +170,108 @@ func (a *app) hubEverywhereRow(c *ui.Context, q string) {
 	})
 }
 
+const (
+	hubRecentCollapsedLimit = 10
+	hubRecentExpandedLimit  = 30
+)
+
+func hubRecentChipStyle(src ui.Color, hovered bool) (bg, border ui.Color) {
+	base := onOff(pal.dark, ui.Hex("#242630"), ui.Hex("#f3f4f8"))
+	tint := onOff(pal.dark, float32(0.14), 0.08)
+	bdAlpha := onOff(pal.dark, float32(0.30), 0.28)
+	if hovered {
+		tint = onOff(pal.dark, float32(0.24), 0.16)
+		bdAlpha = onOff(pal.dark, float32(0.58), 0.54)
+	}
+	return base.Mix(src, tint), src.Alpha(bdAlpha)
+}
+
 // hubRecentRows lists, for an empty search box, the recent searches every
-// mode shares. pick runs a chosen word in this mode.
+// mode shares as wrapping color-coded chips (#545). pick runs a chosen word
+// in this mode.
 func (a *app) hubRecentRows(c *ui.Context, pick func(string)) {
 	if a.hub == nil {
 		return
 	}
-	recent := a.hub.Searches(6)
+	recent := a.hub.Searches(hubRecentExpandedLimit)
 	if len(recent) == 0 {
+		a.hubUI.recentExpanded = false
 		return
 	}
+	hasMore := len(recent) > hubRecentCollapsedLimit
+	if !hasMore {
+		a.hubUI.recentExpanded = false
+	}
+	shown := recent
+	if hasMore && !a.hubUI.recentExpanded {
+		shown = recent[:hubRecentCollapsedLimit]
+	}
+
 	ui.Row(c.Key("hub-recent-head")).Margin(2, 8, 2, 8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl("最近搜索")).FontSize(12).FontWeight(600).TextColor(pal.faint).Grow(1)
-		hubPressText(c, "hub-recent-clear", "清空", "清空最近搜索", func() { a.hub.ForgetSearch("") })
-	})
-	for _, s := range recent {
-		text := s.Text
-		row := ui.Row(c.Key("hub-recent:" + text)).Height(32).PaddingX(8).Gap(8).Radius(8).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(text))
-		hovered := row.Hovered()
-		if hovered {
-			row.Background(pal.hover)
-		}
-		row.HandleInput(func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-				pick(text)
-				return true
-			}
-			return false
+		ui.Text(c, tl("搜索历史")).FontSize(12).FontWeight(600).TextColor(pal.faint).Grow(1)
+		hubPressText(c, "hub-recent-clear", "清空", "清空搜索历史", func() {
+			a.hubUI.recentExpanded = false
+			a.hub.ForgetSearch("")
 		})
-		row.Children(func() {
-			ui.Icon(c, iconHistory).Size(12, 12).TextColor(pal.faint)
-			ui.Text(c, tl(text)).FontSize(13).TextColor(pal.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-			ui.Text(c, tl(a.hubSourceLabel(s.Source))).FontSize(11).TextColor(pal.faint).SingleLine()
-			x := ui.Box(c.Key("hub-forget:" + text)).Width(18).Height(18).Radius(9).Center().
-				Cursor(ui.CursorPointer).Label(tl("删除 " + text)).Opacity(onOff(hovered, float32(1), 0)).KeepFocus()
-			if x.Hovered() {
-				x.Background(pal.tabHoverBg)
-			}
-			x.HandleInput(func(ev ui.InputEvent) bool {
+	})
+	ui.Row(c.Key("hub-recent-chips")).Wrap().Gap(6).Padding(4, 8, 8, 8).AlignItems(ui.Center).Children(func() {
+		for _, s := range shown {
+			text := s.Text
+			srcColor := a.hubSourceColor(s.Source)
+			srcLabel := a.hubSourceLabel(s.Source)
+			chip := ui.Row(c.Key("hub-recent:"+text)).Height(28).Padding(0, 5, 0, 9).Gap(5).Radius(8).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(text)).Tooltip(tl(srcLabel))
+			hovered := chip.Hovered()
+			bg, bd := hubRecentChipStyle(srcColor, hovered)
+			chip.Background(bg).Border(1, bd)
+			chip.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-					a.hub.ForgetSearch(text)
+					pick(text)
 					return true
 				}
 				return false
 			})
-			x.Children(func() { ui.Icon(c, iconClose).Size(10, 10).TextColor(pal.muted) })
-		})
-	}
+			chip.Children(func() {
+				ui.Box(c).Width(6).Height(6).Radius(3).Shrink(0).Background(srcColor)
+				ui.Text(c, tl(text)).FontSize(12.5).TextColor(pal.text).SingleLine().MaxWidth(160)
+				x := ui.Box(c.Key("hub-forget:" + text)).Width(16).Height(16).Radius(8).Center().Shrink(0).
+					Cursor(ui.CursorPointer).Label(tl("删除 " + text)).KeepFocus()
+				if x.Hovered() {
+					x.Background(pal.tabHoverBg)
+				}
+				x.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						a.hub.ForgetSearch(text)
+						return true
+					}
+					return false
+				})
+				x.Children(func() {
+					ui.Icon(c, iconClose).Size(9, 9).TextColor(onOff(hovered || x.Hovered(), pal.text, pal.faint))
+				})
+			})
+		}
+		if hasMore {
+			toggleText := onOff(a.hubUI.recentExpanded, "收起", "展开更多")
+			toggleLabel := onOff(a.hubUI.recentExpanded, "收起搜索历史", "展开更多搜索历史")
+			toggle := ui.Row(c.Key("hub-recent-toggle")).Height(28).Padding(0, 9, 0, 9).Gap(3).Radius(8).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(toggleLabel)).KeepFocus()
+			thov := toggle.Hovered()
+			toggle.Background(onOff(thov, pal.hover, ui.Transparent)).Border(1, pal.hairline)
+			toggle.HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+					a.hubUI.recentExpanded = !a.hubUI.recentExpanded
+					return true
+				}
+				return false
+			})
+			toggle.Children(func() {
+				ui.Text(c, tl(toggleText)).FontSize(12).TextColor(onOff(thov, pal.text, pal.muted)).SingleLine()
+				ui.Icon(c, iconChevronDown).Size(10, 10).TextColor(onOff(thov, pal.text, pal.faint)).
+					Rotate(onOff(a.hubUI.recentExpanded, float32(180), 0))
+			})
+		}
+	})
 }
 
 // hubPressText is a small text that acts on the press, as the dropdown's
@@ -269,6 +323,8 @@ type hubUIState struct {
 	// clearAsk shows the 清空 confirmation, for the chip clearFor.
 	clearAsk bool
 	clearFor hub.Source
+
+	recentExpanded bool
 
 	query     string
 	sections  []hub.Section       // one per source searched, in hub.Sources order

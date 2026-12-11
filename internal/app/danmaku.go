@@ -221,7 +221,17 @@ func (a *app) dmRealFlight() time.Duration {
 // dmVideoFlight is the video-time span of one crossing, compensated by playback
 // speed so 2x playback keeps bullet comments moving at the same readable speed.
 func (a *app) dmVideoFlight() time.Duration {
-	return time.Duration(float64(a.dmRealFlight()) * a.rate())
+	return a.dmVideoFlightFor(a.rate())
+}
+
+// dmVideoFlightFor is dmVideoFlight for an explicit playback rate, used by
+// players whose speed or hold-boost is independent of a.rate() (such as
+// Bilibili child windows, #475).
+func (a *app) dmVideoFlightFor(rate float64) time.Duration {
+	if rate <= 0 {
+		rate = 1
+	}
+	return time.Duration(float64(a.dmRealFlight()) * rate)
 }
 
 func (a *app) dmLaneHeight() int {
@@ -367,6 +377,7 @@ type dmField struct {
 	highWater     time.Duration            // highest playback timestamp seen since the last layout reset
 	hasSpawnFloor bool                     // suppress newly spawning unseen bullets older than spawnFloor
 	spawnFloor    time.Duration
+	carryAnchor   bool      // carried bullets were just anchored at a seek target and await forward playback
 	wallAt        time.Time // frame clock of the previous danmakuLayer paint (zero outside layer)
 	wallMove      bool      // whether playback was moving at wallAt
 }
@@ -382,32 +393,19 @@ func (f *dmField) resetLayout() {
 	f.linger = 0
 	f.hasAt, f.lastAt, f.highWater = false, 0, 0
 	f.hasSpawnFloor, f.spawnFloor = false, 0
+	f.carryAnchor = false
 	f.wallAt, f.wallMove = time.Time{}, false
 }
 
-// carryOverTo transitions f across a playback seek to target: bullets visibly
-// on screen right before the seek keep their exact lanes and pixel positions
-// and finish crossing naturally, lane tails are rebuilt around them so new
-// bullets spawning from target onward never collide, and spawnFloor prevents
-// historical [target - flightDur, target) comments from plastering mid-screen (#512).
-func (f *dmField) carryOverTo(target time.Duration) {
-	shift := target - f.lastAt
-	carried := make([]dmCarried, 0, len(f.lastActive))
-	for _, c := range f.lastActive {
-		c.startAt += shift
-		carried = append(carried, c)
-	}
-	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+func (f *dmField) rebuildCarriedTails() {
 	f.tail = [dmLanesMax]laneTail{}
 	f.topPin = [dmLanesMax]pinTail{}
 	f.botPin = [dmLanesMax]pinTail{}
-	f.linger = 0
-
 	pinDur := dmPinMaxDwell
 	if f.flight > 0 && f.flight < pinDur {
 		pinDur = f.flight
 	}
-	for _, c := range carried {
+	for _, c := range f.carried {
 		if c.lane < 0 || c.lane >= dmLanesMax {
 			continue
 		}
@@ -429,12 +427,46 @@ func (f *dmField) carryOverTo(target time.Duration) {
 			}
 		}
 	}
+}
 
+// carryOverTo transitions f across a playback seek to target: bullets visibly
+// on screen right before the seek keep their exact lanes and pixel positions
+// and finish crossing naturally, lane tails are rebuilt around them so new
+// bullets spawning from target onward never collide, and spawnFloor prevents
+// historical [target - flightDur, target) comments from plastering mid-screen (#512).
+func (f *dmField) carryOverTo(target time.Duration) {
+	shift := target - f.lastAt
+	carried := make([]dmCarried, 0, len(f.lastActive))
+	for _, c := range f.lastActive {
+		c.startAt += shift
+		carried = append(carried, c)
+	}
+	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.linger = 0
 	f.carried = carried
+	f.rebuildCarriedTails()
 	f.lastActive = append(f.lastActive[:0], carried...)
 	f.hasAt, f.lastAt, f.highWater = true, target, target
 	f.hasSpawnFloor, f.spawnFloor = true, target
+	f.carryAnchor = true
 	f.wallAt, f.wallMove = time.Time{}, false
+}
+
+// reanchorCarried adjusts freshly carried bullets when a seek lands on a
+// keyframe slightly before the requested target (< dmSeekJump) or frame-latency
+// compensation pulls the first post-seek timestamp just below target. Keeping
+// their age constant prevents carried bullets from jumping backwards or
+// blinking out while preserving spawnFloor at the requested target (#475).
+func (f *dmField) reanchorCarried(at time.Duration) {
+	shift := at - f.lastAt
+	for i := range f.carried {
+		f.carried[i].startAt += shift
+	}
+	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.linger = 0
+	f.rebuildCarriedTails()
+	f.lastActive = append(f.lastActive[:0], f.carried...)
+	f.lastAt, f.highWater = at, at
 }
 
 // seek updates f for a playback seek to target and reports whether it triggered
@@ -908,6 +940,19 @@ func flyDanmakuArea[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku,
 	return flyDanmakuIn(a, f, list, key, at, w, h, a.dmVideoFlight(), pt)
 }
 
+// flyDanmakuAreaForRate is flyDanmakuArea with an explicit playback rate so
+// independent players (such as Bilibili child windows) scale flight duration
+// and detect implicit seeks against their own rate instead of a.rate() (#475).
+func flyDanmakuAreaForRate[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, at time.Duration, w, h float32, rate float64, pt dmPointer) (out []dmFlying, next time.Duration) {
+	if rate <= 0 {
+		rate = 1
+	}
+	return flyDanmakuBulletsByRate(a, f, list, func(item D) dmBullet {
+		d := key(item)
+		return dmBullet{At: d.At, Text: d.Text}
+	}, at, w, h, a.dmVideoFlightFor(rate), rate, pt)
+}
+
 // flyDanmakuIn returns the comments of list flying at at over a video w×h.
 func flyDanmakuIn[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, at time.Duration, w, h float32, flightDur time.Duration, pt dmPointer) (out []dmFlying, next time.Duration) {
 	return flyDanmakuBulletsBy(a, f, list, func(item D) dmBullet {
@@ -1105,6 +1150,10 @@ func (a *app) dmRescaleFlight(f *dmField, pivot, oldFlight, newFlight time.Durat
 // (holdUnder). Those held come last, over the rest. next is how long until the
 // next one sets off, -1 when none is to come.
 func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBullet, at time.Duration, w, h float32, flightDur time.Duration, pt dmPointer) (out []dmFlying, next time.Duration) {
+	return flyDanmakuBulletsByRate(a, f, list, key, at, w, h, flightDur, a.rate(), pt)
+}
+
+func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dmBullet, at time.Duration, w, h float32, flightDur time.Duration, playRate float64, pt dmPointer) (out []dmFlying, next time.Duration) {
 	next = -1
 	if w <= 0 {
 		return nil, next
@@ -1128,7 +1177,7 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 				wallDt := max(0, wallNow.Sub(f.wallAt))
 				var expected time.Duration
 				if wallMoving || f.wallMove {
-					rate := a.rate()
+					rate := playRate
 					if rate <= 0 {
 						rate = 1
 					}
@@ -1142,6 +1191,12 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 				} else {
 					f.resetLayout()
 					f.flight = flightDur
+				}
+			} else if f.carryAnchor {
+				if at < f.lastAt {
+					f.reanchorCarried(at)
+				} else if at > f.lastAt {
+					f.carryAnchor = false
 				}
 			}
 		}

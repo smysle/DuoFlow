@@ -34,6 +34,7 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         }
     }
     var nextPlayResult: Result<PlaySession, Error>
+    var feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
 
     init(
         nextPlayResult: Result<PlaySession, Error> = .failure(
@@ -57,7 +58,12 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
     func modes() async throws -> [ModeInfo] { [] }
     func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
-    func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage { FeedPage() }
+    func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage {
+        if let feedHandler {
+            return try feedHandler(mode, channel, cursor, filter)
+        }
+        return FeedPage()
+    }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
     func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
     func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
@@ -95,6 +101,8 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func liveGroups() async throws -> [LiveGroup] { [] }
     func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
     func saveReadProgress(_ progress: ReadProgress) async throws {}
+    func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws {}
+    func syncHongguo() async throws {}
     func authStatus() async throws -> AuthStatus { AuthStatus() }
     func qrStart(mode: CoreMode) async throws -> QRStart { throw NSError(domain: "Stub", code: 0) }
     func qrPoll(mode: CoreMode, sessionId: String) async throws -> QRPoll { throw NSError(domain: "Stub", code: 0) }
@@ -1361,5 +1369,755 @@ final class AppRoutingAndStateTests: XCTestCase {
 
         controller.stop()
         XCTAssertEqual(client.closedSessionIds, ["sess-radio-live"])
+    }
+
+    func testShortVideoStageLayoutModes() {
+        let portraitStage = CGSize(width: 390, height: 844)
+        let videoAspect: CGFloat = 16.0 / 9.0
+
+        let fitCenter = PlayerVideoScale.resolveShortStageLayout(
+            mode: .fitCenter,
+            stageSize: portraitStage,
+            videoAspect: videoAspect,
+            topSafeInset: 59
+        )
+        XCTAssertEqual(fitCenter.videoGravity, .resizeAspect)
+        XCTAssertFalse(fitCenter.coverStretchToFill)
+        XCTAssertEqual(fitCenter.surfaceFrame, CGRect(origin: .zero, size: portraitStage))
+        XCTAssertEqual(fitCenter.mediaRect.width, 390, accuracy: 0.5)
+        XCTAssertEqual(fitCenter.mediaRect.height, 390 / videoAspect, accuracy: 0.5)
+        XCTAssertEqual(fitCenter.mediaRect.midY, 422, accuracy: 0.5)
+
+        let fitTop = PlayerVideoScale.resolveShortStageLayout(
+            mode: .fitTop,
+            stageSize: portraitStage,
+            videoAspect: videoAspect,
+            topSafeInset: 59
+        )
+        XCTAssertEqual(fitTop.videoGravity, .resizeAspect)
+        XCTAssertFalse(fitTop.coverStretchToFill)
+        XCTAssertEqual(fitTop.topPadding, 59, accuracy: 0.5)
+        XCTAssertEqual(fitTop.surfaceFrame.minY, 59, accuracy: 0.5)
+        XCTAssertEqual(fitTop.mediaRect, fitTop.surfaceFrame)
+
+        let landscapeStage = CGSize(width: 844, height: 390)
+        let fitTopLandscape = PlayerVideoScale.resolveShortStageLayout(
+            mode: .fitTop,
+            stageSize: landscapeStage,
+            videoAspect: videoAspect,
+            topSafeInset: 59
+        )
+        XCTAssertEqual(fitTopLandscape.topPadding, 0, accuracy: 0.5)
+        XCTAssertFalse(fitTopLandscape.coverStretchToFill)
+
+        let cropZoom = PlayerVideoScale.resolveShortStageLayout(
+            mode: .cropZoom,
+            stageSize: portraitStage,
+            videoAspect: videoAspect,
+            topSafeInset: 59
+        )
+        XCTAssertEqual(cropZoom.videoGravity, .resizeAspectFill)
+        XCTAssertFalse(cropZoom.coverStretchToFill)
+        XCTAssertEqual(cropZoom.mediaRect, CGRect(origin: .zero, size: portraitStage))
+
+        let stretchFill = PlayerVideoScale.resolveShortStageLayout(
+            mode: .stretchFill,
+            stageSize: portraitStage,
+            videoAspect: videoAspect,
+            topSafeInset: 59
+        )
+        XCTAssertEqual(stretchFill.videoGravity, .resize)
+        XCTAssertTrue(stretchFill.coverStretchToFill)
+        XCTAssertEqual(stretchFill.mediaRect, CGRect(origin: .zero, size: portraitStage))
+
+        XCTAssertEqual(VideoScaleMode.fitCenter.nextMode(), .fitTop)
+        XCTAssertEqual(VideoScaleMode.fitTop.nextMode(), .cropZoom)
+        XCTAssertEqual(VideoScaleMode.cropZoom.nextMode(), .stretchFill)
+        XCTAssertEqual(VideoScaleMode.stretchFill.nextMode(), .fitCenter)
+    }
+
+    @MainActor
+    func testDouyinPicksCardAspectAndFeedCacheHelpers() {
+        let picksCard = MediaCard(
+            source: .douyin,
+            id: "dy-picks-1",
+            title: "精选横屏",
+            aspect: "16:9",
+            isVertical: true
+        )
+        XCTAssertEqual(browseCardAspect(for: picksCard), "16:9")
+
+        let cache = FeedCacheStore()
+        cache.selectChannel(ChannelTab(id: "picks", title: "精选", kind: "grid"), for: .douyin)
+        cache.clearSelectedChannelIfMatches(mode: .douyin, channelId: "picks", fallback: "recommend")
+        XCTAssertEqual(cache.selectedChannelIdByMode[.douyin], "recommend")
+    }
+
+    func testBrowseCardAspectFallbacksAndMediaCardOmittedAspectDecoding() throws {
+        let emptyVertical = MediaCard(source: .douyin, id: "v-empty", title: "竖屏无比例", aspect: "", isVertical: true)
+        let emptyVerticalLive = MediaCard(
+            source: .douyin,
+            id: "vl-empty",
+            title: "竖屏直播无比例",
+            aspect: "",
+            isLive: true,
+            isVertical: true
+        )
+        let emptyLandscape = MediaCard(source: .bili, id: "h-empty", title: "横屏无比例", aspect: "", isVertical: false)
+        let explicitPoster = MediaCard(source: .hongguo, id: "hg-poster", title: "海报", aspect: "3:4", isVertical: true)
+
+        XCTAssertEqual(browseCardAspect(for: emptyVertical), "9:16")
+        XCTAssertEqual(browseCardAspect(for: emptyVerticalLive), "16:9")
+        XCTAssertEqual(browseCardAspect(for: emptyLandscape), "16:9")
+        XCTAssertEqual(browseCardAspect(for: explicitPoster), "3:4")
+
+        let decoder = JSONDecoder()
+        let omittedVertical = try decoder.decode(
+            MediaCard.self,
+            from: Data(#"{"source":"douyin","id":"dy-omit-v","title":"竖屏省略比例","isVertical":true}"#.utf8)
+        )
+        XCTAssertTrue(omittedVertical.isVertical)
+        XCTAssertEqual(omittedVertical.aspect, "9:16")
+        XCTAssertEqual(browseCardAspect(for: omittedVertical), "9:16")
+
+        let omittedLandscape = try decoder.decode(
+            MediaCard.self,
+            from: Data(#"{"source":"bili","id":"bili-omit-h","title":"横屏省略比例","isVertical":false}"#.utf8)
+        )
+        XCTAssertFalse(omittedLandscape.isVertical)
+        XCTAssertEqual(omittedLandscape.aspect, "16:9")
+        XCTAssertEqual(browseCardAspect(for: omittedLandscape), "16:9")
+
+        let explicitPicksLandscape = try decoder.decode(
+            MediaCard.self,
+            from: Data(#"{"source":"douyin","id":"dy-picks-explicit","aspect":"16:9","isVertical":true}"#.utf8)
+        )
+        XCTAssertTrue(explicitPicksLandscape.isVertical)
+        XCTAssertEqual(explicitPicksLandscape.aspect, "16:9")
+        XCTAssertEqual(browseCardAspect(for: explicitPicksLandscape), "16:9")
+    }
+
+    @MainActor
+    func testFeedCacheStoreRemoveItemsFilterMatchingAndEnsureFeedPreservesPage() async {
+        let cache = FeedCacheStore()
+        let client = StubCoreClient()
+        let c1 = MediaCard(source: .hongguo, id: "hg-1", title: "短剧一", isVertical: true)
+        let c2 = MediaCard(source: .hongguo, id: "hg-2", title: "短剧二", isVertical: true)
+        client.feedHandler = { _, _, _, _ in
+            FeedPage(items: [c1, c2])
+        }
+
+        await cache.setFilter(
+            mode: .hongguo,
+            channelId: "track",
+            filterKey: "track",
+            value: "recent",
+            client: client
+        )
+        XCTAssertEqual(cache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-1", "hg-2"])
+
+        // Mismatched requiredFilter leaves cached items untouched.
+        cache.removeItems(
+            mode: .hongguo,
+            channelId: "track",
+            requiredFilter: (key: "track", value: "reservations")
+        ) { $0.id == "hg-1" }
+        XCTAssertEqual(cache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-1", "hg-2"])
+
+        // Matching requiredFilter removes matching item in place.
+        cache.removeItems(
+            mode: .hongguo,
+            channelId: "track",
+            requiredFilter: (key: "track", value: "recent")
+        ) { $0.id == "hg-1" }
+        XCTAssertEqual(cache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-2"])
+
+        // `ensureFeed` on `hongguo/track` preserves existing page on transient refresh error.
+        client.feedHandler = { _, _, _, _ in
+            throw CoreAPIError(status: 502, detail: ErrorDetail(code: "upstream", message: "network blip"))
+        }
+        await cache.ensureFeed(mode: .hongguo, channelId: "track", client: client)
+        let afterError = cache.feedState(mode: .hongguo, channelId: "track")
+        XCTAssertEqual(afterError.page?.items.map(\.id), ["hg-2"])
+        XCTAssertNotNil(afterError.error)
+
+        // Nil requiredFilter removes regardless of active filter state.
+        cache.removeItems(mode: .hongguo, channelId: "track", requiredFilter: nil) { $0.id == "hg-2" }
+        XCTAssertEqual(cache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), [])
+    }
+
+    @MainActor
+    func testApplySavedSettingsHideDouyinPicksBothDirectionsWithOptimisticBinding() async {
+        let store = AppStore()
+        let client = StubCoreClient()
+
+        await store.feedCache.ensureFeed(mode: .douyin, channelId: "picks", client: client)
+        await store.feedCache.ensureFeed(mode: .douyin, channelId: "recommend", client: client)
+        await store.feedCache.ensureFeed(mode: .bili, channelId: "discover", client: client)
+        store.feedCache.selectChannel(ChannelTab(id: "picks", title: "精选", kind: "grid"), for: .douyin)
+        store.feedCache.selectChannel(ChannelTab(id: "discover", title: "发现", kind: "grid"), for: .bili)
+        let epochBefore = store.feedCache.invalidationEpoch
+
+        // 1. false -> true with SettingsView optimistic `@Binding` mutation before `applySavedSettings`.
+        var hidePicks = store.settings
+        hidePicks.hideDouyinPicks = true
+        store.settings = hidePicks
+        store.applySavedSettings(hidePicks)
+
+        XCTAssertEqual(store.feedCache.selectedChannelIdByMode[.douyin], "recommend")
+        XCTAssertEqual(store.feedCache.selectedChannelIdByMode[.bili], "discover")
+        XCTAssertNil(store.feedCache.feeds["douyin/picks"])
+        XCTAssertNil(store.feedCache.feeds["douyin/recommend"])
+        XCTAssertNotNil(store.feedCache.feeds["bili/discover"])
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+
+        // 2. true -> false invalidates Douyin again so "picks" channel returns without disturbing other channels/modes.
+        await store.feedCache.ensureFeed(mode: .douyin, channelId: "recommend", client: client)
+        store.feedCache.selectChannel(ChannelTab(id: "hot", title: "热门", kind: "grid"), for: .douyin)
+        let epochAfterHide = store.feedCache.invalidationEpoch
+
+        var showPicks = store.settings
+        showPicks.hideDouyinPicks = false
+        store.settings = showPicks
+        store.applySavedSettings(showPicks)
+
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochAfterHide + 1)
+        XCTAssertNil(store.feedCache.feeds["douyin/recommend"])
+        XCTAssertEqual(store.feedCache.selectedChannelIdByMode[.douyin], "hot")
+        XCTAssertNotNil(store.feedCache.feeds["bili/discover"])
+
+        // 3. Re-saving with unchanged `hideDouyinPicks` does not bump invalidationEpoch.
+        store.applySavedSettings(showPicks)
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochAfterHide + 1)
+    }
+
+    @MainActor
+    func testAppStoreNotifyHistoryMutatedOnlyAffectsHongguoRecentTrack() async {
+        let store = AppStore()
+        let client = StubCoreClient()
+        let c1 = MediaCard(source: .hongguo, id: "hg-1", title: "短剧一", isVertical: true)
+        let c2 = MediaCard(source: .hongguo, id: "hg-2", title: "短剧二", isVertical: true)
+        client.feedHandler = { _, _, _, _ in
+            FeedPage(items: [c1, c2])
+        }
+
+        // Non-recent filter (`favorites`) must NOT be mutated by history deletions or clear-all.
+        await store.feedCache.setFilter(
+            mode: .hongguo,
+            channelId: "track",
+            filterKey: "track",
+            value: "favorites",
+            client: client
+        )
+        store.notifyHistoryMutated(source: .hongguo, id: "hg-1")
+        store.notifyHistoryMutated(source: nil, id: nil)
+        XCTAssertEqual(store.feedCache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-1", "hg-2"])
+
+        // Active `recent` filter ignores other sources, removes matching Hongguo ID, and clears all on `(nil, nil)`.
+        await store.feedCache.setFilter(
+            mode: .hongguo,
+            channelId: "track",
+            filterKey: "track",
+            value: "recent",
+            client: client
+        )
+        store.notifyHistoryMutated(source: .bili, id: "hg-1")
+        XCTAssertEqual(store.feedCache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-1", "hg-2"])
+
+        store.notifyHistoryMutated(source: .hongguo, id: "hg-1")
+        XCTAssertEqual(store.feedCache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), ["hg-2"])
+
+        store.notifyHistoryMutated(source: nil, id: nil)
+        XCTAssertEqual(store.feedCache.feedState(mode: .hongguo, channelId: "track").page?.items.map(\.id), [])
+    }
+
+    // MARK: - 0.3.7+ Bili Dynamic Post Sheet, Detail Episode Order & Fanqie Comic Shelf
+
+    @MainActor
+    func testBiliDynamicPostOpensSheetAndExcludedFromShortFeed() {
+        let dynCard = MediaCard(
+            source: .bili,
+            id: "dyn:8848",
+            title: "图文动态",
+            author: "UP主",
+            extra: ["kind": .string("dynamic"), "dynamicType": .string("draw")]
+        )
+        let prefixOnlyDynCard = MediaCard(
+            source: .bili,
+            id: "dyn:9999",
+            title: "纯文字动态"
+        )
+        let extraOnlyDynCard = MediaCard(
+            source: .bili,
+            id: "post-7777",
+            title: "无前缀动态",
+            extra: ["kind": .string("dynamic")]
+        )
+        let normalVideo = MediaCard(
+            source: .douyin,
+            id: "aweme-1",
+            title: "普通视频",
+            isVertical: true
+        )
+
+        XCTAssertTrue(dynCard.isDynamicPostCard)
+        XCTAssertTrue(prefixOnlyDynCard.isDynamicPostCard)
+        XCTAssertTrue(extraOnlyDynCard.isDynamicPostCard)
+        XCTAssertFalse(normalVideo.isDynamicPostCard)
+
+        // Verify `!card.isDynamicPostCard` actually blocks vertical short-stage routing on modes
+        // that would otherwise return `true` (built-in `.douyin` and vertical plugins).
+        let verticalDouyinDyn = MediaCard(
+            source: .douyin,
+            id: "post-dy-dyn",
+            title: "竖屏动态",
+            isVertical: true,
+            extra: ["kind": .string("dynamic")]
+        )
+        XCTAssertTrue(CoreMode.douyin.supportsVerticalShortStage(card: normalVideo))
+        XCTAssertFalse(CoreMode.douyin.supportsVerticalShortStage(card: verticalDouyinDyn))
+
+        let verticalPluginMode = CoreMode("plugin-vertical-feed")
+        let verticalPluginInfo = ModeInfo(
+            id: verticalPluginMode,
+            name: "VerticalPlugin",
+            label: "竖屏插件",
+            isVertical: true,
+            isPlugin: true
+        )
+        let pluginNormal = MediaCard(
+            source: verticalPluginMode,
+            id: "pv-1",
+            title: "插件竖屏视频",
+            isVertical: true
+        )
+        let pluginDyn = MediaCard(
+            source: verticalPluginMode,
+            id: "pv-dyn-1",
+            title: "插件动态",
+            isVertical: true,
+            extra: ["kind": .string("dynamic")]
+        )
+        XCTAssertTrue(verticalPluginMode.supportsVerticalShortStage(card: pluginNormal, modeInfo: verticalPluginInfo))
+        XCTAssertFalse(verticalPluginMode.supportsVerticalShortStage(card: pluginDyn, modeInfo: verticalPluginInfo))
+
+        XCTAssertNil(AppStore.resolveCardDestination(dynCard, queue: [dynCard], modeInfos: []))
+        XCTAssertNil(AppStore.resolveCardDestination(prefixOnlyDynCard, queue: [prefixOnlyDynCard], modeInfos: []))
+        XCTAssertNil(AppStore.resolveCardDestination(extraOnlyDynCard, queue: [extraOnlyDynCard], modeInfos: []))
+
+        let filtered = FeedCacheStore.filterShortFeedCards([dynCard, prefixOnlyDynCard, extraOnlyDynCard, normalVideo])
+        XCTAssertEqual(filtered.map(\.id), ["aweme-1"])
+
+        let store = AppStore()
+        store.openCard(dynCard, queue: [dynCard])
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(store.activeDynamicPost, dynCard)
+    }
+
+    func testDetailBuildEpisodeGroupsAscendingAndReversedPreservesIndices() {
+        let episodes = (0..<75).map { idx in
+            Episode(index: idx, id: "ep-\(idx)", title: "第\(idx + 1)集")
+        }
+
+        let asc = DetailView.buildEpisodeGroups(episodes: episodes, reversed: false, perGroup: 30)
+        XCTAssertEqual(asc.map(\.label), ["1-30", "31-60", "61-75"])
+        XCTAssertEqual(asc[0].episodes.first?.index, 0)
+        XCTAssertEqual(asc[0].episodes.last?.index, 29)
+        XCTAssertEqual(asc[2].episodes.first?.index, 60)
+        XCTAssertEqual(asc[2].episodes.last?.index, 74)
+
+        let rev = DetailView.buildEpisodeGroups(episodes: episodes, reversed: true, perGroup: 30)
+        XCTAssertEqual(rev.map(\.label), ["75-61", "60-31", "30-1"])
+        XCTAssertEqual(rev[0].episodes.first?.index, 74)
+        XCTAssertEqual(rev[0].episodes.first?.id, "ep-74")
+        XCTAssertEqual(rev[0].episodes.last?.index, 60)
+        XCTAssertEqual(rev[2].episodes.first?.index, 29)
+        XCTAssertEqual(rev[2].episodes.last?.index, 0)
+        XCTAssertEqual(rev[2].episodes.last?.id, "ep-0")
+
+        // Edge cases: empty list, invalid `perGroup <= 0`, single episode, and exact multiple (60).
+        XCTAssertTrue(DetailView.buildEpisodeGroups(episodes: [], reversed: false).isEmpty)
+        XCTAssertTrue(DetailView.buildEpisodeGroups(episodes: [], reversed: true).isEmpty)
+        XCTAssertTrue(DetailView.buildEpisodeGroups(episodes: episodes, reversed: false, perGroup: 0).isEmpty)
+        XCTAssertTrue(DetailView.buildEpisodeGroups(episodes: episodes, reversed: true, perGroup: 0).isEmpty)
+
+        let single = [Episode(index: 0, id: "ep-0", title: "第1集")]
+        let singleAsc = DetailView.buildEpisodeGroups(episodes: single, reversed: false, perGroup: 30)
+        XCTAssertEqual(singleAsc.map(\.label), ["1-1"])
+        XCTAssertEqual(singleAsc[0].episodes.map(\.index), [0])
+        let singleRev = DetailView.buildEpisodeGroups(episodes: single, reversed: true, perGroup: 30)
+        XCTAssertEqual(singleRev.map(\.label), ["1-1"])
+        XCTAssertEqual(singleRev[0].episodes.map(\.index), [0])
+
+        let sixty = Array(episodes.prefix(60))
+        let sixtyAsc = DetailView.buildEpisodeGroups(episodes: sixty, reversed: false, perGroup: 30)
+        XCTAssertEqual(sixtyAsc.map(\.label), ["1-30", "31-60"])
+        XCTAssertEqual(sixtyAsc[0].episodes.count, 30)
+        XCTAssertEqual(sixtyAsc[1].episodes.count, 30)
+        XCTAssertEqual(sixtyAsc[1].episodes.last?.index, 59)
+        let sixtyRev = DetailView.buildEpisodeGroups(episodes: sixty, reversed: true, perGroup: 30)
+        XCTAssertEqual(sixtyRev.map(\.label), ["60-31", "30-1"])
+        XCTAssertEqual(sixtyRev[0].episodes.first?.index, 59)
+        XCTAssertEqual(sixtyRev[0].episodes.last?.index, 30)
+        XCTAssertEqual(sixtyRev[1].episodes.first?.index, 29)
+        XCTAssertEqual(sixtyRev[1].episodes.last?.index, 0)
+    }
+
+    func testFanqieShelfEmptyFeedStateInfoDistinguishesNovelAndComic() {
+        let comicSignedOut = FeedGridView.emptyFeedStateInfo(
+            mode: .fanqie,
+            channelId: "shelf",
+            filter: ["kind": "comic"],
+            signedIn: false
+        )
+        XCTAssertTrue(comicSignedOut.showFanqieLoginAction)
+        XCTAssertTrue(comicSignedOut.message.contains("番茄漫剧"))
+
+        let comicSignedIn = FeedGridView.emptyFeedStateInfo(
+            mode: .fanqie,
+            channelId: "shelf",
+            filter: ["kind": "comic"],
+            signedIn: true
+        )
+        XCTAssertFalse(comicSignedIn.showFanqieLoginAction)
+        XCTAssertEqual(comicSignedIn.message, "暂无番茄漫剧收藏")
+
+        let novelSignedOut = FeedGridView.emptyFeedStateInfo(
+            mode: .fanqie,
+            channelId: "shelf",
+            filter: ["kind": "novel"],
+            signedIn: false
+        )
+        XCTAssertTrue(novelSignedOut.showFanqieLoginAction)
+        XCTAssertTrue(novelSignedOut.message.contains("云端书架"))
+
+        let novelSignedIn = FeedGridView.emptyFeedStateInfo(
+            mode: .fanqie,
+            channelId: "shelf",
+            filter: [:],
+            signedIn: true
+        )
+        XCTAssertFalse(novelSignedIn.showFanqieLoginAction)
+        XCTAssertEqual(novelSignedIn.message, "这里还没有内容")
+
+        // Non-`shelf` channel on `.fanqie` and non-`.fanqie` modes must always fall back to generic empty state.
+        let fanqieDiscoverSignedOut = FeedGridView.emptyFeedStateInfo(
+            mode: .fanqie,
+            channelId: "discover",
+            filter: ["kind": "comic"],
+            signedIn: false
+        )
+        XCTAssertFalse(fanqieDiscoverSignedOut.showFanqieLoginAction)
+        XCTAssertEqual(fanqieDiscoverSignedOut.message, "这里还没有内容")
+
+        let biliShelfSignedOut = FeedGridView.emptyFeedStateInfo(
+            mode: .bili,
+            channelId: "shelf",
+            filter: ["kind": "comic"],
+            signedIn: false
+        )
+        XCTAssertFalse(biliShelfSignedOut.showFanqieLoginAction)
+        XCTAssertEqual(biliShelfSignedOut.message, "这里还没有内容")
+    }
+
+    // MARK: - Player Auto-Scroll Target Resolvers & Episode Grid Entry Uniqueness
+
+    func testLongPlayerResolveAutoScrollTarget() {
+        let ep0 = Episode(index: 0, id: "cid-0", title: "P1")
+        let ep1 = Episode(index: 1, id: "cid-1", title: "P2")
+        let ep2 = Episode(index: 2, id: "cid-2", title: "P3")
+        let cardA = MediaCard(source: .bili, id: "BV1A", title: "视频 A")
+        let cardB = MediaCard(source: .bili, id: "BV1B", title: "视频 B")
+        let cardC = MediaCard(source: .bili, id: "BV1C", title: "视频 C")
+        let multiEpCard = MediaCard(source: .bili, id: "BV1M", title: "多集视频", totalEpisodes: 12)
+
+        // Multi-episode prefers episode target even when queue is non-empty.
+        XCTAssertEqual(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [ep0, ep1, ep2],
+                currentEpisodeIndex: 2,
+                queue: [cardA, multiEpCard, cardC],
+                activeCard: multiEpCard,
+                isLoadingSession: false
+            ),
+            "player-episode-2"
+        )
+
+        // Single-part video in a multi-item queue scrolls to active queue item (never hijacked by 1-ep slice).
+        XCTAssertEqual(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [ep0],
+                currentEpisodeIndex: 0,
+                queue: [cardA, cardB, cardC],
+                activeCard: cardB,
+                isLoadingSession: false
+            ),
+            "player-queue-1"
+        )
+
+        // Single-part video with empty queue still targets its sole episode.
+        XCTAssertEqual(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [ep0],
+                currentEpisodeIndex: 0,
+                queue: [],
+                activeCard: cardB,
+                isLoadingSession: false
+            ),
+            "player-episode-0"
+        )
+
+        // Loading state (`session == nil`): multi-episode item returns `nil` to prevent transient yank to queue,
+        // while single-part item immediately anchors to its queue item.
+        XCTAssertNil(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                queue: [cardA, multiEpCard],
+                activeCard: multiEpCard,
+                isLoadingSession: true
+            )
+        )
+        XCTAssertEqual(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                queue: [cardA, cardB],
+                activeCard: cardB,
+                isLoadingSession: true
+            ),
+            "player-queue-1"
+        )
+
+        // Missing or nil `currentEpisodeIndex` on multi-episode list returns `nil`.
+        XCTAssertNil(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [ep0, ep1],
+                currentEpisodeIndex: 99,
+                queue: [multiEpCard],
+                activeCard: multiEpCard,
+                isLoadingSession: false
+            )
+        )
+        XCTAssertNil(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [ep0, ep1],
+                currentEpisodeIndex: nil,
+                queue: [],
+                activeCard: multiEpCard,
+                isLoadingSession: false
+            )
+        )
+
+        // Duplicate IDs in `queue` resolve deterministically to positional index (`firstIndex`) respecting `source`.
+        let youtubeSameId = MediaCard(source: .youtube, id: "BV1B", title: "YouTube 同 ID")
+        XCTAssertEqual(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                queue: [youtubeSameId, cardB, cardB],
+                activeCard: cardB,
+                isLoadingSession: false
+            ),
+            "player-queue-1"
+        )
+        XCTAssertNil(
+            LongPlayerStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                queue: [cardA, cardC],
+                activeCard: cardB,
+                isLoadingSession: false
+            )
+        )
+    }
+
+    func testShortFeedResolveAutoScrollTarget() {
+        let eps = (0..<10).map { Episode(index: $0, id: "hg-ep-\($0)", title: "第\($0 + 1)集") }
+        let singleDrama = MediaCard(source: .hongguo, id: "hg-1", title: "热门短剧", totalEpisodes: 10, isVertical: true)
+        let feed = [
+            MediaCard(source: .douyin, id: "dy-0", title: "短视频 0", isVertical: true),
+            MediaCard(source: .douyin, id: "dy-1", title: "短视频 1", isVertical: true),
+            MediaCard(source: .douyin, id: "dy-2", title: "短视频 2", isVertical: true),
+            singleDrama,
+        ]
+
+        // Multi-episode single drama targets the active episode.
+        XCTAssertEqual(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: eps,
+                currentEpisodeIndex: 7,
+                feedCards: [singleDrama],
+                currentIndex: 0,
+                isLoadingSession: false
+            ),
+            "player-episode-7"
+        )
+
+        // Transient `session == nil` during single-drama episode switch returns `nil` (no yank to `short-feed-0`).
+        XCTAssertNil(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: [singleDrama],
+                currentIndex: 0,
+                isLoadingSession: true
+            )
+        )
+
+        // Transient `session == nil` on a multi-ep card inside a multi-card feed also returns `nil`,
+        // while regular single-ep short clips stay anchored on `short-feed-N`.
+        XCTAssertNil(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: feed,
+                currentIndex: 3,
+                isLoadingSession: true
+            )
+        )
+        XCTAssertEqual(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: feed,
+                currentIndex: 2,
+                isLoadingSession: true
+            ),
+            "short-feed-2"
+        )
+
+        // Single-part episode in a multi-card feed keeps scrolling to `short-feed-N` instead of hijacking to episode 0.
+        XCTAssertEqual(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [eps[0]],
+                currentEpisodeIndex: 0,
+                feedCards: feed,
+                currentIndex: 2,
+                isLoadingSession: false
+            ),
+            "short-feed-2"
+        )
+
+        // Single-part episode in a single-card feed targets `player-episode-0`.
+        XCTAssertEqual(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [eps[0]],
+                currentEpisodeIndex: 0,
+                feedCards: [feed[0]],
+                currentIndex: 0,
+                isLoadingSession: false
+            ),
+            "player-episode-0"
+        )
+
+        // Missing `currentEpisodeIndex` on multi-episode drama returns `nil`, and out-of-bounds feed index returns `nil`.
+        XCTAssertNil(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: eps,
+                currentEpisodeIndex: 99,
+                feedCards: [singleDrama],
+                currentIndex: 0,
+                isLoadingSession: false
+            )
+        )
+        XCTAssertNil(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: feed,
+                currentIndex: 99,
+                isLoadingSession: false
+            )
+        )
+    }
+
+    func testAudioPlayerResolveChapterScrollTargetAndEpisodeGridEntryDeduplication() {
+        let chapters = [
+            Episode(index: 0, id: "t-100", title: "序章"),
+            Episode(index: 1, id: "t-101", title: "第一章"),
+            Episode(index: 42, id: "t-142", title: "第四十三章"),
+        ]
+
+        XCTAssertEqual(
+            AudioPlayerStage.resolveChapterScrollTarget(episodes: chapters, currentEpisodeIndex: 42),
+            "audio-chapter-42"
+        )
+        XCTAssertNil(
+            AudioPlayerStage.resolveChapterScrollTarget(episodes: chapters, currentEpisodeIndex: nil)
+        )
+        XCTAssertNil(
+            AudioPlayerStage.resolveChapterScrollTarget(episodes: chapters, currentEpisodeIndex: 99)
+        )
+        XCTAssertNil(
+            AudioPlayerStage.resolveChapterScrollTarget(episodes: [], currentEpisodeIndex: 0)
+        )
+
+        // Duplicate `Episode.index` entries keep unique `ForEach` IDs while primary occurrence matches `scrollTargetID`.
+        let dupEpisodes = [
+            Episode(index: 0, id: "a", title: "EP1"),
+            Episode(index: 1, id: "b", title: "EP2"),
+            Episode(index: 1, id: "c", title: "EP2 (dup)"),
+        ]
+        let entries = PlayerEpisodeGrid.makeEntries(from: dupEpisodes)
+        XCTAssertEqual(entries.map(\.id), ["player-episode-0", "player-episode-1", "player-episode-1#1"])
+        XCTAssertEqual(entries[1].id, PlayerEpisodeGrid.scrollTargetID(for: 1))
+    }
+
+    @MainActor
+    func testAppStoreRootModalSheetsMutuallyClearAndResetOnNavigation() {
+        let store = AppStore()
+        let dynCard = MediaCard(
+            source: .bili,
+            id: "dyn:777",
+            title: "动态",
+            extra: ["kind": .string("dynamic")]
+        )
+        let videoCard = MediaCard(source: .bili, id: "BV1777", title: "普通视频")
+
+        let firstToken = store.activeDynamicPostToken
+        store.openCard(dynCard)
+        XCTAssertEqual(store.activeDynamicPost, dynCard)
+        XCTAssertNotEqual(store.activeDynamicPostToken, firstToken)
+        let secondToken = store.activeDynamicPostToken
+
+        // Opening login sheet clears activeDynamicPost cleanly.
+        store.openQRLogin(for: .bili)
+        XCTAssertNotNil(store.loginSheet)
+        XCTAssertNil(store.activeDynamicPost)
+
+        // Re-opening same dynamic card bumps token and clears loginSheet.
+        store.openCard(dynCard)
+        XCTAssertEqual(store.activeDynamicPost, dynCard)
+        XCTAssertNotEqual(store.activeDynamicPostToken, secondToken)
+        XCTAssertNil(store.loginSheet)
+
+        // Navigating to a destination clears activeDynamicPost.
+        store.openCard(videoCard)
+        XCTAssertNil(store.activeDynamicPost)
+        XCTAssertEqual(store.destination, .detail(videoCard))
+    }
+
+    func testDetailEpisodeGroupDescriptorsAndSliceMatchBuildEpisodeGroups() {
+        let episodes = (0..<75).map { idx in
+            Episode(index: idx, id: "ep-\(idx)", title: "第\(idx + 1)集")
+        }
+        for reversed in [false, true] {
+            let fullGroups = DetailView.buildEpisodeGroups(episodes: episodes, reversed: reversed, perGroup: 30)
+            let descriptors = DetailView.episodeGroupDescriptors(count: episodes.count, reversed: reversed, perGroup: 30)
+            XCTAssertEqual(descriptors.map(\.id), fullGroups.map(\.id))
+            XCTAssertEqual(descriptors.map(\.label), fullGroups.map(\.label))
+            for idx in descriptors.indices {
+                let sliced = DetailView.episodeSlice(
+                    episodes: episodes,
+                    groupOffset: idx,
+                    reversed: reversed,
+                    perGroup: 30
+                )
+                XCTAssertEqual(sliced, fullGroups[idx].episodes)
+            }
+        }
+        XCTAssertTrue(DetailView.episodeGroupDescriptors(count: 0, reversed: false).isEmpty)
+        XCTAssertTrue(DetailView.episodeSlice(episodes: episodes, groupOffset: 99, reversed: false).isEmpty)
     }
 }

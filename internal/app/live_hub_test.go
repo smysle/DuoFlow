@@ -1644,3 +1644,190 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 		t.Fatalf("floor clamp failed: cellVol=%v playerVol=%v", env.a.ml.cells[0].volume, getVol())
 	}
 }
+
+func TestMyLiveFullscreenSingleAndMultiRoom(t *testing.T) {
+	t.Run("single_huya_room_1x1", func(t *testing.T) {
+		env := newMyLiveTestEnv(t)
+		env.a.switchMode(modeLive)
+		env.a.liveSetLayout(liveLayout1x1)
+		env.a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "660000", "", "虎牙单屏全屏测试", "虎牙主播", "")
+		env.settle()
+
+		// Outer chrome is visible before entering fullscreen.
+		if _, ok := env.tt.Find("收起订阅栏"); !ok {
+			t.Fatal("expected sidebar toggle in normal mode")
+		}
+
+		// 1. Click cell header 全屏 button -> enters OS fullscreen and hides outer chrome.
+		if err := env.tt.Click("全屏"); err != nil {
+			t.Fatalf("click 全屏 button in 1x1: %v", err)
+		}
+		env.tt.Frame()
+		if !env.a.fullScreen() || !env.a.theater {
+			t.Fatalf("after clicking 全屏: fullScreen=%v theater=%v, want true/true", env.a.fullScreen(), env.a.theater)
+		}
+		if _, ok := env.tt.Find("收起订阅栏"); ok {
+			t.Fatal("sidebar toggle should be hidden in fullscreen")
+		}
+		if _, ok := env.tt.Find("全局静音"); ok {
+			t.Fatal("topbar should be hidden in fullscreen")
+		}
+		exitBtn, ok := env.tt.Find("退出全屏")
+		if !ok {
+			t.Fatal("expected floating 退出全屏 button on entering fullscreen")
+		}
+		if exitBtn.Y > 44 {
+			t.Fatalf("expected floating header 退出全屏 near top edge, got rect=%+v", exitBtn)
+		}
+
+		// Move pointer to middle of video and wait >2.5s so floating header auto-hides.
+		env.tt.Move(640, 360)
+		env.tt.Frame()
+		env.advance(3 * time.Second)
+		if _, ok := env.tt.Find("退出全屏"); ok {
+			t.Fatal("expected floating header to auto-hide after idle timeout in fullscreen")
+		}
+
+		// Hover near top edge -> floating header reappears with 退出全屏 and clicking it exits.
+		env.tt.Move(640, 12)
+		env.tt.Frame()
+		env.advance(250 * time.Millisecond)
+		if err := env.tt.Click("退出全屏"); err != nil {
+			t.Fatalf("click floating 退出全屏: %v", err)
+		}
+		env.tt.Frame()
+		if env.a.fullScreen() || env.a.theater {
+			t.Fatalf("after clicking 退出全屏: fullScreen=%v theater=%v, want false/false", env.a.fullScreen(), env.a.theater)
+		}
+		if _, ok := env.tt.Find("收起订阅栏"); !ok {
+			t.Fatal("expected outer chrome restored after exiting fullscreen")
+		}
+
+		// 2. Double-click video stage in 1x1 toggles OS fullscreen on and off.
+		env.tt.ClickAt(760, 360)
+		env.tt.ClickAt(760, 360)
+		env.tt.Frame()
+		if !env.a.fullScreen() || !env.a.theater {
+			t.Fatalf("double-click stage enter: fullScreen=%v theater=%v, want true/true", env.a.fullScreen(), env.a.theater)
+		}
+		env.tt.ClickAt(640, 360)
+		env.tt.ClickAt(640, 360)
+		env.tt.Frame()
+		if env.a.fullScreen() || env.a.theater {
+			t.Fatalf("double-click stage exit: fullScreen=%v theater=%v, want false/false", env.a.fullScreen(), env.a.theater)
+		}
+
+		// 3. F shortcut enters fullscreen, Esc exits cleanly.
+		env.tt.Key(0, ui.KeyF)
+		env.tt.Frame()
+		if !env.a.fullScreen() || !env.a.theater {
+			t.Fatalf("KeyF enter: fullScreen=%v theater=%v, want true/true", env.a.fullScreen(), env.a.theater)
+		}
+		env.tt.Key(0, ui.KeyEscape)
+		env.tt.Frame()
+		if env.a.fullScreen() || env.a.theater {
+			t.Fatalf("Esc exit: fullScreen=%v theater=%v, want false/false", env.a.fullScreen(), env.a.theater)
+		}
+
+		// 4. Right-click context menu toggles 全屏播放 / 退出全屏.
+		env.tt.RightClickAt(760, 360)
+		env.tt.Frame()
+		if err := env.tt.ChooseMenuItem("全屏播放"); err != nil {
+			t.Fatalf("context menu 全屏播放: %v", err)
+		}
+		env.tt.Frame()
+		if !env.a.fullScreen() || !env.a.theater {
+			t.Fatalf("menu 全屏播放: fullScreen=%v theater=%v, want true/true", env.a.fullScreen(), env.a.theater)
+		}
+		env.tt.RightClickAt(640, 360)
+		env.tt.Frame()
+		if err := env.tt.ChooseMenuItem("退出全屏"); err != nil {
+			t.Fatalf("context menu 退出全屏: %v", err)
+		}
+		env.tt.Frame()
+		if env.a.fullScreen() || env.a.theater {
+			t.Fatalf("menu 退出全屏: fullScreen=%v theater=%v, want false/false", env.a.fullScreen(), env.a.theater)
+		}
+	})
+
+	t.Run("multi_room_2x2_grid_and_pip", func(t *testing.T) {
+		env := newMyLiveTestEnv(t)
+		env.a.switchMode(modeLive)
+		env.a.liveSetLayout(liveLayout2x2)
+		env.a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "660000", "", "虎牙主屏", "虎牙主播", "")
+		env.a.liveOpenRoomInSlot(1, livepkg.PlatformDouyu, "9999", "", "斗鱼副屏", "斗鱼主播", "")
+		env.a.liveOpenRoomInSlot(2, livepkg.PlatformBili, "6", "", "B站三屏", "B站主播", "")
+		env.settle()
+
+		// Find all cell header 全屏 buttons and pick slot 1 (top-right cell: largest X on top row).
+		var fsNodes []ui.AccessInfo
+		for _, n := range env.tt.AccessAll() {
+			if n.Name == "全屏" {
+				fsNodes = append(fsNodes, n)
+			}
+		}
+		if len(fsNodes) < 2 {
+			t.Fatalf("expected at least 2 全屏 header buttons in 2x2, got %d", len(fsNodes))
+		}
+		slot1Btn := fsNodes[0]
+		for _, n := range fsNodes[1:] {
+			if n.Bounds.Y < 160 && n.Bounds.X > slot1Btn.Bounds.X {
+				slot1Btn = n
+			}
+		}
+		env.tt.ClickAt(slot1Btn.Bounds.X+slot1Btn.Bounds.W/2, slot1Btn.Bounds.Y+slot1Btn.Bounds.H/2)
+		env.tt.Frame()
+
+		l := env.a.ml
+		if !env.a.fullScreen() || !env.a.theater || l.focusedSlot != 1 || l.maximizedSlot != 1 {
+			t.Fatalf("after slot 1 全屏: fs=%v theater=%v focused=%d max=%d",
+				env.a.fullScreen(), env.a.theater, l.focusedSlot, l.maximizedSlot)
+		}
+
+		// Esc exits fullscreen AND restores 2x2 grid (maximizedSlot == -1).
+		env.tt.Key(0, ui.KeyEscape)
+		env.tt.Frame()
+		if env.a.fullScreen() || env.a.theater || l.maximizedSlot != -1 {
+			t.Fatalf("after Esc from 2x2 fullscreen: fs=%v theater=%v max=%d, want false/false/-1",
+				env.a.fullScreen(), env.a.theater, l.maximizedSlot)
+		}
+
+		// Manually maximize slot 2 first, enter fullscreen via F, then Esc keeps slot 2 maximized;
+		// a second Esc restores the 2x2 grid.
+		env.a.liveToggleMaximize(2)
+		env.tt.Frame()
+		env.tt.Key(0, ui.KeyF)
+		env.tt.Frame()
+		if !env.a.fullScreen() || l.maximizedSlot != 2 {
+			t.Fatalf("fullscreen from manually maximized slot 2: fs=%v max=%d", env.a.fullScreen(), l.maximizedSlot)
+		}
+		env.tt.Key(0, ui.KeyEscape)
+		env.tt.Frame()
+		if env.a.fullScreen() || l.maximizedSlot != 2 {
+			t.Fatalf("Esc from fullscreen after manual maximize: fs=%v max=%d, want false/2", env.a.fullScreen(), l.maximizedSlot)
+		}
+		env.tt.Key(0, ui.KeyEscape)
+		env.tt.Frame()
+		if l.maximizedSlot != -1 {
+			t.Fatalf("second Esc should restore grid: max=%d, want -1", l.maximizedSlot)
+		}
+
+		// Entering fullscreen on a cell currently playing in PiP closes PiP and plays fullscreen.
+		env.a.liveTogglePip(0)
+		env.tt.Frame()
+		if !env.a.pipOn || l.pipSlot != 0 {
+			t.Fatalf("expected PiP on slot 0: pipOn=%v pipSlot=%d", env.a.pipOn, l.pipSlot)
+		}
+		env.a.liveToggleFullScreen(0)
+		env.tt.Frame()
+		if env.a.pipOn || l.pipSlot != -1 || !env.a.fullScreen() || l.maximizedSlot != 0 {
+			t.Fatalf("fullscreen from PiP: pipOn=%v pipSlot=%d fs=%v max=%d",
+				env.a.pipOn, l.pipSlot, env.a.fullScreen(), l.maximizedSlot)
+		}
+		env.tt.Key(0, ui.KeyEscape)
+		env.tt.Frame()
+		if env.a.fullScreen() || l.maximizedSlot != -1 {
+			t.Fatalf("Esc after PiP fullscreen: fs=%v max=%d", env.a.fullScreen(), l.maximizedSlot)
+		}
+	})
+}

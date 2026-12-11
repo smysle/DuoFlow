@@ -543,8 +543,30 @@ func (c *Client) imGroups(shortIDs []string) (map[string]Sharee, error) {
 	return out, nil
 }
 
+// flexID decodes a Douyin numeric ID whether the endpoint returns it as a
+// JSON string or number.
+type flexID string
+
+func (s *flexID) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || string(b) == "null" {
+		*s = ""
+		return nil
+	}
+	if b[0] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err != nil {
+			return err
+		}
+		*s = flexID(v)
+		return nil
+	}
+	*s = flexID(strings.TrimSpace(string(b)))
+	return nil
+}
+
 // imUser is an account as im/user/info and the share panel's list carry it.
 type imUser struct {
+	UID          flexID `json:"uid"`
 	SecUID       string `json:"sec_uid"`
 	Nickname     string
 	Avatar       addr `json:"avatar_thumb"`
@@ -553,7 +575,7 @@ type imUser struct {
 }
 
 func (u imUser) sharee() Sharee {
-	return Sharee{ID: u.SecUID, Name: u.Nickname, Avatar: u.Avatar.first()}
+	return Sharee{ID: u.SecUID, UID: string(u.UID), Name: u.Nickname, Avatar: u.Avatar.first()}
 }
 
 // imUsers asks for the accounts with the given sec_uids, 40 at a time as the

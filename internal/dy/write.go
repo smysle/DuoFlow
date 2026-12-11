@@ -168,12 +168,14 @@ var (
 	ErrVerifyPassport = errors.New("抖音要求先完成身份验证（短信或扫码）")
 )
 
-// PassportError is ErrVerifyPassport with the write it held, which Resend
-// sends again once the verification is up in a page the user sees.
+// PassportError is ErrVerifyPassport with the write it held and Douyin's raw
+// x-tt-verify-passport-decision header, which drives the passport verification
+// UI on a visible Douyin page before Resend sends the write again.
 type PassportError struct {
-	Scene string // the endpoint Douyin verifies for, as its decision names it
-	c     *Client
-	js    string
+	Scene    string // the endpoint Douyin verifies for, as its decision names it
+	Decision string // raw x-tt-verify-passport-decision JSON header
+	c        *Client
+	js       string
 }
 
 func (e *PassportError) Error() string        { return ErrVerifyPassport.Error() }
@@ -239,7 +241,7 @@ func (r writeReply) outcome() ([]byte, error) {
 		} `json:"event_params"`
 	}
 	if r.Passport != "" && json.Unmarshal([]byte(r.Passport), &d) == nil && d.Flow == "verify" {
-		return nil, &PassportError{Scene: d.Event.Scene}
+		return nil, &PassportError{Scene: d.Event.Scene, Decision: r.Passport}
 	}
 	return nil, errRetry
 }
@@ -590,6 +592,7 @@ func (c *Client) SendDanmaku(id, uid string, at time.Duration, text string) erro
 // user is in.
 type Sharee struct {
 	ID           string // the account's sec_uid, or the group's conversation short ID
+	UID          string // the account's numeric user_id, empty for groups
 	Name, Avatar string
 	Group        bool
 }
@@ -643,8 +646,12 @@ func (c *Client) ShareFriends() ([]Sharee, error) {
 		short := cmp.Or(e.ShortID, e.ConvID)
 		take(cmp.Or(e.SecUID, short), entry{SecUID: e.SecUID, ShortID: short})
 	}
+	followingUID := make(map[string]string, len(r.Followings))
 	var byStatus [3][]Sharee
 	for _, u := range r.Followings {
+		if u.SecUID != "" && u.UID != "" {
+			followingUID[u.SecUID] = string(u.UID)
+		}
 		if u.SecUID == "" || seen[u.SecUID] || u.Blocked || u.FollowStatus < 0 || u.FollowStatus > 2 {
 			continue
 		}
@@ -662,7 +669,11 @@ func (c *Client) ShareFriends() ([]Sharee, error) {
 	var out []Sharee
 	for _, e := range chatted {
 		if u, ok := users[e.SecUID]; ok && !u.Blocked {
-			out = append(out, u.sharee())
+			sh := u.sharee()
+			if sh.UID == "" {
+				sh.UID = followingUID[e.SecUID]
+			}
+			out = append(out, sh)
 		} else if g, ok := groups[e.ShortID]; ok && e.SecUID == "" {
 			out = append(out, g)
 		}

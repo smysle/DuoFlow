@@ -243,18 +243,19 @@ type liveApp struct {
 	douyuLoggedIn  bool
 
 	// Multi-pane stage state
-	layout        liveGridLayout
-	colPct        float32 // 20..80 (percent for SplitPercent; 50 = 0.5 ratio)
-	rowPct        float32 // 20..80 (percent for SplitVerticalPercent; 50 = 0.5 ratio)
-	focusedSlot   int     // 0..3
-	maximizedSlot int     // -1 = none, 0..3 = temporarily maximized cell
-	soloSlot      int     // -1 = off, 0..3 = solo audio slot
-	globalMuted   bool
-	autoHighest   bool
-	danmakuOn     bool
-	chatOpen      bool
-	pipSlot       int // the cell 小窗 plays, -1 for none
-	cells         [4]liveCell
+	layout                 liveGridLayout
+	colPct                 float32 // 20..80 (percent for SplitPercent; 50 = 0.5 ratio)
+	rowPct                 float32 // 20..80 (percent for SplitVerticalPercent; 50 = 0.5 ratio)
+	focusedSlot            int     // 0..3
+	maximizedSlot          int     // -1 = none, 0..3 = temporarily maximized cell
+	fullscreenRestoresGrid bool    // entering fullscreen from multi-cell grid temporarily set maximizedSlot
+	soloSlot               int     // -1 = off, 0..3 = solo audio slot
+	globalMuted            bool
+	autoHighest            bool
+	danmakuOn              bool
+	chatOpen               bool
+	pipSlot                int // the cell 小窗 plays, -1 for none
+	cells                  [4]liveCell
 
 	// A delete asked once: its button's key and when (liveConfirmBtn).
 	confirmKey string
@@ -633,6 +634,7 @@ func (a *app) liveSuspend() {
 		a.liveCloseAuthDialog()
 		a.liveClosePip()
 		l.modeSuspended = true
+		l.fullscreenRestoresGrid = false
 		for i := range l.cells {
 			cell := &l.cells[i]
 			cell.menuOpen = ""
@@ -710,18 +712,19 @@ func (a *app) liveEscape() {
 		return
 	}
 	if a.theater || a.fullScreen() {
-		a.setFullScreen(false)
+		a.liveExitFullScreen()
 		return
 	}
 	if l.maximizedSlot >= 0 {
 		l.maximizedSlot = -1
+		l.fullscreenRestoresGrid = false
 		return
 	}
 }
 
 func (a *app) liveKeys(c *ui.Context) {
 	l := a.ml
-	if l == nil {
+	if l == nil || l.inputFocused(c) {
 		return
 	}
 	soloKeys := [4]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4}
@@ -783,6 +786,18 @@ func (a *app) liveKeys(c *ui.Context) {
 			a.liveTogglePip(l.focusedPlaySlot())
 		}
 	})
+	c.OnShortcut(0, ui.KeyF, func() {
+		if !c.ShortcutRepeated() {
+			a.liveToggleFullScreen(l.focusedPlaySlot())
+		}
+	})
+	for _, k := range a.bound(actFullscreen).combos {
+		c.OnShortcut(k.mods, k.key, func() {
+			if !c.ShortcutRepeated() {
+				a.liveToggleFullScreen(l.focusedPlaySlot())
+			}
+		})
+	}
 	for id, d := range map[keyActionID]float64{actVolumeUp: 0.1, actVolumeDown: -0.1} {
 		for _, k := range a.bound(id).combos {
 			c.OnShortcut(k.mods, k.key, func() { a.liveNudgeCellVolume(l.focusedPlaySlot(), d) })

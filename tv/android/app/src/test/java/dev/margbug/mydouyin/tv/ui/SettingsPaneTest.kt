@@ -1,5 +1,9 @@
 package dev.margbug.mydouyin.tv.ui
 
+import dev.margbug.mydouyin.tv.core.Aspect
+import dev.margbug.mydouyin.tv.core.ChannelKind
+import dev.margbug.mydouyin.tv.core.ChannelTab
+import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.TvSettings
@@ -25,25 +29,28 @@ class SettingsPaneTest {
         val allVisible = platformSettingsVisibility(emptySet())
         assertTrue(allVisible.showShortVideoQuality)
         assertTrue(allVisible.showShortVideoSkipLive)
+        assertTrue(allVisible.showDouyinPicks)
         assertTrue(allVisible.showTikTokRegion)
         assertEquals("抖音 / TikTok", shortVideoSettingsHeader(emptySet()))
         assertEquals(Mode.entries.filter { it != Mode.TVBOX }, allVisible.accountModes)
 
-        // Hide TikTok only: Douyin settings stay, TikTok region & TikTok account disappear.
+        // Hide TikTok only: Douyin settings (including 精选 toggle) stay, TikTok region & TikTok account disappear.
         val noTikTok = setOf(Mode.TIKTOK)
         val visNoTikTok = platformSettingsVisibility(noTikTok)
         assertTrue(visNoTikTok.showShortVideoQuality)
         assertTrue(visNoTikTok.showShortVideoSkipLive)
+        assertTrue(visNoTikTok.showDouyinPicks)
         assertFalse(visNoTikTok.showTikTokRegion)
         assertEquals("抖音", shortVideoSettingsHeader(noTikTok))
         assertFalse(Mode.TIKTOK in visNoTikTok.accountModes)
         assertTrue(Mode.DOUYIN in visNoTikTok.accountModes)
 
-        // Hide Douyin only: TikTok settings & region stay, Douyin account disappears.
+        // Hide Douyin only: TikTok settings & region stay, Douyin 精选 toggle & account disappear.
         val noDouyin = setOf(Mode.DOUYIN)
         val visNoDouyin = platformSettingsVisibility(noDouyin)
         assertTrue(visNoDouyin.showShortVideoQuality)
         assertTrue(visNoDouyin.showShortVideoSkipLive)
+        assertFalse(visNoDouyin.showDouyinPicks)
         assertTrue(visNoDouyin.showTikTokRegion)
         assertEquals("TikTok", shortVideoSettingsHeader(noDouyin))
         assertFalse(Mode.DOUYIN in visNoDouyin.accountModes)
@@ -54,6 +61,7 @@ class SettingsPaneTest {
         val visNoShort = platformSettingsVisibility(noShortVideo)
         assertFalse(visNoShort.showShortVideoQuality)
         assertFalse(visNoShort.showShortVideoSkipLive)
+        assertFalse(visNoShort.showDouyinPicks)
         assertFalse(visNoShort.showTikTokRegion)
         assertFalse(Mode.DOUYIN in visNoShort.accountModes)
         assertFalse(Mode.TIKTOK in visNoShort.accountModes)
@@ -141,5 +149,29 @@ class SettingsPaneTest {
         assertEquals("关（默认直连）", tvboxProxySummary(TvSettings(proxyUrl = "http://192.168.1.2:7890", tvboxUseProxy = false)))
         assertEquals("开 · 跟随系统代理", tvboxProxySummary(TvSettings(proxyUrl = "", tvboxUseProxy = true)))
         assertEquals("开 · http://192.168.1.2:7890", tvboxProxySummary(TvSettings(proxyUrl = "http://192.168.1.2:7890", tvboxUseProxy = true)))
+    }
+
+    @Test
+    fun gridFeedAspectUsesLandscapeForDouyinPicksWithoutBreakingVerticalShortFeeds() {
+        val picksTab = ChannelTab("picks", "精选", ChannelKind.GRID)
+        val recommendTab = ChannelTab("recommend", "推荐", ChannelKind.SHORT_FEED)
+        val followTab = ChannelTab("follow", "关注", ChannelKind.GRID)
+        val landscapeCard = MediaCard(Mode.DOUYIN, "jx-1", aspect = Aspect.LANDSCAPE, isVertical = false)
+        val portraitCard = MediaCard(Mode.DOUYIN, "dy-2", aspect = Aspect.VERTICAL, isVertical = true)
+
+        assertEquals(Aspect.LANDSCAPE, gridFeedAspect(Mode.DOUYIN, isVerticalMode = true, picksTab, emptyList()))
+        assertEquals(Aspect.LANDSCAPE, gridFeedAspect(Mode.DOUYIN, isVerticalMode = true, picksTab, listOf(landscapeCard)))
+        assertEquals(
+            Aspect.VERTICAL,
+            gridFeedAspect(Mode.DOUYIN, isVerticalMode = true, recommendTab, listOf(landscapeCard, portraitCard)),
+        )
+        assertEquals(
+            Aspect.VERTICAL,
+            gridFeedAspect(Mode.DOUYIN, isVerticalMode = true, followTab, listOf(portraitCard)),
+        )
+        assertEquals(
+            Aspect.LANDSCAPE,
+            gridFeedAspect(Mode.DOUYIN, isVerticalMode = true, followTab, listOf(landscapeCard)),
+        )
     }
 }

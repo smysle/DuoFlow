@@ -136,11 +136,24 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		if !svc.LoggedIn() {
 			return FeedPage{}, ErrNeedLogin("登录哔哩哔哩后查看动态")
 		}
-		dp, derr := svc.DynamicVideos(ctx, bili.DynamicQuery{Offset: q.Cursor})
+		out.Filters = []FilterGroup{{
+			Key:   "type",
+			Label: "动态",
+			Options: []FilterOption{
+				{Value: "all", Label: "综合"},
+				{Value: "video", Label: "视频"},
+			},
+		}}
+		all := strings.TrimSpace(q.Filter.Get("type")) != "video"
+		dp, derr := svc.DynamicVideos(ctx, bili.DynamicQuery{
+			Offset:      q.Cursor,
+			All:         all,
+			IncludeText: all,
+		})
 		if derr != nil {
 			return FeedPage{}, derr
 		}
-		out.Items = b.videoCards(dp.Items)
+		out.Items = b.dynamicCards(dp.Items)
 		out.NextCursor, out.HasMore = dp.NextOffset, dp.HasMore && dp.NextOffset != ""
 		return out, nil
 	case biliChHot:
@@ -254,6 +267,211 @@ func (b *biliMode) mine(ctx context.Context, svc bili.Service) (FeedPage, error)
 		shelves = append(shelves, Shelf{ID: "fav", Title: favName, Aspect: Aspect16x9, Items: b.videoCards(favs)})
 	}
 	return FeedPage{Shelves: shelves}, nil
+}
+
+func (b *biliMode) dynamicCards(vs []bili.Video) []MediaCard {
+	out := make([]MediaCard, 0, len(vs))
+	for _, v := range vs {
+		if v.BVID != "" {
+			c := b.videoCard(v)
+			if c.Badge == "" && v.TName == "转发" {
+				c.Badge = "转发"
+			}
+			if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(v.Owner.Avatar)); avatar != "" {
+				c.Extra["authorAvatar"] = avatar
+			}
+			out = append(out, c)
+			continue
+		}
+		if c, ok := b.dynamicPostCard(v); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (b *biliMode) proxyBiliImages(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, u := range raw {
+		if proxied := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(u)); proxied != "" {
+			out = append(out, proxied)
+		}
+	}
+	return out
+}
+
+func biliDynamicTimeText(v bili.Video) (shortTime, fullTime string) {
+	if t := strings.TrimSpace(v.PubText); t != "" {
+		return t, t
+	}
+	if !v.PubDate.IsZero() {
+		return v.PubDate.Format("2006-01-02"), v.PubDate.Format("2006-01-02 15:04")
+	}
+	return "", ""
+}
+
+func (b *biliMode) dynamicPostCard(v bili.Video) (MediaCard, bool) {
+	post := v.Dynamic
+	postID := ""
+	if post != nil {
+		postID = strings.TrimSpace(post.ID)
+	}
+	if postID == "" {
+		postID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v.Link), "https://t.bilibili.com/"))
+	}
+	if postID == "" {
+		return MediaCard{}, false
+	}
+
+	kind := "word"
+	if post != nil && post.Kind != "" {
+		kind = post.Kind
+	} else if v.TName == "转发" {
+		kind = "forward"
+	} else if v.Cover != "" {
+		kind = "draw"
+	}
+
+	var pics, origPics []string
+	if post != nil {
+		pics = b.proxyBiliImages(post.Pictures)
+		origPics = b.proxyBiliImages(post.OrigPictures)
+	}
+	if len(pics) == 0 && len(origPics) == 0 && v.Cover != "" {
+		pics = b.proxyBiliImages([]string{v.Cover})
+	}
+
+	imageCount := len(pics)
+	if imageCount == 0 {
+		imageCount = len(origPics)
+	}
+
+	badge := "动态"
+	switch {
+	case kind == "forward" && imageCount > 1:
+		badge = fmt.Sprintf("转发 · %d图", imageCount)
+	case kind == "forward" && imageCount == 1:
+		badge = "转发图文"
+	case kind == "forward":
+		badge = "转发动态"
+	case imageCount > 1:
+		badge = fmt.Sprintf("图文 · %d图", imageCount)
+	case imageCount == 1:
+		badge = "图文"
+	}
+
+	shortTime, fullTime := biliDynamicTimeText(v)
+	var subParts []string
+	if name := strings.TrimSpace(v.Owner.Name); name != "" {
+		subParts = append(subParts, name)
+	}
+	if shortTime != "" {
+		subParts = append(subParts, shortTime)
+	}
+
+	cover := ""
+	if v.Cover != "" {
+		cover = b.e.ImageURL(ModeBili, bili.ResizeImageURL(bili.NormalizeImageURL(v.Cover), 640, 360))
+	}
+
+	text := strings.TrimSpace(v.Desc)
+	postTitle := ""
+	topic := ""
+	if post != nil {
+		postTitle = strings.TrimSpace(post.Title)
+		topic = strings.TrimSpace(post.Topic)
+		if t := strings.TrimSpace(post.Text); t != "" {
+			text = t
+		}
+	}
+	if text == "" && kind != "forward" {
+		text = strings.TrimSpace(v.Title)
+	}
+
+	extra := map[string]any{
+		"kind":        "dynamic",
+		"dynamicType": kind,
+		"dynamicId":   postID,
+	}
+	if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(v.Owner.Avatar)); avatar != "" {
+		extra["authorAvatar"] = avatar
+	}
+	if fullTime != "" {
+		extra["pubTime"] = fullTime
+	}
+	if postTitle != "" {
+		extra["postTitle"] = postTitle
+	}
+	if text != "" {
+		extra["text"] = text
+	}
+	if topic != "" {
+		extra["topic"] = topic
+	}
+	if len(pics) > 0 {
+		extra["images"] = pics
+	}
+	if link := strings.TrimSpace(v.Link); link != "" {
+		extra["link"] = link
+	}
+	if post != nil && kind == "forward" {
+		if ft := strings.TrimSpace(post.ForwardText); ft != "" {
+			extra["forwardText"] = ft
+		}
+		if name := strings.TrimSpace(post.OrigAuthor.Name); name != "" {
+			extra["origAuthor"] = name
+		}
+		if post.OrigAuthor.MID > 0 {
+			extra["origAuthorId"] = adaptID(post.OrigAuthor.MID)
+		}
+		if avatar := b.e.ImageURL(ModeBili, bili.NormalizeImageURL(post.OrigAuthor.Avatar)); avatar != "" {
+			extra["origAuthorAvatar"] = avatar
+		}
+		if ot := strings.TrimSpace(post.OrigTitle); ot != "" {
+			extra["origTitle"] = ot
+		}
+		if otxt := strings.TrimSpace(post.OrigText); otxt != "" {
+			extra["origText"] = otxt
+		}
+		if len(origPics) > 0 {
+			extra["origImages"] = origPics
+		}
+		if bvid := strings.TrimSpace(post.OrigBVID); bvid != "" {
+			extra["origBvid"] = bvid
+		}
+		if oc := b.e.ImageURL(ModeBili, bili.ResizeImageURL(bili.NormalizeImageURL(post.OrigCover), 640, 360)); oc != "" {
+			extra["origCover"] = oc
+		}
+	}
+
+	title := strings.TrimSpace(v.Title)
+	if title == "" {
+		switch kind {
+		case "forward":
+			title = "转发动态"
+		case "draw":
+			title = "图文动态"
+		default:
+			title = "文字动态"
+		}
+	}
+
+	return MediaCard{
+		Source:      ModeBili,
+		ID:          "dyn:" + postID,
+		Title:       title,
+		Subtitle:    strings.Join(subParts, " · "),
+		Author:      strings.TrimSpace(v.Owner.Name),
+		AuthorID:    adaptID(v.Owner.MID),
+		Cover:       cover,
+		CoverFormat: "auto",
+		Aspect:      Aspect16x9,
+		Badge:       badge,
+		Extra:       extra,
+	}, true
 }
 
 func (b *biliMode) videoCards(vs []bili.Video) []MediaCard {
@@ -522,7 +740,15 @@ func (b *biliMode) Comments(ctx context.Context, id, cursor string) (CommentPage
 		if err != nil {
 			return CommentPage{}, err
 		}
-		if len(s.Episodes) > 0 {
+		if t.ep > 0 {
+			for _, ep := range s.Episodes {
+				if ep.EPID == t.ep && ep.AID > 0 {
+					aid = ep.AID
+					break
+				}
+			}
+		}
+		if aid <= 0 && len(s.Episodes) > 0 {
 			aid = s.Episodes[0].AID
 		}
 	}

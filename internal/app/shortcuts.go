@@ -110,6 +110,7 @@ const (
 	actFQComments
 	actFQParaBubbles
 	actStealth
+	actGlobalPlay
 	actCount
 	actNone keyActionID = -1
 )
@@ -138,14 +139,19 @@ var keyActions = [actCount]keyAction{
 	actPlayPause:   {"playPause", scopePlayer, "播放/暂停", key1(ui.KeySpace), nil},
 	actSeekBack:    {"seekBack", scopePlayer, "后退 5 秒，按住连续后退", []keyCombo{{0, ui.KeyLeft}, {0, ui.KeyA}}, nil},
 	actSeekForward: {"seekForward", scopePlayer, "前进 5 秒，按住 2 倍速播放", []keyCombo{{0, ui.KeyRight}, {0, ui.KeyD}}, nil},
-	actClear:       {"clear", scopePlayer, "清屏", key1(ui.KeyJ), func(a *app, _ *slot) { a.setClear(!a.clear) }},
-	actFullscreen:  {"fullscreen", scopePlayer, "全屏", key1(ui.KeyH), func(a *app, _ *slot) { a.toggleFullScreen() }},
-	actTheater:     {"theater", scopePlayer, "网页全屏", key1(ui.KeyY), func(a *app, _ *slot) { a.toggleTheater() }},
-	actVolumeUp:    {"volumeUp", scopePlayer, "增大音量", []keyCombo{{ui.Shift, ui.KeyEqual}}, func(a *app, _ *slot) { a.nudgeVolume(0.1) }},
-	actVolumeDown:  {"volumeDown", scopePlayer, "减小音量", []keyCombo{{ui.Shift, ui.KeyMinus}}, func(a *app, _ *slot) { a.nudgeVolume(-0.1) }},
-	actSpeedUp:     {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), func(a *app, _ *slot) { a.nudgeSpeed(1) }},
-	actSpeedDown:   {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), func(a *app, _ *slot) { a.nudgeSpeed(-1) }},
-	actSpeedReset:  {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), func(a *app, _ *slot) { a.resetSpeed() }},
+	actClear: {"clear", scopePlayer, "清屏", key1(ui.KeyJ), func(a *app, _ *slot) {
+		a.setClear(!a.clear)
+		if a.clear {
+			a.biliCloseChapters()
+		}
+	}},
+	actFullscreen: {"fullscreen", scopePlayer, "全屏", key1(ui.KeyH), func(a *app, _ *slot) { a.toggleFullScreen() }},
+	actTheater:    {"theater", scopePlayer, "网页全屏", key1(ui.KeyY), func(a *app, _ *slot) { a.toggleTheater() }},
+	actVolumeUp:   {"volumeUp", scopePlayer, "增大音量", []keyCombo{{ui.Shift, ui.KeyEqual}}, func(a *app, _ *slot) { a.nudgeVolume(0.1) }},
+	actVolumeDown: {"volumeDown", scopePlayer, "减小音量", []keyCombo{{ui.Shift, ui.KeyMinus}}, func(a *app, _ *slot) { a.nudgeVolume(-0.1) }},
+	actSpeedUp:    {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), func(a *app, _ *slot) { a.nudgeSpeed(1) }},
+	actSpeedDown:  {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), func(a *app, _ *slot) { a.nudgeSpeed(-1) }},
+	actSpeedReset: {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), func(a *app, _ *slot) { a.resetSpeed() }},
 
 	actLike: {"like", scopeDouyin, "点赞", key1(ui.KeyZ), func(a *app, s *slot) {
 		if s.v.Live == nil {
@@ -249,8 +255,9 @@ var keyActions = [actCount]keyAction{
 	actSplit:     {"split", scopeWindow, "分屏：打开；主栏在播长视频时固定到分屏，否则退出分屏", key1(ui.KeyT), nil},
 
 	// None by default: a key taken system wide is taken from every app.
-	actBoss:    {"boss", scopeGlobal, "老板键", nil, nil},
-	actStealth: {"stealth", scopeGlobal, "隐身模式", nil, nil}, // #370
+	actBoss:       {"boss", scopeGlobal, "老板键", nil, nil},
+	actStealth:    {"stealth", scopeGlobal, "隐身模式", nil, nil},         // #370
+	actGlobalPlay: {"globalPlay", scopeGlobal, "全局播放 / 暂停", nil, nil}, // #531
 }
 
 // fixedKey is a key 快捷键 lists that cannot be bound elsewhere: one view
@@ -312,7 +319,7 @@ var keyGroups = []struct {
 		{pinKeyName, "窗口置顶"},
 		{seeThroughKeyName, "置顶窗口和小窗更不透明 / 更透明（会先置顶）"},
 		{zoomKeyName, "放大 / 缩小 / 还原界面"},
-	}, []keyActionID{actCycleMode, actSplit, actBoss, actStealth}},
+	}, []keyActionID{actCycleMode, actSplit, actBoss, actStealth, actGlobalPlay}},
 	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actAuthor, actFollow, actLater, actDownload, actAutoNext, actDanmaku, actNotInterested, actRecommend}},
 	{"本地视频", nil, []keyActionID{actLocalCategory, actLocalTrash}},
 	{"红果短剧", nil, []keyActionID{actHGComments, actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason, actHGDownload}},
@@ -640,8 +647,11 @@ func (a *app) recordKey(ev ui.InputEvent) {
 	}
 	if keyActions[r.id].scope == scopeGlobal && !globalKeyOK(k) {
 		r.note = "老板键在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
-		if r.id == actStealth {
+		switch r.id {
+		case actStealth:
 			r.note = "隐身模式在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
+		case actGlobalPlay:
+			r.note = "全局播放 / 暂停在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
 		}
 		return
 	}
@@ -689,16 +699,39 @@ func onArrow(c *ui.Context, arrow ui.Key, letters bool, f func()) {
 	}
 }
 
-// boostRate is what a held → plays at.
-const boostRate = 2
+// defaultBoostRate is what a held → plays at when unconfigured, and boostRates
+// are the selectable choices in 设置 → 播放 (#518).
+const defaultBoostRate = 2
 
-// boostHoldDelay is how long → must be held before entering boostRate,
+var boostRates = []float64{1.5, 2, 2.5, 3, 4}
+
+func normalizeBoostRate(r float64) float64 {
+	if slices.Contains(boostRates, r) {
+		return r
+	}
+	return defaultBoostRate
+}
+
+// boostRateValue returns the configured hold-forward playback speed, falling
+// back to defaultBoostRate when unset or outside boostRates.
+func (a *app) boostRateValue() float64 {
+	return normalizeBoostRate(a.settingsSave.boostRate)
+}
+
+func (a *app) setBoostRate(r float64) {
+	a.settingsSave.boostRate = normalizeBoostRate(r)
+	if a.fwd.boosted {
+		a.applyRate()
+	}
+}
+
+// boostHoldDelay is how long → must be held before entering boost playback,
 // independent of the OS keyboard repeat delay (#475).
 const boostHoldDelay = 300 * time.Millisecond
 
 // forward is a key of 前进 (→ or D by default) held: let go of before
-// boostHoldDelay, the video goes on 5 s; held past it, it plays at boostRate
-// until let go of, as Douyin's.
+// boostHoldDelay, the video goes on 5 s; held past it, it plays at the
+// configured boost rate until let go of, as Douyin's.
 type forward struct {
 	held, boosted bool
 	downAt        time.Time
@@ -712,11 +745,11 @@ func (a *app) rate() float64 {
 	return a.rateOf(a.mode)
 }
 
-// rateOf is what m's videos play at: its speed, or boostRate while → is held
-// over the mode showing, which the keys go to.
+// rateOf is what m's videos play at: its speed, or the configured boost rate
+// while → is held over the mode showing, which the keys go to.
 func (a *app) rateOf(m appMode) float64 {
 	if a.fwd.boosted && m == a.mode {
-		return boostRate
+		return a.boostRateValue()
 	}
 	return a.speedOf(m)
 }
@@ -952,14 +985,14 @@ func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
 	return nil
 }
 
-// boostBadge shows over the video while a held → plays it at boostRate.
+// boostBadge shows over the video while a held → plays it at the configured boost rate.
 func (a *app) boostBadge(c *ui.Context) {
 	if !a.fwd.boosted {
 		return
 	}
 	ui.Row(c.Key("boost")).Absolute().Top(18).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
 		ui.Row(c).Height(30).PaddingX(14).Radius(15).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
-			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", float64(boostRate)))).FontSize(13).FontWeight(600).TextColor(white)
+			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(13).FontWeight(600).TextColor(white)
 		})
 	})
 }

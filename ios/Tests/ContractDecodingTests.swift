@@ -124,6 +124,8 @@ final class ContractDecodingTests: XCTestCase {
         let settings = try decodeFixture(CoreSettings.self, key: "settings", from: fixtures)
         XCTAssertEqual(settings.preferredQuality, "1080P")
         XCTAssertFalse(settings.tvboxUseProxy)
+        XCTAssertTrue(settings.hideDouyinPicks)
+        XCTAssertEqual(settings.shortVideoScale, .fitCenter)
         XCTAssertTrue(settings.hiddenModes.contains(.tiktok))
         XCTAssertEqual(settings.danmakuBlock, ["剧透"])
 
@@ -342,9 +344,47 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(minimalSession.authorId, "")
         XCTAssertEqual(minimalSession.authorAvatar, "")
 
-        // 0.3.4 CoreSettings.tvboxUseProxy defaults to false when omitted.
+        // 0.3.4 CoreSettings.tvboxUseProxy & 0.3.7 hideDouyinPicks / shortVideoScale defaults when omitted.
         let emptySettings = try decoder.decode(CoreSettings.self, from: emptyObj)
         XCTAssertFalse(emptySettings.tvboxUseProxy)
+        XCTAssertFalse(emptySettings.hideDouyinPicks)
+        XCTAssertEqual(emptySettings.shortVideoScale, .fitCenter)
+
+        // 0.3.7 unknown VideoScaleMode string falls back safely to .fitCenter.
+        let unknownScaleSettings = try decoder.decode(
+            CoreSettings.self,
+            from: Data(#"{"shortVideoScale":"future_mode","hideDouyinPicks":true}"#.utf8)
+        )
+        XCTAssertEqual(unknownScaleSettings.shortVideoScale, .fitCenter)
+        XCTAssertTrue(unknownScaleSettings.hideDouyinPicks)
+
+        // 0.3.7 Hongguo reservation card helpers.
+        let onlineReservation = MediaCard(
+            source: .hongguo,
+            id: "series-99",
+            title: "已上线短剧",
+            extra: [
+                "isReservation": .bool(true),
+                "reservationOnline": .bool(true),
+                "subscribeItemId": .string("sub-item-42"),
+            ]
+        )
+        XCTAssertTrue(onlineReservation.isHongguoReservation)
+        XCTAssertTrue(onlineReservation.hongguoReservationOnline)
+        XCTAssertEqual(onlineReservation.hongguoSubscribeItemId, "sub-item-42")
+
+        let fallbackReservation = MediaCard(
+            source: .hongguo,
+            id: "reservation:item-77",
+            title: "待上线短剧",
+            extra: [
+                "isReservation": .bool(true),
+                "reservationOnly": .bool(true),
+            ]
+        )
+        XCTAssertTrue(fallbackReservation.isHongguoReservation)
+        XCTAssertFalse(fallbackReservation.hongguoReservationOnline)
+        XCTAssertEqual(fallbackReservation.hongguoSubscribeItemId, "item-77")
 
         // 0.3.4 SourceEntry.userAgent defaults to "" when omitted and decodes custom UA when present.
         let emptySourceEntry = try decoder.decode(SourceEntry.self, from: emptyObj)
@@ -399,9 +439,11 @@ final class ContractDecodingTests: XCTestCase {
         let originalSettings = CoreSettings(
             theme: "dark",
             oledBlack: true,
+            shortVideoScale: .fitTop,
             proxyUrl: "socks5://127.0.0.1:7891",
             tvboxUseProxy: true,
             skipLive: true,
+            hideDouyinPicks: true,
             autoNext: false,
             danmaku: true,
             danmakuDensity: 1.5,
@@ -423,9 +465,13 @@ final class ContractDecodingTests: XCTestCase {
         let settingsData = try encoder.encode(originalSettings)
         let rawSettings = try XCTUnwrap(JSONSerialization.jsonObject(with: settingsData) as? [String: Any])
         XCTAssertEqual(rawSettings["tvboxUseProxy"] as? Bool, true)
+        XCTAssertEqual(rawSettings["hideDouyinPicks"] as? Bool, true)
+        XCTAssertEqual(rawSettings["shortVideoScale"] as? String, "fit_top")
         let decodedSettings = try decoder.decode(CoreSettings.self, from: settingsData)
         XCTAssertEqual(decodedSettings, originalSettings)
         XCTAssertTrue(decodedSettings.tvboxUseProxy)
+        XCTAssertTrue(decodedSettings.hideDouyinPicks)
+        XCTAssertEqual(decodedSettings.shortVideoScale, .fitTop)
 
         let sourceInput = TVSourceInput(
             kind: "sub",
@@ -483,5 +529,232 @@ final class ContractDecodingTests: XCTestCase {
             XCTAssertEqual(decodedCfg, startConfig)
             XCTAssertEqual(decodedCfg.supportsAV1, av1Support)
         }
+    }
+
+    func testBiliDynamicPostDecodingAndPreviewHelpers() throws {
+        let decoder = JSONDecoder()
+
+        let wordJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9001",
+            "title": "晚安各位",
+            "subtitle": "小张 · 1小时前",
+            "author": "小张",
+            "authorId": "1001",
+            "badge": "动态",
+            "extra": {
+                "kind": "dynamic",
+                "dynamicType": "word",
+                "dynamicId": "9001",
+                "text": "今天写完代码早点休息",
+                "topic": "日常打卡",
+                "link": "https://t.bilibili.com/9001"
+            }
+        }
+        """
+        let wordCard = try decoder.decode(MediaCard.self, from: Data(wordJSON.utf8))
+        XCTAssertTrue(wordCard.isDynamicPostCard)
+        let wordPost = try XCTUnwrap(wordCard.biliDynamicPost)
+        XCTAssertEqual(wordPost.dynamicId, "9001")
+        XCTAssertEqual(wordPost.dynamicType, "word")
+        XCTAssertEqual(wordPost.kindLabel, "文字动态")
+        XCTAssertEqual(wordPost.pubTime, "1小时前")
+        XCTAssertEqual(wordPost.topic, "日常打卡")
+        XCTAssertTrue(wordPost.allImages.isEmpty)
+        XCTAssertFalse(wordPost.hasQuotedOriginal)
+        XCTAssertNil(wordPost.origVideoCard)
+        XCTAssertEqual(wordPost.cardPreviewText(fallbackTitle: wordCard.title), "今天写完代码早点休息")
+
+        let forwardJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9002",
+            "title": "转发动态",
+            "author": "转发君",
+            "extra": {
+                "kind": "dynamic",
+                "dynamicType": "forward",
+                "dynamicId": "9002",
+                "pubTime": "2026-12-11 18:00",
+                "forwardText": "这个视频太实用了",
+                "origAuthor": "技术UP",
+                "origAuthorId": "2002",
+                "origTitle": "SwiftUI 实战技巧",
+                "origBvid": "BV1xx411c7mD",
+                "origCover": "http://127.0.0.1:43210/api/v1/image?u=cover",
+                "origImages": ["http://127.0.0.1:43210/api/v1/image?u=1", "http://127.0.0.1:43210/api/v1/image?u=2"]
+            }
+        }
+        """
+        let forwardCard = try decoder.decode(MediaCard.self, from: Data(forwardJSON.utf8))
+        let forwardPost = try XCTUnwrap(forwardCard.biliDynamicPost)
+        XCTAssertTrue(forwardPost.isForward)
+        XCTAssertTrue(forwardPost.hasQuotedOriginal)
+        XCTAssertEqual(forwardPost.kindLabel, "转发图文")
+        XCTAssertEqual(forwardPost.allImages.count, 2)
+        XCTAssertEqual(forwardPost.cardPreviewText(fallbackTitle: forwardCard.title), "这个视频太实用了\n@技术UP：SwiftUI 实战技巧")
+        let origVideo = try XCTUnwrap(forwardPost.origVideoCard)
+        XCTAssertEqual(origVideo.source, .bili)
+        XCTAssertEqual(origVideo.id, "BV1xx411c7mD")
+        XCTAssertEqual(origVideo.title, "SwiftUI 实战技巧")
+        XCTAssertEqual(origVideo.author, "技术UP")
+        XCTAssertEqual(origVideo.cover, "http://127.0.0.1:43210/api/v1/image?u=cover")
+
+        // Non-dynamic card must NOT parse as a Bilibili dynamic post.
+        let regularVideoJSON = """
+        {
+            "source": "bili",
+            "id": "BV1regular99",
+            "title": "普通视频",
+            "cover": "http://127.0.0.1:43210/api/v1/image?u=vid"
+        }
+        """
+        let regularCard = try decoder.decode(MediaCard.self, from: Data(regularVideoJSON.utf8))
+        XCTAssertFalse(regularCard.isDynamicPostCard)
+        XCTAssertNil(regularCard.biliDynamicPost)
+
+        // Draw dynamic post with explicit images + postTitle fallback preview.
+        let drawJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9003",
+            "title": "",
+            "author": "摄影君",
+            "extra": {
+                "kind": "dynamic",
+                "dynamicType": "draw",
+                "postTitle": "周末胶片扫街",
+                "images": ["  https://img.example/1.jpg  ", "", "   ", "https://img.example/2.jpg"]
+            }
+        }
+        """
+        let drawCard = try decoder.decode(MediaCard.self, from: Data(drawJSON.utf8))
+        let drawPost = try XCTUnwrap(drawCard.biliDynamicPost)
+        XCTAssertEqual(drawPost.dynamicId, "9003")
+        XCTAssertEqual(drawPost.dynamicType, "draw")
+        XCTAssertEqual(drawPost.kindLabel, "图文动态")
+        XCTAssertEqual(drawPost.images, ["https://img.example/1.jpg", "https://img.example/2.jpg"])
+        XCTAssertEqual(drawPost.allImages, ["https://img.example/1.jpg", "https://img.example/2.jpg"])
+        XCTAssertEqual(drawPost.cardPreviewText(fallbackTitle: "兜底标题"), "周末胶片扫街")
+
+        // Omitted dynamicType + omitted images falls back to `card.cover` and infers `draw` (`图文动态`).
+        let drawFallbackJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9004",
+            "title": "封面图文",
+            "cover": "  https://img.example/cover.jpg  ",
+            "extra": {
+                "kind": "dynamic"
+            }
+        }
+        """
+        let drawFallbackCard = try decoder.decode(MediaCard.self, from: Data(drawFallbackJSON.utf8))
+        let drawFallbackPost = try XCTUnwrap(drawFallbackCard.biliDynamicPost)
+        XCTAssertEqual(drawFallbackPost.dynamicId, "9004")
+        XCTAssertEqual(drawFallbackPost.dynamicType, "draw")
+        XCTAssertEqual(drawFallbackPost.kindLabel, "图文动态")
+        XCTAssertEqual(drawFallbackPost.images, ["https://img.example/cover.jpg"])
+        XCTAssertEqual(drawFallbackPost.allImages, ["https://img.example/cover.jpg"])
+        XCTAssertEqual(drawFallbackPost.cardPreviewText(fallbackTitle: drawFallbackCard.title), "封面图文")
+
+        // Forward post without `origImages`: `card.cover` must NOT be absorbed into `images`,
+        // and `origText` takes precedence over `origTitle` in `cardPreviewText`.
+        let forwardNoImagesJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9005",
+            "title": "转发占位标题",
+            "cover": "https://img.example/should-not-absorb.jpg",
+            "author": "转发者",
+            "extra": {
+                "kind": "dynamic",
+                "dynamicType": "forward",
+                "forwardText": "推荐看看",
+                "origAuthor": "原作者",
+                "origTitle": "原动态标题",
+                "origText": "原动态正文优先展示"
+            }
+        }
+        """
+        let forwardNoImagesCard = try decoder.decode(MediaCard.self, from: Data(forwardNoImagesJSON.utf8))
+        let forwardNoImagesPost = try XCTUnwrap(forwardNoImagesCard.biliDynamicPost)
+        XCTAssertTrue(forwardNoImagesPost.isForward)
+        XCTAssertTrue(forwardNoImagesPost.images.isEmpty)
+        XCTAssertTrue(forwardNoImagesPost.origImages.isEmpty)
+        XCTAssertTrue(forwardNoImagesPost.allImages.isEmpty)
+        XCTAssertEqual(forwardNoImagesPost.kindLabel, "转发动态")
+        XCTAssertTrue(forwardNoImagesPost.hasQuotedOriginal)
+        XCTAssertNil(forwardNoImagesPost.origVideoCard)
+        XCTAssertEqual(
+            forwardNoImagesPost.cardPreviewText(fallbackTitle: forwardNoImagesCard.title),
+            "推荐看看\n@原作者：原动态正文优先展示"
+        )
+
+        // Forward post where `origText` is empty falls back to `origTitle` (and omits `@author` when absent).
+        let forwardTitleOnlyJSON = """
+        {
+            "source": "bili",
+            "id": "dyn:9006",
+            "title": "转发占位",
+            "extra": {
+                "kind": "dynamic",
+                "dynamicType": "forward",
+                "forwardText": "收藏备用",
+                "origTitle": "仅标题原动态"
+            }
+        }
+        """
+        let forwardTitleOnlyCard = try decoder.decode(MediaCard.self, from: Data(forwardTitleOnlyJSON.utf8))
+        let forwardTitleOnlyPost = try XCTUnwrap(forwardTitleOnlyCard.biliDynamicPost)
+        XCTAssertEqual(
+            forwardTitleOnlyPost.cardPreviewText(fallbackTitle: forwardTitleOnlyCard.title),
+            "收藏备用\n仅标题原动态"
+        )
+
+        // Author containing `" · "` still extracts trailing publish time, and `allImages` merges
+        // `images` + `origImages` in order without duplicating shared URLs.
+        let compoundAuthorCard = MediaCard(
+            source: .bili,
+            id: "dyn:9007",
+            title: "合集转发",
+            subtitle: "A · B 工作室 · 2小时前",
+            author: "A · B 工作室",
+            extra: [
+                "kind": .string("dynamic"),
+                "dynamicType": .string("forward"),
+                "images": .array([.string("https://img.example/1.jpg"), .string("https://img.example/shared.jpg")]),
+                "origImages": .array([.string("https://img.example/shared.jpg"), .string("https://img.example/2.jpg")]),
+            ]
+        )
+        let compoundPost = try XCTUnwrap(compoundAuthorCard.biliDynamicPost)
+        XCTAssertEqual(compoundPost.pubTime, "2小时前")
+        XCTAssertEqual(
+            compoundPost.allImages,
+            ["https://img.example/1.jpg", "https://img.example/shared.jpg", "https://img.example/2.jpg"]
+        )
+    }
+
+    func testAnyCodableValueStringArrayValueTrimmingAndFiltering() {
+        let mixed = AnyCodableValue.array([
+            .string("  https://img.example/a.jpg \n"),
+            .string("   "),
+            .string(""),
+            .int(42),
+            .bool(true),
+            .null,
+            .object(["k": .string("v")]),
+            .array([.string("nested")]),
+            .string("\thttps://img.example/b.jpg\t"),
+        ])
+        XCTAssertEqual(
+            mixed.stringArrayValue,
+            ["https://img.example/a.jpg", "42", "true", "https://img.example/b.jpg"]
+        )
+        XCTAssertEqual(AnyCodableValue.array([]).stringArrayValue, [])
+        XCTAssertNil(AnyCodableValue.string("not-an-array").stringArrayValue)
+        XCTAssertNil(AnyCodableValue.int(7).stringArrayValue)
+        XCTAssertNil(AnyCodableValue.null.stringArrayValue)
     }
 }

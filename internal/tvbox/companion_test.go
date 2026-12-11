@@ -269,7 +269,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 	}
 	call := fake.lastCall("homeContent")
 	if call["siteKey"] != "wogg" || call["api"] != "csp_Wogg" || call["ext"] != `{"a":1}` || call["jar"] != spiderSite.Jar ||
-		call["filter"] != "true" || call["rpcId"] == "" || call["timeoutMs"] != "25000" {
+		call["filter"] != "true" || call["rpcId"] == "" || call["timeoutMs"] != "90000" {
 		t.Fatalf("homeContent request = %v", call)
 	}
 	if fake.lastCall("homeVideoContent") == nil {
@@ -280,7 +280,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || !page.HasMore || page.PageCount != 3 {
 		t.Fatalf("category = %+v, %v", page, err)
 	}
-	if call := fake.lastCall("categoryContent"); call["tid"] != "1" || call["pg"] != "2" || call["filter"] != "true" || call["extend"] != `{"year":"2024"}` {
+	if call := fake.lastCall("categoryContent"); call["tid"] != "1" || call["pg"] != "2" || call["filter"] != "true" || call["extend"] != `{"year":"2024"}` || call["timeoutMs"] != "25000" {
 		t.Fatalf("categoryContent request = %v", call)
 	}
 
@@ -307,7 +307,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 		len(play.Subs) != 1 || play.Subs[0].Name != "中字" {
 		t.Fatalf("play = %+v", play)
 	}
-	if call := fake.lastCall("playerContent"); call["flag"] != "夸克" || call["id"] != "ep1" {
+	if call := fake.lastCall("playerContent"); call["flag"] != "夸克" || call["id"] != "ep1" || call["timeoutMs"] != "45000" {
 		t.Fatalf("playerContent request = %v", call)
 	}
 
@@ -936,6 +936,168 @@ func TestCompanionLaunchFailures(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("hung process was not stopped promptly: %v", time.Since(start))
+	}
+}
+
+func TestCompanionPendingInitRetry(t *testing.T) {
+	oldDelay := spiderPendingRetryDelay
+	spiderPendingRetryDelay = time.Millisecond
+	t.Cleanup(func() { spiderPendingRetryDelay = oldDelay })
+
+	var mu sync.Mutex
+	var calls []map[string]string
+	failUntil := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			io.WriteString(w, `{"status":"ok","version":"1.0.0","javaVersion":"21.0.13","port":1}`)
+		case "/spider/call":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			calls = append(calls, body)
+			n := len(calls)
+			limit := failUntil
+			mu.Unlock()
+			if body["siteKey"] == "callerr" {
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"V2 error 4612"}`)
+				return
+			}
+			if n <= limit {
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"code":-1,"stage":"init","error":"站点暂不可用","detail":"站点组件尚未就绪，请稍后重试"}`)
+				return
+			}
+			io.WriteString(w, okData(`{"class":[{"type_id":"db_trend","type_name":"综合热榜"}],"list":[{"vod_id":"1","vod_name":"测试片"}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := newCompanionClient(t, Config{})
+	c.ConfigureCompanion("", "", srv.URL)
+	ctx := context.Background()
+
+	// Succeeds on the second attempt with a fresh rpcId after transient pending init.
+	moyu := Site{Key: "Douban", Name: "片单", Type: SiteSpider, API: "csp_PianDan"}
+	home, err := c.Home(ctx, moyu)
+	if err != nil {
+		t.Fatalf("Home after pending init failed: %v", err)
+	}
+	if len(home.Categories) != 1 || home.Categories[0].ID != "db_trend" {
+		t.Fatalf("home = %+v", home)
+	}
+	mu.Lock()
+	if len(calls) != 2 || calls[0]["rpcId"] == calls[1]["rpcId"] {
+		t.Fatalf("expected 2 attempts with distinct rpcIds, got %v", calls)
+	}
+	calls = nil
+	failUntil = 10
+	mu.Unlock()
+
+	// Exhausting retries surfaces the pending-init error instead of looping forever.
+	if _, err := c.Home(ctx, moyu); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
+		t.Fatalf("exhausted retry err = %v", err)
+	}
+	mu.Lock()
+	if len(calls) != 1+spiderPendingMaxRetries {
+		t.Fatalf("exhausted attempts = %d, want %d", len(calls), 1+spiderPendingMaxRetries)
+	}
+	calls = nil
+	mu.Unlock()
+
+	// Non-init errors and playerContent must not retry.
+	if _, err := c.Home(ctx, Site{Key: "callerr", Name: "摆烂", Type: SiteSpider, API: "csp_App88"}); err == nil || !strings.Contains(err.Error(), "V2 error 4612") {
+		t.Fatalf("non-init err = %v", err)
+	}
+	if _, err := c.Play(ctx, moyu, "f", "1"); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
+		t.Fatalf("play pending err = %v", err)
+	}
+	mu.Lock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 1 call each for callerr + play, got %d", len(calls))
+	}
+	calls = nil
+	mu.Unlock()
+
+	// A caller deadline too tight to sleep returns the spider error instead of DeadlineExceeded.
+	spiderPendingRetryDelay = 2 * time.Second
+	tightCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if _, err := c.Home(tightCtx, moyu); err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "尚未就绪") {
+		t.Fatalf("tight deadline err = %v", err)
+	}
+}
+
+func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
+	profile := t.TempDir()
+	engine := filepath.Join(profile, "engine")
+	writeFile(t, filepath.Join(engine, companionJar), "jar")
+	writeFile(t, filepath.Join(engine, "SOURCE.txt"),
+		"MyTV Android source engine, built from margbug01/xiugou-tv v1.3.1 (GPL-3.0).\n")
+	java := writeExec(t, filepath.Join(t.TempDir(), "java"), "#!/bin/sh\n")
+
+	c := newCompanionClient(t, Config{ProfileDir: profile})
+	st := c.ConfigureCompanion("", java, "")
+	if st.PackageVersion != "1.3.1" {
+		t.Fatalf("PackageVersion = %q, want 1.3.1", st.PackageVersion)
+	}
+
+	if CompareEngineVersion("1.3.3", "1.3.1") <= 0 ||
+		CompareEngineVersion("v1.3.3", "1.3.3") != 0 ||
+		CompareEngineVersion("1.3.1", "1.3.10") >= 0 {
+		t.Fatal("CompareEngineVersion ordering failed")
+	}
+
+	// Manifest version is exposed via CompanionLatestVersion.
+	pkg := buildZip(t, map[string]string{companionJar: engineTestJar(t, "v133")})
+	sum := sha256.Sum256(pkg)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"version":"1.3.3","packages":{%q:{"url":"http://%s/engine.zip","sha256":%q}}}`,
+			runtime.GOOS+"-"+runtime.GOARCH, r.Host, hex.EncodeToString(sum[:]))
+	}))
+	defer srv.Close()
+	oldManifest := engineManifestURL
+	engineManifestURL = srv.URL
+	defer func() { engineManifestURL = oldManifest }()
+
+	latest, err := c.CompanionLatestVersion(context.Background())
+	if err != nil || latest != "1.3.3" {
+		t.Fatalf("CompanionLatestVersion = %q, %v", latest, err)
+	}
+
+	// Stale-engine bytecode/bridge errors guide local-engine users to 更新引擎.
+	site := Site{Key: "天堂", Name: "天堂 • APP", Type: SiteSpider, API: "csp_AppDrama"}
+	cfe := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "instantiate",
+		Error:  "站点暂不可用",
+		Detail: "com.github.catvod.spider.AppDrama: java.lang.ClassFormatError: Method getDefaultInstanceForType in class com/google/protobuf/MessageOrBuilder has illegal modifiers: 0x1041",
+	}
+	err = spiderError(site, "homeContent", cfe, true, "1.3.1")
+	if !strings.Contains(err.Error(), "v1.3.1") || !strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("ClassFormatError local hint = %v", err)
+	}
+	if extErr := spiderError(site, "homeContent", cfe, false, ""); strings.Contains(extErr.Error(), "更新引擎") {
+		t.Fatalf("external engine should not suggest local 更新引擎: %v", extErr)
+	}
+	missingAndroid := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "call",
+		Error:  "站点暂不可用",
+		Detail: "java.lang.NoClassDefFoundError: android/view/ViewTreeObserver$OnDrawListener",
+	}
+	if err := spiderError(site, "playerContent", missingAndroid, true, ""); !strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("missing android class hint = %v", err)
+	}
+	netErr := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "call",
+		Error:  "站点暂不可用",
+		Detail: "java.net.ConnectException: Connection refused",
+	}
+	if err := spiderError(site, "homeContent", netErr, true, "1.3.1"); strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("network error should not suggest 更新引擎: %v", err)
 	}
 }
 

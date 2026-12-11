@@ -110,8 +110,14 @@ class ShortStageTest {
         pb.onFirstFrameRendered()
         assertFalse(pb.renderedFirstFrame)
 
-        // v1 resolves and prepares: cover stays opaque until ExoPlayer draws frame 1.
-        pb.applyOpenedState(session("v1"), request("v1"), startAtSec = 0, origin = card1)
+        // v1 resolves without stream dimensions (aspect = 0f): vertical aspect is preserved until frame 1.
+        pb.applyOpenedState(
+            PlaySession(sessionId = "s-v1-0", source = Mode.DOUYIN, id = "v1", streamUrl = "http://127.0.0.1/v1.mp4", isVertical = true, aspectRatio = 0f),
+            request("v1"),
+            startAtSec = 0,
+            origin = card1,
+        )
+        assertEquals(Aspect.VERTICAL.ratio, pb.videoAspect, 0.001f)
         assertFalse(pb.switching)
         assertFalse(pb.renderedFirstFrame)
         assertEquals(

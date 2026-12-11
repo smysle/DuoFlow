@@ -1073,6 +1073,7 @@ public struct DanmakuOverlay: View {
     public let topInset: CGFloat
     public let videoAspectRatio: CGFloat?
     public let videoGravity: AVLayerVideoGravity
+    public var customVideoRect: CGRect?
     public var safeAreaInsets: EdgeInsets
     public let timeProvider: () -> Double
 
@@ -1086,6 +1087,7 @@ public struct DanmakuOverlay: View {
         topInset: CGFloat = 12,
         videoAspectRatio: CGFloat? = nil,
         videoGravity: AVLayerVideoGravity = .resizeAspect,
+        customVideoRect: CGRect? = nil,
         safeAreaInsets: EdgeInsets = EdgeInsets(),
         timeProvider: @escaping () -> Double
     ) {
@@ -1098,6 +1100,7 @@ public struct DanmakuOverlay: View {
         self.topInset = topInset
         self.videoAspectRatio = videoAspectRatio
         self.videoGravity = videoGravity
+        self.customVideoRect = customVideoRect
         self.safeAreaInsets = safeAreaInsets
         self.timeProvider = timeProvider
     }
@@ -1114,7 +1117,7 @@ public struct DanmakuOverlay: View {
                     _ = revision
                     guard size.width > 0, size.height > 0 else { return }
 
-                    let videoRect = Self.fittedVideoRect(
+                    let videoRect = customVideoRect ?? Self.fittedVideoRect(
                         in: size,
                         videoAspectRatio: videoAspectRatio,
                         videoGravity: videoGravity

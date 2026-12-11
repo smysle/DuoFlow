@@ -875,12 +875,14 @@ func TestControlBar(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.theater || tt.HasText("精选") || a.paused {
-		t.Fatalf("网页全屏: theater %v, %q", a.theater, tt.Texts())
+	_, settingsShown := tt.Find("设置")
+	if !a.theater || railButton(t, tt, "精选").W > 0 || settingsShown || a.paused {
+		t.Fatalf("网页全屏: theater %v, dock %+v, settings %v, %q", a.theater, railButton(t, tt, "精选"), settingsShown, tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if a.theater || !tt.HasText("精选") || len(a.pages) != 1 {
+	_, settingsBack := tt.Find("设置")
+	if a.theater || railButton(t, tt, "精选").W == 0 || !settingsBack || len(a.pages) != 1 {
 		t.Fatal("Escape did not leave 网页全屏, or left the page")
 	}
 	a.setSpeed(a.mode, 1)

@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/fq"
+	"douyin/internal/hg"
 )
 
 const (
@@ -324,13 +325,32 @@ func (a *app) fqShelfView(c *ui.Context, f *fqApp) {
 
 	ui.Row(c.Key("fq-shelf-hdr")).Padding(10, inset+barGutter, 10, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("我的书架")).FontSize(20).FontWeight(700).TextColor(pal.strong).SingleLine()
+		novelsLabel := "小说"
 		if len(f.shelf) > 0 {
-			ui.Row(c).Height(22).PaddingX(8).Radius(11).AlignItems(ui.Center).Background(pal.hover).Children(func() {
-				ui.Text(c, tl(fmt.Sprintf("%d 本", len(f.shelf)))).FontSize(11.5).FontWeight(600).TextColor(pal.muted).SingleLine()
-			})
+			novelsLabel = fmt.Sprintf("小说 (%d)", len(f.shelf))
 		}
+		comicsLabel := "漫剧"
+		if len(f.videoFavs) > 0 {
+			comicsLabel = fmt.Sprintf("漫剧 (%d)", len(f.videoFavs))
+		}
+		ui.Row(c.Key("fq-shelf-tabs")).Gap(6).AlignItems(ui.Center).Children(func() {
+			if fqFilterChip(c, "fq-shelf-tab-novels", novelsLabel, f.shelfTab == fqShelfNovels, false).Clicked() {
+				f.shelfTab = fqShelfNovels
+			}
+			if fqFilterChip(c, "fq-shelf-tab-comics", comicsLabel, f.shelfTab == fqShelfComics, false).Clicked() {
+				f.shelfTab = fqShelfComics
+				a.fqMaybeAutoSyncShelf(true)
+				a.fqMaybeHydrateVideoFavorites(f)
+			}
+		})
 		ui.Spacer(c)
 		a.fqShelfSyncHeaderControls(c, f)
+		if f.shelfTab == fqShelfComics {
+			if fqActionPill(c, "fq-shelf-hg-comics", iconDrama, "去红果看漫剧", false).Clicked() {
+				a.fqOpenHongguoComics()
+			}
+			return
+		}
 		if fqActionPill(c, "fq-shelf-import", fqIconImport, "导入", false).Tooltip(tl("导入书架备份")).Clicked() {
 			a.fqImportShelfAction()
 		}
@@ -343,6 +363,11 @@ func (a *app) fqShelfView(c *ui.Context, f *fqApp) {
 	})
 
 	a.fqShelfSyncBanner(c, f, inset)
+
+	if f.shelfTab == fqShelfComics {
+		a.fqVideoShelfView(c, f, winW, inset)
+		return
+	}
 
 	if len(f.shelf) == 0 {
 		ui.Column(c.Key("fq-shelf-empty")).Grow(1).Center().Gap(12).Padding(32).Children(func() {
@@ -469,6 +494,152 @@ func (a *app) fqShelfCard(c *ui.Context, f *fqApp, it fq.ShelfItem) ui.Element {
 		})
 	})
 	return wrap
+}
+
+func (a *app) fqVideoShelfView(c *ui.Context, f *fqApp, winW, inset float32) {
+	a.fqMaybeAutoSyncShelf(false)
+	a.fqMaybeHydrateVideoFavorites(f)
+
+	if len(f.videoFavs) == 0 {
+		signedIn := f.authStatus.Authenticated && !f.authStatus.Expired
+		ui.Column(c.Key("fq-video-shelf-empty")).Grow(1).Center().Gap(12).Padding(32).Children(func() {
+			ui.Box(c).Size(64, 64).Radius(20).Center().Background(pal.accent.Alpha(0.12)).Children(func() {
+				ui.Icon(c, iconDrama).Size(28, 28).TextColor(pal.accent)
+			})
+			switch {
+			case !signedIn:
+				ui.Text(c, tl("登录番茄小说账号后可同步云端漫剧收藏")).FontSize(15).FontWeight(600).TextColor(pal.strong).TextAlign(ui.Center)
+				cta := ui.ButtonBase(c.Key("fq-video-shelf-login")).Row().Height(36).PaddingX(18).Gap(7).Radius(18).
+					AlignItems(ui.Center).FocusRing(false).Background(pal.accent).Label(tl("登录账号"))
+				if cta.Hovered() {
+					cta.Opacity(0.92)
+				}
+				cta.Children(func() {
+					ui.Text(c, tl("登录账号")).FontSize(13.5).FontWeight(600).TextColor(white).SingleLine()
+				})
+				if cta.Clicked() {
+					a.fqOpenAuthDialog()
+				}
+			case f.shelfSync.syncing:
+				ui.Text(c, tl("正在同步番茄漫剧收藏…")).FontSize(14).TextColor(pal.muted).TextAlign(ui.Center)
+			default:
+				ui.Text(c, tl("暂无番茄漫剧收藏")).FontSize(16).FontWeight(700).TextColor(pal.strong).TextAlign(ui.Center)
+				cta := ui.ButtonBase(c.Key("fq-video-shelf-hg")).Row().Height(36).PaddingX(18).Gap(7).Radius(18).
+					AlignItems(ui.Center).FocusRing(false).Background(pal.accent).Label(tl("去红果看漫剧"))
+				if cta.Hovered() {
+					cta.Opacity(0.92)
+				}
+				cta.Children(func() {
+					ui.Icon(c, iconDrama).Size(15, 15).TextColor(white)
+					ui.Text(c, tl("去红果看漫剧")).FontSize(13.5).FontWeight(600).TextColor(white).SingleLine()
+				})
+				if cta.Clicked() {
+					a.fqOpenHongguoComics()
+				}
+			}
+		})
+		return
+	}
+
+	favs := f.videoFavs
+	cols := fqPosterCols(winW, inset)
+	nRows := (len(favs) + cols - 1) / cols
+	f.videoShelfList.KeepOffset = true
+	f.videoShelfList.Key = func(row int) any { return fmt.Sprintf("vshelf:%d:%d", cols, row) }
+	ui.List(c.Key("fq-video-shelf-grid"), &f.videoShelfList, nRows, func(row int) {
+		start := row * cols
+		ui.Row(c).Padding(4, inset+barGutter, 20, inset).Gap(fqCardGap).AlignItems(ui.Start).Children(func() {
+			for j := range cols {
+				idx := start + j
+				if idx < len(favs) {
+					vf := favs[idx]
+					a.fqVideoShelfCard(c.Key("vsc:"+vf.SeriesID), f, vf).Grow(1).Basis(0).MinWidth(0)
+				} else {
+					ui.Box(c).Grow(1).Basis(0).MinWidth(0)
+				}
+			}
+		})
+	}).Grow(1)
+}
+
+func (a *app) fqVideoShelfCard(c *ui.Context, f *fqApp, vf fq.CloudVideoFavorite) ui.Element {
+	h := a.hg
+	if h == nil && strings.TrimSpace(vf.CoverURL) != "" {
+		h = a.ensureHG()
+	}
+	var progress hg.WatchEntry
+	if h != nil {
+		progress, _ = hgMergedProgress(h, vf.SeriesID)
+	}
+	title := fqFirstNonEmpty(vf.Title, vf.SeriesID)
+	hasProgress := progress.EpisodeIndex > 0
+
+	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(6)
+	wrap.Children(func() {
+		open := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).
+			Gap(7).FocusRing(false).Label(rawStr(title))
+		hovered := open.Hovered()
+		open.Children(func() {
+			cover := ui.Box(c).AspectRatio(2.0/3.0).Radius(10).Clip().Background(pal.well).
+				Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder)).
+				AnimatePose(ui.Pose{Y: onOff(hovered, float32(-2), 0)}, ui.Snappy)
+			if hovered {
+				cover.Shadow(0, 10, 24, -8, pal.cardShadow)
+			}
+			cover.Children(func() {
+				a.fqVideoCoverImage(c, f, h, vf.CoverURL, vf.Title, coverEdge)
+				kindLabel := onOff(vf.IsComic(), "漫剧", "短剧")
+				ui.Box(c).Absolute().Top(6).Left(6).Padding(2, 6).Radius(5).Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
+					ui.Text(c, tl(kindLabel)).FontSize(9.5).FontWeight(600).TextColor(white).SingleLine()
+				})
+				badge := "番茄收藏"
+				switch {
+				case hasProgress:
+					badge = fmt.Sprintf("看到第 %d 集", progress.EpisodeIndex)
+				case vf.EpisodeCount > 0:
+					badge = fmt.Sprintf("共 %d 集", vf.EpisodeCount)
+				}
+				ui.Row(c).Absolute().Left(0).Right(0).Bottom(0).Padding(24, 8, 7, 8).Gap(4).AlignItems(ui.Center).
+					Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.80), 180).Children(func() {
+					ui.Text(c, tl(badge)).FontSize(10.5).FontWeight(600).TextColor(white).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+				})
+			})
+			rawText(c, title).FontSize(13.5).FontWeight(600).LineHeight(1.32).
+				TextColor(onOff(hovered, pal.accent, pal.text)).MaxLines(2)
+		})
+		if open.Clicked() {
+			a.fqOpenVideoInHongguo(vf, false)
+		}
+
+		ctaLabel := onOff(hasProgress, "继续观看", "去红果观看")
+		btn := ui.ButtonBase(c.Key("watch")).Row().Height(26).PaddingX(10).Radius(7).FillWidth().Center().
+			FocusRing(false).Label(tl(ctaLabel))
+		btn.Background(onOff(btn.Hovered(), pal.accent.Alpha(0.20), pal.accent.Alpha(0.11)))
+		btn.Children(func() {
+			ui.Text(c, tl(ctaLabel)).FontSize(11.5).FontWeight(600).TextColor(pal.accent).SingleLine()
+		})
+		if btn.Clicked() {
+			a.fqOpenVideoInHongguo(vf, hasProgress)
+		}
+	})
+	return wrap
+}
+
+func (a *app) fqVideoCoverImage(c *ui.Context, f *fqApp, h *hgApp, coverURL, title string, maxEdge int) {
+	if strings.TrimSpace(coverURL) != "" {
+		if h == nil {
+			h = a.ensureHG()
+		}
+		if h != nil && h.img != nil {
+			if bmp := h.img.getSized(coverURL, maxEdge); bmp != nil {
+				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+				return
+			}
+			fqCoverPlaceholder(c, title)
+			return
+		}
+	}
+	a.fqCoverImage(c, f, coverURL, title, maxEdge)
 }
 
 // --- 书城 (Bookmall) ---
@@ -1389,6 +1560,10 @@ func (a *app) fqCoverImage(c *ui.Context, f *fqApp, coverURL, title string, maxE
 			return
 		}
 	}
+	fqCoverPlaceholder(c, title)
+}
+
+func fqCoverPlaceholder(c *ui.Context, title string) {
 	ui.Column(c).Fill().Center().Gap(4).Padding(8).Children(func() {
 		ui.Icon(c, fqIconBook).Size(22, 22).TextColor(pal.faint)
 		if t := strings.TrimSpace(title); t != "" {

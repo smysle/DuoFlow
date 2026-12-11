@@ -2,6 +2,8 @@ package dev.margbug.mydouyin.tv.ui.theme
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -11,8 +13,32 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Typography
 import androidx.tv.material3.darkColorScheme
+import androidx.tv.material3.lightColorScheme
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+
+/** User-selectable app appearance mode (#561); dark stays default for TV dark-room viewing. */
+enum class AppThemeMode(val id: String, val label: String) {
+    DARK("dark", "深色"),
+    LIGHT("light", "浅色"),
+    SYSTEM("system", "跟随系统");
+
+    fun isDark(systemDark: Boolean): Boolean = when (this) {
+        DARK -> true
+        LIGHT -> false
+        SYSTEM -> systemDark
+    }
+
+    companion object {
+        val DEFAULT = DARK
+
+        fun fromId(id: String?): AppThemeMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: DEFAULT
+
+        fun next(current: AppThemeMode): AppThemeMode =
+            entries[(entries.indexOf(current) + 1) % entries.size]
+    }
+}
 
 /** 10-foot layout constants: a 960x540dp canvas (1920x1080) with a 5% overscan safe area. */
 object TvDims {
@@ -28,26 +54,121 @@ object TvDims {
     val gap = 16.dp
 }
 
-object TvColors {
-    val ground = Color.Black
-    val surface = Color(0xFF111114)
-    val surfaceHigh = Color(0xFF1C1C21)
-    val text = Color(0xFFF5F5F7)
-    val textDim = Color(0xFFA1A1AA)
-    val textFaint = Color(0xFF71717A)
-    val danger = Color(0xFFFF453A)
-    val ok = Color(0xFF30D158)
-
+@Immutable
+data class TvPalette(
+    val isDark: Boolean,
+    val ground: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val text: Color,
+    val textDim: Color,
+    val textFaint: Color,
+    val danger: Color,
+    val ok: Color,
+    val border: Color,
     /**
-     * The focused item, told apart from across the room on a dark screen (#311): a white ring, as the mode's
-     * accent (红果's red, MyTV's violet) is too dark on black, and a fill well above every resting surface.
+     * The focused item, told apart from across the room (#311, #561): a high-contrast ring, as a mode's
+     * accent can lose contrast on resting surfaces, and a fill distinct from every resting surface.
      * Selected (a tab, the current episode) keeps the accent tint and never gets the ring.
      */
-    val focusRing = Color.White
-    val focusFill = Color(0xFF4E4E5E)
-    val focusPillFill = Color(0xFFF5F5F7)
-    val focusPillText = Color(0xFF0B0B0E)
-    val focusInnerScrim = Color(0xCC000000)
+    val focusRing: Color,
+    val focusFill: Color,
+    val focusText: Color,
+    val focusPillFill: Color,
+    val focusPillText: Color,
+    val focusInnerScrim: Color,
+    val scrim: Color,
+    val keycapBg: Color,
+    val railGradientExpanded: List<Color>,
+    val railGradientCollapsed: List<Color>,
+    val readerPaper: Color,
+    val readerInk: Color,
+    val readerInkDim: Color,
+    val readerNotice: Color,
+)
+
+val DarkTvPalette = TvPalette(
+    isDark = true,
+    ground = Color.Black,
+    surface = Color(0xFF111114),
+    surfaceHigh = Color(0xFF1C1C21),
+    text = Color(0xFFF5F5F7),
+    textDim = Color(0xFFA1A1AA),
+    textFaint = Color(0xFF71717A),
+    danger = Color(0xFFFF453A),
+    ok = Color(0xFF30D158),
+    border = Color(0x22FFFFFF),
+    focusRing = Color.White,
+    focusFill = Color(0xFF4E4E5E),
+    focusText = Color.White,
+    focusPillFill = Color(0xFFF5F5F7),
+    focusPillText = Color(0xFF0B0B0E),
+    focusInnerScrim = Color(0xCC000000),
+    scrim = Color(0xEB000000),
+    keycapBg = Color(0x33FFFFFF),
+    railGradientExpanded = listOf(Color(0xF7000000), Color(0xF0000000), Color(0xCC000000)),
+    railGradientCollapsed = listOf(Color(0xCC000000), Color.Transparent),
+    readerPaper = Color(0xFF15140F),
+    readerInk = Color(0xFFD9D3C3),
+    readerInkDim = Color(0xFF8A8577),
+    readerNotice = Color(0xFFE0A050),
+)
+
+val LightTvPalette = TvPalette(
+    isDark = false,
+    ground = Color(0xFFF4F5F7),
+    surface = Color(0xFFFFFFFF),
+    surfaceHigh = Color(0xFFEAEDF2),
+    text = Color(0xFF121318),
+    textDim = Color(0xFF4B505C),
+    textFaint = Color(0xFF6B7280),
+    danger = Color(0xFFD92D20),
+    ok = Color(0xFF15803D),
+    border = Color(0x1F121318),
+    focusRing = Color(0xFF121318),
+    focusFill = Color(0xFF9BA5B6),
+    focusText = Color(0xFF121318),
+    focusPillFill = Color(0xFF121318),
+    focusPillText = Color(0xFFF5F5F7),
+    focusInnerScrim = Color(0xCCFFFFFF),
+    scrim = Color(0x88000000),
+    keycapBg = Color(0x1A121318),
+    railGradientExpanded = listOf(Color(0xFCFFFFFF), Color(0xF5F4F5F7), Color(0xE0F4F5F7)),
+    railGradientCollapsed = listOf(Color(0xE6F4F5F7), Color.Transparent),
+    readerPaper = Color(0xFFF7F4EC),
+    readerInk = Color(0xFF22201B),
+    readerInkDim = Color(0xFF6B6559),
+    readerNotice = Color(0xFFB45309),
+)
+
+val LocalTvPalette = staticCompositionLocalOf { DarkTvPalette }
+
+object TvColors {
+    val current: TvPalette @Composable @ReadOnlyComposable get() = LocalTvPalette.current
+    val isDark: Boolean @Composable @ReadOnlyComposable get() = LocalTvPalette.current.isDark
+    val ground: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.ground
+    val surface: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.surface
+    val surfaceHigh: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.surfaceHigh
+    val text: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.text
+    val textDim: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.textDim
+    val textFaint: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.textFaint
+    val danger: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.danger
+    val ok: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.ok
+    val border: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.border
+    val focusRing: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusRing
+    val focusFill: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusFill
+    val focusText: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusText
+    val focusPillFill: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusPillFill
+    val focusPillText: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusPillText
+    val focusInnerScrim: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.focusInnerScrim
+    val scrim: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.scrim
+    val keycapBg: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.keycapBg
+    val railGradientExpanded: List<Color> @Composable @ReadOnlyComposable get() = LocalTvPalette.current.railGradientExpanded
+    val railGradientCollapsed: List<Color> @Composable @ReadOnlyComposable get() = LocalTvPalette.current.railGradientCollapsed
+    val readerPaper: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.readerPaper
+    val readerInk: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.readerInk
+    val readerInkDim: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.readerInkDim
+    val readerNotice: Color @Composable @ReadOnlyComposable get() = LocalTvPalette.current.readerNotice
 }
 
 val LocalAccent = staticCompositionLocalOf { Color(Mode.TVBOX.fallbackAccent) }
@@ -82,21 +203,41 @@ private val TvType = Typography(
 )
 
 @Composable
-fun MyDouyinTvTheme(accent: Color, content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
+fun MyDouyinTvTheme(accent: Color, darkTheme: Boolean = true, content: @Composable () -> Unit) {
+    val palette = if (darkTheme) DarkTvPalette else LightTvPalette
+    val colorScheme = if (darkTheme) {
+        darkColorScheme(
             primary = accent,
             onPrimary = Color.White,
-            background = TvColors.ground,
-            onBackground = TvColors.text,
-            surface = TvColors.surface,
-            onSurface = TvColors.text,
-            surfaceVariant = TvColors.surfaceHigh,
-            onSurfaceVariant = TvColors.textDim,
+            background = palette.ground,
+            onBackground = palette.text,
+            surface = palette.surface,
+            onSurface = palette.text,
+            surfaceVariant = palette.surfaceHigh,
+            onSurfaceVariant = palette.textDim,
             border = Color(0x33FFFFFF),
-        ),
+        )
+    } else {
+        lightColorScheme(
+            primary = accent,
+            onPrimary = Color.White,
+            background = palette.ground,
+            onBackground = palette.text,
+            surface = palette.surface,
+            onSurface = palette.text,
+            surfaceVariant = palette.surfaceHigh,
+            onSurfaceVariant = palette.textDim,
+            border = palette.border,
+        )
+    }
+    MaterialTheme(
+        colorScheme = colorScheme,
         typography = TvType,
     ) {
-        CompositionLocalProvider(LocalAccent provides accent, content = content)
+        CompositionLocalProvider(
+            LocalAccent provides accent,
+            LocalTvPalette provides palette,
+            content = content,
+        )
     }
 }

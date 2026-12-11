@@ -1,0 +1,323 @@
+package dev.margbug.mydouyin.tv.ui
+
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.dp
+import dev.margbug.mydouyin.tv.core.Aspect
+import dev.margbug.mydouyin.tv.core.CoreClient
+import dev.margbug.mydouyin.tv.core.CoreEndpoint
+import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.remote.KeyInput
+import dev.margbug.mydouyin.tv.remote.KeyPhase
+import dev.margbug.mydouyin.tv.remote.ModalKind
+import dev.margbug.mydouyin.tv.remote.OpenAction
+import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.remote.RemoteState
+import dev.margbug.mydouyin.tv.remote.UiIntent
+import dev.margbug.mydouyin.tv.remote.openActionFor
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+
+@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-television-xhdpi")
+class BiliDynamicPostUiTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    private lateinit var server: MockWebServer
+    private val feedFilters = CopyOnWriteArrayList<String>()
+
+    @Before
+    fun setUp() {
+        feedFilters.clear()
+        server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
+                return when (url.encodedPath) {
+                    "/api/v1/auth/status" -> MockResponse().setResponseCode(200).setBody("""{"modes":{"bili":{"signedIn":true,"account":"测试号"}}}""")
+                    "/api/v1/modes" -> MockResponse().setResponseCode(200).setBody(
+                        """{"modes":[{"id":"bili","name":"MyBili","label":"哔哩哔哩","ready":true,"signedIn":true}]}""",
+                    )
+                    "/api/v1/modes/bili/channels" -> MockResponse().setResponseCode(200).setBody(
+                        """{"channels":[{"id":"dynamic","title":"动态","kind":"grid"}]}""",
+                    )
+                    "/api/v1/modes/bili/feed" -> {
+                        val filter = url.queryParameter("filter").orEmpty()
+                        feedFilters += filter
+                        val body = if (filter.contains("type=video")) {
+                            """
+                            {
+                              "filters":[{"key":"type","label":"动态","options":[{"value":"all","label":"综合"},{"value":"video","label":"视频"}]}],
+                              "items":[
+                                {"source":"bili","id":"BV1dyn000001","title":"动态视频卡片","subtitle":"2026-12-11 · 10万播放","author":"影视飓风","aspect":"16:9"}
+                              ],
+                              "hasMore":false
+                            }
+                            """.trimIndent()
+                        } else {
+                            """
+                            {
+                              "filters":[{"key":"type","label":"动态","options":[{"value":"all","label":"综合"},{"value":"video","label":"视频"}]}],
+                              "items":[
+                                {
+                                  "source":"bili","id":"dyn:200","title":"开箱图文标题","subtitle":"影视飓风 · 2小时前","author":"影视飓风","authorId":"99",
+                                  "cover":"http://127.0.0.1/img/p1.jpg","aspect":"16:9","badge":"图文 · 2图",
+                                  "extra":{
+                                    "kind":"dynamic","dynamicType":"draw","dynamicId":"200","pubTime":"2小时前","topic":"摄影",
+                                    "postTitle":"开箱报告","text":"第一行正文\n第二行详细内容",
+                                    "images":["http://127.0.0.1/img/p1.jpg","http://127.0.0.1/img/p2.jpg"]
+                                  }
+                                },
+                                {
+                                  "source":"bili","id":"dyn:201","title":"纯文字通知","subtitle":"文字君 · 10分钟前","author":"文字君","authorId":"100",
+                                  "cover":"","aspect":"16:9","badge":"动态",
+                                  "extra":{
+                                    "kind":"dynamic","dynamicType":"word","dynamicId":"201","pubTime":"10分钟前",
+                                    "text":"今天晚上八点不见不散，无封面纯文字动态预览"
+                                  }
+                                },
+                                {"source":"bili","id":"BV1dyn000001","title":"动态视频卡片","subtitle":"2026-12-11 · 10万播放","author":"影视飓风","aspect":"16:9"}
+                              ],
+                              "hasMore":false
+                            }
+                            """.trimIndent()
+                        }
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("{}")
+                }
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    private fun createReadyVm(): AppViewModel {
+        val app = RuntimeEnvironment.getApplication()
+        if (app.applicationInfo.nativeLibraryDir == null) {
+            app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
+        }
+        val sleepScope = TestScope(StandardTestDispatcher())
+        val vm = AppViewModel(app, sleepScope = sleepScope, sleepClockMs = { sleepScope.testScheduler.currentTime })
+        val deadline = System.currentTimeMillis() + 5_000
+        while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+            ShadowLooper.idleMainLooper()
+        }
+        val endpoint = CoreEndpoint(
+            apiBaseUrl = server.url("/").toString(),
+            token = "test-token",
+            remoteWebUrl = "http://192.168.1.50:43218/",
+        )
+        AppViewModel::class.java.getDeclaredField("client").apply {
+            isAccessible = true
+            set(vm, CoreClient(endpoint))
+        }
+        AppViewModel::class.java.declaredMethods.first { it.name == "setCore" }.apply {
+            isAccessible = true
+            invoke(vm, CoreUi.Ready)
+        }
+        return vm
+    }
+
+    private fun pumpFrames() {
+        repeat(4) {
+            composeRule.waitForIdle()
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun dynamicCardRoutingAndContextMenuUseDynamicViewer() {
+        val dynamicCard = MediaCard(
+            source = Mode.BILI,
+            id = "dyn:200",
+            title = "图文动态",
+            author = "影视飓风",
+            authorId = "99",
+            extra = buildJsonObject {
+                put("kind", "dynamic")
+                put("dynamicType", "draw")
+                put("text", "完整正文")
+                put("images", JsonArray(listOf(JsonPrimitive("https://i0.hdslb.com/p1.jpg"))))
+            },
+        )
+        val videoCard = MediaCard(source = Mode.BILI, id = "BV1dyn000001", title = "普通视频")
+
+        assertEquals(OpenAction.DYNAMIC_POST, openActionFor(dynamicCard))
+        assertEquals(OpenAction.LONG_PLAYER, openActionFor(videoCard))
+        assertFalse(cardSupportsDetailMenu(dynamicCard))
+        assertFalse(cardSupportsCreatorMenu(dynamicCard))
+    }
+
+    @Test
+    fun dynamicFeedFiltersAndOpensMultiImageViewerWithRemoteNavigation() {
+        val vm = createReadyVm()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides true) {
+                Box(Modifier.size(960.dp, 540.dp)) {
+                    AppRoot(vm)
+                }
+            }
+        }
+        composeRule.runOnIdle {
+            vm.selectMode(Mode.BILI)
+            vm.intent(UiIntent.EnterContent)
+        }
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            ShadowLooper.idleMainLooper()
+            vm.feeds[vm.feedKey(Mode.BILI, "dynamic")]?.load is Load.Ready
+        }
+        pumpFrames()
+
+        // Both filter pills and text/image dynamic cards render in default "综合" view.
+        composeRule.onNodeWithText("综合").assertIsDisplayed()
+        composeRule.onNodeWithText("视频").assertIsDisplayed()
+        composeRule.onNodeWithText("开箱图文标题").assertIsDisplayed()
+        composeRule.onNodeWithText("今天晚上八点不见不散，无封面纯文字动态预览").assertIsDisplayed()
+
+        // Open the multi-image dynamic card (the badge lives inside the clickable TvSurface).
+        composeRule.onNodeWithText("图文 · 2图").performClick()
+        pumpFrames()
+
+        assertEquals(ModalKind.DYNAMIC_POST, (vm.remote as? RemoteState.Modal)?.kind)
+        composeRule.onNodeWithText("开箱报告").assertIsDisplayed()
+        composeRule.onNodeWithText("第一行正文\n第二行详细内容").assertIsDisplayed()
+        composeRule.onNodeWithText("#摄影#").assertIsDisplayed()
+        composeRule.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        // D-pad Right switches to the second image, D-pad Left switches back.
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+        pumpFrames()
+        assertEquals(1, vm.dynamicPost?.selectedImageIndex)
+        composeRule.onNodeWithText("2 / 2").assertIsDisplayed()
+
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+        pumpFrames()
+        assertEquals(0, vm.dynamicPost?.selectedImageIndex)
+        composeRule.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        // Open fullscreen preview, step image via remote key, and back out step-by-step.
+        composeRule.onNode(hasContentDescription("动态大图预览 1/2")).performClick()
+        pumpFrames()
+        assertTrue(vm.dynamicPost?.fullscreenImage == true)
+        composeRule.onNodeWithText("返回动态").assertIsDisplayed()
+
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.RIGHT, KeyPhase.DOWN)) }
+        pumpFrames()
+        assertEquals(1, vm.dynamicPost?.selectedImageIndex)
+        composeRule.onNodeWithText("2 / 2").assertIsDisplayed()
+
+        // First Back exits fullscreen preview back to the post dialog.
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }
+        pumpFrames()
+        assertFalse(vm.dynamicPost?.fullscreenImage == true)
+        assertEquals(ModalKind.DYNAMIC_POST, (vm.remote as? RemoteState.Modal)?.kind)
+
+        // Second Back closes the dynamic post dialog cleanly.
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }
+        pumpFrames()
+        assertNull(vm.dynamicPost)
+        assertFalse(composeRule.activity.isFinishing)
+        composeRule.onNodeWithText("开箱报告").assertDoesNotExist()
+
+        // Switching filter to "视频" requests type=video and shows only video cards.
+        composeRule.onNodeWithText("视频").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            ShadowLooper.idleMainLooper()
+            feedFilters.any { it.contains("type=video") } &&
+                (vm.feeds[vm.feedKey(Mode.BILI, "dynamic")]?.load as? Load.Ready)?.value?.items?.size == 1
+        }
+        pumpFrames()
+        composeRule.onNodeWithText("动态视频卡片").assertIsDisplayed()
+        composeRule.onNodeWithText("开箱图文标题").assertDoesNotExist()
+    }
+
+    @Test
+    fun forwardedDynamicPostRendersForwardCommentAndOriginalBlock() {
+        val vm = createReadyVm()
+        val forwardedCard = MediaCard(
+            source = Mode.BILI,
+            id = "dyn:300",
+            title = "强烈推荐",
+            subtitle = "转发君 · 刚刚",
+            author = "转发君",
+            authorId = "7",
+            aspect = Aspect.LANDSCAPE,
+            badge = "转发动态",
+            extra = buildJsonObject {
+                put("kind", "dynamic")
+                put("dynamicType", "forward")
+                put("dynamicId", "300")
+                put("pubTime", "刚刚")
+                put("forwardText", "强烈推荐大家看这条动态")
+                put("origAuthor", "原作者UP")
+                put("origTitle", "原动态标题")
+                put("origText", "这是原动态的完整正文内容")
+            },
+        )
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) {
+                Box(Modifier.size(412.dp, 860.dp)) {
+                    AppRoot(vm)
+                }
+            }
+        }
+        composeRule.runOnIdle { vm.openDynamicPost(forwardedCard) }
+        pumpFrames()
+
+        composeRule.onNodeWithText("转发君").assertIsDisplayed()
+        composeRule.onNodeWithText("强烈推荐大家看这条动态").assertIsDisplayed()
+        composeRule.onNodeWithText("@原作者UP").assertIsDisplayed()
+        composeRule.onNodeWithText("这是原动态的完整正文内容").assertIsDisplayed()
+
+        composeRule.onNode(hasText("关闭")).performClick()
+        pumpFrames()
+        assertNull(vm.dynamicPost)
+    }
+}

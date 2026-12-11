@@ -174,6 +174,20 @@ class CoreClient(
         get(v1("fanqie", "chapter").addQueryParameter("book", book).addQueryParameter("item", item))
     suspend fun saveReadProgress(p: ReadProgress) { post<ReadProgress, Map<String, Boolean>>(v1("fanqie", "progress"), p) }
 
+    // --- Hongguo ---
+
+    suspend fun deleteHongguoReservation(itemId: String, seriesId: String, online: Boolean) {
+        send<Unit>(
+            "DELETE",
+            v1("hongguo", "reservations")
+                .addQueryParameter("itemId", itemId)
+                .addQueryParameter("seriesId", seriesId)
+                .addQueryParameter("online", online.toString()),
+        )
+    }
+
+    suspend fun syncHongguo() { post<Map<String, String>, Unit>(v1("hongguo", "sync"), emptyMap()) }
+
     // --- accounts ---
 
     suspend fun authStatus(): AuthStatus = get(v1("auth", "status"))

@@ -392,6 +392,7 @@ func (a *app) hgSuspend() {
 			hp.releasePlayer()
 			hp.closePrefetch()
 		}
+		a.hgFlushDeferredUploads(a.hg, a.hg.auth.gen)
 		a.hg.img.clear()
 	}
 	a.dropPicture(modeHongguo)
@@ -401,6 +402,7 @@ func (a *app) hgSuspend() {
 func (a *app) hgClose() {
 	a.hgSuspend()
 	if a.hg != nil {
+		a.hgFlushSyncUploads(hgCloseFlushTimeout)
 		a.hg.discardStack()
 		if a.hg.hist != nil {
 			_ = a.hg.hist.Flush()
@@ -464,13 +466,16 @@ func (a *app) biliSuspend() {
 		if a.bili.live != nil {
 			a.bili.live.closeAll()
 		}
-		a.bili.img.clear()
+		if !a.biliHasWindows() {
+			a.bili.img.clear()
+		}
 	}
 	a.dropPicture(modeBili)
 }
 
 // biliClose cleans up Bilibili resources on window close.
 func (a *app) biliClose() {
+	a.biliCloseAllWindows()
 	a.biliSuspend()
 	a.bili = nil
 }
@@ -1508,21 +1513,35 @@ func (a *app) brandMenuLeft() float32 {
 
 const brandHoverLinger = 220 * time.Millisecond
 
-// brandSwitcher renders the unified top-left brand pill button that opens the
-// mode-switching popover menu, plus compact sibling quick-tab pill(s) on hover
-// when the active mode belongs to a multi-mode group. Keeping brand-switcher
-// as the first child of a zero-padded Row preserves exact X == a.brandMenuLeft().
+// brandSwitcher renders direct actions for one visible mode, or the top-left
+// mode switcher with sibling tabs on hover for multiple visible modes.
 func (a *app) brandSwitcher(c *ui.Context) {
+	groups := a.visibleModeGroups()
+	cluster := ui.Row(c.Key("brand-cluster")).Height(34).Gap(4).AlignItems(ui.Center)
+	if len(groups) == 1 && len(groups[0].modes) == 1 {
+		a.brandHoverAt = time.Time{}
+		cluster.Children(func() {
+			a.brandActions(c, true)
+			if a.split.on && a.split.detached {
+				a.brandSplitWindowBadge(c)
+			}
+		})
+		return
+	}
+
 	var sibs []appMode
-	if g, ok := a.visibleModeGroupOf(a.mode); ok && len(g.modes) > 1 {
+	for _, g := range groups {
+		if !slices.Contains(g.modes, a.mode) {
+			continue
+		}
 		for _, m := range g.modes {
 			if m != a.mode {
 				sibs = append(sibs, m)
 			}
 		}
+		break
 	}
 
-	cluster := ui.Row(c.Key("brand-cluster")).Height(34).Gap(4).AlignItems(ui.Center)
 	now := c.Now()
 	_, _, clusterOver := cluster.PointerPosition()
 	showSibs := false
@@ -1744,7 +1763,12 @@ func (a *app) modeLogoWithBadge(c *ui.Context, primary, sibling appMode, size, b
 // brandMenu renders the floating glass mode-switcher popover and an outside
 // click-catcher backdrop while a.brandMenuOpen is true.
 func (a *app) brandMenu(c *ui.Context, x float32) {
-	if !a.brandMenuOpen {
+	var groups []modeGroup
+	if a.brandMenuOpen {
+		groups = a.visibleModeGroups()
+	}
+	if !a.brandMenuOpen || len(groups) == 1 && len(groups[0].modes) == 1 {
+		a.brandMenuOpen = false
 		a.brandMenuDown = false
 		a.brandMenuHover = [modeGroupCount]bool{}
 		return
@@ -1769,85 +1793,111 @@ func (a *app) brandMenu(c *ui.Context, x float32) {
 		}
 	})
 	menu.Children(func() {
-		for idx, g := range a.visibleModeGroups() {
+		for idx, g := range groups {
 			a.brandMenuGroupRow(c, g, idx)
 		}
 		ui.Box(c).Height(1).Margin(2, 6).Background(pal.hairline)
-		// 分屏 (#166): what plays in a long-video mode goes beside the main pane.
-		// keys is the shortcut that does the same, shown at its right (#288).
-		action := func(key string, icon *ui.SVG, title, sub, keys string) bool {
-			b := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(10).Radius(10).AlignItems(ui.Center).FocusRing(false).Label(tl(title))
-			if b.Hovered() {
-				b.Background(pal.hover)
+		a.brandActions(c, false)
+	})
+}
+
+func (a *app) brandActions(c *ui.Context, compact bool) {
+	action := func(key string, icon *ui.SVG, title, sub, keys string) bool {
+		if compact {
+			button := iconButton(c.Key(key), icon, 16, pal.muted, title)
+			if width, _ := a.roomSize(c); width < 1100 {
+				button.Size(32, 32)
 			}
-			b.Children(func() {
-				ui.Box(c).Size(28, 28).Center().Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(pal.text) })
-				ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-					ui.Text(c, tl(title)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-					ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
-				})
-				if keys != "" {
-					ui.Text(c, tl(keys)).FontSize(11).TextColor(pal.faint).SingleLine()
-				}
+			return button.Shrink(0).Tooltip(tl(title)).Clicked()
+		}
+		button := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(10).Radius(10).
+			AlignItems(ui.Center).FocusRing(false).Label(tl(title))
+		if button.Hovered() {
+			button.Background(pal.hover)
+		}
+		button.Children(func() {
+			ui.Box(c).Size(28, 28).Center().Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(pal.text) })
+			ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+				ui.Text(c, tl(title)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+				ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
 			})
-			return b.Clicked()
-		}
-		_, playing := a.playback(a.mode)
-		splitKey, pinKey, closeKey := a.splitKeyName(), "", ""
-		if sideable(a.mode) && playing { // what splitKey does now
-			pinKey = splitKey
-		} else {
-			closeKey = splitKey
-		}
-		if !a.split.on {
-			sub := "副栏接着播上次的长视频，主栏照常用"
-			if playing {
-				sub = "这里在播的挪到副栏，主栏回到上一个模式"
+			if keys != "" {
+				ui.Text(c, tl(keys)).FontSize(11).TextColor(pal.faint).SingleLine()
 			}
-			if action("split-open", iconLayers, "分屏", sub, splitKey) {
-				a.brandMenuOpen = false
-				a.splitOpen()
-			}
-			winSub := "在独立副窗看直播、长视频或小说，主屏保持 100% 宽度"
-			if sideable(a.mode) {
-				winSub = "把当前频道弹出到副屏独立窗口，主屏切换看其他内容"
-			}
-			if action("split-window-open", iconExternalWindow, "副屏独立窗口", winSub, "") {
-				a.brandMenuOpen = false
-				a.openSplitWindow(onOff(sideable(a.mode), a.mode, modeNone))
-			}
-		} else if !a.split.detached {
-			if action("split-window-detach", iconExternalWindow, "弹出独立窗口", "把副栏弹出到独立副窗，主屏恢复 100% 宽度", "") {
-				a.brandMenuOpen = false
-				a.detachSplitWindow()
-			}
-			if sideable(a.mode) && action("split-pin", iconPin, "固定到分屏", "把这里在播的挪到副栏", pinKey) {
-				a.brandMenuOpen = false
-				a.splitPin()
-			}
-			if action("split-close", iconClose, "退出分屏", "副栏停止播放，只留主栏", closeKey) {
-				a.brandMenuOpen = false
-				a.splitClose()
-			}
-		} else {
-			if sideable(a.mode) && action("split-window-send", iconExternalWindow, "发送到副屏窗口", "把当前频道移入副屏独立窗口，主屏回到上一频道", pinKey) {
-				a.brandMenuOpen = false
-				a.openSplitWindow(a.mode)
-			}
-			if action("split-window-dock", iconPipBack, "收回分屏", "把副屏独立窗口收回主窗口并排显示", "") {
-				a.brandMenuOpen = false
-				a.dockSplitWindow()
-			}
-			if action("split-close", iconClose, "关闭副窗", "关闭副屏独立窗口并停止副屏播放", closeKey) {
-				a.brandMenuOpen = false
-				a.splitClose()
-			}
-		}
-		// 退出 (#261): the frameless window has no close button of its own.
-		if action("quit", iconLogout, "退出 MyDouyin", "关闭窗口并退出程序", "") {
+		})
+		if button.Clicked() {
 			a.brandMenuOpen = false
+			return true
+		}
+		return false
+	}
+	_, playing := a.playback(a.mode)
+	splitKey, pinKey, closeKey := a.splitKeyName(), "", ""
+	if sideable(a.mode) && playing {
+		pinKey = splitKey
+	} else {
+		closeKey = splitKey
+	}
+	if !a.split.on {
+		sub := "副栏接着播上次的长视频，主栏照常用"
+		if playing {
+			sub = "这里在播的挪到副栏，主栏回到上一个模式"
+		}
+		if action("split-open", iconLayers, "分屏", sub, splitKey) {
+			a.splitOpen()
+		}
+		winSub := "在独立副窗看直播、长视频或小说，主屏保持 100% 宽度"
+		if sideable(a.mode) {
+			winSub = "把当前频道弹出到副屏独立窗口，主屏切换看其他内容"
+		}
+		if action("split-window-open", iconExternalWindow, "副屏独立窗口", winSub, "") {
+			a.openSplitWindow(onOff(sideable(a.mode), a.mode, modeNone))
+		}
+	} else if !a.split.detached {
+		if action("split-close", iconClose, "退出分屏", "副栏停止播放，只留主栏", closeKey) {
+			a.splitClose()
+		}
+		if action("split-window-detach", iconExternalWindow, "弹出独立窗口", "把副栏弹出到独立副窗，主屏恢复 100% 宽度", "") {
+			a.detachSplitWindow()
+		}
+		if sideable(a.mode) && action("split-pin", iconPin, "固定到分屏", "把这里在播的挪到副栏", pinKey) {
+			a.splitPin()
+		}
+	} else {
+		if action("split-close", iconClose, "关闭副窗", "关闭副屏独立窗口并停止副屏播放", closeKey) {
+			a.splitClose()
+		}
+		if sideable(a.mode) && action("split-window-send", iconExternalWindow, "发送到副屏窗口", "把当前频道移入副屏独立窗口，主屏回到上一频道", pinKey) {
+			a.openSplitWindow(a.mode)
+		}
+		if action("split-window-dock", iconPipBack, "收回分屏", "把副屏独立窗口收回主窗口并排显示", "") {
+			a.dockSplitWindow()
+		}
+	}
+	if action("quit", iconLogout, "退出 MyDouyin", "关闭窗口并退出程序", "") {
+		if compact {
+			a.quitConfirmOpen = true
+		} else {
 			a.quit()
 		}
+	}
+}
+
+func (a *app) quitConfirmDialog(c *ui.Context) {
+	width, _ := c.Size()
+	ui.DialogBase(c.Key("quit-confirm"), &a.quitConfirmOpen, func(back, panel ui.Element) {
+		back.Background(ui.RGBA(0, 0, 0, 0.5))
+		panel.Width(min(360, width-32)).Radius(16).Padding(20).Gap(12).Background(pal.popover).Label(tl("确定退出 MyDouyin？"))
+		ui.Text(c, tl("确定退出 MyDouyin？")).FontSize(17).FontWeight(700).TextColor(pal.strong)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c.Key("cancel"), tl("取消")).Clicked() {
+				a.quitConfirmOpen = false
+			}
+			if ui.Button(c.Key("confirm"), tl("退出")).Clicked() && a.quitConfirmOpen {
+				a.quitConfirmOpen = false
+				a.quit()
+			}
+		})
 	})
 }
 
@@ -2055,8 +2105,8 @@ var dockMotion = ui.ElementTransition{
 }
 
 // edgeDock brings the dock out, or puts it away, by where the pointer is
-// in the window (px, py, over), and draws it while it is out. offered is false
-// where it has no place: no player showing, or a dialog or menu over it.
+// in the window (px, py, over), and draws it while it is out. offered is true
+// when leftEdge grants the window's left edge to the cross-mode switcher.
 func (a *app) edgeDock(c *ui.Context, px, py float32, over, offered bool) {
 	d := &a.edge
 	if !offered || a.dockOff {

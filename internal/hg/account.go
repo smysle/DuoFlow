@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	mrand "math/rand/v2"
 	"net/http"
 	"regexp"
@@ -34,8 +35,9 @@ const (
 )
 
 var (
-	ErrReportCooling       = errors.New("进度上报过于频繁，正在冷却")
-	ErrFavoriteUnconfirmed = errors.New("收藏暂时未同步，请稍后重试")
+	ErrReportCooling                = errors.New("进度上报过于频繁，正在冷却")
+	ErrFavoriteUnconfirmed          = errors.New("收藏暂时未同步，请稍后重试")
+	ErrReservationDeleteUnconfirmed = errors.New("预约移除暂时未同步，请稍后重试")
 )
 
 // AccountAPIError is a non-zero code from an account endpoint.
@@ -49,9 +51,11 @@ func (e *AccountAPIError) Error() string {
 }
 
 // The account keeps its watch history apart per book type: series are
-// BookTypeSeries, single videos (PUGC 漫剧 pushes) BookTypeSingle.
+// BookTypeSeries, long-form albums BookTypeAlbum, and single videos (PUGC 漫剧
+// pushes) BookTypeSingle.
 const (
 	BookTypeSeries = 2
+	BookTypeAlbum  = 3
 	BookTypeSingle = 4
 )
 
@@ -79,11 +83,15 @@ type CloudFavorite struct {
 	CollectedAt time.Time
 }
 
-// CloudReservation is one account reservation. An upcoming entry the server
-// lists without a series id gets Series.ID "reservation:<item id>" and
-// Playable false; it must never reach a series or playback API.
+// CloudReservation is one account reservation. ItemID is the top-level item_id
+// from /reading/user/subscribe/list/ that /reading/user/subscribe/delete/v1/
+// expects; when the list omits it (or sends "0"), it falls back to Series.ID.
+// An upcoming entry the server lists without a series id gets Series.ID
+// "reservation:<item id>" and Playable false; it must never reach a series or
+// playback API.
 type CloudReservation struct {
 	Series      Series
+	ItemID      string
 	Online      bool
 	Playable    bool
 	PublishAt   time.Time
@@ -334,9 +342,12 @@ func parseCloudProgress(row map[string]any) (CloudProgress, bool) {
 	if bookType == BookTypeSingle {
 		idx, count = max(idx, 1), max(count, 1)
 	}
-	vid := stringField(row, "vid")
-	if vid == "0" {
-		vid = ""
+	vid := ""
+	for _, key := range []string{"vid", "item_id_str", "item_id"} {
+		if v := stringField(row, key); v != "" && v != "0" {
+			vid = v
+			break
+		}
 	}
 	return CloudProgress{
 		Series: Series{
@@ -349,7 +360,15 @@ func parseCloudProgress(row map[string]any) (CloudProgress, bool) {
 		EpisodeIndex: max(idx, 0),
 		Position:     time.Duration(max(jsonInt(row, "current_play_position"), 0)) * time.Millisecond,
 		Duration:     time.Duration(max(jsonInt(row, "duration"), 0)) * time.Millisecond,
-		UpdatedAt:    parseTimestamp(jsonInt(row, "read_timestamp_ms")),
+		UpdatedAt: parseTimestamp(firstPositive(
+			jsonInt(row, "read_timestamp_ms"),
+			jsonInt(row, "update_timestamp_ms"),
+			jsonInt(row, "read_timestamp"),
+			jsonInt(row, "read_time"),
+			jsonInt(row, "last_read_time"),
+			jsonInt(row, "update_time"),
+			jsonInt(row, "modify_time"),
+		)),
 		EpisodeCount: count,
 		BookType:     bookType,
 	}, true
@@ -387,6 +406,8 @@ func (s *AccountService) UploadCloudProgress(ctx context.Context, p CloudProgres
 		"episode_cnt":                  max(p.EpisodeCount, 0),
 		"is_delete":                    false,
 		"use_soft_delete":              false,
+		"is_listen_mode":               false,
+		"effective_consumption_status": 1,
 		"genre_type":                   2150,
 	}
 	if vid, err := strconv.ParseInt(p.EpisodeID, 10, 64); err == nil && vid > 0 {
@@ -429,11 +450,15 @@ func (s *AccountService) UploadCloudProgress(ctx context.Context, p CloudProgres
 			"book_type":                        bookType,
 			"progress_rate":                    rate,
 			"player_cumulative_total_duration": pos,
+			"is_listen_mode":                   false,
+			"effective_consumption_status":     1,
 		}},
 		"write_mode": 1,
 	})
 	if errors.As(err, &apiErr) && apiErr.Code == 100 {
 		s.startCooldown(obj, apiErr.Message)
+	} else if err != nil {
+		log.Printf("hongguo: read_progress/upload failed for series %s ep %d: %v", p.Series.ID, p.EpisodeIndex, err)
 	}
 	return nil
 }
@@ -472,6 +497,10 @@ func (s *AccountService) ReportCooldownRemaining() time.Duration {
 	return 0
 }
 
+// cloudFavoritePages bounds how many pages CloudFavorites fetches from
+// /reading/bookapi/bookshelf/video/info/v1/.
+const cloudFavoritePages = 20
+
 // CloudFavorites reads the account's video shelf.
 func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, error) {
 	obj, err := s.call(ctx, http.MethodGet, "/reading/bookapi/bookshelf/video/info/v1/", nil, nil)
@@ -486,9 +515,52 @@ func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, e
 		if obj, err = s.call(ctx, http.MethodGet, "/reading/bookapi/bookshelf/video/list/v", nil, nil); err != nil {
 			return nil, err
 		}
+		if raw, present := obj["data"]; !present || raw == nil {
+			return nil, nil
+		}
 		if favs, err = parseCloudFavorites(obj); err != nil {
 			return nil, err
 		}
+	} else {
+		seen := make(map[string]bool, len(favs))
+		for _, f := range favs {
+			seen[f.Series.ID] = true
+		}
+		offset := 0
+		for page := 1; page < cloudFavoritePages; page++ {
+			data := mapField(obj, "data")
+			more, _ := data["has_more"].(bool)
+			next := int(jsonInt(data, "next_offset"))
+			if !more || next <= offset || len(jsonArr(data, "video_shelf_info")) == 0 {
+				break
+			}
+			offset = next
+			nextObj, nextErr := s.call(ctx, http.MethodGet, "/reading/bookapi/bookshelf/video/info/v1/", [][2]string{
+				{"offset", strconv.Itoa(offset)},
+				{"count", "100"},
+			}, nil)
+			if nextErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				break
+			}
+			obj = nextObj
+			if raw, present := obj["data"]; !present || raw == nil {
+				break
+			}
+			pageFavs, parseErr := parseCloudFavorites(obj)
+			if parseErr != nil || len(pageFavs) == 0 {
+				break
+			}
+			for _, f := range pageFavs {
+				if !seen[f.Series.ID] {
+					seen[f.Series.ID] = true
+					favs = append(favs, f)
+				}
+			}
+		}
+		slices.SortStableFunc(favs, func(a, b CloudFavorite) int { return b.CollectedAt.Compare(a.CollectedAt) })
 	}
 	var missing []string
 	for _, f := range favs {
@@ -541,6 +613,7 @@ func parseCloudFavorites(obj map[string]any) ([]CloudFavorite, error) {
 				CoverURL:     firstNonEmpty(stringField(row, "series_cover_url"), stringField(video, "cover"), stringField(video, "cover_url"), stringField(video, "thumb_url"), stringField(row, "thumb_url")),
 				Abstract:     firstNonEmpty(stringField(row, "series_intro"), stringField(video, "video_desc"), stringField(row, "abstract")),
 				EpisodeCount: count,
+				ContentType:  int(firstPositive(jsonInt(row, "content_type"), jsonInt(video, "content_type"))),
 			},
 			CollectedAt: parseTimestamp(firstPositive(jsonInt(row, "collect_time"), jsonInt(row, "modify_time"))),
 		})
@@ -694,14 +767,18 @@ func parseCloudReservations(obj map[string]any, online bool) ([]CloudReservation
 		if flat {
 			video = row
 		}
+		rawItemID := stringField(row, "item_id")
 		seriesID := firstNonEmpty(stringField(video, "series_id"), stringField(row, "series_id"), stringField(row, "book_id"))
 		id, playable := seriesID, true
 		if !numericID.MatchString(seriesID) {
-			itemID := stringField(row, "item_id")
-			if online || !flat || !numericID.MatchString(itemID) {
+			if online || !flat || !numericID.MatchString(rawItemID) || rawItemID == "0" {
 				continue
 			}
-			id, playable = "reservation:"+itemID, false
+			id, playable = "reservation:"+rawItemID, false
+		}
+		deleteID := rawItemID
+		if !numericID.MatchString(deleteID) || deleteID == "0" {
+			deleteID = strings.TrimPrefix(id, "reservation:")
 		}
 		if v, ok := row["is_online"].(bool); ok && v != online {
 			continue
@@ -727,6 +804,7 @@ func parseCloudReservations(obj map[string]any, online bool) ([]CloudReservation
 		}
 		out = append(out, CloudReservation{
 			Series:      series,
+			ItemID:      deleteID,
 			Online:      online,
 			Playable:    playable,
 			PublishAt:   parseTimestamp(jsonInt(row, "schedule_publish_time")),
@@ -754,6 +832,64 @@ func (s *AccountService) CloudReserve(ctx context.Context, seriesID string) erro
 		"subscribe_source": 0,
 	})
 	return err
+}
+
+// DeleteCloudReservations removes one or more online or upcoming reservations
+// from the account via /reading/user/subscribe/delete/v1/ (tab_type=13), then
+// rereads CloudReservations(online) to confirm they are gone. The write itself
+// is sent once.
+func (s *AccountService) DeleteCloudReservations(ctx context.Context, itemIDs []string, online bool) ([]CloudReservation, error) {
+	seen := make(map[string]bool, len(itemIDs))
+	clean := make([]string, 0, len(itemIDs))
+	for _, raw := range itemIDs {
+		id := strings.TrimPrefix(strings.TrimSpace(raw), "reservation:")
+		if !numericID.MatchString(id) || id == "0" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return nil, errors.New("预约编号无效")
+	}
+	obj, writeErr := s.call(ctx, http.MethodPost, "/reading/user/subscribe/delete/v1/", nil, map[string]any{
+		"item_id":         clean,
+		"all_select":      false,
+		"not_del_item_id": []string{},
+		"is_online":       online,
+		"tab_type":        13,
+	})
+	if errors.Is(writeErr, ErrNotLoggedIn) {
+		return nil, writeErr
+	}
+	if writeErr == nil {
+		if fails, ok := mapField(obj, "data")["del_fail_list"].([]any); ok && len(fails) > 0 {
+			writeErr = errors.New("红果账号拒绝删除部分预约")
+		}
+	}
+	for _, d := range s.readbackDelays {
+		if d > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(d):
+			}
+		}
+		list, err := s.CloudReservations(ctx, online)
+		if err != nil {
+			continue
+		}
+		stillPresent := slices.ContainsFunc(list, func(r CloudReservation) bool {
+			return seen[r.ItemID] || seen[strings.TrimPrefix(r.Series.ID, "reservation:")]
+		})
+		if !stillPresent {
+			return list, nil
+		}
+	}
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	return nil, ErrReservationDeleteUnconfirmed
 }
 
 // MaxDanmakuRunes is the longest 弹幕 SendDanmaku takes.
@@ -876,6 +1012,9 @@ func fillSeries(base, meta Series) Series {
 	}
 	if base.EpisodeCount == 0 {
 		base.EpisodeCount = meta.EpisodeCount
+	}
+	if base.ContentType == 0 {
+		base.ContentType = meta.ContentType
 	}
 	return base
 }

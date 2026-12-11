@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // CommentImage describes an image already uploaded to ByteDance ImageX,
@@ -19,10 +21,157 @@ type CommentImage struct {
 	Format string // "jpeg", "png", "webp", "gif"
 }
 
+// PublishMention identifies an account mentioned (@Nickname) in a comment
+// draft. PublishComment resolves each mention against the trimmed comment text
+// and encodes matching spans as Douyin's UTF-16 text_extra entries.
+type PublishMention struct {
+	UserID   string
+	SecUID   string
+	Nickname string
+}
+
+type publishTextExtra struct {
+	Start  int    `json:"start"`
+	End    int    `json:"end"`
+	UserID string `json:"user_id,omitempty"`
+	SecUID string `json:"sec_uid,omitempty"`
+	Type   int    `json:"type"`
+}
+
+type resolvedMention struct {
+	byteStart  int
+	byteEnd    int
+	utf16Start int
+	utf16End   int
+	userID     string
+	secUID     string
+}
+
+func resolvePublishMentions(text string, mentions []PublishMention) []resolvedMention {
+	if text == "" || len(mentions) == 0 {
+		return nil
+	}
+	utf16Of := make([]int, len(text)+1)
+	u := 0
+	for i, r := range text {
+		utf16Of[i] = u
+		if r > 0xffff {
+			u += 2
+		} else {
+			u++
+		}
+	}
+	utf16Of[len(text)] = u
+
+	order := make([]int, 0, len(mentions))
+	for i, m := range mentions {
+		if m.Nickname == "" || (m.UserID == "" && m.SecUID == "") {
+			continue
+		}
+		order = append(order, i)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	// Match longer nicknames before shorter prefixes so "@小明" claims its
+	// span before "@小" can steal its prefix; stable sort keeps original order
+	// for identical nicknames.
+	slices.SortStableFunc(order, func(a, b int) int {
+		return len(mentions[b].Nickname) - len(mentions[a].Nickname)
+	})
+
+	var out []resolvedMention
+	overlaps := func(s, e int) bool {
+		for _, r := range out {
+			if s < r.byteEnd && r.byteStart < e {
+				return true
+			}
+		}
+		return false
+	}
+	for _, idx := range order {
+		m := mentions[idx]
+		token := "@" + m.Nickname
+		for searchFrom := 0; searchFrom <= len(text)-len(token); {
+			rel := strings.Index(text[searchFrom:], token)
+			if rel < 0 {
+				break
+			}
+			s := searchFrom + rel
+			e := s + len(token)
+			if (e == len(text) || utf8.RuneStart(text[e])) && !overlaps(s, e) {
+				out = append(out, resolvedMention{
+					byteStart:  s,
+					byteEnd:    e,
+					utf16Start: utf16Of[s],
+					utf16End:   utf16Of[e],
+					userID:     m.UserID,
+					secUID:     m.SecUID,
+				})
+				break
+			}
+			searchFrom = s + 1
+		}
+	}
+	slices.SortFunc(out, func(a, b resolvedMention) int { return a.byteStart - b.byteStart })
+	return out
+}
+
+func encodePublishTextExtra(resolved []resolvedMention) string {
+	if len(resolved) == 0 {
+		return "[]"
+	}
+	extras := make([]publishTextExtra, len(resolved))
+	for i, r := range resolved {
+		extras[i] = publishTextExtra{
+			Start:  r.utf16Start,
+			End:    r.utf16End,
+			UserID: r.userID,
+			SecUID: r.secUID,
+			Type:   0,
+		}
+	}
+	b, err := json.Marshal(extras)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func commentLinksFromResolved(text string, resolved []resolvedMention) []CommentLink {
+	if len(resolved) == 0 {
+		return nil
+	}
+	extras := make([]commentExtra, 0, len(resolved))
+	for _, r := range resolved {
+		if r.secUID == "" {
+			continue
+		}
+		extras = append(extras, commentExtra{
+			Start:  r.utf16Start,
+			End:    r.utf16End,
+			Type:   0,
+			SecUID: r.secUID,
+		})
+	}
+	if len(extras) == 0 {
+		return nil
+	}
+	return (comment{Text: text, Extra: extras}).links()
+}
+
+// CommentMentionLinks resolves mentions against text and returns CommentLink
+// spans (preserving plain URLs too) for local rendering when a publish response
+// omits text_extra.
+func CommentMentionLinks(text string, mentions []PublishMention) []CommentLink {
+	return commentLinksFromResolved(text, resolvePublishMentions(text, mentions))
+}
+
 // PublishCommentReq describes a new top-level comment or reply.
 type PublishCommentReq struct {
 	VideoID        string
 	Text           string
+	Mentions       []PublishMention
 	ReplyID        string // parent top-level comment ID when replying
 	ReplyToReplyID string // target nested reply ID when replying to a reply
 	Image          *CommentImage
@@ -46,10 +195,11 @@ func (c *Client) PublishComment(req PublishCommentReq) (Comment, error) {
 		return Comment{}, errNoWeb
 	}
 
+	resolved := resolvePublishMentions(text, req.Mentions)
 	body := url.Values{
 		"aweme_id":               {req.VideoID},
 		"text":                   {text},
-		"text_extra":             {"[]"},
+		"text_extra":             {encodePublishTextExtra(resolved)},
 		"comment_send_celltime":  {"0"},
 		"comment_video_celltime": {"0"},
 	}
@@ -75,7 +225,7 @@ func (c *Client) PublishComment(req PublishCommentReq) (Comment, error) {
 	}
 
 	args, _ := json.Marshal([]string{body.Encode()})
-	js := "const [bodyStr] = " + string(args) + `;
+	reqPrefix := "const [bodyStr] = " + string(args) + `;
 const ck = (n) => {
   const s = (typeof document !== "undefined" && document.cookie) || "";
   const m = s.match(new RegExp("(?:^|;\\s*)" + n + "=([^;]*)"));
@@ -97,6 +247,16 @@ for (const [k, v] of [["msToken", ck("msToken")], ["webid", ck("webid")], ["veri
   if (v) q.set(k, v);
 }
 const u = "https://www.douyin.com/aweme/v1/web/comment/publish?" + q.toString();
+const fetchInit = {
+  method: "POST",
+  credentials: "include",
+  headers: {
+    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "x-secsdk-csrf-token": "DOWNGRADE",
+  },
+  body: bodyStr,
+};`
+	js := reqPrefix + `
 const capEl = document.getElementById("captcha_container");
 const capBefore = capEl ? capEl.childElementCount : 0;
 const bodyBefore = document.body ? document.body.childElementCount : 0;
@@ -123,15 +283,7 @@ return await new Promise((resolve, reject) => {
     if (hasCaptcha()) finish({ http: 200, text: "", verify: true });
   }, 200);
   const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 15000);
-  fetch(u, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "x-secsdk-csrf-token": "DOWNGRADE",
-    },
-    body: bodyStr,
-  }).then(async (r) => {
+  fetch(u, fetchInit).then(async (r) => {
     const text = await r.text();
     let code = null;
     try { code = JSON.parse(text).status_code; } catch {}
@@ -145,6 +297,12 @@ return await new Promise((resolve, reject) => {
     }
   });
 });`
+	resendJS := reqPrefix + `
+const r = await fetch(u, fetchInit);
+const t = await r.text();
+let code = null;
+try { code = JSON.parse(t).status_code; } catch {}
+return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport: r.headers.get("x-tt-verify-passport-decision") || "" };`
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -164,7 +322,7 @@ return await new Promise((resolve, reject) => {
 	}
 	if _, err := resp.outcome(); err != nil {
 		if pe, ok := err.(*PassportError); ok {
-			pe.c, pe.js = c, js
+			pe.c, pe.js = c, resendJS
 			return Comment{}, pe
 		}
 	}
@@ -181,6 +339,9 @@ return await new Promise((resolve, reject) => {
 	c.syncCookies()
 	if cm.Text == "" && cm.ID == "" {
 		cm.Text = text
+	}
+	if len(cm.Links) == 0 && len(resolved) > 0 && cm.Text == text {
+		cm.Links = commentLinksFromResolved(text, resolved)
 	}
 	return cm, nil
 }

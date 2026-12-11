@@ -5,9 +5,50 @@ import (
 	"slices"
 )
 
-// ReadCloudHistory pages through the account's history of series, then of
-// single videos; the newest row of a series wins. Single videos are extra:
-// when they fail to load, the series still count.
+// PreferCloudProgressRecord reports whether cand should replace cur when two
+// cloud history rows refer to the same series across pages or book types.
+func PreferCloudProgressRecord(cand, cur CloudProgress) bool {
+	if (cand.EpisodeIndex > 0) != (cur.EpisodeIndex > 0) {
+		return cand.EpisodeIndex > 0
+	}
+	if !cand.UpdatedAt.Equal(cur.UpdatedAt) {
+		return cand.UpdatedAt.After(cur.UpdatedAt)
+	}
+	if cand.EpisodeIndex != cur.EpisodeIndex {
+		return cand.EpisodeIndex > cur.EpisodeIndex
+	}
+	return cand.Position > cur.Position
+}
+
+// MergeCloudProgressRecords picks the better of two cloud rows for the same
+// series and preserves any non-empty metadata from the other row.
+func MergeCloudProgressRecords(cur, cand CloudProgress) CloudProgress {
+	best, other := cur, cand
+	if PreferCloudProgressRecord(cand, cur) {
+		best, other = cand, cur
+	}
+	best.Series = fillSeries(best.Series, other.Series)
+	if best.EpisodeCount == 0 {
+		best.EpisodeCount = other.EpisodeCount
+	}
+	if best.Series.EpisodeCount == 0 {
+		best.Series.EpisodeCount = best.EpisodeCount
+	}
+	if best.EpisodeID == "" && best.EpisodeIndex == other.EpisodeIndex {
+		best.EpisodeID = other.EpisodeID
+	}
+	if best.Duration == 0 && best.EpisodeIndex == other.EpisodeIndex {
+		best.Duration = other.Duration
+	}
+	if best.BookType == 0 {
+		best.BookType = other.BookType
+	}
+	return best
+}
+
+// ReadCloudHistory pages through the account's history of series, long-form
+// albums, and single videos; the newest row of a series wins. Albums and
+// single videos are extra: when they fail to load, the series still count.
 func ReadCloudHistory(ctx context.Context, api interface {
 	CloudHistory(ctx context.Context, bookType, offset, limit int) (CloudHistoryPage, error)
 }) ([]CloudProgress, error) {
@@ -17,7 +58,7 @@ func ReadCloudHistory(ctx context.Context, api interface {
 	)
 	var out []CloudProgress
 	at := map[string]int{}
-	for _, bookType := range []int{BookTypeSeries, BookTypeSingle} {
+	for _, bookType := range []int{BookTypeSeries, BookTypeAlbum, BookTypeSingle} {
 		read := 0
 		for offset := 0; read < historyCap; {
 			page, err := api.CloudHistory(ctx, bookType, offset, pageSize)
@@ -32,8 +73,8 @@ func ReadCloudHistory(ctx context.Context, api interface {
 				if i, ok := at[p.Series.ID]; !ok {
 					at[p.Series.ID] = len(out)
 					out = append(out, p)
-				} else if p.UpdatedAt.After(out[i].UpdatedAt) {
-					out[i] = p
+				} else {
+					out[i] = MergeCloudProgressRecords(out[i], p)
 				}
 			}
 			if !page.HasMore || page.NextOffset <= offset {

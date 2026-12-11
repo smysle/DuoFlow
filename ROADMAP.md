@@ -14,7 +14,9 @@
 | 规划项 | 跟踪 Issue | 说明 |
 |---|---|---|
 | **iOS / iPadOS 客户端** | [#133](https://github.com/margbug01/MyDouyin/issues/133) | 补齐苹果移动端与平板体验，需一并评估原生解码、交互适配与分发签名方案 |
-| **Instagram 平台接入** | [#218](https://github.com/margbug01/MyDouyin/issues/218) | 评估以新模式接入 Instagram 视频 / Reels 浏览，复用海外代理隔离链路 |
+| **Instagram 平台接入** | [#218](https://github.com/margbug01/MyDouyin/issues/218) | 评估以插件形式接入 Instagram 视频 / Reels 浏览，复用海外代理隔离链路 |
+| **Android 端独立 TVBox 爬虫引擎** | [#494](https://github.com/margbug01/MyDouyin/issues/494) | 按需首次下载并运行本机 Android 爬虫引擎，脱离桌面客厅伴侣独立解析爬虫源 |
+| **Android / TV 端插件市场接入** | [#528](https://github.com/margbug01/MyDouyin/issues/528) | 将纯数据型插件运行时（网络收音机、懂片帝等）通过 `internal/core` 桥接至 Android 与 TV 端 |
 
 ## 依赖上游或抓包阻塞项
 

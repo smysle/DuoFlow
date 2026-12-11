@@ -1489,3 +1489,177 @@ func TestNoticesReadMarksFirstPageOnlyAndDecodesID(t *testing.T) {
 		t.Fatalf("NoticesRead flags: p1=%q p2=%q", (*reqs)[0].URL.Query().Get("is_mark_read"), (*reqs)[1].URL.Query().Get("is_mark_read"))
 	}
 }
+
+func TestPostsNewer(t *testing.T) {
+	type mockPost struct {
+		id     string
+		sec    int64
+		pinned bool
+	}
+	baseSec := int64(1790000000)
+	// Build a realistic creator timeline: 2 pinned (old timestamps) +
+	// 50 chronological posts spanning a 90-day empty gap, a 25-post dense burst
+	// inside 1 day, and steady daily posts.
+	pinned := []mockPost{
+		{id: "pin1", sec: baseSec - 500*86400, pinned: true},
+		{id: "pin2", sec: baseSec - 400*86400, pinned: true},
+	}
+	var chrono []mockPost // newest-first
+	// Newest 10 steady daily posts
+	for i := 0; i < 10; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("n%02d", i), sec: baseSec - int64(i)*86400})
+	}
+	// Dense burst: 25 posts inside 1 day (30 minutes apart) after a 5-day gap
+	burstTop := baseSec - 15*86400
+	for i := 0; i < 25; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("b%02d", i), sec: burstTop - int64(i)*1800})
+	}
+	// 90-day empty gap, then 15 older posts 2 days apart
+	oldTop := burstTop - 90*86400
+	for i := 0; i < 15; i++ {
+		chrono = append(chrono, mockPost{id: fmt.Sprintf("o%02d", i), sec: oldTop - int64(i)*2*86400})
+	}
+
+	encodePost := func(p mockPost) string {
+		top := 0
+		if p.pinned {
+			top = 1
+		}
+		return fmt.Sprintf(`{"aweme_id":%q,"desc":%q,"create_time":%d,"is_top":%d,"video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?id=%s"]}}}`,
+			p.id, p.id, p.sec, top, p.id)
+	}
+
+	servePosts := func(r *http.Request) string {
+		q := r.URL.Query()
+		var maxC, minC int64
+		fmt.Sscan(q.Get("max_cursor"), &maxC)
+		fmt.Sscan(q.Get("min_cursor"), &minC)
+		var out []mockPost
+		hasMore := 0
+		if maxC == 0 {
+			out = append(out, pinned...)
+			lim := min(18, len(chrono))
+			out = append(out, chrono[:lim]...)
+			if len(chrono) > 18 {
+				hasMore = 1
+			}
+		} else {
+			maxSec := maxC / 1000
+			minSec := minC / 1000
+			var matched []mockPost
+			for _, p := range chrono {
+				if p.sec < maxSec && (minC == 0 || p.sec > minSec) {
+					matched = append(matched, p)
+				}
+			}
+			if len(matched) > 18 {
+				out = matched[:18]
+				hasMore = 1
+			} else {
+				out = matched
+			}
+		}
+		var nextMax int64
+		if len(out) > 0 {
+			nextMax = out[len(out)-1].sec * 1000
+		}
+		var items []string
+		for _, p := range out {
+			items = append(items, encodePost(p))
+		}
+		return fmt.Sprintf(`{"status_code":0,"has_more":%d,"max_cursor":%d,"aweme_list":[%s]}`,
+			hasMore, nextMax, strings.Join(items, ","))
+	}
+
+	t.Run("reconstructs full timeline across gap, burst, and pinned posts", func(t *testing.T) {
+		c, _ := fakeDouyin(servePosts)
+		c.login.Store(&login{cookie: "sessionid=s"})
+		c.nowFunc = func() time.Time { return time.Unix(baseSec+3600, 0) }
+
+		// Anchor at o05 (index 40 in chrono)
+		anchor := chrono[40]
+		olderPage, err := c.PostsFrom("au", anchor.sec*1000+1000)()
+		if err != nil || len(olderPage) == 0 || olderPage[0].ID != anchor.id {
+			t.Fatalf("PostsFrom: err=%v len=%d", err, len(olderPage))
+		}
+		hintSpan := olderPage[0].Created.UnixMilli() - olderPage[len(olderPage)-1].Created.UnixMilli()
+		prev := c.PostsNewer("au", anchor.sec*1000, 0, hintSpan)
+
+		got := olderPage
+		steps := 0
+		for {
+			steps++
+			if steps > 20 {
+				t.Fatalf("too many upward pages (%d)", steps)
+			}
+			batch, more, err := prev()
+			if err != nil {
+				t.Fatalf("step %d: %v", steps, err)
+			}
+			got = append(batch, got...)
+			if !more {
+				break
+			}
+		}
+		// Ground truth from pinned + chrono[0..end]
+		var want []string
+		for _, p := range pinned {
+			want = append(want, p.id)
+		}
+		for _, p := range chrono {
+			want = append(want, p.id)
+		}
+		var gotIDs []string
+		for _, v := range got {
+			gotIDs = append(gotIDs, v.ID)
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("reconstructed %d items, want %d:\n got=%v\nwant=%v", len(gotIDs), len(want), gotIDs, want)
+		}
+		// Subsequent call stays cleanly done.
+		if vs, more, err := prev(); err != nil || more || len(vs) != 0 {
+			t.Fatalf("after done: vs=%d more=%v err=%v", len(vs), more, err)
+		}
+	})
+
+	t.Run("stops at ceilMs without fetching max_cursor=0 and MyPostsNewer drops strategy", func(t *testing.T) {
+		c, reqs := fakeDouyin(servePosts)
+		c.login.Store(&login{cookie: "sessionid=s"})
+		c.nowFunc = func() time.Time { return time.Unix(baseSec+3600, 0) }
+
+		anchor := chrono[40]
+		ceil := chrono[17] // oldest item of page 1
+		prev := c.MyPostsNewer("me", anchor.sec*1000, ceil.sec*1000, 10*86400*1000)
+
+		var got []Video
+		for {
+			batch, more, err := prev()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(batch, got...)
+			if !more {
+				break
+			}
+		}
+		for _, r := range *reqs {
+			if r.URL.Query().Get("max_cursor") == "0" {
+				t.Fatalf("unexpected max_cursor=0 request with ceilMs set: %s", r.URL.RawQuery)
+			}
+			if r.URL.Query().Has("publish_video_strategy_type") {
+				t.Fatalf("MyPostsNewer sent publish_video_strategy_type: %s", r.URL.RawQuery)
+			}
+		}
+		// Should cover chrono[17..39] inclusive of ceil (chrono[17]) and exclusive of anchor (chrono[40]).
+		var want, gotIDs []string
+		for _, p := range chrono[17:40] {
+			want = append(want, p.id)
+		}
+		for _, v := range got {
+			gotIDs = append(gotIDs, v.ID)
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("ceil range mismatch:\n got=%v\nwant=%v", gotIDs, want)
+		}
+	})
+}

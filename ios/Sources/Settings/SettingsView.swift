@@ -223,6 +223,10 @@ public struct SettingsView: View {
         !ModeGroup.shortVideo.visibleModes(hidden: hiddenSet, modeInfos: modeInfos).isEmpty
     }
 
+    private var showDouyinPicks: Bool {
+        !hiddenSet.contains(.douyin)
+    }
+
     private var showTikTokRegion: Bool {
         !hiddenSet.contains(.tiktok)
     }
@@ -645,6 +649,28 @@ public struct SettingsView: View {
                         set: { value in mutateSettings { $0.skipLive = value } }
                     )
                 )
+            }
+
+            if showDouyinPicks {
+                Toggle(
+                    "抖音「精选」栏目",
+                    isOn: Binding(
+                        get: { !settings.hideDouyinPicks },
+                        set: { visible in mutateSettings { $0.hideDouyinPicks = !visible } }
+                    )
+                )
+            }
+
+            Picker(
+                "短视频画面缩放",
+                selection: Binding(
+                    get: { settings.shortVideoScale },
+                    set: { scale in mutateSettings { $0.shortVideoScale = scale } }
+                )
+            ) {
+                ForEach(VideoScaleMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
             }
 
             Toggle(

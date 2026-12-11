@@ -61,7 +61,6 @@ public struct ShortFeedStage: View {
     @State private var paginationExhausted: Bool = false
     @State private var paginationTask: Task<Void, Never>?
     @State private var isFullCinema: Bool = false
-    @State private var forceAspectFill: Bool? = nil
     @State private var sessionPreferredQuality: String? = nil
     @State private var lockState: PlayerTouchLock = .open
     @State private var isScrubbing: Bool = false
@@ -233,7 +232,6 @@ public struct ShortFeedStage: View {
             )
         )
         .task(id: "\(currentIndex)|\(currentCard?.uniqueKey ?? "")") {
-            forceAspectFill = nil
             await loadCurrentCard()
             triggerPaginationIfNeeded()
         }
@@ -394,7 +392,14 @@ public struct ShortFeedStage: View {
             let showFloatingDock = isFolded && !isFoldedLandscape && effectiveShowHUD && !lockState.isLocked && !hasError
             let isCompactTopBar = geo.size.width < 430
             let isCompactDock = geo.size.height < 700
-            let gravity = resolvedVideoGravity(for: geo.size, isTabletop: metrics.isTabletop)
+            let activeScaleMode: VideoScaleMode = metrics.isTabletop ? .fitCenter : effectiveSettings.shortVideoScale
+            let stageLayout = PlayerVideoScale.resolveShortStageLayout(
+                mode: activeScaleMode,
+                stageSize: geo.size,
+                videoAspect: activeVideoAspect,
+                topSafeInset: isEdgeToEdge ? metrics.safeAreaInsets.top : 0
+            )
+            let gravity = stageLayout.videoGravity
 
             ZStack {
                 Color.black
@@ -405,8 +410,12 @@ public struct ShortFeedStage: View {
                         urlString: card.cover,
                         source: card.source,
                         loader: imageLoader,
-                        contentMode: gravity == .resizeAspectFill ? .fill : .fit
+                        contentMode: stageLayout.coverContentMode,
+                        stretchToFill: stageLayout.coverStretchToFill
                     )
+                    .frame(width: stageLayout.mediaRect.width, height: stageLayout.mediaRect.height)
+                    .clipped()
+                    .position(x: stageLayout.mediaRect.midX, y: stageLayout.mediaRect.midY)
                     .opacity(0.75)
                 }
 
@@ -431,6 +440,9 @@ public struct ShortFeedStage: View {
                         controller.setSurfaceReadyForDisplay(ready, ownerID: ownerID)
                     }
                 )
+                .frame(width: stageLayout.surfaceFrame.width, height: stageLayout.surfaceFrame.height)
+                .clipped()
+                .position(x: stageLayout.surfaceFrame.midX, y: stageLayout.surfaceFrame.midY)
                 .offset(y: metrics.isTabletop ? 0 : dragOffsetY)
 
                 // Silky 60/120fps Danmaku & 10Hz Subtitle overlays bounded to video rect with stable topInset.
@@ -444,6 +456,7 @@ public struct ShortFeedStage: View {
                     topInset: 12,
                     videoAspectRatio: activeVideoAspect,
                     videoGravity: gravity,
+                    customVideoRect: stageLayout.mediaRect,
                     safeAreaInsets: overlaySafeInsets,
                     timeProvider: { controller.livePlaybackTimeSec() }
                 )
@@ -698,7 +711,7 @@ public struct ShortFeedStage: View {
                                         danmakuSupported: danmakuSupported,
                                         hasSubtitles: hasSubtitles,
                                         hasRoutes: hasRoutes,
-                                        gravity: gravity
+                                        scaleMode: activeScaleMode
                                     )
                                     ViewThatFits(in: .horizontal) {
                                         trailingControls
@@ -783,7 +796,7 @@ public struct ShortFeedStage: View {
         danmakuSupported: Bool,
         hasSubtitles: Bool,
         hasRoutes: Bool,
-        gravity: AVLayerVideoGravity
+        scaleMode: VideoScaleMode
     ) -> some View {
         HStack(spacing: 6) {
             if isFullCinema || isFoldedLandscape {
@@ -861,12 +874,13 @@ public struct ShortFeedStage: View {
 
             PlayerCircleIconButton(
                 systemName: "aspectratio",
-                foreground: gravity == .resizeAspectFill ? accent : .white,
+                foreground: scaleMode == .fitCenter ? .white : accent,
                 font: .caption.weight(.semibold),
-                accessibilityLabel: gravity == .resizeAspectFill ? "适应画面" : "铺满画面"
+                accessibilityLabel: "画面缩放：\(scaleMode.label)"
             ) {
-                let currentlyFilled = (gravity == .resizeAspectFill)
-                forceAspectFill = !currentlyFilled
+                let next = scaleMode.nextMode()
+                settingsActions.immediate { $0.shortVideoScale = next }
+                controller.showToast("画面缩放：\(next.label)")
                 scheduleHUDAutoHide()
             }
         }
@@ -1511,89 +1525,148 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private struct FeedCardEntry: Identifiable {
+        let id: String
+        let offset: Int
+        let card: MediaCard
+    }
+
+    nonisolated public static func feedCardScrollTargetID(for index: Int) -> String {
+        "short-feed-\(index)"
+    }
+
+    /// Resolves the active `ScrollViewReader` target ID for the short-feed episodes & queue panel.
+    /// Prefers episode target over `feedCards` only when multi-episode or single-card (`feedCards.count <= 1`)
+    /// so multi-card feeds containing 1-episode items stay anchored on the active feed card. Returns `nil`
+    /// while a single-drama or multi-episode item is loading (`episodes.isEmpty && isLoadingSession`) so
+    /// transient `session == nil` during episode switches never yanks to `"short-feed-0"` and back.
+    nonisolated public static func resolveAutoScrollTarget(
+        episodes: [Episode],
+        currentEpisodeIndex: Int?,
+        feedCards: [MediaCard],
+        currentIndex: Int,
+        isLoadingSession: Bool = false
+    ) -> String? {
+        if episodes.count > 1 || (!episodes.isEmpty && feedCards.count <= 1) {
+            guard let currentEpisodeIndex,
+                  episodes.contains(where: { $0.index == currentEpisodeIndex }) else {
+                return nil
+            }
+            return PlayerEpisodeGrid.scrollTargetID(for: currentEpisodeIndex)
+        }
+        let activeCardTotalEpisodes = feedCards.indices.contains(currentIndex)
+            ? feedCards[currentIndex].totalEpisodes
+            : 0
+        if episodes.isEmpty && (feedCards.count <= 1 || activeCardTotalEpisodes > 1) && isLoadingSession {
+            return nil
+        }
+        if feedCards.indices.contains(currentIndex) {
+            return feedCardScrollTargetID(for: currentIndex)
+        }
+        return nil
+    }
+
+    private var shortEpisodesScrollTarget: String? {
+        Self.resolveAutoScrollTarget(
+            episodes: controller.session?.episodes ?? [],
+            currentEpisodeIndex: controller.session?.currentEpisodeIndex,
+            feedCards: feedCards,
+            currentIndex: currentIndex,
+            isLoadingSession: controller.isLoading
+        )
+    }
+
     private var episodesAndQueuePanel: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let episodes = controller.session?.episodes, !episodes.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("剧集选集 (\(episodes.count))")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DuoTheme.textSecondary)
+        let feedEntries = feedCards.enumerated().map { idx, item in
+            FeedCardEntry(id: Self.feedCardScrollTargetID(for: idx), offset: idx, card: item)
+        }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let episodes = controller.session?.episodes, !episodes.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("剧集选集 (\(episodes.count))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textSecondary)
 
-                        PlayerEpisodeGrid(
-                            episodes: episodes,
-                            currentEpisodeIndex: controller.session?.currentEpisodeIndex,
-                            accent: accent,
-                            minimumItemWidth: 82
-                        ) { index in
-                            Task { await controller.selectEpisode(index) }
-                            activeSheet = nil
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("短视频列表 (\(currentIndex + 1)/\(feedCards.count))")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DuoTheme.textSecondary)
-                        Spacer()
-                        if isLoadingMoreCards {
-                            ProgressView().tint(.white).scaleEffect(0.75)
-                        }
-                    }
-
-                    LazyVStack(spacing: 8) {
-                        ForEach(Array(feedCards.enumerated()), id: \.offset) { idx, item in
-                            let selected = idx == currentIndex
-                            Button {
-                                currentIndex = idx
+                            PlayerEpisodeGrid(
+                                episodes: episodes,
+                                currentEpisodeIndex: controller.session?.currentEpisodeIndex,
+                                accent: accent,
+                                minimumItemWidth: 82
+                            ) { index in
+                                Task { await controller.selectEpisode(index) }
                                 activeSheet = nil
-                            } label: {
-                                HStack(spacing: 10) {
-                                    CoverAsyncImage(
-                                        urlString: item.cover,
-                                        source: item.source,
-                                        loader: imageLoader,
-                                        contentMode: .fill
-                                    )
-                                    .frame(width: 44, height: 60)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
 
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(item.title.isEmpty ? "视频 #\(idx + 1)" : item.title)
-                                            .font(.subheadline.weight(selected ? .semibold : .regular))
-                                            .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
-                                            .lineLimit(2)
-                                        if !item.author.isEmpty {
-                                            Text("@\(item.author)")
-                                                .font(.caption)
-                                                .foregroundStyle(DuoTheme.textTertiary)
-                                                .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("短视频列表 (\(currentIndex + 1)/\(feedCards.count))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DuoTheme.textSecondary)
+                            Spacer()
+                            if isLoadingMoreCards {
+                                ProgressView().tint(.white).scaleEffect(0.75)
+                            }
+                        }
+
+                        LazyVStack(spacing: 8) {
+                            ForEach(feedEntries) { entry in
+                                let idx = entry.offset
+                                let item = entry.card
+                                let selected = idx == currentIndex
+                                Button {
+                                    currentIndex = idx
+                                    activeSheet = nil
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        CoverAsyncImage(
+                                            urlString: item.cover,
+                                            source: item.source,
+                                            loader: imageLoader,
+                                            contentMode: .fill
+                                        )
+                                        .frame(width: 44, height: 60)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.title.isEmpty ? "视频 #\(idx + 1)" : item.title)
+                                                .font(.subheadline.weight(selected ? .semibold : .regular))
+                                                .foregroundStyle(selected ? DuoTheme.textPrimary : DuoTheme.textSecondary)
+                                                .lineLimit(2)
+                                            if !item.author.isEmpty {
+                                                Text("@\(item.author)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(DuoTheme.textTertiary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "waveform")
+                                                .foregroundStyle(accent)
                                         }
                                     }
-                                    Spacer()
-                                    if selected {
-                                        Image(systemName: "waveform")
-                                            .foregroundStyle(accent)
-                                    }
+                                    .padding(8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(selected ? accent.opacity(0.20) : DuoTheme.surfaceElevated)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .stroke(selected ? accent.opacity(0.55) : DuoTheme.stroke, lineWidth: 1)
+                                            )
+                                    )
                                 }
-                                .padding(8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(selected ? accent.opacity(0.20) : DuoTheme.surfaceElevated)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .stroke(selected ? accent.opacity(0.55) : DuoTheme.stroke, lineWidth: 1)
-                                        )
-                                )
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
+                .padding(16)
             }
-            .padding(16)
+            .playerAutoScroll(proxy: proxy, target: shortEpisodesScrollTarget)
         }
     }
 
@@ -1677,6 +1750,24 @@ public struct ShortFeedStage: View {
                 )
             }
 
+            if !postureStore.effectiveMetrics.isTabletop {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("画面缩放")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    PlayerOptionPicker(
+                        items: VideoScaleMode.allCases,
+                        accent: accent,
+                        style: .grid,
+                        gridMinimumWidth: 120,
+                        title: \.label,
+                        isActive: { effectiveSettings.shortVideoScale == $0 }
+                    ) { scaleMode in
+                        settingsActions.immediate { $0.shortVideoScale = scaleMode }
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(
                     isOn: Binding(
@@ -1690,31 +1781,18 @@ public struct ShortFeedStage: View {
                 }
                 .tint(accent)
 
-                let currentlyFilled = (currentStageResolvedGravity == .resizeAspectFill)
-                HStack(spacing: 10) {
+                if controller.session?.danmaku.supported == true {
                     Button {
-                        forceAspectFill = !currentlyFilled
-                    } label: {
-                        Label(
-                            currentlyFilled ? "切换适应画面" : "切换铺满画面",
-                            systemImage: "aspectratio"
-                        )
-                    }
-                    .buttonStyle(DuoPillButtonStyle(active: currentlyFilled, accent: accent))
-
-                    if controller.session?.danmaku.supported == true {
-                        Button {
-                            if activeSheet != nil {
-                                pendingSheetAfterDismiss = .danmaku
-                                activeSheet = nil
-                            } else {
-                                activeSheet = .danmaku
-                            }
-                        } label: {
-                            Label("弹幕设置", systemImage: "text.bubble")
+                        if activeSheet != nil {
+                            pendingSheetAfterDismiss = .danmaku
+                            activeSheet = nil
+                        } else {
+                            activeSheet = .danmaku
                         }
-                        .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.danmaku, accent: accent))
+                    } label: {
+                        Label("弹幕设置", systemImage: "text.bubble")
                     }
+                    .buttonStyle(DuoPillButtonStyle(active: effectiveSettings.danmaku, accent: accent))
                 }
             }
 
@@ -1733,26 +1811,6 @@ public struct ShortFeedStage: View {
     }
 
     // MARK: - Helpers & Reusable Chrome
-
-    private func resolvedVideoGravity(for stageSize: CGSize, isTabletop: Bool) -> AVLayerVideoGravity {
-        if isTabletop { return .resizeAspect }
-        if let forceAspectFill {
-            return forceAspectFill ? .resizeAspectFill : .resizeAspect
-        }
-        return PlayerVideoScale.shortFeedGravity(stageSize: stageSize, videoAspect: activeVideoAspect)
-    }
-
-    private var currentStageResolvedGravity: AVLayerVideoGravity {
-        let metrics = postureStore.effectiveMetrics
-        let baseSplit = DuoSplitGeometry.resolve(
-            metrics: metrics,
-            containerSize: metrics.containerSize,
-            splitRatio: 0.56
-        )
-        let hideSecondary = baseSplit.showsSecondary && !metrics.isTabletop && isFullCinema
-        let stageSize = hideSecondary ? metrics.containerSize : baseSplit.primaryFrame.size
-        return resolvedVideoGravity(for: stageSize, isTabletop: metrics.isTabletop)
-    }
 
     private var closeCircleButton: some View {
         PlayerCircleIconButton(

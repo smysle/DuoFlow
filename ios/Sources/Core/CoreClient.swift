@@ -21,6 +21,9 @@ public enum CoreClientError: LocalizedError, Equatable, Sendable {
 /// Always bypasses system/VPN proxies for loopback traffic and signs core requests with `Bearer <token>`.
 public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     private static let bridgeMaxMessageBytes = 16 * 1024 * 1024
+    public static let defaultRequestTimeoutInterval: TimeInterval = 45
+    public static let defaultResourceTimeoutInterval: TimeInterval = 120
+    public static let tvboxFeedTimeoutInterval: TimeInterval = 95
 
     private let endpointLock = NSLock()
     private var _endpoint: CoreEndpoint
@@ -63,8 +66,8 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     public static func makeLoopbackHTTPSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
-        config.timeoutIntervalForRequest = 45
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForRequest = defaultRequestTimeoutInterval
+        config.timeoutIntervalForResource = defaultResourceTimeoutInterval
         config.waitsForConnectivity = false
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -213,7 +216,8 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
                 ("channel", channel),
                 ("cursor", cursor),
                 ("filter", Self.encodeFilter(filter)),
-            ]
+            ],
+            timeoutInterval: mode == .tvbox ? Self.tvboxFeedTimeoutInterval : nil
         )
     }
 
@@ -492,6 +496,28 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         try await requestVoid(method: "POST", segments: ["fanqie", "progress"], body: progress)
     }
 
+    // MARK: - Hongguo Cloud Sync & Reservations
+
+    public func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws {
+        try await requestVoid(
+            method: "DELETE",
+            segments: ["hongguo", "reservations"],
+            queryItems: [
+                ("itemId", itemId),
+                ("seriesId", seriesId),
+                ("online", online ? "true" : "false"),
+            ]
+        )
+    }
+
+    public func syncHongguo() async throws {
+        try await requestVoid(
+            method: "POST",
+            segments: ["hongguo", "sync"],
+            body: EmptyObject()
+        )
+    }
+
     // MARK: - Auth
 
     public func authStatus() async throws -> AuthStatus {
@@ -694,7 +720,8 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         method: String,
         segments: [String],
         queryItems: [(String, String)] = [],
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Response {
         let current = endpoint
         let url = try makeV1URL(segments: segments, queryItems: queryItems, base: current.apiBaseUrl)
@@ -703,7 +730,8 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
             url: url,
             endpoint: current,
             body: nil,
-            followRedirects: followRedirects
+            followRedirects: followRedirects,
+            timeoutInterval: timeoutInterval
         )
         return try decodeJSON(Response.self, from: data)
     }
@@ -782,10 +810,14 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         endpoint current: CoreEndpoint,
         body: Data?,
         contentType: String = "application/json; charset=utf-8",
-        followRedirects: Bool = true
+        followRedirects: Bool = true,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
         if !current.token.isEmpty, isCoreURL(url, against: current) {
             request.setValue("Bearer \(current.token)", forHTTPHeaderField: "Authorization")
         }

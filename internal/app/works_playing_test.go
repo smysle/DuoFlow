@@ -3,6 +3,9 @@ package app
 import (
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,65 +14,151 @@ import (
 	"douyin/internal/dy"
 )
 
-// 正在播放 pressed with the video playing far down an author's videos asks
-// Douyin once, from its publish time, and the grid then begins at it, with
-// 回到最新作品 above; not there, it says so and leaves the grid alone.
+type timelinePost struct {
+	id     string
+	sec    int64
+	pinned bool
+}
+
+// serveAuthorTimeline serves /aweme/v1/web/aweme/post/ with Douyin's real
+// max_cursor / min_cursor second-level range semantics (18 per page, pinned
+// posts included only on max_cursor=0).
+func serveAuthorTimeline(pinned, chrono []timelinePost) http.HandlerFunc {
+	encode := func(p timelinePost) string {
+		top := 0
+		if p.pinned {
+			top = 1
+		}
+		return fmt.Sprintf(`{"aweme_id":%q,"desc":%q,"create_time":%d,"is_top":%d,"author":{"sec_uid":"au","nickname":"作者"},"video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?id=%s"]}}}`,
+			p.id, "作品"+p.id, p.sec, top, p.id)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/aweme/v1/web/user/profile/other/" {
+			fmt.Fprint(w, `{"status_code":0,"user":{"sec_uid":"au","nickname":"作者"}}`)
+			return
+		}
+		q := r.URL.Query()
+		var maxC, minC int64
+		fmt.Sscan(q.Get("max_cursor"), &maxC)
+		fmt.Sscan(q.Get("min_cursor"), &minC)
+		var out []timelinePost
+		hasMore := 0
+		if maxC == 0 {
+			out = append(out, pinned...)
+			lim := min(18, len(chrono))
+			out = append(out, chrono[:lim]...)
+			if len(chrono) > 18 {
+				hasMore = 1
+			}
+		} else {
+			maxSec, minSec := maxC/1000, minC/1000
+			var matched []timelinePost
+			for _, p := range chrono {
+				if p.sec < maxSec && (minC == 0 || p.sec > minSec) {
+					matched = append(matched, p)
+				}
+			}
+			if len(matched) > 18 {
+				out = matched[:18]
+				hasMore = 1
+			} else {
+				out = matched
+			}
+		}
+		var nextMax int64
+		if len(out) > 0 {
+			nextMax = out[len(out)-1].sec * 1000
+		}
+		items := make([]string, len(out))
+		for i, p := range out {
+			items[i] = encode(p)
+		}
+		fmt.Fprintf(w, `{"status_code":0,"has_more":%d,"max_cursor":%d,"aweme_list":[%s]}`,
+			hasMore, nextMax, strings.Join(items, ","))
+	}
+}
+
+// 正在播放 pressed with the video playing far down an author's videos jumps
+// from its publish time, fetches a contiguous batch of newer works above it so
+// the playing video lands in the middle with both directions open, and leaves
+// the grid untouched (after a single request) when the video is not found.
 func TestWorksPlayingJumpsToVideo(t *testing.T) {
 	t.Parallel()
 	created := time.Unix(1786357800, 0)
 	from := fmt.Sprint(created.UnixMilli() + 1000)
-	for _, tc := range []struct {
-		name  string
-		reply string
-		found bool
-	}{
-		{"found", awemes("v324", "v325", "v326"), true},
-		{"gone", awemes("v900"), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, asked := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Get("max_cursor") == from {
-					fmt.Fprint(w, tc.reply)
-					return
-				}
-				http.Error(w, "unexpected", http.StatusTeapot)
+
+	t.Run("found", func(t *testing.T) {
+		baseSec := created.Unix()
+		var chrono []timelinePost
+		// 30 newer works (v294..v323), then v324..v330
+		for i := 294; i <= 330; i++ {
+			chrono = append(chrono, timelinePost{
+				id:  fmt.Sprintf("v%d", i),
+				sec: baseSec + int64(324-i)*86400,
 			})
-			a := withRoots(&app{c: c, me: dy.User{ID: "me"}, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
-			sh := &sheet{v: dy.Video{ID: "v324", AuthorID: "au", Created: created}}
-			f := sh.feed(sheetTabAuthor)
-			newest := []dy.Video{{ID: "v1"}, {ID: "v2"}, {ID: "v3"}}
-			f.items = newest
-			f.seeking = true
+		}
+		c, asked := fakeDouyin(t, serveAuthorTimeline(nil, chrono))
+		a := withRoots(&app{c: c, me: dy.User{ID: "me"}, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
+		sh := &sheet{v: dy.Video{ID: "v324", AuthorID: "au", Created: created}}
+		f := sh.feed(sheetTabAuthor)
+		f.items = []dy.Video{{ID: "v294", Created: time.Unix(chrono[0].sec, 0)}, {ID: "v295", Created: time.Unix(chrono[1].sec, 0)}}
+		f.seeking = true
 
-			a.locatePlaying(sh, f, f.items, false, false, "")
-			drain(t, a, func() bool { return !f.busy })
+		a.locatePlaying(sh, f, f.items, false, false, "")
+		drain(t, a, func() bool { return !f.busy })
 
-			if n := len(asked()); n != 1 {
-				t.Fatalf("asked Douyin %d times, want once", n)
-			}
-			if q := asked()[0].Query(); q.Get("max_cursor") != from || q.Get("sec_user_id") != "au" {
-				t.Fatalf("asked %v, want max_cursor=%s for au", q, from)
-			}
-			if f.seeking {
-				t.Fatal("still seeking")
-			}
-			if !tc.found {
-				if f.startCursor != 0 || len(f.items) != len(newest) || a.toast == "" {
-					t.Fatalf("not found: begins at %d, items %d, toast %q", f.startCursor, len(f.items), a.toast)
-				}
+		if len(asked()) < 2 {
+			t.Fatalf("asked Douyin %d times, want older + newer fetch", len(asked()))
+		}
+		if q := asked()[0].Query(); q.Get("max_cursor") != from || q.Get("sec_user_id") != "au" {
+			t.Fatalf("first ask %v, want max_cursor=%s for au", q, from)
+		}
+		if f.seeking || !f.located {
+			t.Fatalf("seeking=%v located=%v", f.seeking, f.located)
+		}
+		at := workIndex(f.items, "v324")
+		if at <= 0 || at >= len(f.items)-1 {
+			t.Fatalf("v324 landed at %d of %d, want newer works above and older below", at, len(f.items))
+		}
+		if f.items[at-1].ID != "v323" || f.items[at+1].ID != "v325" {
+			t.Fatalf("neighbors around v324: prev=%q next=%q, want v323/v325", f.items[at-1].ID, f.items[at+1].ID)
+		}
+		if !f.canLoadNewer() || f.next == nil || f.done {
+			t.Fatalf("canLoadNewer=%v next=%v done=%v", f.canLoadNewer(), f.next != nil, f.done)
+		}
+	})
+
+	t.Run("gone", func(t *testing.T) {
+		c, asked := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("max_cursor") == from {
+				fmt.Fprint(w, awemes("v900"))
 				return
 			}
-			if fmt.Sprint(f.startCursor) != from || len(f.items) != 3 || f.items[0].ID != "v324" || f.next == nil || f.done {
-				t.Fatalf("found: begins at %d, items %+v, next %v, done %v", f.startCursor, f.items, f.next != nil, f.done)
-			}
+			http.Error(w, "unexpected", http.StatusTeapot)
 		})
-	}
+		a := withRoots(&app{c: c, me: dy.User{ID: "me"}, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
+		sh := &sheet{v: dy.Video{ID: "v324", AuthorID: "au", Created: created}}
+		f := sh.feed(sheetTabAuthor)
+		newest := []dy.Video{{ID: "v1"}, {ID: "v2"}, {ID: "v3"}}
+		f.items = newest
+		f.seeking = true
+
+		a.locatePlaying(sh, f, f.items, false, false, "")
+		drain(t, a, func() bool { return !f.busy })
+
+		if n := len(asked()); n != 1 {
+			t.Fatalf("asked Douyin %d times, want once", n)
+		}
+		if f.seeking || f.startCursor != 0 || len(f.items) != len(newest) || a.toast == "" {
+			t.Fatalf("not found: seeking %v, begins at %d, items %d, toast %q", f.seeking, f.startCursor, len(f.items), a.toast)
+		}
+	})
 }
 
 // Binge-watching: TA的作品 jumped to episode 113, then 114 plays next and
-// shares the author's grid (followSheet). 114 is newer, above where the grid
-// begins: 正在播放 asks Douyin once more, from 114's publish time, rather than
-// paging further down to older videos.
+// shares the author's grid (followSheet). When 114 is still outside the loaded
+// window, 正在播放 jumps from 114's publish time rather than paging further
+// down to older videos.
 func TestWorksPlayingJumpsAgainForANewerVideo(t *testing.T) {
 	t.Parallel()
 	ep113, ep114 := time.Unix(1786357800, 0), time.Unix(1786444200, 0)
@@ -81,7 +170,8 @@ func TestWorksPlayingJumpsAgainForANewerVideo(t *testing.T) {
 		case from114:
 			fmt.Fprint(w, awemes("ep114", "ep113", "ep112"))
 		default:
-			http.Error(w, "unexpected", http.StatusTeapot)
+			// Simulate newer probe failing so ep114 is not yet in the first window.
+			http.Error(w, "unavailable", http.StatusTeapot)
 		}
 	})
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
@@ -96,13 +186,17 @@ func TestWorksPlayingJumpsAgainForANewerVideo(t *testing.T) {
 	a.locatePlaying(sh, f, f.items, false, false, "")
 	drain(t, a, func() bool { return !f.busy })
 
-	if n := len(asked()); n != 2 {
-		t.Fatalf("asked Douyin %d times, want twice", n)
+	saw114 := false
+	for _, u := range asked() {
+		if u.Query().Get("max_cursor") == from114 {
+			saw114 = true
+			break
+		}
 	}
-	if got := asked()[1].Query().Get("max_cursor"); got != from114 {
-		t.Fatalf("second ask from %s, want 114's %s", got, from114)
+	if !saw114 {
+		t.Fatalf("never asked Douyin from 114's %s: %v", from114, asked())
 	}
-	if f.seeking || len(f.items) == 0 || f.items[0].ID != "ep114" || a.toast != "" {
+	if f.seeking || workIndex(f.items, "ep114") < 0 || a.toast != "" {
 		t.Fatalf("seeking %v, items %+v, toast %q", f.seeking, f.items, a.toast)
 	}
 }
@@ -385,5 +479,294 @@ func TestWorksPlayingStepKeepsScrollSynced(t *testing.T) {
 	}
 	if _, ok := tt.Find("正在播放"); ok {
 		t.Fatal("正在播放 reappeared while stepping along TA的作品")
+	}
+}
+
+// #567: Clicking 正在播放 on a deep Douyin work centers it in TA的作品 with
+// visible newer and older works around it, and scrolling UP / DOWN loads the
+// creator's full timeline in both directions all the way to pinned/newest and
+// oldest without jumping back to top.
+func TestWorksPlayingJumpCentersAndScrollsUpAndDown(t *testing.T) {
+	t.Parallel()
+	baseSec := int64(1790000000)
+	pinned := []timelinePost{
+		{id: "pin0", sec: baseSec - 500*86400, pinned: true},
+		{id: "pin1", sec: baseSec - 400*86400, pinned: true},
+	}
+	chrono := make([]timelinePost, 60)
+	for i := range chrono {
+		chrono[i] = timelinePost{id: fmt.Sprintf("v%02d", i), sec: baseSec - int64(i)*86400}
+	}
+	c, _ := fakeDouyin(t, serveAuthorTimeline(pinned, chrono))
+
+	playing := dy.Video{ID: "v40", AuthorID: "au", Author: "作者", Created: time.Unix(chrono[40].sec, 0)}
+	rec := stub("推荐", 2)
+	rec.list[0].v = playing
+	a := withRoots(&app{c: c, pages: []*page{rec}, posted: make(chan func(), 128)})
+	tt := newTester(a)
+
+	sh := &sheet{done: true, v: playing, tab: sheetTabAuthor}
+	a.sheet = sh
+	a.showSheetTab(sh, sheetTabAuthor)
+	f := sh.feed(sheetTabAuthor)
+	f.profile = &dy.User{ID: "au", Name: "作者"}
+	drain(t, a, func() bool { return !f.busy && len(f.items) == 20 }) // 2 pinned + 18 newest
+
+	for range 3 {
+		tt.Frame()
+		tt.Advance(videoSheetMotion.Duration)
+	}
+	pill, ok := tt.Find("正在播放")
+	if !ok {
+		t.Fatalf("missing 正在播放 pill: %q", tt.Texts())
+	}
+	tt.ClickAt(pill.X+pill.W/2, pill.Y+pill.H/2)
+	tt.Frame()
+	drain(t, a, func() bool { return !f.busy && !f.seeking })
+	for range 4 {
+		tt.Frame()
+		tt.Advance(100 * time.Millisecond)
+		drain(t, a, func() bool { return !f.prevBusy })
+	}
+
+	at := workIndex(f.items, "v40")
+	if at < 6 {
+		t.Fatalf("v40 at index %d, want newer works loaded above it", at)
+	}
+	row := 1 + at/3
+	first, last := f.list.Visible()
+	if !(first < row && row < last) {
+		t.Fatalf("v40 on row %d not centered between visible rows %d..%d", row, first, last)
+	}
+	if _, ok := tt.Find("正在播放"); ok {
+		t.Fatal("正在播放 pill still visible after centering v40")
+	}
+	if tt.HasText("↑ 回到最新作品") {
+		t.Fatal("legacy ↑ 回到最新作品 button should not be shown")
+	}
+
+	// Scroll UP repeatedly over the TA的作品 grid until we reach the true newest end.
+	gridRect, ok := tt.Find("作品v40")
+	if !ok {
+		t.Fatalf("v40 cell not rendered in viewport: %q", tt.Texts())
+	}
+	gx, gy := gridRect.X+gridRect.W/2, gridRect.Y+gridRect.H/2
+	for step := 0; step < 30 && !f.prevDone; step++ {
+		prevFirst, _ := f.list.Visible()
+		tt.Wheel(gx, gy, 0, -240)
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		drain(t, a, func() bool { return !f.prevBusy })
+		tt.Frame()
+		tt.Advance(50 * time.Millisecond)
+		tt.Frame()
+		curFirst, _ := f.list.Visible()
+		// While more newer works remain, prepending must not snap straight to row 0.
+		if !f.prevDone && prevFirst > 2 && curFirst == 0 {
+			t.Fatalf("step %d: jumped unexpectedly from row %d to row 0 while newer works remain", step, prevFirst)
+		}
+	}
+	if !f.prevDone {
+		t.Fatalf("scrolling UP did not reach true newest work: first=%q len=%d", f.items[0].ID, len(f.items))
+	}
+	if f.items[0].ID != "pin0" || f.items[1].ID != "pin1" || f.items[2].ID != "v00" {
+		t.Fatalf("top of timeline after scrolling up: %q %q %q", f.items[0].ID, f.items[1].ID, f.items[2].ID)
+	}
+
+	// Scroll DOWN to the true oldest work (v59).
+	for step := 0; step < 40 && !f.done; step++ {
+		tt.Wheel(gx, gy, 0, 320)
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		drain(t, a, func() bool { return !f.busy })
+		tt.Frame()
+	}
+	if !f.done {
+		t.Fatalf("scrolling DOWN did not reach true oldest work: last=%q len=%d", f.items[len(f.items)-1].ID, len(f.items))
+	}
+
+	var want, got []string
+	for _, p := range pinned {
+		want = append(want, p.id)
+	}
+	for _, p := range chrono {
+		want = append(want, p.id)
+	}
+	for _, v := range f.items {
+		got = append(got, v.ID)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("full bidirectional timeline mismatch (%d vs %d):\n got=%v\nwant=%v", len(got), len(want), got, want)
+	}
+}
+
+// #567: After 正在播放 jumps to a deep work, stepping UP immediately moves to
+// newer works (never swallowed), prefetches newer batches all the way to the
+// true newest/pinned work (even after closing the sheet), and stepping DOWN
+// continues all the way to the true oldest work.
+func TestWorksPlayingJumpStepUpAndDownToTrueEnds(t *testing.T) {
+	t.Parallel()
+	baseSec := int64(1790000000)
+	pinned := []timelinePost{{id: "pin0", sec: baseSec - 500*86400, pinned: true}}
+	chrono := make([]timelinePost, 40)
+	for i := range chrono {
+		chrono[i] = timelinePost{id: fmt.Sprintf("v%02d", i), sec: baseSec - int64(i)*86400}
+	}
+	c, _ := fakeDouyin(t, serveAuthorTimeline(pinned, chrono))
+
+	playing := dy.Video{ID: "v25", AuthorID: "au", Author: "作者", Created: time.Unix(chrono[25].sec, 0)}
+	rec := stub("推荐", 2)
+	rec.list[0].v = playing
+	rec.list[1].v = dy.Video{ID: "rec1", AuthorID: "other", Author: "别人"}
+	a := withRoots(&app{c: c, pages: []*page{rec}, posted: make(chan func(), 128)})
+
+	sh := &sheet{done: true, v: playing, tab: sheetTabAuthor}
+	a.sheet = sh
+	a.showSheetTab(sh, sheetTabAuthor)
+	f := sh.feed(sheetTabAuthor)
+	drain(t, a, func() bool { return !f.busy && len(f.items) == 19 })
+
+	f.seeking = true
+	a.locatePlaying(sh, f, f.items, false, false, "")
+	drain(t, a, func() bool { return !f.busy })
+
+	stepNow := func(d int) {
+		a.lastNav = time.Time{}
+		a.step(d)
+		drain(t, a, func() bool { return !f.prevBusy && !f.busy && !a.cur().fetching })
+	}
+
+	// First Up (-1) from 推荐 immediately steps to v24 (newer work).
+	stepNow(-1)
+	if a.cur() == rec || a.cur().list[a.cur().idx].v.ID != "v24" {
+		t.Fatalf("first step(-1): page=%q id=%q, want v24", a.cur().title, a.cur().list[a.cur().idx].v.ID)
+	}
+
+	// Close the sheet while staying on @作者, and verify stepping UP still
+	// loads all remaining newer works all the way to pin0.
+	a.escape()
+	if a.sheet != nil {
+		t.Fatal("Esc did not close sheet")
+	}
+	var wantUp []string
+	for i := 23; i >= 0; i-- {
+		wantUp = append(wantUp, fmt.Sprintf("v%02d", i))
+	}
+	wantUp = append(wantUp, "pin0")
+	for _, want := range wantUp {
+		stepNow(-1)
+		if got := a.cur().list[a.cur().idx].v.ID; got != want {
+			t.Fatalf("step(-1): got %q, want %q", got, want)
+		}
+	}
+	// At true newest end (pin0): further Up stays at pin0 without jumping away.
+	stepNow(-1)
+	if got := a.cur().list[a.cur().idx].v.ID; got != "pin0" || !f.prevDone {
+		t.Fatalf("past newest bound: got %q prevDone=%v, want pin0/true", got, f.prevDone)
+	}
+
+	// Now step DOWN all the way through v00..v39 and verify stopping at v39.
+	for i := 0; i < 40; i++ {
+		stepNow(1)
+		want := fmt.Sprintf("v%02d", i)
+		if got := a.cur().list[a.cur().idx].v.ID; got != want {
+			t.Fatalf("step(+1) to %d: got %q, want %q", i, got, want)
+		}
+	}
+	stepNow(1)
+	if got := a.cur().list[a.cur().idx].v.ID; got != "v39" || !a.cur().done {
+		t.Fatalf("past oldest bound: got %q done=%v, want v39/true", got, a.cur().done)
+	}
+}
+
+// #567: Pressing Up when index 0 still has unloaded newer works fetches the
+// next newer batch and steps into it on both the underlying feed and f.page;
+// closing TA的作品 while the fetch is in flight cancels the pending step so
+// the underlying feed never advances by mistake.
+func TestWorksPlayingStepUpAtZeroWaitsForNewerBatch(t *testing.T) {
+	t.Parallel()
+	baseSec := int64(1790000000)
+	chrono := make([]timelinePost, 30)
+	for i := range chrono {
+		chrono[i] = timelinePost{id: fmt.Sprintf("v%02d", i), sec: baseSec - int64(i)*86400}
+	}
+	var newerCalls atomic.Int32
+	serve := serveAuthorTimeline(nil, chrono)
+	c, _ := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("min_cursor") != "" {
+			if newerCalls.Add(1) == 1 {
+				// Fail the initial newer fetch inside jumpWorks so v25 starts at index 0 with canLoadNewer()==true.
+				http.Error(w, "temporary", http.StatusBadGateway)
+				return
+			}
+		}
+		serve(w, r)
+	})
+
+	playing := dy.Video{ID: "v25", AuthorID: "au", Author: "作者", Created: time.Unix(chrono[25].sec, 0)}
+	rec := stub("推荐", 2)
+	rec.list[0].v = dy.Video{ID: "rec0", AuthorID: "other", Author: "别人"}
+	rec.list[1].v = playing
+	rec.idx = 1
+	a := withRoots(&app{c: c, pages: []*page{rec}, posted: make(chan func(), 64)})
+
+	sh := &sheet{done: true, v: playing, tab: sheetTabAuthor}
+	a.sheet = sh
+	f := sh.feed(sheetTabAuthor)
+	f.items = []dy.Video{{ID: "v00"}}
+	f.seeking = true
+	a.locatePlaying(sh, f, f.items, false, false, "")
+	drain(t, a, func() bool { return !f.busy })
+	if f.items[0].ID != "v25" || !f.canLoadNewer() {
+		t.Fatalf("after failed initial newer fetch: items[0]=%q canLoadNewer=%v", f.items[0].ID, f.canLoadNewer())
+	}
+
+	// Pressing Up at index 0 from rec triggers newer fetch and advances to v24 once loaded.
+	a.lastNav = time.Time{}
+	a.step(-1)
+	if a.cur() != rec || rec.idx != 1 {
+		t.Fatalf("while waiting for newer batch, rec moved: page=%q idx=%d", a.cur().title, rec.idx)
+	}
+	drain(t, a, func() bool { return !f.prevBusy })
+	if a.cur() == rec || a.cur().list[a.cur().idx].v.ID != "v24" {
+		t.Fatalf("after newer batch arrived: page=%q id=%q, want v24", a.cur().title, a.cur().list[a.cur().idx].v.ID)
+	}
+
+	// Also test pressing Up at p.idx == 0 while already on f.page (wp) with unloaded newer works.
+	wp := a.cur()
+	wp.idx = 0
+	wpTop := wp.list[0].v.ID
+	if !f.canLoadNewer() {
+		t.Fatalf("expected more newer works above %q", wpTop)
+	}
+	a.lastNav = time.Time{}
+	a.step(-1)
+	drain(t, a, func() bool { return !f.prevBusy })
+	if a.cur() != wp || wp.list[wp.idx].v.ID == wpTop || workIndex(f.items, wpTop) != wp.idx+1 {
+		t.Fatalf("after Up at wp.idx==0: page=%q idx=%d id=%q (was %q)", a.cur().title, wp.idx, wp.list[wp.idx].v.ID, wpTop)
+	}
+
+	// Closing sheet while a pending Up step from rec is in flight must never step rec.
+	rec2 := stub("推荐", 2)
+	rec2.list[0].v = dy.Video{ID: "rec0", AuthorID: "other", Author: "别人"}
+	rec2.list[1].v = playing
+	rec2.idx = 1
+	a2 := withRoots(&app{pages: []*page{rec2}, posted: make(chan func(), 64)})
+	release := make(chan struct{})
+	sh2 := &sheet{done: true, v: playing, tab: sheetTabAuthor}
+	f2 := sh2.feed(sheetTabAuthor)
+	f2.items = []dy.Video{playing}
+	f2.located = true
+	f2.prev = func() ([]dy.Video, bool, error) {
+		<-release
+		return []dy.Video{{ID: "v24", AuthorID: "au", Author: "作者"}}, false, nil
+	}
+	a2.sheet = sh2
+	a2.step(-1)
+	a2.escape() // user closes TA的作品 before newer batch returns
+	close(release)
+	drain(t, a2, func() bool { return !f2.prevBusy })
+	if a2.cur() != rec2 || rec2.idx != 1 {
+		t.Fatalf("closing sheet during pending Up step moved rec2: page=%q idx=%d", a2.cur().title, rec2.idx)
 	}
 }

@@ -317,7 +317,7 @@ func (a *app) slotAISubSource(s *slot) aisub.StreamSource {
 	}
 	rawURL := s.v.PlayURL
 	var opts media.StreamOptions
-	if a.aiSub.on || a.aiSub.autoEnable && a.aiSub.cfg.Ready() {
+	if a.aiSub.wantsAI(a.slotAISubKey(s), false) && a.aiSub.cfg.Ready() {
 		if s.v.Live != nil {
 			opts = a.liveOptions()
 		} else {
@@ -370,7 +370,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 		offActive := !a.aiSub.on && (!hasTikTokSubs || a.subtitlesOff)
 		if choice(c, "关闭字幕", offActive).Clicked() {
 			a.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 			if hasTikTokSubs {
 				a.subtitlesOff = true
 			}
@@ -378,7 +378,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 		if hasTikTokSubs {
 			if choice(c, "自动译为中文", !a.aiSub.on && !a.subtitlesOff && !a.subTranslateOff).Clicked() {
 				a.subtitleOpen = false
-				a.setAISubEnabled(false, key)
+				a.preferNativeSubtitles(key)
 				a.subtitlesOff = false
 				a.subTranslateOff = !a.subTranslateOff
 				if !a.subTranslateOff {
@@ -390,7 +390,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 				selected := !a.aiSub.on && !a.subtitlesOff && i == s.subTrack
 				if choice(c, tr.Label, selected).Clicked() {
 					a.subtitleOpen = false
-					a.setAISubEnabled(false, key)
+					a.preferNativeSubtitles(key)
 					a.subtitlesOff = false
 					a.subtitleLang = tr.Lang
 					s.subTrack = i
@@ -405,7 +405,7 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 				}
 			}
 		}
-		a.aiSubMenuItems(c, "dy-sub", key, func() { a.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, "dy-sub", func() { a.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, "subtitle-size")
 	})
 }

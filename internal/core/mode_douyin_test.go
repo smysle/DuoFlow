@@ -128,6 +128,9 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 }
 
 type fakeDYAPI struct {
+	picksPages   map[int][][]dy.Video
+	picksErr     error
+	picksCalls   []int
 	followPages  [][]dy.Video
 	followErr    error
 	followLive   []dy.Video
@@ -168,6 +171,11 @@ func slicePager(pages [][]dy.Video, err error) dy.Pager[dy.Video] {
 		idx++
 		return p, nil
 	}
+}
+
+func (f *fakeDYAPI) Picks(tab int) dy.Pager[dy.Video] {
+	f.picksCalls = append(f.picksCalls, tab)
+	return slicePager(f.picksPages[tab], f.picksErr)
 }
 
 func (f *fakeDYAPI) FollowFeed() dy.Pager[dy.Video] {
@@ -542,6 +550,7 @@ func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
 	}
 }
 
+func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]    { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]  { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowLive() ([]dy.Video, error) { return nil, nil }
 func (f *tracingDYAPI) History() dy.Pager[dy.Video]     { return slicePager(nil, nil) }
@@ -1116,5 +1125,164 @@ func TestPlayVODFallsBackToBackupCDNURLs(t *testing.T) {
 	}
 	if got := httpGet(t, s.StreamURL); got != "FAKE-VIDEO:/ok/1080-backup.mp4" {
 		t.Fatalf("backup CDN body = %q, want FAKE-VIDEO:/ok/1080-backup.mp4", got)
+	}
+}
+
+func TestDouyinChannelsIncludePicksByDefaultAndRespectHideDouyinPicks(t *testing.T) {
+	m := newTestDYMode(t, &fakeDYAPI{}, false)
+
+	channelIDs := func(chs []ChannelTab) []string {
+		ids := make([]string, len(chs))
+		for i, ch := range chs {
+			ids[i] = ch.ID
+		}
+		return ids
+	}
+
+	chs, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels default: %v", err)
+	}
+	wantWithPicks := []string{"recommend", "picks", "follow", "follow_live", "live", "history"}
+	if got := channelIDs(chs); !slices.Equal(got, wantWithPicks) {
+		t.Fatalf("default channels = %v, want %v", got, wantWithPicks)
+	}
+	if chs[1] != (ChannelTab{ID: "picks", Title: "精选", Kind: "grid"}) {
+		t.Fatalf("picks tab = %+v", chs[1])
+	}
+
+	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":true}`)); err != nil {
+		t.Fatalf("Patch hideDouyinPicks=true: %v", err)
+	}
+	if !openSettings(m.e.settings.path).Get().HideDouyinPicks {
+		t.Fatal("reopened HideDouyinPicks = false, want true")
+	}
+	chsHidden, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels hidden: %v", err)
+	}
+	wantWithoutPicks := []string{"recommend", "follow", "follow_live", "live", "history"}
+	if got := channelIDs(chsHidden); !slices.Equal(got, wantWithoutPicks) {
+		t.Fatalf("hidden channels = %v, want %v", got, wantWithoutPicks)
+	}
+
+	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":false}`)); err != nil {
+		t.Fatalf("Patch hideDouyinPicks=false: %v", err)
+	}
+	if openSettings(m.e.settings.path).Get().HideDouyinPicks {
+		t.Fatal("reopened HideDouyinPicks = true, want false")
+	}
+	chsRestored, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels restored: %v", err)
+	}
+	if got := channelIDs(chsRestored); !slices.Equal(got, wantWithPicks) {
+		t.Fatalf("restored channels = %v, want %v", got, wantWithPicks)
+	}
+}
+
+func TestDouyinPicksFeedCategoriesPaginationAndLandscapeCards(t *testing.T) {
+	allPage1 := []dy.Video{
+		{
+			ID: "jx-1", Desc: "三十分钟讲透计算机网络", Author: "硬核科普", AuthorID: "sec-1",
+			Cover: "https://example.com/c1.jpg", WideCover: "https://example.com/w1-16x9.jpg",
+			PlayURL: "https://example.com/jx-1.mp4", W: 1920, H: 1080, Duration: 30 * time.Minute,
+		},
+		{
+			ID: "jx-2", Desc: "精选竖屏纪录短片", Author: "纪录者", AuthorID: "sec-2",
+			Cover:   "https://example.com/c2.jpg",
+			PlayURL: "https://example.com/jx-2.mp4", W: 1080, H: 1920, Duration: 4 * time.Minute,
+		},
+	}
+	allPage2 := []dy.Video{
+		{
+			ID: "jx-3", Desc: "第二页长视频", Author: "深度解读", AuthorID: "sec-3",
+			Cover: "https://example.com/c3.jpg", WideCover: "https://example.com/w3-16x9.jpg",
+			PlayURL: "https://example.com/jx-3.mp4", W: 1920, H: 1080, Duration: 18 * time.Minute,
+		},
+	}
+	knowledgePage1 := []dy.Video{
+		{
+			ID: "kn-1", Desc: "量子力学公开课", Author: "物理老师", AuthorID: "sec-k1",
+			Cover: "https://example.com/kn1.jpg", WideCover: "https://example.com/kn1-wide.jpg",
+			PlayURL: "https://example.com/kn-1.mp4", W: 1920, H: 1080, Duration: 25 * time.Minute,
+		},
+	}
+	api := &fakeDYAPI{
+		picksPages: map[int][][]dy.Video{
+			0:      {allPage1, allPage2},
+			300213: {knowledgePage1},
+		},
+	}
+	m := newTestDYMode(t, api, false)
+
+	p1, err := m.Feed(t.Context(), FeedQuery{Channel: "picks"})
+	if err != nil {
+		t.Fatalf("Feed picks page 1: %v", err)
+	}
+	if len(p1.Filters) != 1 || p1.Filters[0].Key != "tab" || p1.Filters[0].Label != "分类" {
+		t.Fatalf("filters = %+v", p1.Filters)
+	}
+	opts := p1.Filters[0].Options
+	if len(opts) != 17 || len(opts) != len(dy.Tabs) {
+		t.Fatalf("filter options len = %d, want 17 (%+v)", len(opts), opts)
+	}
+	if opts[0] != (FilterOption{Value: "", Label: "全部"}) {
+		t.Fatalf("first option = %+v, want 全部", opts[0])
+	}
+	if opts[7] != (FilterOption{Value: "300213", Label: "知识"}) {
+		t.Fatalf("knowledge option = %+v, want 300213/知识", opts[7])
+	}
+	if opts[16] != (FilterOption{Value: "300222", Label: "美妆穿搭"}) {
+		t.Fatalf("last option = %+v, want 300222/美妆穿搭", opts[16])
+	}
+	if len(p1.Items) != 2 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	if p1.Items[0].Aspect != Aspect16x9 || p1.Items[0].IsVertical {
+		t.Fatalf("horizontal picks card = %+v, want Aspect=16:9 IsVertical=false", p1.Items[0])
+	}
+	if !strings.Contains(p1.Items[0].Cover, url.QueryEscape("https://example.com/w1-16x9.jpg")) {
+		t.Fatalf("picks card with WideCover used %q, want w1-16x9.jpg", p1.Items[0].Cover)
+	}
+	if p1.Items[1].Aspect != Aspect16x9 || !p1.Items[1].IsVertical {
+		t.Fatalf("vertical picks card = %+v, want Aspect=16:9 for grid alignment and IsVertical=true for player stage", p1.Items[1])
+	}
+	if !strings.Contains(p1.Items[1].Cover, url.QueryEscape("https://example.com/c2.jpg")) {
+		t.Fatalf("picks card without WideCover used %q, want c2.jpg", p1.Items[1].Cover)
+	}
+
+	p2, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Cursor: p1.NextCursor})
+	if err != nil {
+		t.Fatalf("Feed picks page 2: %v", err)
+	}
+	if len(p2.Items) != 1 || p2.Items[0].ID != "jx-3" || p2.Items[0].Aspect != Aspect16x9 || !p2.HasMore || p2.NextCursor == "" {
+		t.Fatalf("page 2 = %+v", p2)
+	}
+	p3, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Cursor: p2.NextCursor})
+	if err != nil {
+		t.Fatalf("Feed picks page 3: %v", err)
+	}
+	if len(p3.Items) != 0 || p3.HasMore || p3.NextCursor != "" {
+		t.Fatalf("page 3 = %+v", p3)
+	}
+
+	kn, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Filter: url.Values{"tab": {"300213"}}})
+	if err != nil {
+		t.Fatalf("Feed picks tab=300213: %v", err)
+	}
+	if len(kn.Items) != 1 || kn.Items[0].ID != "kn-1" || kn.Items[0].Aspect != Aspect16x9 {
+		t.Fatalf("knowledge page = %+v", kn)
+	}
+
+	fallback, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Filter: url.Values{"tab": {"not-a-tab"}}})
+	if err != nil {
+		t.Fatalf("Feed picks invalid tab: %v", err)
+	}
+	if len(fallback.Items) != 2 || fallback.Items[0].ID != "jx-1" {
+		t.Fatalf("fallback page = %+v", fallback)
+	}
+	if wantCalls := []int{0, 300213, 0}; !slices.Equal(api.picksCalls, wantCalls) {
+		t.Fatalf("picksCalls = %v, want %v", api.picksCalls, wantCalls)
 	}
 }

@@ -266,8 +266,11 @@ type biliApp struct {
 	hotLoading    bool
 	hotFailed     bool // waits for a root re-click, not the next frame
 
-	// Active 16:9 video / PGC player controller
-	player *biliPlayer
+	// Active 16:9 video / PGC player controller in the main window, plus
+	// independent video player windows opened in multi-window mode (#541).
+	player    *biliPlayer
+	windows   []*biliWindow
+	nextWinID uint64
 
 	// Authentication & QR login state
 	authChecked    bool
@@ -1006,6 +1009,7 @@ func (a *app) biliSearchWord(q string) {
 	if b == nil || strings.TrimSpace(q) == "" {
 		return
 	}
+	a.biliFocusMainForBrowse()
 	a.biliHidePlayer()
 	a.biliStopLive()
 	a.biliPushSearch(b, strings.TrimSpace(q))

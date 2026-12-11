@@ -528,6 +528,13 @@ func (a *app) biliDownloadAllForSource(bp *biliPlayer, src biliDownloadSourceKin
 	a.biliQueueDownloadItems(bp, title, items)
 }
 
+func biliDownloadPickerRefs(b *biliApp, bp *biliPlayer) (*bool, *biliDownloadSourceKind, *map[string]bool) {
+	if bp != nil && bp.owner != nil {
+		return &bp.owner.dlPickerOpen, &bp.owner.dlPickerSource, &bp.owner.dlPickerSelected
+	}
+	return &b.dlPickerOpen, &b.dlPickerSource, &b.dlPickerSelected
+}
+
 func (a *app) biliOpenDownloadPicker(bp *biliPlayer, src biliDownloadSourceKind) {
 	b := a.ensureBili()
 	if b == nil || bp == nil {
@@ -542,21 +549,23 @@ func (a *app) biliOpenDownloadPicker(bp *biliPlayer, src biliDownloadSourceKind)
 		if it, ok := biliSingleDownloadItem(bp); ok {
 			items = []biliDownloadItem{it}
 		} else {
-			a.indicate("视频还没加载好", "")
+			a.biliIndicate(bp.owner, "视频还没加载好", "")
 			return
 		}
 	}
-	b.dlPickerSource = src
-	b.dlPickerSelected = make(map[string]bool, len(items))
+	openPtr, srcPtr, selPtr := biliDownloadPickerRefs(b, bp)
+	*srcPtr = src
+	sel := make(map[string]bool, len(items))
 	for _, it := range items {
 		if it.isCurrent {
-			b.dlPickerSelected[it.jobID] = true
+			sel[it.jobID] = true
 		}
 	}
-	if len(b.dlPickerSelected) == 0 && len(items) > 0 {
-		b.dlPickerSelected[items[0].jobID] = true
+	if len(sel) == 0 && len(items) > 0 {
+		sel[items[0].jobID] = true
 	}
-	b.dlPickerOpen = true
+	*selPtr = sel
+	*openPtr = true
 }
 
 func (a *app) biliControlDownloadButton(c *ui.Context, bp *biliPlayer) {
@@ -583,10 +592,13 @@ func (a *app) biliControlDownloadButton(c *ui.Context, bp *biliPlayer) {
 		}
 		if m.Item(tl("打开下载列表")).Chosen() {
 			a.dl.open = true
+			if bp != nil && bp.owner != nil {
+				a.biliFocusMainForBrowse()
+			}
 		}
 	})
 	if btn.Clicked() {
-		if a.theater || (bp != nil && bp.hasCollection()) {
+		if a.biliTheater(bp.owner) || (bp != nil && bp.hasCollection()) {
 			a.biliOpenDownloadPicker(bp, biliDefaultDownloadSource(bp))
 		} else {
 			a.biliTriggerDownload(bp)
@@ -621,6 +633,9 @@ func (a *app) biliWatchDownloadButton(c *ui.Context, bp *biliPlayer, compact boo
 		listBtn := watchQuiet(c, "bili-act-download-list", iconDownload, "下载列表").Tooltip(tl("打开下载列表"))
 		if listBtn.Clicked() {
 			a.dl.open = true
+			if bp != nil && bp.owner != nil {
+				a.biliFocusMainForBrowse()
+			}
 		}
 	}
 }
@@ -659,7 +674,7 @@ func (a *app) biliDrawerDownloadPills(c *ui.Context, bp *biliPlayer, src biliDow
 	if allBtn.Clicked() {
 		if running {
 			a.biliCancelBatch(series)
-			a.toast = "已取消下载全部"
+			a.biliNotify(bp, "已取消下载全部")
 		} else {
 			a.biliDownloadAllForSource(bp, src)
 		}
@@ -668,16 +683,26 @@ func (a *app) biliDrawerDownloadPills(c *ui.Context, bp *biliPlayer, src biliDow
 
 func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 	b := a.bili
-	if a.mode != modeBili || b == nil || !b.dlPickerOpen || b.player == nil {
+	if a.mode != modeBili || b == nil {
 		return
 	}
-	bp := b.player
+	a.biliDownloadPickerDialogFor(c, b, b.player)
+}
+
+func (a *app) biliDownloadPickerDialogFor(c *ui.Context, b *biliApp, bp *biliPlayer) {
+	if b == nil || bp == nil {
+		return
+	}
+	openPtr, srcPtr, selPtr := biliDownloadPickerRefs(b, bp)
+	if !*openPtr {
+		return
+	}
 	hasPages := len(bp.detail.Pages) > 1
 	hasSeason := bp.detail.Season != nil && len(bp.detail.Season.Episodes) > 1
-	_, title, items := biliCollectionDownloadItems(bp, b.dlPickerSource)
+	_, title, items := biliCollectionDownloadItems(bp, *srcPtr)
 	if len(items) == 0 {
-		b.dlPickerSource = biliDefaultDownloadSource(bp)
-		_, title, items = biliCollectionDownloadItems(bp, b.dlPickerSource)
+		*srcPtr = biliDefaultDownloadSource(bp)
+		_, title, items = biliCollectionDownloadItems(bp, *srcPtr)
 	}
 	isSingle := !bp.hasCollection()
 	if len(items) == 0 {
@@ -687,14 +712,15 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 			isSingle = true
 		}
 	}
-	if b.dlPickerSelected == nil {
-		b.dlPickerSelected = map[string]bool{}
+	if *selPtr == nil {
+		*selPtr = map[string]bool{}
 	}
+	selMap := *selPtr
 	baseDir, _ := downloadsDir()
 
 	selectedCount := 0
 	for _, it := range items {
-		if b.dlPickerSelected[it.jobID] {
+		if selMap[it.jobID] {
 			selectedCount++
 		}
 	}
@@ -708,7 +734,7 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 	if isSingle {
 		panelH = min(340, h-32)
 	}
-	ui.DialogBase(c.Key("bili-dl-picker"), &b.dlPickerOpen, func(back, panel ui.Element) {
+	ui.DialogBase(c.Key("bili-dl-picker"), openPtr, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
 		panel.Width(min(580, w-32)).Height(panelH).Padding(20, 22).Gap(10).Radius(16).
 			AlignItems(ui.Stretch).Background(pal.popover).Border(1, pal.popoverBd).
@@ -722,11 +748,14 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 				}
 			})
 			if ui.Button(c.Key("bili-dl-open-queue"), tl("打开下载列表")).Clicked() {
-				b.dlPickerOpen = false
+				*openPtr = false
 				a.dl.open = true
+				if bp.owner != nil {
+					a.biliFocusMainForBrowse()
+				}
 			}
 			if iconButton(c.Key("bili-dl-picker-close"), iconClose, 16, pal.muted, "关闭").Clicked() {
-				b.dlPickerOpen = false
+				*openPtr = false
 			}
 		})
 
@@ -750,7 +779,7 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 					{biliDLSourcePages, "pages", "当前视频分 P"},
 					{biliDLSourceSeason, "season", "合集剧集"},
 				} {
-					if a.biliPill(c, "bdl-src:"+tab.key, tab.label, b.dlPickerSource == tab.src) && b.dlPickerSource != tab.src {
+					if a.biliPill(c, "bdl-src:"+tab.key, tab.label, *srcPtr == tab.src) && *srcPtr != tab.src {
 						a.biliOpenDownloadPicker(bp, tab.src)
 					}
 				}
@@ -765,12 +794,12 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 			if !isSingle {
 				if ui.Button(c.Key("bili-dl-sel-all"), tl("全选")).Clicked() {
 					for _, it := range items {
-						b.dlPickerSelected[it.jobID] = true
+						selMap[it.jobID] = true
 					}
 				}
 				if ui.Button(c.Key("bili-dl-sel-inv"), tl("反选")).Clicked() {
 					for _, it := range items {
-						b.dlPickerSelected[it.jobID] = !b.dlPickerSelected[it.jobID]
+						selMap[it.jobID] = !selMap[it.jobID]
 					}
 				}
 			}
@@ -781,7 +810,7 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 		ui.Scroll(c.Key("bili-dl-picker-list")).Grow(1).MinHeight(0).Gap(4).Children(func() {
 			for i, it := range items {
 				item := it
-				checked := b.dlPickerSelected[item.jobID]
+				checked := selMap[item.jobID]
 				dst := ""
 				if baseDir != "" {
 					dst = item.dstPath(baseDir)
@@ -829,7 +858,7 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 					}
 				})
 				if row.Clicked() {
-					b.dlPickerSelected[item.jobID] = !checked
+					selMap[item.jobID] = !checked
 				}
 			}
 		})
@@ -840,18 +869,18 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 			if isSingle {
 				ui.Spacer(c)
 				if ui.Button(c.Key("bili-dl-now"), tl("立即下载")).Clicked() {
-					b.dlPickerOpen = false
+					*openPtr = false
 					a.biliDownloadCurrentPart(bp)
 				}
 				return
 			}
 			if ui.Button(c.Key("bili-dl-cur-p"), tl("下载当前 P")).Clicked() {
-				b.dlPickerOpen = false
+				*openPtr = false
 				a.biliDownloadCurrentPart(bp)
 			}
 			ui.Spacer(c)
 			if ui.Button(c.Key("bili-dl-all-btn"), tl("下载全部")).Clicked() {
-				b.dlPickerOpen = false
+				*openPtr = false
 				a.biliQueueDownloadItems(bp, title, items)
 			}
 			selLabel := fmt.Sprintf("下载所选 (%d)", selectedCount)
@@ -859,11 +888,11 @@ func (a *app) biliDownloadPickerDialog(c *ui.Context) {
 			if selBtn.Clicked() && selectedCount > 0 {
 				var picked []biliDownloadItem
 				for _, it := range items {
-					if b.dlPickerSelected[it.jobID] {
+					if selMap[it.jobID] {
 						picked = append(picked, it)
 					}
 				}
-				b.dlPickerOpen = false
+				*openPtr = false
 				a.biliQueueDownloadItems(bp, title, picked)
 			}
 		})
@@ -1350,7 +1379,7 @@ func (a *app) biliPlayLocalFile(dst, title, author, bvid string) {
 	pauseOnOpen := a.pauseOnOpen()
 
 	go func() {
-		pl, err := openFn(ctx, playURL, media.StreamOptions{}, native)
+		pl, err := openFn(ctx, playURL, media.StreamOptions{SplitMP4Audio: true}, native)
 		a.post(func() {
 			if a.bili != b || b.player != bp || bp.loadGen != gen || ctx.Err() != nil {
 				pl.close()

@@ -20,7 +20,7 @@ import dev.margbug.mydouyin.tv.core.AddSourceRequest
 import dev.margbug.mydouyin.tv.core.AuthStatus
 import dev.margbug.mydouyin.tv.core.ChannelKind
 import dev.margbug.mydouyin.tv.core.ChannelTab
-import dev.margbug.mydouyin.tv.core.Comment
+import dev.margbug.mydouyin.tv.core.CommentPage
 import dev.margbug.mydouyin.tv.core.CompanionPeer
 import dev.margbug.mydouyin.tv.core.CompanionStatus
 import dev.margbug.mydouyin.tv.core.CoreClient
@@ -59,6 +59,10 @@ import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.authorAvatarUrl
 import dev.margbug.mydouyin.tv.core.creatorAuthorId
 import dev.margbug.mydouyin.tv.core.episodeIndex
+import dev.margbug.mydouyin.tv.core.hongguoReservationOnline
+import dev.margbug.mydouyin.tv.core.hongguoSubscribeItemId
+import dev.margbug.mydouyin.tv.core.isDynamicPostCard
+import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.image.CoverImages
 import dev.margbug.mydouyin.tv.player.PlaybackController
@@ -75,6 +79,7 @@ import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.Transition
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.openActionFor
+import dev.margbug.mydouyin.tv.ui.theme.AppThemeMode
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -120,9 +125,45 @@ data class FeedState(
     val loadingMore: Boolean = false,
 )
 
+data class CommentsState(
+    val sessionKey: String = "",
+    val load: Load<CommentPage> = Load.Loading,
+    val loadingMore: Boolean = false,
+    val loadMoreError: String? = null,
+)
+
+/** Picks the comment target ID for [session]: current Bili episode `ep...`/`BV...` when present, else [PlaySession.id]. */
+internal fun commentTargetId(session: PlaySession): String {
+    if (session.source == Mode.BILI) {
+        val epId = session.episodes.firstOrNull { it.index == session.currentEpisodeIndex }?.id.orEmpty()
+        if (epId.startsWith("ep") || epId.startsWith("BV", ignoreCase = true)) {
+            return epId
+        }
+    }
+    return session.id
+}
+
+internal fun commentSessionKey(session: PlaySession): String =
+    "${session.sessionId}|${session.source.id}|${commentTargetId(session)}"
+
+internal fun mergeCommentPage(base: CommentPage, next: CommentPage): CommentPage {
+    val seen = base.items.mapTo(HashSet(base.items.size + next.items.size)) { it.id }
+    val fresh = next.items.filter { it.id.isEmpty() || seen.add(it.id) }
+    val items = if (fresh.isEmpty()) base.items else base.items + fresh
+    val nextCursor = next.nextCursor
+    val hasMore = next.hasMore && nextCursor.isNotEmpty() && nextCursor != base.nextCursor
+    return CommentPage(items = items, nextCursor = nextCursor, hasMore = hasMore)
+}
+
 enum class ShortDrawerTab(val label: String) { EPISODES("选集"), RELATED("相关作品"), COMMENTS("评论") }
 
 data class DetailUi(val card: MediaCard, val load: Load<Detail> = Load.Loading, val routeId: String = "", val group: Int = 0)
+
+data class DynamicPostUi(
+    val card: MediaCard,
+    val selectedImageIndex: Int = 0,
+    val fullscreenImage: Boolean = false,
+)
 
 /** Computes the initial episode/chapter group so DetailScreen opens on the resumed chapter's range. */
 internal fun initialDetailGroup(det: Detail, routeId: String = det.resumeRouteId): Int {
@@ -176,6 +217,16 @@ const val READER_FONT_DEFAULT = 28
 const val READER_TOUCH_FONT_MIN = 14
 const val READER_TOUCH_FONT_MAX = 36
 const val READER_TOUCH_FONT_DEFAULT = 18
+
+internal const val PREF_THEME_MODE = "themeMode"
+
+internal fun loadThemeMode(prefs: SharedPreferences): AppThemeMode =
+    AppThemeMode.fromId(prefs.getString(PREF_THEME_MODE, null))
+
+internal fun saveThemeMode(prefs: SharedPreferences, mode: AppThemeMode): AppThemeMode {
+    prefs.edit().putString(PREF_THEME_MODE, mode.id).apply()
+    return mode
+}
 
 internal const val READER_PREF_FONT_SP = "fontSp"
 internal const val READER_PREF_WIDTH_PRESET = "widthPreset"
@@ -427,7 +478,7 @@ data class PlaybackQueue(val cards: List<MediaCard>, val index: Int, val feedKey
         val action = openActionFor(current)
         val seen = cards.mapTo(HashSet(cards.size)) { "${it.source.id}:${it.id}" }
         val playable = items.filter {
-            !it.reservationOnly() && !it.isUserCard &&
+            !it.reservationOnly() && !it.isUserCard && !it.isDynamicPostCard &&
                 (action != OpenAction.LONG_PLAYER || openActionFor(it) == action) &&
                 seen.add("${it.source.id}:${it.id}")
         }
@@ -640,6 +691,17 @@ class AppViewModel internal constructor(
     private val modePreferences = app.getSharedPreferences("browsing", Context.MODE_PRIVATE)
     private var channelsJob: Job? = null
 
+    var themeMode by mutableStateOf(loadThemeMode(modePreferences))
+        private set
+
+    fun chooseThemeMode(mode: AppThemeMode) {
+        themeMode = saveThemeMode(modePreferences, mode)
+    }
+
+    fun cycleThemeMode() {
+        chooseThemeMode(AppThemeMode.next(themeMode))
+    }
+
     var modes by mutableStateOf(Mode.entries.map { ModeInfo(it) })
         private set
     var mode by mutableStateOf(Mode.TVBOX)
@@ -663,6 +725,8 @@ class AppViewModel internal constructor(
      */
     var restoreFocusKey by mutableStateOf<String?>(null)
     var detail by mutableStateOf<DetailUi?>(null)
+        private set
+    var dynamicPost by mutableStateOf<DynamicPostUi?>(null)
         private set
     var creator by mutableStateOf<CreatorUi?>(null)
         private set
@@ -691,8 +755,9 @@ class AppViewModel internal constructor(
     private var resolveJob: Job? = null
     private val prefetched = LinkedHashMap<String, PlaySession>()
     private val prefetchInFlight = HashSet<String>()
-    var comments by mutableStateOf<Load<List<Comment>>?>(null)
+    var comments by mutableStateOf<CommentsState?>(null)
         private set
+    private var commentsJob: Job? = null
     var shortDrawerTab by mutableStateOf(ShortDrawerTab.EPISODES)
         private set
     var relatedWorks by mutableStateOf<Load<List<MediaCard>>?>(null)
@@ -789,6 +854,11 @@ class AppViewModel internal constructor(
         return if (card.cover.isBlank()) "" else c.imageUrl(card.cover, card.source)
     }
 
+    fun imageUrl(raw: String, source: Mode = mode): String {
+        val c = client ?: return raw
+        return if (raw.isBlank()) "" else c.imageUrl(raw, source)
+    }
+
     fun sessionCoverUrl(session: PlaySession?): String {
         val raw = session?.cover?.takeIf { it.isNotBlank() }
             ?: playOrigin?.takeIf { session == null || (it.source == session.source && it.id == session.id) }?.cover.orEmpty()
@@ -824,6 +894,28 @@ class AppViewModel internal constructor(
             if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN) {
                 closeWebLogin()
                 return true
+            }
+            return false
+        }
+        val activeDynamic = dynamicPost
+        if ((remote as? RemoteState.Modal)?.kind == ModalKind.DYNAMIC_POST && activeDynamic != null && activeDynamic.fullscreenImage) {
+            if (input.phase == KeyPhase.DOWN) {
+                val total = parseDynamicPost(activeDynamic.card).allImages.size
+                when (input.key) {
+                    RemoteKey.BACK, RemoteKey.OK -> {
+                        setDynamicPostFullscreen(false)
+                        return true
+                    }
+                    RemoteKey.LEFT, RemoteKey.PREVIOUS -> {
+                        if (total > 1) stepDynamicPostImage(-1, total)
+                        return true
+                    }
+                    RemoteKey.RIGHT, RemoteKey.NEXT -> {
+                        if (total > 1) stepDynamicPostImage(+1, total)
+                        return true
+                    }
+                    else -> Unit
+                }
             }
             return false
         }
@@ -864,7 +956,13 @@ class AppViewModel internal constructor(
     private fun apply(t: Transition): Boolean {
         val prev = remote
         remote = t.state
-        if (prev is RemoteState.Modal && prev.kind == ModalKind.CONTEXT_MENU &&
+        if (prev is RemoteState.Modal && prev.kind == ModalKind.DYNAMIC_POST &&
+            (t.state as? RemoteState.Modal)?.kind != ModalKind.DYNAMIC_POST
+        ) {
+            dynamicPost = null
+        }
+        if (prev is RemoteState.Modal &&
+            (prev.kind == ModalKind.CONTEXT_MENU || prev.kind == ModalKind.DYNAMIC_POST) &&
             t.state == RemoteState.BrowseContent && restoreFocusKey == null
         ) {
             val card = focusedTarget as? FocusedTarget.Card
@@ -896,7 +994,7 @@ class AppViewModel internal constructor(
                 liveList = null
                 livePreferredQualityBySource.clear()
                 resetLiveRecoveryState()
-                comments = null
+                resetComments()
                 relatedWorks = null
                 relatedWorksForId = null
                 shortDrawerTab = ShortDrawerTab.EPISODES
@@ -1156,7 +1254,7 @@ class AppViewModel internal constructor(
     private fun ensureFeed(m: Mode, channel: String) {
         val key = feedKey(m, channel)
         val st = feeds[key]
-        if (st == null || st.load is Load.Failed || (m == Mode.HONGGUO && channel == "track")) {
+        if (st == null || st.load is Load.Failed || (m == Mode.HONGGUO && channel == "track") || (m == Mode.FANQIE && channel == "shelf")) {
             loadFeed(m, channel, st?.filter ?: emptyMap())
         }
     }
@@ -1210,6 +1308,12 @@ class AppViewModel internal constructor(
 
     private fun invalidateMode(m: Mode) {
         feeds.keys.filter { it.startsWith("${m.id}/") }.forEach(feeds::remove)
+        if (m == Mode.FANQIE) {
+            feeds.remove(feedKey(Mode.HONGGUO, "track"))
+            if (mode == Mode.HONGGUO && page == Page.FEED && channelId == "track") {
+                ensureFeed(Mode.HONGGUO, "track")
+            }
+        }
         if (m == mode && page == Page.FEED) channelId?.let { ensureFeed(m, it) }
     }
 
@@ -1251,6 +1355,13 @@ class AppViewModel internal constructor(
         focusedTarget = FocusedTarget.ContentOther
     }
 
+    /** Focuses [card] and opens its context menu (used by touch long-press on reservation/history cards). */
+    fun openCardMenu(card: MediaCard, focusKey: String, list: List<MediaCard>, feedKey: String?) {
+        intent(UiIntent.FocusedContent)
+        onCardFocused(card, focusKey, list, feedKey)
+        onKey(KeyInput(RemoteKey.MENU, KeyPhase.DOWN))
+    }
+
     private var lastFocusKey: String? = null
 
     // ---------------------------------------------------------------- opening things
@@ -1263,6 +1374,7 @@ class AppViewModel internal constructor(
         }
         restoreFocusKey = lastFocusKey
         when (openActionFor(card)) {
+            OpenAction.DYNAMIC_POST -> openDynamicPost(card)
             OpenAction.CREATOR -> openCreator(card)
             OpenAction.DETAIL -> openDetail(card)
             OpenAction.LONG_PLAYER -> {
@@ -1277,7 +1389,7 @@ class AppViewModel internal constructor(
                 play(requestFor(card), live = true)
             }
             OpenAction.SHORT_FEED -> {
-                val cards = list.filterNot { it.reservationOnly() || it.isUserCard }.ifEmpty { listOf(card) }
+                val cards = list.filterNot { it.reservationOnly() || it.isUserCard || it.isDynamicPostCard }.ifEmpty { listOf(card) }
                 playbackQueue = PlaybackQueue(cards, cards.indexOf(card).coerceAtLeast(0), feedKey)
                 intent(UiIntent.PlayShort)
                 playQueuedCard()
@@ -1294,6 +1406,47 @@ class AppViewModel internal constructor(
         detail = DetailUi(card)
         intent(UiIntent.OpenDetail)
         fetchDetail(card)
+    }
+
+    fun openDynamicPost(card: MediaCard) {
+        dynamicPost = DynamicPostUi(card)
+        intent(UiIntent.OpenModal(ModalKind.DYNAMIC_POST))
+    }
+
+    fun selectDynamicPostImage(index: Int, total: Int) {
+        val cur = dynamicPost ?: return
+        if (total <= 0) return
+        dynamicPost = cur.copy(selectedImageIndex = index.coerceIn(0, total - 1))
+    }
+
+    fun stepDynamicPostImage(delta: Int, total: Int) {
+        val cur = dynamicPost ?: return
+        if (total <= 1) return
+        val next = (cur.selectedImageIndex + delta).coerceIn(0, total - 1)
+        if (next != cur.selectedImageIndex) {
+            dynamicPost = cur.copy(selectedImageIndex = next)
+        }
+    }
+
+    fun setDynamicPostFullscreen(fullscreen: Boolean) {
+        val cur = dynamicPost ?: return
+        if (cur.fullscreenImage != fullscreen) {
+            dynamicPost = cur.copy(fullscreenImage = fullscreen)
+        }
+    }
+
+    fun closeDynamicPost() {
+        dynamicPost = null
+        if ((remote as? RemoteState.Modal)?.kind == ModalKind.DYNAMIC_POST) {
+            intent(UiIntent.CloseModal)
+        }
+    }
+
+    fun openDynamicLinkedVideo(bvid: String, title: String = "", cover: String = "") {
+        val id = bvid.trim()
+        if (id.isEmpty()) return
+        closeDynamicPost()
+        openCard(MediaCard(source = Mode.BILI, id = id, title = title, cover = cover))
     }
 
     fun openCreator(
@@ -1541,8 +1694,8 @@ class AppViewModel internal constructor(
     private fun onSessionResolved(s: PlaySession, request: PlayRequest, startAtSec: Int?) {
         if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) {
             playback.open(s, request, startAtSec, playOrigin)
+            resetComments()
             if (remote is RemoteState.ShortFeed) {
-                comments = null
                 if (relatedWorksForId != s.id) {
                     relatedWorksJob?.cancel()
                     relatedWorks = null
@@ -1686,7 +1839,7 @@ class AppViewModel internal constructor(
                 relatedWorksJob?.cancel()
                 relatedWorks = null
                 relatedWorksForId = null
-                comments = null
+                resetComments()
             }
             playback.prepareSwitch(next)
             resolve(queuedRequestFor(next), startAtSec = 0)
@@ -1819,12 +1972,55 @@ class AppViewModel internal constructor(
         unused.forEach(::closeCorePlayAsync)
     }
 
-    fun loadComments() {
+    private fun resetComments() {
+        commentsJob?.cancel()
+        commentsJob = null
+        comments = null
+    }
+
+    fun loadComments(force: Boolean = false) {
         val s = playback.session ?: return
         val c = client ?: return
-        comments = Load.Loading
-        viewModelScope.launch {
-            comments = runCatching { c.comments(s.source, s.id) }.fold({ Load.Ready(it.items) }, { Load.Failed(errorOf(it)) })
+        val targetId = commentTargetId(s)
+        val key = commentSessionKey(s)
+        val cur = comments
+        if (!force && cur != null && cur.sessionKey == key && (cur.load is Load.Ready || cur.load == Load.Loading)) {
+            return
+        }
+        commentsJob?.cancel()
+        val pending = CommentsState(sessionKey = key, load = Load.Loading)
+        comments = pending
+        commentsJob = viewModelScope.launch {
+            val result = runCatching { c.comments(s.source, targetId, "") }
+            ensureActive()
+            if (comments !== pending) return@launch
+            comments = pending.copy(load = result.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) }))
+        }
+    }
+
+    fun loadMoreComments() {
+        val s = playback.session ?: return
+        val c = client ?: return
+        val cur = comments ?: return
+        val targetId = commentTargetId(s)
+        val key = commentSessionKey(s)
+        if (cur.sessionKey != key) return
+        val pageNow = cur.load.valueOrNull ?: return
+        if (!pageNow.hasMore || pageNow.nextCursor.isEmpty() || cur.loadingMore) return
+        val pending = cur.copy(loadingMore = true, loadMoreError = null)
+        comments = pending
+        commentsJob = viewModelScope.launch {
+            val result = runCatching { c.comments(s.source, targetId, pageNow.nextCursor) }
+            ensureActive()
+            if (comments !== pending) return@launch
+            comments = result.fold(
+                onSuccess = { next ->
+                    pending.copy(load = Load.Ready(mergeCommentPage(pageNow, next)), loadingMore = false, loadMoreError = null)
+                },
+                onFailure = { err ->
+                    pending.copy(loadingMore = false, loadMoreError = errorOf(err).message)
+                },
+            )
         }
     }
 
@@ -1832,7 +2028,7 @@ class AppViewModel internal constructor(
         shortDrawerTab = tab
         when (tab) {
             ShortDrawerTab.RELATED -> loadRelatedWorks()
-            ShortDrawerTab.COMMENTS -> if (comments == null || comments is Load.Failed) loadComments()
+            ShortDrawerTab.COMMENTS -> if (comments == null || comments?.load is Load.Failed) loadComments()
             ShortDrawerTab.EPISODES -> Unit
         }
     }
@@ -1884,7 +2080,7 @@ class AppViewModel internal constructor(
         relatedWorksJob?.cancel()
         relatedWorks = null
         relatedWorksForId = null
-        comments = null
+        resetComments()
         intent(UiIntent.PickedFromList)
         playback.prepareSwitch(card)
         resolve(queuedRequestFor(card))
@@ -2239,9 +2435,7 @@ class AppViewModel internal constructor(
         hongguoCloudSyncJob = viewModelScope.launch {
             val status = runCatching { c.authStatus() }.getOrNull() ?: return@launch
             if (status.modes[Mode.HONGGUO.id]?.signedIn != true) return@launch
-            val synced = runCatching {
-                c.feed(Mode.HONGGUO, "track", filter = mapOf("track" to "recent"))
-            }.isSuccess
+            val synced = runCatching { c.syncHongguo() }.isSuccess
             if (!synced) return@launch
             refreshHistory()
             if (page == Page.FEED && mode == Mode.HONGGUO && channelId == "track") {
@@ -2251,12 +2445,52 @@ class AppViewModel internal constructor(
         }
     }
 
+    fun deleteHongguoReservation(card: MediaCard) {
+        if (!card.isHongguoReservation) return
+        val c = client ?: return
+        val online = card.hongguoReservationOnline
+        val itemId = card.hongguoSubscribeItemId
+        viewModelScope.launch {
+            runCatching { c.deleteHongguoReservation(itemId = itemId, seriesId = card.id, online = online) }
+                .onSuccess {
+                    val key = feedKey(Mode.HONGGUO, "track")
+                    feeds[key]?.let { st ->
+                        val ready = st.load.valueOrNull
+                        if (ready != null && st.filter["track"] == "reservations") {
+                            feeds[key] = st.copy(
+                                load = Load.Ready(
+                                    ready.copy(
+                                        items = ready.items.filterNot {
+                                            it.id == card.id || it.hongguoSubscribeItemId == itemId
+                                        },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    showToast(if (online) "已从「已上线」移除「${card.title}」" else "已取消预约「${card.title}」")
+                }
+                .onFailure(::showError)
+        }
+    }
+
     fun deleteHistory(card: MediaCard) {
         val c = client ?: return
         viewModelScope.launch {
             runCatching { c.deleteHistory(card.source, card.id) }
                 .onSuccess {
                     history = history.valueOrNull?.let { list -> Load.Ready(list.filterNot { it.source == card.source && it.id == card.id }) } ?: history
+                    if (card.source == Mode.HONGGUO) {
+                        val key = feedKey(Mode.HONGGUO, "track")
+                        feeds[key]?.let { st ->
+                            val ready = st.load.valueOrNull
+                            if (ready != null && st.filter["track"] == "recent") {
+                                feeds[key] = st.copy(
+                                    load = Load.Ready(ready.copy(items = ready.items.filterNot { it.id == card.id })),
+                                )
+                            }
+                        }
+                    }
                     showToast("已删除「${card.title}」的观看记录")
                 }
                 .onFailure(::showError)
@@ -2377,11 +2611,27 @@ class AppViewModel internal constructor(
         settings = next
         viewModelScope.launch {
             runCatching { c.saveSettings(next) }
-                .onSuccess { settings = it }
+                .onSuccess { applySavedSettings(prev, it) }
                 .onFailure {
                     if (settings == next) settings = prev
                     showError(it)
                 }
+        }
+    }
+
+    private fun applySavedSettings(prev: TvSettings, saved: TvSettings) {
+        settings = saved
+        if (prev.hideDouyinPicks != saved.hideDouyinPicks) {
+            if (saved.hideDouyinPicks) {
+                feeds.remove(feedKey(Mode.DOUYIN, "picks"))
+            }
+            if (mode == Mode.DOUYIN) {
+                if (saved.hideDouyinPicks && channelId == "picks") {
+                    val fallback = channels.valueOrNull?.firstOrNull { it.id == "recommend" }
+                    if (fallback != null) selectChannel(fallback, showFeed = false) else channelId = "recommend"
+                }
+                loadChannels(Mode.DOUYIN)
+            }
         }
     }
 
@@ -2543,6 +2793,7 @@ class AppViewModel internal constructor(
     }
     fun closeModal() {
         phoneRemoteLoginMode = null
+        dynamicPost = null
         intent(UiIntent.CloseModal)
     }
 
@@ -2604,7 +2855,8 @@ class AppViewModel internal constructor(
                         loadModes()
                         invalidateAllModes()
                         refreshSources()
-                        runCatching { c.settings() }.onSuccess { settings = it }
+                        val prevSettings = settings
+                        runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
                     } else {
                         pairing = p.copy(code = "", busy = false, error = "配对码不对，请看电脑上的 6 位数字")
                     }
@@ -2623,7 +2875,8 @@ class AppViewModel internal constructor(
                 loadModes()
                 invalidateAllModes()
                 refreshSources()
-                runCatching { c.settings() }.onSuccess { settings = it }
+                val prevSettings = settings
+                runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
             }.onFailure(::showError)
         }
     }
@@ -2644,7 +2897,8 @@ class AppViewModel internal constructor(
                 loadModes()
                 invalidateAllModes()
                 refreshSources()
-                runCatching { c.settings() }.onSuccess { settings = it }
+                val prevSettings = settings
+                runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
             }.onFailure(::showError)
         }
     }

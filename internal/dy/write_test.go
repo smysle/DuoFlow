@@ -271,21 +271,23 @@ func TestSetFollowedThroughWeb(t *testing.T) {
 // write again, until Douyin takes it.
 func TestWriteHeldForPassportVerification(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	held, _ := json.Marshal(map[string]any{"http": 200, "code": nil, "text": "",
-		"passport": `{"account_flow":"verify","event_params":{"verify_reason":"gateway_biz_verify","verify_scene":"/aweme/v1/web/commit/item/digg/"},"verify_way_name_list":"mobile_sms_verify,qr_code_verify"}`})
+	decision := `{"account_flow":"verify","url":"https://lf-douyin-pc-web.douyinstatic.com/obj/passport-fe/verify.js","event_params":{"verify_reason":"gateway_biz_verify","verify_scene":"/aweme/v1/web/commit/item/digg/"},"verify_way_name_list":"mobile_sms_verify,qr_code_verify"}`
+	held, _ := json.Marshal(map[string]any{"http": 200, "code": nil, "text": "", "passport": decision})
 	w := &fakeWeb{replies: []string{string(held)}, cookies: []Cookie{{Name: "sessionid", Value: "s"}}}
 	c := &Client{}
 	c.SetWeb(w)
 	err := c.SetLiked("7", true)
 	var pe *PassportError
-	if !errors.Is(err, ErrVerifyPassport) || !errors.As(err, &pe) || pe.Scene != "/aweme/v1/web/commit/item/digg/" {
-		t.Fatalf("held like: %v", err)
+	if !errors.Is(err, ErrVerifyPassport) || !errors.As(err, &pe) || pe.Scene != "/aweme/v1/web/commit/item/digg/" || pe.Decision != decision {
+		t.Fatalf("held like: %v (scene=%q decision=%q)", err, pe.Scene, pe.Decision)
 	}
 	if len(w.scripts) != 1 || !strings.Contains(w.scripts[0], `r.headers.get("x-tt-verify-passport-decision")`) {
 		t.Fatalf("held like asked %d times", len(w.scripts))
 	}
-	// Still held: the same write goes, and is held again.
-	if _, err := pe.Resend(context.Background()); !errors.Is(err, ErrVerifyPassport) || w.scripts[1] != w.scripts[0] {
+	// Still held: the same write goes, and is held again with Decision preserved.
+	_, err = pe.Resend(context.Background())
+	var pe2 *PassportError
+	if !errors.Is(err, ErrVerifyPassport) || !errors.As(err, &pe2) || pe2.Decision != decision || w.scripts[1] != w.scripts[0] {
 		t.Fatalf("resend while held: %v", err)
 	}
 	w.replies = []string{reply(`{"status_code":0,"is_digg":0}`)}

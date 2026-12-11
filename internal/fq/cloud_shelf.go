@@ -16,10 +16,16 @@ import (
 )
 
 const (
-	cloudShelfCommonQuery  = "aid=1967&iid=0&version_code=57700&update_version_code=57700"
-	cloudShelfBatchSize    = 50
-	cloudShelfMaxBodyBytes = maxSourceBytes
-	cloudBookTypeRead      = 0 // 0=Read (novel), 1=Listen (audio), 2=Watch (video)
+	cloudShelfCommonQuery      = "aid=1967&iid=0&version_code=57700&update_version_code=57700"
+	cloudVideoShelfCommonQuery = "aid=1967&iid=0&version_code=74732&update_version_code=74732"
+	cloudShelfBatchSize        = 50
+	cloudVideoShelfPageSize    = 100
+	cloudVideoShelfMaxPages    = 20
+	cloudShelfMaxBodyBytes     = maxSourceBytes
+	cloudBookTypeRead          = 0 // 0=Read (novel), 1=Listen (audio), 2=Watch (video), 3=Album, 4=PUGC
+	cloudBookTypeWatch         = 2
+	cloudBookTypeAlbum         = 3
+	cloudBookTypePUGC          = 4
 
 	// Verified unauthenticated JSON error codes returned with HTTP 200.
 	cloudCodeShelfUnauth = 101119 // GET /reading/bookapi/bookshelf/info/v:version/
@@ -27,18 +33,21 @@ const (
 	cloudCodeAPIUnauth   = -1     // /api/book/simple/info and /api/bookshelf/multidetail
 )
 
+var errCloudVideoEndpointNotFound = errors.New("fq: cloud video bookshelf endpoint not found")
+
 // cloudShelfBatchTimeout bounds a single multidetail or simple/info batch call
 // so one stalled batch does not consume the whole bookshelf sync budget.
 var cloudShelfBatchTimeout = 15 * time.Second
 
 // CloudShelfSyncResult summarizes a built-in Fanqie cloud bookshelf sync.
 type CloudShelfSyncResult struct {
-	Added    int       `json:"added"`
-	Removed  int       `json:"removed"`
-	Kept     int       `json:"kept"`
-	Total    int       `json:"total"`
-	SyncedAt time.Time `json:"synced_at"`
-	Warnings []string  `json:"warnings,omitempty"`
+	Added      int       `json:"added"`
+	Removed    int       `json:"removed"`
+	Kept       int       `json:"kept"`
+	Total      int       `json:"total"`
+	VideoTotal int       `json:"video_total,omitempty"`
+	SyncedAt   time.Time `json:"synced_at"`
+	Warnings   []string  `json:"warnings,omitempty"`
 }
 
 type cloudShelfIdentify struct {
@@ -180,22 +189,40 @@ func (w *webClient) fetchCloudShelf(ctx context.Context) ([]ShelfItem, []CloudPr
 }
 
 func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map[string]cloudMetaPatch) ([]ShelfItem, []CloudProgress, []string, error) {
+	items, _, progress, warnings, err := w.fetchCloudShelfDetail(ctx, cachedMeta)
+	return items, progress, warnings, err
+}
+
+func isCloudVideoBookType(bookType int) bool {
+	return bookType == cloudBookTypeWatch || bookType == cloudBookTypeAlbum || bookType == cloudBookTypePUGC
+}
+
+func firstPositiveInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func (w *webClient) fetchCloudShelfDetail(ctx context.Context, cachedMeta map[string]cloudMetaPatch) ([]ShelfItem, []CloudVideoFavorite, []CloudProgress, []string, error) {
 	cookieHeader, gen, ok := w.auth.activeSession()
 	if !ok {
-		return nil, nil, nil, ErrSessionExpired
+		return nil, nil, nil, nil, ErrSessionExpired
 	}
 
 	endpoint := w.webBaseURL + "/reading/bookapi/bookshelf/info/v:version/?" + cloudShelfCommonQuery
 	resp, body, err := w.doCloudJSON(ctx, http.MethodGet, endpoint, cookieHeader, nil)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		w.auth.markExpiredIfGen(gen)
-		return nil, nil, nil, ErrSessionExpired
+		return nil, nil, nil, nil, ErrSessionExpired
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info HTTP %d", resp.StatusCode)
+		return nil, nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info HTTP %d", resp.StatusCode)
 	}
 
 	var env struct {
@@ -204,7 +231,10 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 		Data    struct {
 			BookShelfInfo []struct {
 				BookID          flexString `json:"book_id"`
+				SeriesID        flexString `json:"series_id"`
 				BookType        flexInt    `json:"book_type"`
+				ContentType     flexInt    `json:"content_type"`
+				CollectTime     flexInt64  `json:"collect_time"`
 				AddShelfTime    flexInt64  `json:"add_shelf_time"`
 				LastOperateTime flexInt64  `json:"last_operate_time"`
 				ModifyTime      flexInt64  `json:"modify_time"`
@@ -215,20 +245,20 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 	if err := json.Unmarshal(body, &env); err != nil {
 		if strings.TrimSpace(resp.Header.Get("x-tt-agw-login")) == "0" {
 			w.auth.markExpiredIfGen(gen)
-			return nil, nil, nil, ErrSessionExpired
+			return nil, nil, nil, nil, ErrSessionExpired
 		}
-		return nil, nil, nil, fmt.Errorf("fq: parse cloud bookshelf info: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("fq: parse cloud bookshelf info: %w", err)
 	}
 	if isCloudBookAPIUnauth(resp, env.Code.Int()) {
 		w.auth.markExpiredIfGen(gen)
-		return nil, nil, nil, ErrSessionExpired
+		return nil, nil, nil, nil, ErrSessionExpired
 	}
 	if env.Code.Int() != 0 {
 		msg := StripHTMLText(env.Message)
 		if msg != "" {
-			return nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info code %d: %s", env.Code.Int(), msg)
+			return nil, nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info code %d: %s", env.Code.Int(), msg)
 		}
-		return nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info code %d", env.Code.Int())
+		return nil, nil, nil, nil, fmt.Errorf("fq: cloud bookshelf info code %d", env.Code.Int())
 	}
 
 	var shelfProgress []CloudProgress
@@ -241,10 +271,40 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 	}
 
 	items := make([]ShelfItem, 0, len(env.Data.BookShelfInfo))
+	var videoCandidates []CloudVideoFavorite
 	idxByID := make(map[string]int, len(env.Data.BookShelfInfo))
 	bookIDs := make([]string, 0, len(env.Data.BookShelfInfo))
 	for _, entry := range env.Data.BookShelfInfo {
-		if entry.BookType.Int() != cloudBookTypeRead {
+		bt := entry.BookType.Int()
+		if isCloudVideoBookType(bt) {
+			rawID := firstNonEmpty(entry.BookID.String(), entry.SeriesID.String())
+			if rawID != "" && rawID != "0" {
+				if id, err := validateCloudBookID(rawID); err == nil {
+					collectedAt := cloudUnixTime(firstPositiveInt64(
+						entry.CollectTime.Int64(),
+						entry.AddShelfTime.Int64(),
+						entry.ModifyTime.Int64(),
+						entry.LastOperateTime.Int64(),
+					))
+					updatedAt := collectedAt
+					if modAt := cloudUnixTime(entry.ModifyTime.Int64()); modAt.After(updatedAt) {
+						updatedAt = modAt
+					}
+					if opAt := cloudUnixTime(entry.LastOperateTime.Int64()); opAt.After(updatedAt) {
+						updatedAt = opAt
+					}
+					videoCandidates = append(videoCandidates, CloudVideoFavorite{
+						SeriesID:    id,
+						ContentType: max(0, entry.ContentType.Int()),
+						BookType:    bt,
+						CollectedAt: collectedAt,
+						UpdatedAt:   updatedAt,
+					})
+				}
+			}
+			continue
+		}
+		if bt != cloudBookTypeRead {
 			continue
 		}
 		id, err := validateCloudBookID(entry.BookID.String())
@@ -281,7 +341,7 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 		})
 	}
 	if len(bookIDs) == 0 {
-		return items, shelfProgress, nil, nil
+		return items, videoCandidates, shelfProgress, nil, nil
 	}
 
 	var warnings []string
@@ -295,7 +355,7 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 				warnings = append(warnings, fmt.Sprintf("multidetail: %v", err))
 				break
 			}
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		end := min(start+cloudShelfBatchSize, len(bookIDs))
 		chunk := bookIDs[start:end]
@@ -305,10 +365,10 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 		cancel()
 		if merr != nil {
 			if errors.Is(merr, ErrSessionExpired) {
-				return nil, nil, nil, merr
+				return nil, nil, nil, nil, merr
 			}
 			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, nil, nil, cloudShelfCanceledErr(ctx, merr)
+				return nil, nil, nil, nil, cloudShelfCanceledErr(ctx, merr)
 			}
 			warnings = append(warnings, fmt.Sprintf("multidetail: %v", merr))
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -337,7 +397,7 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 				warnings = append(warnings, fmt.Sprintf("simple/info: %v", err))
 				break
 			}
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 
 		sctx, scancel := context.WithTimeout(ctx, batchTimeout)
@@ -345,10 +405,10 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 		scancel()
 		if serr != nil {
 			if errors.Is(serr, ErrSessionExpired) {
-				return nil, nil, nil, serr
+				return nil, nil, nil, nil, serr
 			}
 			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, nil, nil, cloudShelfCanceledErr(ctx, serr)
+				return nil, nil, nil, nil, cloudShelfCanceledErr(ctx, serr)
 			}
 			warnings = append(warnings, fmt.Sprintf("simple/info: %v", serr))
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -362,7 +422,7 @@ func (w *webClient) fetchCloudShelfWithCache(ctx context.Context, cachedMeta map
 			}
 		}
 	}
-	return items, shelfProgress, warnings, nil
+	return items, videoCandidates, shelfProgress, warnings, nil
 }
 
 func needsCloudMetaHydration(it ShelfItem, cached cloudMetaPatch) bool {
@@ -664,7 +724,7 @@ func (s *Service) cachedCloudMeta() map[string]cloudMetaPatch {
 }
 
 func (s *Service) syncCloudShelf(ctx context.Context) (CloudShelfSyncResult, error) {
-	items, shelfProgress, warnings, err := s.web.fetchCloudShelfWithCache(ctx, s.cachedCloudMeta())
+	items, shelfVideoCandidates, shelfProgress, warnings, err := s.web.fetchCloudShelfDetail(ctx, s.cachedCloudMeta())
 	if err != nil {
 		return CloudShelfSyncResult{}, err
 	}
@@ -689,12 +749,317 @@ func (s *Service) syncCloudShelf(ctx context.Context) (CloudShelfSyncResult, err
 			warnings = append(warnings, fmt.Sprintf("read_history: %v", merr))
 		}
 	}
+	if ctx.Err() == nil {
+		videoFavs, videoWarnings, verr := s.web.fetchCloudVideoShelf(ctx)
+		switch {
+		case errors.Is(verr, ErrSessionExpired):
+			return CloudShelfSyncResult{}, ErrSessionExpired
+		case errors.Is(verr, errCloudVideoEndpointNotFound):
+			if len(shelfVideoCandidates) > 0 {
+				merged := mergeCloudVideoFavorites(shelfVideoCandidates)
+				if _, rerr := s.store.ReplaceCloudVideoFavorites(merged); rerr != nil {
+					warnings = append(warnings, fmt.Sprintf("video_shelf: %v", rerr))
+				}
+			}
+		case verr != nil:
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return CloudShelfSyncResult{}, ctx.Err()
+			}
+			warnings = append(warnings, fmt.Sprintf("video_shelf: %v", verr))
+		default:
+			for _, vw := range videoWarnings {
+				warnings = append(warnings, "video_shelf: "+vw)
+			}
+			merged := mergeCloudVideoFavorites(videoFavs, shelfVideoCandidates)
+			if _, rerr := s.store.ReplaceCloudVideoFavorites(merged); rerr != nil {
+				warnings = append(warnings, fmt.Sprintf("video_shelf: %v", rerr))
+			}
+		}
+	}
 	return CloudShelfSyncResult{
-		Added:    added,
-		Removed:  removed,
-		Kept:     kept,
-		Total:    len(items),
-		SyncedAt: s.now().UTC(),
-		Warnings: warnings,
+		Added:      added,
+		Removed:    removed,
+		Kept:       kept,
+		Total:      len(items),
+		VideoTotal: len(s.store.ListVideoFavorites()),
+		SyncedAt:   s.now().UTC(),
+		Warnings:   warnings,
 	}, nil
+}
+
+func (w *webClient) decodeCloudVideoJSON(resp *http.Response, body []byte, gen uint64) (map[string]any, error) {
+	if isCloudGatewayUnauth(resp) {
+		w.auth.markExpiredIfGen(gen)
+		return nil, ErrSessionExpired
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errCloudVideoEndpointNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	obj, err := decodeJSONObject(body)
+	if err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+	code64, _ := rowInt64(obj, "code")
+	code := int(code64)
+	msg := StripHTMLText(rowString(obj, "message"))
+	if isCloudBookAPIUnauth(resp, code) {
+		w.auth.markExpiredIfGen(gen)
+		return nil, ErrSessionExpired
+	}
+	if code != 0 {
+		if msg != "" {
+			return nil, fmt.Errorf("code %d: %s", code, msg)
+		}
+		return nil, fmt.Errorf("code %d", code)
+	}
+	return mapObj(obj, "data"), nil
+}
+
+func videoShelfRows(data map[string]any) []map[string]any {
+	for _, key := range []string{"video_shelf_info", "light_video_shelf_info", "video_list", "data_list", "list"} {
+		if rows := mapSlice(data, key); len(rows) > 0 {
+			return rows
+		}
+	}
+	return nil
+}
+
+func rowBool(row map[string]any, key string) bool {
+	if row == nil {
+		return false
+	}
+	switch v := row[key].(type) {
+	case bool:
+		return v
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n != 0
+	case float64:
+		return v != 0
+	case string:
+		s := strings.TrimSpace(v)
+		return strings.EqualFold(s, "true") || s == "1"
+	default:
+		return false
+	}
+}
+
+func parseCloudVideoFavoriteRowRaw(row map[string]any) (CloudVideoFavorite, bool) {
+	if row == nil {
+		return CloudVideoFavorite{}, false
+	}
+	video := mapObj(row, "video_data")
+	rawID := rowString(video, "series_id")
+	if rawID == "" {
+		rawID = rowString(row, "series_id", "book_id")
+	}
+	seriesID, err := validateCloudBookID(rawID)
+	if err != nil {
+		return CloudVideoFavorite{}, false
+	}
+	title := firstNonEmpty(
+		StripHTMLText(rowString(row, "series_title")),
+		StripHTMLText(rowString(video, "title")),
+		StripHTMLText(rowString(video, "series_title")),
+		StripHTMLText(rowString(row, "book_name")),
+	)
+	coverURL := firstNonEmpty(
+		sanitizeCloudCoverURL(rowString(row, "series_cover_url")),
+		sanitizeCloudCoverURL(rowString(video, "cover")),
+		sanitizeCloudCoverURL(rowString(video, "cover_url")),
+		sanitizeCloudCoverURL(rowString(video, "thumb_url")),
+		sanitizeCloudCoverURL(rowString(row, "thumb_url")),
+	)
+	abstract := firstNonEmpty(
+		StripHTMLText(rowString(row, "series_intro")),
+		StripHTMLText(rowString(video, "video_desc")),
+		StripHTMLText(rowString(row, "abstract")),
+	)
+	episodeCount := rowPositiveInt(video, "episode_cnt", "episode_count")
+	if episodeCount == 0 {
+		episodeCount = rowPositiveInt(row, "episode_cnt", "episode_count")
+	}
+	contentType := rowPositiveInt(row, "content_type")
+	if contentType == 0 {
+		contentType = rowPositiveInt(video, "content_type")
+	}
+	bookType := rowPositiveInt(row, "book_type")
+	if bookType == 0 {
+		bookType = rowPositiveInt(video, "book_type")
+	}
+
+	collectRaw, _ := rowInt64(row, "collect_time")
+	modifyRaw, _ := rowInt64(row, "modify_time")
+	lastOpRaw, _ := rowInt64(row, "last_operate_time")
+	collectedAt := cloudUnixTime(firstPositiveInt64(collectRaw, modifyRaw, lastOpRaw))
+	updatedAt := collectedAt
+	if modAt := cloudUnixTime(modifyRaw); modAt.After(updatedAt) {
+		updatedAt = modAt
+	}
+	if opAt := cloudUnixTime(lastOpRaw); opAt.After(updatedAt) {
+		updatedAt = opAt
+	}
+	return CloudVideoFavorite{
+		SeriesID:     seriesID,
+		Title:        title,
+		CoverURL:     coverURL,
+		Abstract:     abstract,
+		EpisodeCount: episodeCount,
+		ContentType:  contentType,
+		BookType:     bookType,
+		CollectedAt:  collectedAt,
+		UpdatedAt:    updatedAt,
+	}, true
+}
+
+func mergeCloudVideoFavorites(groups ...[]CloudVideoFavorite) []CloudVideoFavorite {
+	byID := make(map[string]CloudVideoFavorite)
+	for _, group := range groups {
+		for _, raw := range group {
+			vf, ok := normalizeVideoFavorite(raw)
+			if !ok {
+				continue
+			}
+			if prev, dup := byID[vf.SeriesID]; dup {
+				byID[vf.SeriesID] = mergeVideoFavorite(prev, vf)
+			} else {
+				byID[vf.SeriesID] = vf
+			}
+		}
+	}
+	out := make([]CloudVideoFavorite, 0, len(byID))
+	for _, vf := range byID {
+		if vf.BookType == 0 {
+			vf.BookType = cloudBookTypeWatch
+		}
+		out = append(out, vf)
+	}
+	sortCloudVideoFavorites(out)
+	return out
+}
+
+func (w *webClient) fetchCloudVideoInfo(ctx context.Context, cookieHeader string, gen uint64) ([]CloudVideoFavorite, string, error) {
+	var out []CloudVideoFavorite
+	offset := 0
+	for page := 0; page < cloudVideoShelfMaxPages; page++ {
+		endpoint := fmt.Sprintf(
+			"%s/reading/bookapi/bookshelf/video/info/v1/?%s&offset=%d&count=%d",
+			w.webBaseURL,
+			cloudVideoShelfCommonQuery,
+			offset,
+			cloudVideoShelfPageSize,
+		)
+		resp, body, err := w.doCloudJSON(ctx, http.MethodGet, endpoint, cookieHeader, nil)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil, "", cloudShelfCanceledErr(ctx, err)
+			}
+			if page > 0 {
+				return out, fmt.Sprintf("video_info: %v", err), nil
+			}
+			return nil, "", err
+		}
+		data, err := w.decodeCloudVideoJSON(resp, body, gen)
+		if err != nil {
+			if errors.Is(err, ErrSessionExpired) {
+				return nil, "", ErrSessionExpired
+			}
+			if page > 0 {
+				if errors.Is(err, errCloudVideoEndpointNotFound) {
+					return out, "", nil
+				}
+				return out, fmt.Sprintf("video_info: %v", err), nil
+			}
+			return nil, "", err
+		}
+		if data == nil {
+			break
+		}
+		for _, row := range videoShelfRows(data) {
+			if vf, ok := parseCloudVideoFavoriteRowRaw(row); ok {
+				out = append(out, vf)
+			}
+		}
+		nextOff64, _ := rowInt64(data, "next_offset")
+		nextOff := int(nextOff64)
+		if !rowBool(data, "has_more") || nextOff <= offset {
+			break
+		}
+		offset = nextOff
+	}
+	return out, "", nil
+}
+
+func (w *webClient) fetchCloudVideoList(ctx context.Context, cookieHeader string, gen uint64) ([]CloudVideoFavorite, error) {
+	endpoint := w.webBaseURL + "/reading/bookapi/bookshelf/video/list/v1/?" + cloudVideoShelfCommonQuery
+	resp, body, err := w.doCloudJSON(ctx, http.MethodGet, endpoint, cookieHeader, nil)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, cloudShelfCanceledErr(ctx, err)
+		}
+		return nil, err
+	}
+	data, err := w.decodeCloudVideoJSON(resp, body, gen)
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	rows := videoShelfRows(data)
+	out := make([]CloudVideoFavorite, 0, len(rows))
+	for _, row := range rows {
+		if vf, ok := parseCloudVideoFavoriteRowRaw(row); ok {
+			out = append(out, vf)
+		}
+	}
+	return out, nil
+}
+
+func (w *webClient) fetchCloudVideoShelf(ctx context.Context) ([]CloudVideoFavorite, []string, error) {
+	cookieHeader, gen, ok := w.auth.activeSession()
+	if !ok {
+		return nil, nil, ErrSessionExpired
+	}
+
+	infoItems, infoWarn, infoErr := w.fetchCloudVideoInfo(ctx, cookieHeader, gen)
+	if errors.Is(infoErr, ErrSessionExpired) {
+		return nil, nil, ErrSessionExpired
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, nil, cloudShelfCanceledErr(ctx, infoErr)
+	}
+
+	listItems, listErr := w.fetchCloudVideoList(ctx, cookieHeader, gen)
+	if errors.Is(listErr, ErrSessionExpired) {
+		return nil, nil, ErrSessionExpired
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, nil, cloudShelfCanceledErr(ctx, listErr)
+	}
+
+	if infoErr != nil && listErr != nil {
+		if errors.Is(infoErr, errCloudVideoEndpointNotFound) && errors.Is(listErr, errCloudVideoEndpointNotFound) {
+			return nil, nil, errCloudVideoEndpointNotFound
+		}
+		if !errors.Is(infoErr, errCloudVideoEndpointNotFound) {
+			return nil, nil, infoErr
+		}
+		return nil, nil, listErr
+	}
+
+	var warnings []string
+	if infoWarn != "" {
+		warnings = append(warnings, infoWarn)
+	}
+	if infoErr != nil && !errors.Is(infoErr, errCloudVideoEndpointNotFound) {
+		warnings = append(warnings, fmt.Sprintf("video_info: %v", infoErr))
+	}
+	if listErr != nil && !errors.Is(listErr, errCloudVideoEndpointNotFound) {
+		warnings = append(warnings, fmt.Sprintf("video_list: %v", listErr))
+	}
+	return mergeCloudVideoFavorites(infoItems, listItems), warnings, nil
 }

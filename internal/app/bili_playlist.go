@@ -314,11 +314,23 @@ func (a *app) biliOpenPlaylist(pl *biliPlaylist) {
 }
 
 func (a *app) biliPlayPlaylistAt(pl *biliPlaylist, qIdx int) bool {
+	var bp *biliPlayer
+	if a.bili != nil {
+		bp = a.bili.player
+	}
+	return a.biliPlayPlaylistAtFor(bp, pl, qIdx)
+}
+
+func (a *app) biliPlayPlaylistAtFor(bp *biliPlayer, pl *biliPlaylist, qIdx int) bool {
 	v, ok := pl.jump(qIdx)
 	if !ok {
 		return false
 	}
-	a.biliOpenVideoWithPlaylist(v, 0, pl, false)
+	if bp != nil && bp.owner != nil {
+		a.biliOpenVideoInWindow(bp.owner, v, 0, pl, false)
+	} else {
+		a.biliOpenVideoInMain(v, 0, pl, false)
+	}
 	if pl.hasMore && len(pl.queue)-1-pl.pos <= 3 {
 		a.biliLoadPlaylistMore(pl)
 	}
@@ -326,15 +338,22 @@ func (a *app) biliPlayPlaylistAt(pl *biliPlaylist, qIdx int) bool {
 }
 
 func (a *app) biliStepPlaylist(delta int) bool {
-	if a.bili == nil || a.bili.player == nil || a.bili.player.playlist == nil || delta == 0 {
+	if a.bili == nil {
 		return false
 	}
-	pl := a.bili.player.playlist
+	return a.biliStepPlaylistFor(a.bili.player, delta)
+}
+
+func (a *app) biliStepPlaylistFor(bp *biliPlayer, delta int) bool {
+	if bp == nil || bp.playlist == nil || delta == 0 {
+		return false
+	}
+	pl := bp.playlist
 	nextPos := pl.pos + delta
 	if nextPos < 0 || nextPos >= len(pl.queue) {
 		return false
 	}
-	return a.biliPlayPlaylistAt(pl, nextPos)
+	return a.biliPlayPlaylistAtFor(bp, pl, nextPos)
 }
 
 func (a *app) biliLoadPlaylistMore(pl *biliPlaylist) {
@@ -469,7 +488,7 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 				})
 				if btn.Clicked() {
 					if pl.setOrder(ord) {
-						a.toast = "播放列表：" + ord.label()
+						a.biliNotify(bp, "播放列表："+ord.label())
 					}
 				}
 			}
@@ -490,14 +509,14 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 			if !pl.hasPrev() {
 				prevBtn.Disabled(true)
 			} else if prevBtn.Clicked() {
-				a.biliStepPlaylist(-1)
+				a.biliStepPlaylistFor(bp, -1)
 			}
 
 			nextBtn := iconButton(c.Key("bili-pl-next"), iconNext, 14, onOff(pl.hasNext(), pal.text, pal.faint), "播放列表下一条")
 			if !pl.hasNext() {
 				nextBtn.Disabled(true)
 			} else if nextBtn.Clicked() {
-				a.biliStepPlaylist(1)
+				a.biliStepPlaylistFor(bp, 1)
 			}
 		})
 	})
@@ -543,7 +562,7 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 				ui.Text(c, tl(biliClock(v.Duration))).FontSize(11.5).TextColor(pal.faint).SingleLine()
 			}
 		}) && !active {
-			a.biliPlayPlaylistAt(pl, row)
+			a.biliPlayPlaylistAtFor(bp, pl, row)
 		}
 	}).Grow(1).Padding(2, 8, 12, 8)
 }
