@@ -1292,6 +1292,7 @@ func (a *app) biliPlayLocalFile(dst, title, author, bvid string) {
 	b := a.ensureBili()
 	a.biliReleasePlayer()
 	a.biliReleaseLive()
+	a.biliResetSpeedToDefault(nil)
 
 	displayTitle := strings.TrimSpace(title)
 	if displayTitle == "" {

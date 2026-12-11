@@ -364,6 +364,18 @@ internal fun gridEmptyState(
             message = if (filter["type"] == "video") "暂无关注 UP 主的新视频" else "暂无关注 UP 主的新动态",
         )
     }
+    if (mode == Mode.DOUYIN && tabId == "mine") {
+        return GridEmptyState(
+            message = when (filter["tab"].orEmpty()) {
+                "", "following" -> "还没有关注的创作者"
+                "likes" -> "还没有喜欢的视频"
+                "collect" -> "还没有收藏的视频"
+                "watch_later" -> "稍后再看还是空的"
+                "posts" -> "还没有发布作品"
+                else -> "这里还没有内容"
+            },
+        )
+    }
     return GridEmptyState(message = "这里还没有内容")
 }
 

@@ -757,4 +757,215 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertNil(AnyCodableValue.int(7).stringArrayValue)
         XCTAssertNil(AnyCodableValue.null.stringArrayValue)
     }
+
+    func testAnyCodableValueIntValueAndOverflowSafety() {
+        XCTAssertEqual(AnyCodableValue.int(42).intValue, 42)
+        XCTAssertEqual(AnyCodableValue.double(12.9).intValue, 12)
+        XCTAssertEqual(AnyCodableValue.double(-7.8).intValue, -7)
+        XCTAssertNil(AnyCodableValue.double(.infinity).intValue)
+        XCTAssertNil(AnyCodableValue.double(.nan).intValue)
+        XCTAssertNil(AnyCodableValue.double(1e30).intValue)
+        XCTAssertEqual(AnyCodableValue.string(" 12345 ").intValue, 12345)
+        XCTAssertNil(AnyCodableValue.string("12.3").intValue)
+        XCTAssertNil(AnyCodableValue.bool(true).intValue)
+        XCTAssertNil(AnyCodableValue.null.intValue)
+    }
+
+    @MainActor
+    func testNativeReverseBridgeCrossSubdomainCookieMatching() throws {
+        final class EmptyNameHTTPCookie: HTTPCookie, @unchecked Sendable {
+            override var name: String { "" }
+            override var value: String { "ignored" }
+            override var domain: String { ".douyin.com" }
+            override var path: String { "/" }
+            override var isSecure: Bool { true }
+            override var expiresDate: Date? { nil }
+        }
+
+        func makeCookie(
+            name: String,
+            value: String,
+            domain: String,
+            path: String = "/",
+            secure: Bool = true,
+            expires: Date?
+        ) throws -> HTTPCookie {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: path,
+            ]
+            if secure {
+                properties[.secure] = "TRUE"
+            }
+            if let expires {
+                properties[.expires] = expires
+            }
+            return try XCTUnwrap(HTTPCookie(properties: properties))
+        }
+
+        let now = Date()
+        let future = now.addingTimeInterval(3600)
+
+        // 1. Douyin cross-subdomain matching, dedupe, host-only sibling isolation, session cookie,
+        //    exact-expiry boundary (`expires == now` excluded), expired cookie, empty-name cookie,
+        //    and delimiter-safe cookie names (`|` in name).
+        let sharedDomainCookie = try makeCookie(name: "sessionid", value: "s-shared", domain: ".douyin.com", expires: future)
+        let wwwHostOnlyCookie = try makeCookie(name: "ttwid", value: "t-www", domain: "www.douyin.com", expires: future)
+        let creatorSiblingCookie = try makeCookie(name: "creator_only", value: "c-only", domain: "creator.douyin.com", expires: future)
+        let sessionCookie = try makeCookie(name: "session_only", value: "live", domain: ".douyin.com", expires: nil)
+        let exactExpiryCookie = try makeCookie(name: "at_boundary", value: "expired-now", domain: ".douyin.com", expires: now)
+        let expiredCookie = try makeCookie(name: "old", value: "expired", domain: ".douyin.com", expires: now.addingTimeInterval(-60))
+        let unrelatedCookie = try makeCookie(name: "other", value: "x", domain: ".example.com", expires: future)
+        let pipeNameCookie = try makeCookie(name: "a|b", value: "pipe-val", domain: ".douyin.com", expires: future)
+        let emptyNameCookie = try XCTUnwrap(EmptyNameHTTPCookie(properties: [
+            .name: "placeholder",
+            .value: "ignored",
+            .domain: ".douyin.com",
+            .path: "/",
+            .secure: "TRUE",
+        ]))
+
+        let ssoURL = try XCTUnwrap(URL(string: "https://sso.douyin.com/login"))
+        let matched = NativeReverseBridge.filterMatchingCookies(
+            [
+                sharedDomainCookie,
+                wwwHostOnlyCookie,
+                wwwHostOnlyCookie,
+                creatorSiblingCookie,
+                sessionCookie,
+                exactExpiryCookie,
+                expiredCookie,
+                unrelatedCookie,
+                pipeNameCookie,
+                emptyNameCookie,
+            ],
+            for: ssoURL,
+            now: now
+        )
+        XCTAssertEqual(
+            matched,
+            [
+                BridgeCookie(name: "a|b", value: "pipe-val", domain: ".douyin.com", path: "/"),
+                BridgeCookie(name: "session_only", value: "live", domain: ".douyin.com", path: "/"),
+                BridgeCookie(name: "sessionid", value: "s-shared", domain: ".douyin.com", path: "/"),
+                BridgeCookie(name: "ttwid", value: "t-www", domain: "www.douyin.com", path: "/"),
+            ]
+        )
+
+        // 2. Plaintext `http://` URLs must NEVER receive `Secure` cookies and must NOT expand to
+        //    primary-origin host-only cookies, while still returning eligible non-secure cookies.
+        let insecureSharedCookie = try makeCookie(name: "plain_shared", value: "p-shared", domain: ".douyin.com", secure: false, expires: future)
+        let insecureWWWCookie = try makeCookie(name: "plain_www", value: "p-www", domain: "www.douyin.com", secure: false, expires: future)
+        let insecureSSOCookie = try makeCookie(name: "plain_sso", value: "p-sso", domain: "sso.douyin.com", secure: false, expires: future)
+        let httpPool = [sharedDomainCookie, wwwHostOnlyCookie, insecureSharedCookie, insecureWWWCookie, insecureSSOCookie]
+
+        let httpSSOURL = try XCTUnwrap(URL(string: "http://sso.douyin.com/login"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies(httpPool, for: httpSSOURL, now: now),
+            [
+                BridgeCookie(name: "plain_shared", value: "p-shared", domain: ".douyin.com", path: "/"),
+                BridgeCookie(name: "plain_sso", value: "p-sso", domain: "sso.douyin.com", path: "/"),
+            ]
+        )
+
+        let httpWWWURL = try XCTUnwrap(URL(string: "http://www.douyin.com/"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies(httpPool, for: httpWWWURL, now: now),
+            [
+                BridgeCookie(name: "plain_shared", value: "p-shared", domain: ".douyin.com", path: "/"),
+                BridgeCookie(name: "plain_www", value: "p-www", domain: "www.douyin.com", path: "/"),
+            ]
+        )
+
+        // Non-default port and credentialed HTTPS URLs must not expand to primary-origin host-only cookies.
+        let customPortURL = try XCTUnwrap(URL(string: "https://sso.douyin.com:8443/login"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([sharedDomainCookie, wwwHostOnlyCookie], for: customPortURL, now: now),
+            [BridgeCookie(name: "sessionid", value: "s-shared", domain: ".douyin.com", path: "/")]
+        )
+        let credentialedURL = try XCTUnwrap(URL(string: "https://user:pass@sso.douyin.com/login"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([sharedDomainCookie, wwwHostOnlyCookie], for: credentialedURL, now: now),
+            [BridgeCookie(name: "sessionid", value: "s-shared", domain: ".douyin.com", path: "/")]
+        )
+
+        // 3. Same-name precedence across creator.douyin.com vs www.douyin.com vs .douyin.com must be
+        //    deterministic regardless of cookie store iteration order and match Android (`www` > `.douyin.com` > `creator`).
+        let creatorTtwid = try makeCookie(name: "ttwid", value: "t-creator", domain: "creator.douyin.com", expires: future)
+        let dotTtwid = try makeCookie(name: "ttwid", value: "t-dot", domain: ".douyin.com", expires: future)
+        let wwwTtwid = try makeCookie(name: "ttwid", value: "t-www", domain: "www.douyin.com", expires: future)
+        let creatorCSRF = try makeCookie(name: "passport_csrf_token", value: "csrf1", domain: "creator.douyin.com", expires: future)
+        let creatorURL = try XCTUnwrap(URL(string: "https://creator.douyin.com/?tv_login=abc"))
+
+        let allThreeForward = NativeReverseBridge.filterMatchingCookies(
+            [creatorTtwid, dotTtwid, wwwTtwid, creatorCSRF, sharedDomainCookie],
+            for: creatorURL,
+            now: now
+        )
+        let allThreeReversed = NativeReverseBridge.filterMatchingCookies(
+            [sharedDomainCookie, creatorCSRF, wwwTtwid, dotTtwid, creatorTtwid],
+            for: creatorURL,
+            now: now
+        )
+        let expectedCreatorPrimary = [
+            BridgeCookie(name: "passport_csrf_token", value: "csrf1", domain: "creator.douyin.com", path: "/"),
+            BridgeCookie(name: "sessionid", value: "s-shared", domain: ".douyin.com", path: "/"),
+            BridgeCookie(name: "ttwid", value: "t-www", domain: "www.douyin.com", path: "/"),
+        ]
+        XCTAssertEqual(allThreeForward, expectedCreatorPrimary)
+        XCTAssertEqual(allThreeReversed, expectedCreatorPrimary)
+
+        let dotVsCreatorForward = NativeReverseBridge.filterMatchingCookies([creatorTtwid, dotTtwid], for: creatorURL, now: now)
+        let dotVsCreatorReversed = NativeReverseBridge.filterMatchingCookies([dotTtwid, creatorTtwid], for: creatorURL, now: now)
+        let expectedDotWinner = [BridgeCookie(name: "ttwid", value: "t-dot", domain: ".douyin.com", path: "/")]
+        XCTAssertEqual(dotVsCreatorForward, expectedDotWinner)
+        XCTAssertEqual(dotVsCreatorReversed, expectedDotWinner)
+
+        // 4. Ximalaya & Bilibili expand to `www.*` primaryCookieHost rather than `passport.*` loginURL.host.
+        let xmWWW = try makeCookie(name: "xm_www", value: "w1", domain: "www.ximalaya.com", expires: future)
+        let xmShared = try makeCookie(name: "1&_token", value: "tok-xm", domain: ".ximalaya.com", expires: future)
+        let xmPassport = try makeCookie(name: "xm_passport", value: "p-only", domain: "passport.ximalaya.com", expires: future)
+        let xmMobileURL = try XCTUnwrap(URL(string: "https://m.ximalaya.com/sound/1"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([xmPassport, xmShared, xmWWW], for: xmMobileURL, now: now),
+            [
+                BridgeCookie(name: "1&_token", value: "tok-xm", domain: ".ximalaya.com", path: "/"),
+                BridgeCookie(name: "xm_www", value: "w1", domain: "www.ximalaya.com", path: "/"),
+            ]
+        )
+
+        let biliWWW = try makeCookie(name: "bili_www", value: "bw1", domain: "www.bilibili.com", expires: future)
+        let biliShared = try makeCookie(name: "SESSDATA", value: "sess-bili", domain: ".bilibili.com", expires: future)
+        let biliPassport = try makeCookie(name: "bili_passport", value: "bp-only", domain: "passport.bilibili.com", expires: future)
+        let biliAPIURL = try XCTUnwrap(URL(string: "https://api.bilibili.com/x/web-interface/nav"))
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([biliPassport, biliShared, biliWWW], for: biliAPIURL, now: now),
+            [
+                BridgeCookie(name: "SESSDATA", value: "sess-bili", domain: ".bilibili.com", path: "/"),
+                BridgeCookie(name: "bili_www", value: "bw1", domain: "www.bilibili.com", path: "/"),
+            ]
+        )
+
+        // 5. Path boundary matching: `/login` matches `/login` and `/login/sub`, not `/login2` or `/other`.
+        let loginPathCookie = try makeCookie(name: "login_only", value: "lp", domain: "sso.douyin.com", path: "/login", expires: future)
+        let expectedLoginPath = [BridgeCookie(name: "login_only", value: "lp", domain: "sso.douyin.com", path: "/login")]
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([loginPathCookie], for: try XCTUnwrap(URL(string: "https://sso.douyin.com/login")), now: now),
+            expectedLoginPath
+        )
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([loginPathCookie], for: try XCTUnwrap(URL(string: "https://sso.douyin.com/login/sub")), now: now),
+            expectedLoginPath
+        )
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([loginPathCookie], for: try XCTUnwrap(URL(string: "https://sso.douyin.com/login2")), now: now),
+            []
+        )
+        XCTAssertEqual(
+            NativeReverseBridge.filterMatchingCookies([loginPathCookie], for: try XCTUnwrap(URL(string: "https://sso.douyin.com/other")), now: now),
+            []
+        )
+    }
 }

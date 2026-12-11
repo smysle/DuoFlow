@@ -208,6 +208,14 @@ public final class AppStore: ObservableObject {
                 controller.onPiPRestoreRequested = { [weak self] in
                     self?.restorePiPPlayerStage()
                 }
+                controller.onDidInteract = { [weak self] source, action, authorId, followed in
+                    self?.handlePlaybackInteraction(
+                        source: source,
+                        action: action,
+                        authorId: authorId,
+                        followed: followed
+                    )
+                }
 
                 self.client = coreClient
                 self.imageLoader = loader
@@ -550,8 +558,32 @@ public final class AppStore: ObservableObject {
         switch dest {
         case .shortFeed, .longPlayer, .audioPlayer:
             return true
-        case .browse, .detail, .reader:
+        case .browse, .detail, .creator, .reader:
             return false
+        }
+    }
+
+    public func handleCreatorFollowChanged(for mode: CoreMode) {
+        if mode == .douyin {
+            feedCache.invalidateFeed(mode: .douyin, channelId: "mine")
+        }
+    }
+
+    public func handlePlaybackInteraction(
+        source: CoreMode,
+        action: InteractAction,
+        authorId: String = "",
+        followed: Bool? = nil
+    ) {
+        if source == .douyin {
+            if action == .follow, let followed {
+                feedCache.updateCreatorFollowState(mode: source, authorId: authorId, followed: followed)
+            }
+            if action == .follow || action == .like || action == .collect {
+                feedCache.invalidateFeed(mode: .douyin, channelId: "mine")
+            }
+        } else if source == .ximalaya && action == .collect {
+            feedCache.invalidate(mode: .ximalaya)
         }
     }
 
@@ -631,13 +663,21 @@ public final class AppStore: ObservableObject {
     public static func resolveCardDestination(
         _ card: MediaCard,
         queue: [MediaCard],
-        modeInfos: [ModeInfo]
+        modeInfos: [ModeInfo],
+        paginationChannelId: String? = nil
     ) -> AppDestination? {
-        if card.isReservationOnly || card.isUserCard || card.isDynamicPostCard {
+        if card.isReservationOnly || card.isDynamicPostCard {
             return nil
+        }
+        if card.isUserCard {
+            return card.supportsCreatorProfile ? .creator(card) : nil
         }
 
         let startSec: Double? = card.progressSec > 0 ? Double(card.progressSec) : nil
+        let normalizedPaginationChannelId: String? = paginationChannelId.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
 
         // Reader (Fanqie novels): always open Detail unless jumping directly to chapter.
@@ -685,7 +725,13 @@ public final class AppStore: ObservableObject {
             let req: PlayRequest? = startSec != nil
                 ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 : nil
-            return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
+            return .shortFeed(
+                cards: selection.cards,
+                startIndex: selection.startIndex,
+                initialRequest: req,
+                startAtSec: startSec,
+                paginationChannelId: normalizedPaginationChannelId
+            )
         }
 
         // Hongguo dramas:
@@ -696,7 +742,13 @@ public final class AppStore: ObservableObject {
             if card.progressSec > 0 || card.episodeIndex > 0 {
                 let req = PlayRequest(source: .hongguo, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 if card.isVertical {
-                    return .shortFeed(cards: [card], startIndex: 0, initialRequest: req, startAtSec: startSec)
+                    return .shortFeed(
+                        cards: [card],
+                        startIndex: 0,
+                        initialRequest: req,
+                        startAtSec: startSec,
+                        paginationChannelId: nil
+                    )
                 }
                 return .longPlayer(card: card, initialRequest: req, queue: [], startAtSec: startSec)
             }
@@ -711,7 +763,13 @@ public final class AppStore: ObservableObject {
                     $0.source == .youtube && $0.isVertical && !$0.isLive && !$0.isUserCard && !$0.isDynamicPostCard
                 }
                 let selection = resolveQueueSelection(for: card, in: shortsQueue)
-                return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
+                return .shortFeed(
+                    cards: selection.cards,
+                    startIndex: selection.startIndex,
+                    initialRequest: req,
+                    startAtSec: startSec,
+                    paginationChannelId: normalizedPaginationChannelId
+                )
             }
             let videoQueue = queue.filter {
                 $0.source == .youtube && !$0.isFolder && !$0.isVertical && !$0.isUserCard && !$0.isDynamicPostCard
@@ -742,32 +800,47 @@ public final class AppStore: ObservableObject {
             let req: PlayRequest? = startSec != nil
                 ? PlayRequest(source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 : nil
-            return .shortFeed(cards: selection.cards, startIndex: selection.startIndex, initialRequest: req, startAtSec: startSec)
+            return .shortFeed(
+                cards: selection.cards,
+                startIndex: selection.startIndex,
+                initialRequest: req,
+                startAtSec: startSec,
+                paginationChannelId: normalizedPaginationChannelId
+            )
         }
 
         return .detail(card)
     }
 
-    public func openCard(_ card: MediaCard, queue: [MediaCard] = []) {
+    public func openCard(_ card: MediaCard, queue: [MediaCard] = [], paginationChannelId: String? = nil) {
         if card.isReservationOnly {
             showToast("该剧尚未上线（预约中）")
             return
         }
         if card.isUserCard {
-            showToast("创作者主页功能敬请期待")
+            if card.supportsCreatorProfile {
+                pushDestination(.creator(card))
+            } else {
+                showToast("创作者主页功能敬请期待")
+            }
             return
         }
         if card.isDynamicPostCard {
             activeDynamicPost = card
             return
         }
-        guard let target = Self.resolveCardDestination(card, queue: queue, modeInfos: modeInfos) else {
+        guard let target = Self.resolveCardDestination(
+            card,
+            queue: queue,
+            modeInfos: modeInfos,
+            paginationChannelId: paginationChannelId
+        ) else {
             return
         }
         pushDestination(target)
     }
 
-    public func launchShortFeed(cards: [MediaCard], startIndex: Int) {
+    public func launchShortFeed(cards: [MediaCard], startIndex: Int, paginationChannelId: String? = nil) {
         let targetCard = (startIndex >= 0 && startIndex < cards.count) ? cards[startIndex] : nil
         let filtered = FeedCacheStore.filterShortFeedCards(cards)
         guard !filtered.isEmpty else {
@@ -780,7 +853,19 @@ public final class AppStore: ObservableObject {
         } else {
             resolvedIdx = min(max(0, startIndex), filtered.count - 1)
         }
-        pushDestination(.shortFeed(cards: filtered, startIndex: resolvedIdx, initialRequest: nil, startAtSec: nil))
+        let normalizedChannelId: String? = paginationChannelId.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        pushDestination(
+            .shortFeed(
+                cards: filtered,
+                startIndex: resolvedIdx,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: normalizedChannelId
+            )
+        )
     }
 
     public func playFromDetail(card: MediaCard, request: PlayRequest, startAtSec: Double? = nil) {
@@ -862,7 +947,8 @@ public final class AppStore: ObservableObject {
         savedRequest: PlayRequest?,
         activeCard: MediaCard?,
         lastRequest: PlayRequest?,
-        resumeSec: Double?
+        resumeSec: Double?,
+        paginationChannelId: String? = nil
     ) -> AppDestination {
         let restoredCards: [MediaCard]
         let resolvedIdx: Int
@@ -883,17 +969,24 @@ public final class AppStore: ObservableObject {
             resolvedIdx = savedCards.isEmpty ? 0 : min(max(0, savedStartIndex), savedCards.count - 1)
         }
 
-        // Preserve `initialRequest == nil` on multi-card Discover feeds so `onLoadMoreCards`
-        // and `ShortFeedStage.shouldAllowFeedPagination` remain enabled after PiP restore.
+        // Preserve `initialRequest == nil` and scoped `paginationChannelId` on multi-card feeds so
+        // `onLoadMoreCards` and `ShortFeedStage.shouldAllowFeedPagination` remain enabled after PiP restore.
         let restoredReq: PlayRequest? = (savedRequest == nil && restoredCards.count > 1)
             ? nil
             : (lastRequest ?? savedRequest)
+        let restoredPaginationChannelId: String? = (restoredReq == nil && restoredCards.count > 1)
+            ? paginationChannelId.flatMap {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            : nil
 
         return .shortFeed(
             cards: restoredCards,
             startIndex: resolvedIdx,
             initialRequest: restoredReq,
-            startAtSec: resumeSec
+            startAtSec: resumeSec,
+            paginationChannelId: restoredPaginationChannelId
         )
     }
 
@@ -917,14 +1010,15 @@ public final class AppStore: ObservableObject {
                 let req = controller.lastRequest ?? savedReq
                 pushDestination(.longPlayer(card: card, initialRequest: req, queue: queue, startAtSec: resumeSec))
                 return
-            case .shortFeed(let cards, let startIndex, let savedReq, _):
+            case .shortFeed(let cards, let startIndex, let savedReq, _, let paginationChannelId):
                 let restored = Self.resolveRestoredShortFeed(
                     savedCards: cards,
                     savedStartIndex: startIndex,
                     savedRequest: savedReq,
                     activeCard: controller.currentCard,
                     lastRequest: controller.lastRequest,
-                    resumeSec: resumeSec
+                    resumeSec: resumeSec,
+                    paginationChannelId: paginationChannelId
                 )
                 pushDestination(restored)
                 return
@@ -933,7 +1027,7 @@ public final class AppStore: ObservableObject {
                 let req = controller.lastRequest ?? savedReq
                 pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
                 return
-            case .browse, .detail, .reader:
+            case .browse, .detail, .creator, .reader:
                 break
             }
         }

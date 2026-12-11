@@ -36,6 +36,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.DESKTOP_CHROME_USER_AGENT
+import dev.margbug.mydouyin.tv.core.collectCookiesForUrl
+import dev.margbug.mydouyin.tv.core.configureReverseWebView
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 /**
@@ -52,6 +54,7 @@ fun WebLoginDialog(vm: AppViewModel) {
     val site = login.site
     key(site) {
         var pageError by remember { mutableStateOf("") }
+        var currentUrl by remember { mutableStateOf(site.loginUrl) }
         Dialog(onDismissRequest = vm::closeWebLogin, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Column(
                 Modifier.widthIn(max = 1000.dp).fillMaxWidth(0.95f).fillMaxHeight(0.94f)
@@ -81,11 +84,8 @@ fun WebLoginDialog(vm: AppViewModel) {
                             // AndroidView's default WRAP_CONTENT height makes WebView lay pages out at a 0px
                             // viewport height (100vh = 0), which pushed Douyin's centered login panel off the top.
                             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
+                            configureReverseWebView(this)
                             settings.userAgentString = DESKTOP_CHROME_USER_AGENT
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -109,6 +109,7 @@ fun WebLoginDialog(vm: AppViewModel) {
                                         view.stopLoading()
                                         pageError = OFF_SITE_LOGIN
                                     } else {
+                                        currentUrl = url
                                         pageError = ""
                                     }
                                 }
@@ -149,8 +150,11 @@ fun WebLoginDialog(vm: AppViewModel) {
                     } else {
                         PillButton("关闭", vm::closeWebLogin)
                         PillButton("完成登录", {
-                            val cookies = runCatching { CookieManager.getInstance().getCookie(site.cookieUrl) }.getOrNull()
-                            vm.finishWebLogin(cookies)
+                            val merged = buildSet {
+                                addAll(collectCookiesForUrl(site.cookieUrl))
+                                if (site.allowsNavigation(currentUrl)) addAll(collectCookiesForUrl(currentUrl))
+                            }
+                            vm.finishWebLogin(merged.joinToString("; "))
                         }, selected = true)
                     }
                 }

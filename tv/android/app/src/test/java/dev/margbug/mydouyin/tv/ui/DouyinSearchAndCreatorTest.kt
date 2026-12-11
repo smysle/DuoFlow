@@ -123,4 +123,14 @@ class DouyinSearchAndCreatorTest {
         assertEquals("12.5万 粉丝  ·  1.2亿 获赞  ·  45 作品", formatCreatorStats(125_000, 120_000_000, 45))
         assertEquals("88 粉丝  ·  3 作品", formatCreatorStats(88, 0, 3))
     }
+
+    @Test
+    fun douyinMineGridEmptyStatesMatchEachPersonalCenterTab() {
+        assertEquals("还没有关注的创作者", gridEmptyState(Mode.DOUYIN, "mine", emptyMap(), fanqieSignedIn = false).message)
+        assertEquals("还没有关注的创作者", gridEmptyState(Mode.DOUYIN, "mine", mapOf("tab" to "following"), fanqieSignedIn = false).message)
+        assertEquals("还没有喜欢的视频", gridEmptyState(Mode.DOUYIN, "mine", mapOf("tab" to "likes"), fanqieSignedIn = false).message)
+        assertEquals("还没有收藏的视频", gridEmptyState(Mode.DOUYIN, "mine", mapOf("tab" to "collect"), fanqieSignedIn = false).message)
+        assertEquals("稍后再看还是空的", gridEmptyState(Mode.DOUYIN, "mine", mapOf("tab" to "watch_later"), fanqieSignedIn = false).message)
+        assertEquals("还没有发布作品", gridEmptyState(Mode.DOUYIN, "mine", mapOf("tab" to "posts"), fanqieSignedIn = false).message)
+    }
 }

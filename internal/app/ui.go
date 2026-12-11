@@ -476,6 +476,7 @@ func (a *app) view(c *ui.Context) {
 	defer a.saveSettings()
 
 	liveInputFocused := a.isShortVideo() && a.liveChat != nil && c.Focused(a.liveChat.input)
+	dmInputFocused := a.dms != nil && a.dms.open >= 0 && c.Focused(a.dms.input)
 	commentInputFocused := a.isShortVideo() && a.sheet != nil && a.sheet.tab == sheetTabComments && (c.Focused(a.sheet.draft.input) || a.sheet.draft.emojiOpen || a.sheet.draft.mention.open)
 	settingsInputFocused := c.Focused(a.settingsSearchBox) || c.Focused(a.settingsKeyBox) || c.Focused(a.hgSignerURLBox) || c.Focused(a.hgSignerTokenBox) || c.Focused(a.dmBlockBox) || c.Focused(a.ext.argsBox) || c.Focused(a.pluginMarketURLBox) || c.Focused(a.uiFontBox)
 	hgSearchFocused := a.mode == modeHongguo && a.hg != nil && c.Focused(a.hg.searchBox)
@@ -493,7 +494,7 @@ func (a *app) view(c *ui.Context) {
 	pluginInputFocused := a.mode.isPlugin() && a.activePlugin() != nil && a.activePlugin().inputFocused(c)
 	collectFolderInput := a.collectFolders != nil && a.collectFolders.open && a.collectFolders.newOpen
 	modalOpen := a.quitConfirmOpen || a.settingsOpen || a.upd.dialogOpen || a.loginOpen || a.group.open || a.relations.open || a.picViewer.open || giftOpen || a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.liveModalOpen() || a.xmModalOpen() || a.pluginModalOpen() || a.hubUI.open || a.dl.open || a.lv.modalOpen() && a.isShortVideo()
-	textFocused := liveInputFocused || commentInputFocused || settingsInputFocused || hgSearchFocused || biliSearchFocused || biliPlayerInputFocused || ytSearchFocused || rrInputFocused || tvInputFocused || fqInputFocused || mlInputFocused || xmInputFocused || pluginInputFocused || c.Focused(a.searchBox) || c.Focused(a.shareBox) || c.Focused(a.dmBox) || collectFolderInput || c.Focused(a.lv.catBox) || c.Focused(a.split.picker.searchBox)
+	textFocused := liveInputFocused || dmInputFocused || commentInputFocused || settingsInputFocused || hgSearchFocused || biliSearchFocused || biliPlayerInputFocused || ytSearchFocused || rrInputFocused || tvInputFocused || fqInputFocused || mlInputFocused || xmInputFocused || pluginInputFocused || c.Focused(a.searchBox) || c.Focused(a.shareBox) || c.Focused(a.dmBox) || collectFolderInput || c.Focused(a.lv.catBox) || c.Focused(a.split.picker.searchBox)
 	if !modalOpen && !textFocused {
 		groups := a.visibleModeGroups()
 		for idx := range min(9, len(groups)) {
@@ -5743,7 +5744,7 @@ func (a *app) notePanel(c *ui.Context, n *notes) {
 
 // dmPanel is the inbox beside the page: the chats, each its peer and last
 // message, and a chat's messages once one is clicked, the user's on the
-// right. It only reads: replies are for the Douyin app.
+// right. Opening the inbox or a chat leaves messages unread; chats can send text replies.
 func (a *app) dmPanel(c *ui.Context, d *dms) {
 	ui.Column(c.Key("dms")).Width(360).Radius(12).Clip().Background(pal.raised).Children(func() {
 		var open *dy.Chat
@@ -5754,9 +5755,11 @@ func (a *app) dmPanel(c *ui.Context, d *dms) {
 			title := "私信"
 			if open != nil {
 				if iconButton(c.Key("inbox"), iconBack, 16, pal.muted, "返回私信列表").Clicked() {
-					d.open = -1
+					a.closeChat(d)
+					open = nil
+				} else {
+					title = open.Peer.Name
 				}
-				title = open.Peer.Name
 			}
 			ui.Text(c, tl(title)).FontSize(14).FontWeight(600).TextColor(pal.text).Grow(1).SingleLine().Shrink(1).MinWidth(0).Margin(0, 8)
 			if iconButton(c.Key("close"), iconClose, 16, pal.muted, "关闭私信").Clicked() {
@@ -5809,7 +5812,34 @@ func (a *app) dmPanel(c *ui.Context, d *dms) {
 				})
 			}
 		})
-		ui.Text(c, tl("只读，不会标为已读；回复请用抖音 App")).FontSize(11).TextColor(pal.faint).Margin(6, 16, 12, 16)
+		if open == nil {
+			ui.Text(c, tl("打开不会标为已读；点进会话可回复文本")).FontSize(11).TextColor(pal.faint).Margin(6, 16, 12, 16)
+		} else {
+			a.dmReplyInput(c, d, open)
+		}
+	})
+}
+
+func (a *app) dmReplyInput(c *ui.Context, d *dms, open *dy.Chat) {
+	ui.Column(c.Key("dm-compose")).Padding(8, 14, 12, 14).Gap(6).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			in := ui.TextInputBase(c.Key("dm-input"), &d.draft).Bind(&d.input).Grow(1).Shrink(1).MinWidth(0).
+				Height(32).PaddingX(9).Radius(7).Background(pal.hover).FontSize(13).
+				Placeholder(tl("回复私信…")).Label(tl("私信回复内容")).Disabled(d.sending)
+			button := ui.Button(c.Key("dm-send"), tl(onOff(d.sending, "发送中…", "发送"))).Label(tl("发送私信")).
+				Disabled(d.sending || strings.TrimSpace(d.draft) == "" || open.ShortID == 0)
+			if in.Changed() {
+				d.sendError = ""
+			}
+			if (in.Submitted() && !in.Composing()) || button.Clicked() {
+				a.sendDirectMessage(d)
+			}
+		})
+		if d.sendError != "" {
+			ui.Text(c, tl(d.sendError)).FontSize(11).TextColor(commentLinkColor)
+		} else {
+			ui.Text(c, tl("打开不会标为已读")).FontSize(11).TextColor(pal.faint)
+		}
 	})
 }
 

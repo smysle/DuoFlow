@@ -284,6 +284,21 @@ func (a *app) biliSetSpeedFor(bp *biliPlayer, sp float64) {
 	a.setSpeed(modeBili, sp)
 }
 
+// biliResetSpeedToDefault restores the main Bili player or child window to
+// B站's configured global default speed whenever a new video, part, or episode
+// starts playing (#576). No-op while set to "记住上次" (0).
+func (a *app) biliResetSpeedToDefault(bp *biliPlayer) {
+	def := a.defaultSpeedOf(modeBili)
+	if def <= 0 {
+		return
+	}
+	if bp != nil && bp.owner != nil {
+		bp.owner.setSpeed(def)
+		return
+	}
+	a.setSpeed(modeBili, def)
+}
+
 func (a *app) biliNotify(bp *biliPlayer, msg string) {
 	if bp != nil && bp.owner != nil {
 		bp.owner.toast = msg
@@ -509,7 +524,10 @@ func (a *app) biliFollowWindows(follow func(videoPlayer)) {
 func (a *app) biliNewWindow() *biliWindow {
 	b := a.ensureBili()
 	b.nextWinID++
-	sp := a.speedOf(modeBili)
+	sp := a.defaultSpeedOf(modeBili)
+	if sp <= 0 {
+		sp = a.speedOf(modeBili)
+	}
 	if sp <= 0 {
 		sp = 1
 	}
@@ -568,6 +586,7 @@ func (a *app) biliOpenVideoInWindow(bw *biliWindow, v bili.Video, resume time.Du
 	bw.teardownPlayer()
 	bp := a.biliNewVideoPlayer(b, bw, v, resume, pl, keepDrawerFrom)
 	bw.player = bp
+	a.biliResetSpeedToDefault(bp)
 	bw.syncTitle()
 	a.biliStartVideoLoads(bp)
 	bw.invalidate()
@@ -606,6 +625,7 @@ func (a *app) biliOpenPGCInWindow(bw *biliWindow, seasonID, epID int64, title, c
 	bw.teardownPlayer()
 	bp := a.biliNewPGCPlayer(bw, seasonID, epID, title, cover, resume)
 	bw.player = bp
+	a.biliResetSpeedToDefault(bp)
 	bw.syncTitle()
 	a.biliLoadPGCDetail(bp)
 	bw.invalidate()

@@ -54,8 +54,10 @@ type settings struct {
 	LiveQuality           string        `json:"liveQuality,omitempty"`      // "" or 智能 for live default
 	Volume                float64       `json:"volume"`
 	PlaybackSpeed         float64       `json:"playbackSpeed"`
-	SpeedStep             float64       `json:"speedStep,omitempty"` // 调速步进 of the speed keys
-	BoostRate             float64       `json:"boostRate,omitempty"` // 长按前进倍速 while → is held (#518)
+	DouyinDefaultSpeed    float64       `json:"douyinDefaultSpeed,omitempty"` // 抖音全局默认倍速 (#576); 0 = 记住上次
+	BiliDefaultSpeed      float64       `json:"biliDefaultSpeed,omitempty"`   // B 站全局默认倍速 (#576); 0 = 记住上次
+	SpeedStep             float64       `json:"speedStep,omitempty"`          // 调速步进 of the speed keys
+	BoostRate             float64       `json:"boostRate,omitempty"`          // 长按前进倍速 while → is held (#518)
 	Muted                 bool          `json:"muted"`
 	AutoUpdate            bool          `json:"autoUpdate"`
 	Theme                 string        `json:"theme,omitempty"` // "", "light", or "dark"
@@ -216,6 +218,8 @@ func (s settings) equal(other settings) bool {
 		s.LiveQuality == other.LiveQuality &&
 		s.Volume == other.Volume &&
 		s.PlaybackSpeed == other.PlaybackSpeed &&
+		s.DouyinDefaultSpeed == other.DouyinDefaultSpeed &&
+		s.BiliDefaultSpeed == other.BiliDefaultSpeed &&
 		maps.Equal(s.ModeSpeeds, other.ModeSpeeds) &&
 		slices.Equal(s.PluginMarketURLs, other.PluginMarketURLs) &&
 		s.PluginAutoUpdate == other.PluginAutoUpdate &&
@@ -635,6 +639,15 @@ func (a *app) loadSettings(file string) {
 			a.pluginSpeeds[k] = cs
 		}
 	}
+	a.defaultSpeeds = [modeCount]float64{}
+	if s.DouyinDefaultSpeed > 0 && !math.IsNaN(s.DouyinDefaultSpeed) && !math.IsInf(s.DouyinDefaultSpeed, 0) {
+		a.defaultSpeeds[modeDouyin] = clampSpeed(s.DouyinDefaultSpeed)
+		a.speeds[modeDouyin] = a.defaultSpeeds[modeDouyin]
+	}
+	if s.BiliDefaultSpeed > 0 && !math.IsNaN(s.BiliDefaultSpeed) && !math.IsInf(s.BiliDefaultSpeed, 0) {
+		a.defaultSpeeds[modeBili] = clampSpeed(s.BiliDefaultSpeed)
+		a.speeds[modeBili] = a.defaultSpeeds[modeBili]
+	}
 	a.settingsSave.boostRate = normalizeBoostRate(s.BoostRate)
 	a.applyRate()
 	a.speedStep = s.SpeedStep
@@ -771,6 +784,10 @@ func (a *app) current() settings {
 	modeOrder, hiddenModes := a.modes.names()
 	dockOrder, hiddenDock := a.dyDock.names()
 	compMode := a.comp.effectiveMode()
+	playbackSpeed := a.playSpeed()
+	if def := a.defaultSpeedOf(a.mode); def > 0 {
+		playbackSpeed = def
+	}
 	return settings{
 		AutoNext:              a.autoNext,
 		ReverseNext:           a.reverseNext,
@@ -793,7 +810,9 @@ func (a *app) current() settings {
 		Quality:               a.quality,
 		LiveQuality:           a.liveQuality,
 		Volume:                a.volume,
-		PlaybackSpeed:         a.playSpeed(),
+		PlaybackSpeed:         playbackSpeed,
+		DouyinDefaultSpeed:    a.defaultSpeedOf(modeDouyin),
+		BiliDefaultSpeed:      a.defaultSpeedOf(modeBili),
 		ModeSpeeds:            a.modeSpeeds(),
 		SpeedStep:             a.playSpeedStep(),
 		BoostRate:             onOff(boostRate == defaultBoostRate, 0, boostRate),
@@ -1856,6 +1875,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 					a.launchPage = launchPages[slices.Index(labels, v)].value
 				})
 			})
+			a.defaultSpeedRow(s, modeDouyin, "douyinDefaultSpeed", "抖音全局倍速选择", "每条视频起播时的默认倍速，临时调速仅对当前视频生效，直播保持原速")
 			s.row("跳过直播间", "推荐与关注流自动跳过直播，直播页不受影响", func() {
 				on := a.skipLive
 				if ui.Switch(c.Key("skipLive"), &on).Label(tl("跳过直播开关")).Changed() {
@@ -1986,6 +2006,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 					a.setBiliWindowMode(onOff(v == "多窗口", biliWindowModeMulti, biliWindowModeSingle))
 				})
 			})
+			a.defaultSpeedRow(s, modeBili, "biliDefaultSpeed", "B 站全局倍速选择", "每条视频、分 P 与剧集起播时的默认倍速，临时调速仅对当前视频生效，直播保持原速")
 			s.row("观看页布局", "经典宽屏把简介与三连放视频下方，沉浸布局视频全高展示", func() {
 				cur := onOff(a.biliImmersiveWatch(), "沉浸", "经典宽屏")
 				s.seg("biliWatchLayout", "观看页布局选择", cur, []string{"经典宽屏", "沉浸"}, func(v string) {
@@ -2981,16 +3002,64 @@ func (a *app) updateRows(c *ui.Context, row func(string, string, func())) {
 	diag()
 }
 
+// defaultSpeedOptions are the choices for per-mode 全局倍速 (#576).
+var defaultSpeedOptions = []struct {
+	value float64
+	label string
+}{
+	{0, "记住上次"},
+	{0.75, "0.75x"},
+	{1, "1x"},
+	{1.25, "1.25x"},
+	{1.5, "1.5x"},
+	{1.75, "1.75x"},
+	{2, "2x"},
+	{2.5, "2.5x"},
+	{3, "3x"},
+}
+
+func (a *app) defaultSpeedRow(s *settingsUI, m appMode, key, a11y, note string) {
+	c := s.c
+	s.row("全局倍速", note, func() {
+		curVal := a.defaultSpeedOf(m)
+		labels := make([]string, len(defaultSpeedOptions))
+		cur := defaultSpeedOptions[0].label
+		for i, opt := range defaultSpeedOptions {
+			labels[i] = opt.label
+			if curVal == opt.value {
+				cur = opt.label
+			}
+		}
+		if curVal > 0 && cur == defaultSpeedOptions[0].label {
+			cur = fmt.Sprintf("%gx", curVal)
+			labels = append(labels, cur)
+		}
+		if trSelect(c.Key(key), &cur, labels).Width(108).Label(tl(a11y)).Changed() {
+			for _, opt := range defaultSpeedOptions {
+				if opt.label == cur {
+					a.setDefaultSpeed(m, opt.value)
+					break
+				}
+			}
+		}
+	})
+}
+
 // modeSpeeds is each mode's speed as the settings keep it: nil while every
 // mode plays at 1x.
 func (a *app) modeSpeeds() map[string]float64 {
 	var out map[string]float64
 	for i := range modeCount {
-		if sp := a.speedOf(appMode(i)); sp != 1 {
+		m := appMode(i)
+		sp := a.speedOf(m)
+		if def := a.defaultSpeedOf(m); def > 0 {
+			sp = def
+		}
+		if sp != 1 {
 			if out == nil {
 				out = map[string]float64{}
 			}
-			out[appMode(i).String()] = sp
+			out[m.String()] = sp
 		}
 	}
 	for id, raw := range a.pluginSpeeds {

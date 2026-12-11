@@ -377,6 +377,7 @@ func (a *app) biliOpenPGCInMain(seasonID, epID int64, title, cover string, resum
 		b.stack = append(b.stack, p)
 	}
 	b.player = bp
+	a.biliResetSpeedToDefault(nil)
 	a.biliLoadPGCDetail(bp)
 }
 
@@ -708,6 +709,7 @@ func (a *app) biliPlayPGCEpisodeFor(bp *biliPlayer, idx int, resume time.Duratio
 	bp.chapters = nil
 	bp.rel = bili.VideoRelation{}
 	bp.relLoaded = false
+	a.biliResetSpeedToDefault(bp)
 	bp.relGen++
 	bp.related = nil
 	bp.relatedLoaded = false

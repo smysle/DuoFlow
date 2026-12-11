@@ -3,6 +3,9 @@ package dy
 import (
 	"bytes"
 	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,19 +105,22 @@ func uvarint(b []byte) (uint64, int) {
 	return 0, 0
 }
 
-// imCall sends the IM command cmd with its body, a message, and returns the
-// reply's body for it.
-func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
-	req := pb(nil).uint(1, uint64(cmd)).uint(2, uint64(10000+c.imSeq.Add(1))).str(3, "0.1.8").str(4, "").
-		uint(5, 3).uint(6, 1).str(7, "0d50935:feat/pc-im-group").bytes(8, pb(nil).bytes(cmd, body)).
+func imRequest(cmd int, seq, inboxType uint64, body pb) pb {
+	req := pb(nil).uint(1, uint64(cmd)).uint(2, seq).str(3, "0.1.8").str(4, "").
+		uint(5, 3).uint(6, inboxType).str(7, "0d50935:feat/pc-im-group").bytes(8, pb(nil).bytes(cmd, body)).
 		str(9, "0").str(11, "douyin_pc").str(14, "360000")
 	for _, kv := range [][2]string{{"session_aid", "6383"}, {"session_did", "0"}, {"app_name", "douyin_pc"},
 		{"priority_region", "cn"}, {"user_agent", ua}, {"cookie_enabled", "true"},
 		{"browser_language", "zh-CN"}, {"browser_platform", "MacIntel"}} {
 		req = req.bytes(15, pb(nil).str(1, kv[0]).str(2, kv[1]))
 	}
-	req = req.uint(18, 1).str(21, "douyin_web").str(22, "web_sdk")
+	return req.uint(18, 1).str(21, "douyin_web").str(22, "web_sdk")
+}
 
+// imCall sends the IM command cmd with its body, a message, and returns the
+// reply's body for it.
+func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
+	req := imRequest(cmd, uint64(10000+c.imSeq.Add(1)), 1, body)
 	hr, err := http.NewRequest("POST", "https://imapi.douyin.com"+path, bytes.NewReader(req))
 	if err != nil {
 		return nil, err
@@ -167,10 +173,13 @@ func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 // holds of it, oldest first. A group chat's Peer is the group, its name and
 // picture, with no ID.
 type Chat struct {
-	ID    string
-	Group bool
-	Peer  User
-	Msgs  []Message
+	ID        string
+	ShortID   uint64
+	InboxType uint64
+	Ticket    string
+	Group     bool
+	Peer      User
+	Msgs      []Message
 }
 
 // Message is a direct message. Tip marks Douyin's own notes in a chat, as
@@ -238,6 +247,9 @@ func (c *Client) Chats() ([]Chat, error) {
 					return nil, err
 				}
 				if i, ok := byID[ch.ID]; ok {
+					chats[i].ShortID = cmp.Or(chats[i].ShortID, ch.ShortID)
+					chats[i].InboxType = cmp.Or(chats[i].InboxType, ch.InboxType)
+					chats[i].Ticket = cmp.Or(chats[i].Ticket, ch.Ticket)
 					chats[i].Msgs = append(chats[i].Msgs, ch.Msgs...)
 				} else {
 					byID[ch.ID] = len(chats)
@@ -258,6 +270,225 @@ func (c *Client) Chats() ([]Chat, error) {
 	}
 	sort.SliceStable(chats, func(a, b int) bool { return last(chats[a]).After(last(chats[b])) })
 	return chats, c.names(chats)
+}
+
+// SendDirectMessage sends one plain-text message through the web signing page.
+// A failed or ambiguous response is returned to the caller without a resend.
+func (c *Client) SendDirectMessage(ch Chat, text string) (Message, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return Message{}, errors.New("请输入私信内容")
+	}
+	if ch.ID == "" || ch.ShortID == 0 {
+		return Message{}, errors.New("当前会话暂不支持回复")
+	}
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	if c.web == nil {
+		return Message{}, errNoWeb
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = (id[6] & 0x0f) | 0x40
+	id[8] = (id[8] & 0x3f) | 0x80
+	clientMsgID := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	now := time.Now()
+	req := buildSendMessageRequest(ch, uint64(10000+c.imSeq.Add(1)), clientMsgID, text, now)
+	args, _ := json.Marshal([]string{base64.StdEncoding.EncodeToString(req)})
+	js := "const [payloadB64] = " + string(args) + `;
+const ck = (n) => {
+  const s = document.cookie || "";
+  const m = s.match(new RegExp("(?:^|;\\s*)" + n + "=([^;]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+};
+const fp = ck("s_v_web_id") || ck("verifyFp");
+const q = new URLSearchParams();
+for (const [k, v] of [["msToken", ck("msToken")], ["verifyFp", fp], ["fp", fp]]) {
+  if (v) q.set(k, v);
+}
+const u = "https://imapi.douyin.com/v1/message/send?" + q.toString();
+const bytes = Uint8Array.from(atob(payloadB64), (c) => c.charCodeAt(0));
+const capEl = document.getElementById("captcha_container");
+const capBefore = capEl ? capEl.childElementCount : 0;
+const bodyBefore = document.body ? document.body.childElementCount : 0;
+const hasCaptcha = () => {
+  if (capEl && capEl.childElementCount > capBefore) return true;
+  if (window.__mdSignPage && document.body && document.body.childElementCount > bodyBefore) {
+    for (let i = bodyBefore; i < document.body.children.length; i++) {
+      const tag = document.body.children[i].tagName;
+      if (tag !== "SCRIPT" && tag !== "STYLE" && tag !== "LINK") return true;
+    }
+  }
+  return !!document.querySelector(".captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper, iframe[src*='/verifycenter/captcha/'], #vc_captcha_wrapper");
+};
+return await new Promise((resolve, reject) => {
+  const verify = { http: 200, b64: "", verify: true };
+  const finish = (settle, value) => {
+    clearInterval(iv);
+    clearTimeout(to);
+    settle(value);
+  };
+  const iv = setInterval(() => {
+    if (hasCaptcha()) finish(resolve, verify);
+  }, 200);
+  const to = setTimeout(() => finish(resolve, verify), 15000);
+  fetch(u, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/x-protobuf", "accept": "application/x-protobuf" },
+    body: bytes,
+  }).then(async (r) => {
+    let binary = "";
+    for (const byte of new Uint8Array(await r.arrayBuffer())) binary += String.fromCharCode(byte);
+    finish(resolve, hasCaptcha() ? verify : { http: r.status, b64: btoa(binary) });
+  }).catch((e) => finish(reject, e));
+});`
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	b, err := c.web.Eval(ctx, js)
+	if err != nil {
+		return Message{}, err
+	}
+	var resp struct {
+		HTTP   int
+		B64    string
+		Verify bool
+	}
+	if err := json.Unmarshal(b, &resp); err != nil {
+		return Message{}, err
+	}
+	if resp.Verify {
+		return Message{}, ErrVerify
+	}
+	if resp.HTTP == 401 {
+		return Message{}, ErrNeedLogin
+	}
+	if resp.HTTP != 200 {
+		return Message{}, fmt.Errorf("私信发送失败（HTTP %d）", resp.HTTP)
+	}
+	b, err = base64.StdEncoding.DecodeString(resp.B64)
+	if err != nil {
+		return Message{}, err
+	}
+	if err := parseSendMessageResponse(b); err != nil {
+		return Message{}, err
+	}
+	c.syncCookies()
+	return Message{Mine: true, Text: text, Time: now}, nil
+}
+
+func buildSendMessageRequest(ch Chat, seq uint64, clientMsgID, text string, now time.Time) pb {
+	content, _ := json.Marshal(struct {
+		Text          string    `json:"text"`
+		AweType       int       `json:"aweType"`
+		MentionUsers  [0]string `json:"mention_users"`
+		RichTextInfos [0]string `json:"richTextInfos"`
+	}{Text: text, AweType: 700})
+	conversationType := uint64(1)
+	if ch.Group {
+		conversationType = 2
+	}
+	msg := pb(nil).str(1, ch.ID).uint(2, conversationType).uint(3, ch.ShortID).bytes(4, content)
+	for _, kv := range [][2]string{
+		{"s:mentioned_users", ""}, {"s:client_message_id", clientMsgID}, {"s:stime", strconv.FormatInt(now.UnixMilli(), 10)},
+	} {
+		msg = msg.bytes(5, pb(nil).str(1, kv[0]).str(2, kv[1]))
+	}
+	msg = msg.uint(6, 7)
+	if ch.Ticket != "" {
+		msg = msg.str(7, ch.Ticket)
+	}
+	return imRequest(100, seq, ch.InboxType, msg.str(8, clientMsgID))
+}
+
+func parseSendMessageResponse(b []byte) error {
+	if len(b) == 0 {
+		return errors.New("抖音返回空响应，请稍后刷新私信确认")
+	}
+	fs, err := fields(b)
+	if err != nil {
+		return err
+	}
+	var status uint64
+	var statusMsg string
+	var body []byte
+	for _, f := range fs {
+		switch f.n {
+		case 3:
+			status = f.v
+		case 4:
+			statusMsg = string(f.raw)
+		case 6:
+			body = f.raw
+		}
+	}
+	if status == 8 {
+		return ErrNeedLogin
+	}
+	if status != 0 {
+		if statusMsg != "" {
+			return errors.New(statusMsg)
+		}
+		return fmt.Errorf("私信发送失败（状态 %d）", status)
+	}
+	inner, err := fields(body)
+	if err != nil {
+		return err
+	}
+	var hasInfo bool
+	var messageID, messageStatus uint64
+	var extraInfo string
+	for _, f := range inner {
+		if f.n != 100 {
+			continue
+		}
+		hasInfo = true
+		info, err := fields(f.raw)
+		if err != nil {
+			return err
+		}
+		for _, x := range info {
+			switch x.n {
+			case 1:
+				messageID = x.v
+			case 3:
+				messageStatus = x.v
+			case 6:
+				extraInfo = string(x.raw)
+			}
+		}
+	}
+	if !hasInfo {
+		return errors.New("私信发送结果未确认，请稍后刷新私信确认")
+	}
+	if extraInfo != "" {
+		var extra struct {
+			Code *int   `json:"status_code"`
+			Msg  string `json:"status_msg"`
+		}
+		if err := json.Unmarshal([]byte(extraInfo), &extra); err != nil {
+			if msg := strings.TrimSpace(extraInfo); msg != "" {
+				return errors.New(msg)
+			}
+			return err
+		}
+		if extra.Code != nil {
+			switch *extra.Code {
+			case 0, 8101, 7174:
+			case 8:
+				return ErrNeedLogin
+			default:
+				if extra.Msg != "" {
+					return errors.New(extra.Msg)
+				}
+				return fmt.Errorf("私信发送失败（code %d）", *extra.Code)
+			}
+		}
+	}
+	if messageID == 0 && messageStatus != 0 {
+		return fmt.Errorf("私信发送被拒绝（状态 %d）", messageStatus)
+	}
+	return nil
 }
 
 func last(ch Chat) time.Time {
@@ -295,6 +526,10 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 			switch x.n {
 			case 1:
 				ch.ID = string(x.raw)
+			case 2:
+				ch.ShortID = x.v
+			case 4:
+				ch.Ticket = string(x.raw)
 			case 6:
 				people, _ := fields(x.raw)
 				for _, who := range people {
@@ -318,6 +553,8 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 						ch.Peer.ID = sec
 					}
 				}
+			case 9:
+				ch.InboxType = x.v
 			}
 		}
 	}

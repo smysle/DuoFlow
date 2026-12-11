@@ -232,6 +232,7 @@ public final class PlaybackController: ObservableObject {
     public var canAutoAdvancePrevious: (() -> Bool)?
     public var onRemoteNextTrack: (() -> Void)?
     public var onRemotePreviousTrack: (() -> Void)?
+    public var onDidInteract: ((CoreMode, InteractAction, String, Bool) -> Void)?
 
     /// True when a real next episode, chapter, `nextCard`, or stage queue item is available for remote Next Track.
     public var canRemoteNextTrack: Bool {
@@ -1120,12 +1121,18 @@ public final class PlaybackController: ObservableObject {
         case .coin, .triple: desiredOn = true
         }
 
+        let resolvedAuthorId: String = {
+            let fromCard = currentCard?.authorId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !fromCard.isEmpty { return fromCard }
+            return currentSession.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+
         let request = InteractRequest(
             source: currentSession.source,
             id: currentSession.id,
             action: action,
             on: desiredOn,
-            authorId: currentCard?.authorId ?? ""
+            authorId: resolvedAuthorId
         )
 
         do {
@@ -1133,6 +1140,7 @@ public final class PlaybackController: ObservableObject {
             if session?.sessionId == currentSession.sessionId {
                 session?.actions = updated
             }
+            onDidInteract?(currentSession.source, action, request.authorId, updated.followed)
             switch action {
             case .coin:
                 emitToast("投币成功")

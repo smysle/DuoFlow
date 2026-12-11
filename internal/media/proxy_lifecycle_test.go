@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,6 +78,11 @@ func TestStreamProxySuspendResumePreservesRoutesAndPort(t *testing.T) {
 	}
 	defer blocker.Close()
 
+	var logBuf lockedBuffer
+	prevLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevLogOut) })
+
 	fallbackAddr, changed, liveInvalidated, err := p.resume()
 	if err != nil {
 		t.Fatalf("fallback resume: %v", err)
@@ -83,7 +90,132 @@ func TestStreamProxySuspendResumePreservesRoutesAndPort(t *testing.T) {
 	if !changed || liveInvalidated || fallbackAddr == origAddr || fallbackAddr == "" {
 		t.Fatalf("expected fallback port change with liveInvalidated=false, got addr=%s changed=%v liveInvalidated=%v", fallbackAddr, changed, liveInvalidated)
 	}
+	wantLog := "media: loopback proxy fallback from " + origAddr + " to " + fallbackAddr + " ("
+	if got := logBuf.String(); !strings.Contains(got, wantLog) || strings.Contains(got, "fallback from  to ") {
+		t.Fatalf("fallback log = %q, want %q", got, wantLog)
+	}
 	p.suspend()
+}
+
+type trackCloseListener struct {
+	net.Listener
+	closed atomic.Bool
+}
+
+func (l *trackCloseListener) Close() error {
+	l.closed.Store(true)
+	return l.Listener.Close()
+}
+
+func TestStreamProxyResumeFallsBackWhenRebindProbeFails(t *testing.T) {
+	const payload = "rebind-probe-fallback"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer upstream.Close()
+
+	var (
+		mu          sync.Mutex
+		rebindLn    *trackCloseListener
+		probedAddrs []string
+		blockAddr   atomic.Pointer[string]
+	)
+	p := &streamProxy{
+		routes: make(map[string]*proxyRoute),
+		client: upstream.Client(),
+		listenFn: func(network, address string) (net.Listener, error) {
+			ln, err := net.Listen(network, address)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &trackCloseListener{Listener: ln}
+			if blocked := blockAddr.Load(); blocked != nil && address == *blocked {
+				mu.Lock()
+				rebindLn = wrapped
+				mu.Unlock()
+			}
+			return wrapped, nil
+		},
+		probeFn: func(addr string) error {
+			mu.Lock()
+			probedAddrs = append(probedAddrs, addr)
+			mu.Unlock()
+			if blocked := blockAddr.Load(); blocked != nil && addr == *blocked {
+				return errors.New("simulated rebind probe failure")
+			}
+			return probeLoopbackProxy(addr, time.Second)
+		},
+	}
+	t.Cleanup(p.suspend)
+
+	u, release, err := p.registerOptions(context.Background(), upstream.URL+"/clip.mp4", StreamOptions{passthrough: true}, true)
+	if err != nil {
+		t.Fatalf("registerOptions: %v", err)
+	}
+	defer release()
+
+	origAddr := p.listenAddr()
+	if !strings.HasPrefix(u, "http://"+origAddr+"/") {
+		t.Fatalf("initial proxy URL %q does not use %q", u, origAddr)
+	}
+
+	p.suspend()
+	mu.Lock()
+	probedAddrs = nil
+	mu.Unlock()
+	blockAddr.Store(&origAddr)
+
+	newAddr, changed, liveInvalidated, err := p.resume()
+	if err != nil {
+		t.Fatalf("resume with failing rebind probe: %v", err)
+	}
+	if !changed || liveInvalidated || newAddr == "" || newAddr == origAddr {
+		t.Fatalf("expected fallback addr != %s with changed=true liveInvalidated=false, got addr=%s changed=%v liveInvalidated=%v", origAddr, newAddr, changed, liveInvalidated)
+	}
+	if got := p.listenAddr(); got != newAddr {
+		t.Fatalf("listenAddr() = %q, want %q", got, newAddr)
+	}
+
+	mu.Lock()
+	gotRebindLn := rebindLn
+	gotProbed := append([]string(nil), probedAddrs...)
+	mu.Unlock()
+	if gotRebindLn == nil {
+		t.Fatalf("expected resume to bind origAddr %s before falling back", origAddr)
+	}
+	if !gotRebindLn.closed.Load() {
+		t.Fatalf("expected failed rebind listener on %s to be closed after fallback", origAddr)
+	}
+	if len(gotProbed) < 2 || gotProbed[0] != origAddr || gotProbed[len(gotProbed)-1] != newAddr {
+		t.Fatalf("probed addrs during resume = %v, want [%s ... %s]", gotProbed, origAddr, newAddr)
+	}
+
+	if conn, dialErr := net.DialTimeout("tcp", origAddr, 200*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("old listener %s still accepts connections after fallback", origAddr)
+	}
+
+	p.mu.RLock()
+	summary := p.probeSummary
+	p.mu.RUnlock()
+	if !strings.HasPrefix(summary, "fallback="+newAddr+"(") || !strings.Contains(summary, origAddr+"=simulated rebind probe failure") {
+		t.Fatalf("probeSummary = %q, want fallback diagnostics for %s -> %s", summary, origAddr, newAddr)
+	}
+	if status := p.probeStatus(); !strings.Contains(status, "ok; startup=fallback="+newAddr) {
+		t.Fatalf("probeStatus() = %q, want ok with startup fallback summary", status)
+	}
+
+	newURL := strings.Replace(u, "http://"+origAddr, "http://"+newAddr, 1)
+	resp, err := http.Get(newURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", newURL, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != payload {
+		t.Fatalf("stream on fallback addr: status=%d err=%v body=%q, want %q", resp.StatusCode, err, string(body), payload)
+	}
 }
 
 func TestStreamProxySuspendResumeInvalidatesLiveRoutes(t *testing.T) {

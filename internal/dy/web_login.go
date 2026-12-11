@@ -138,6 +138,60 @@ if (!hasCaptcha && !hasSecondVerify) {
       }
     }
   }
+  if (!qrSrc) {
+    const bgEl = [...document.querySelectorAll("div, span, a")].find(e => {
+      if (qrHidden(e)) return false;
+      const d = qrDims(e);
+      if (!qrSquare(d, 80)) return false;
+      if (!qrHint(e) && !loginContext) return false;
+      const bg = getComputedStyle(e).backgroundImage || "";
+      return /url\(["']?data:image\//i.test(bg);
+    });
+    if (bgEl) {
+      const m = (getComputedStyle(bgEl).backgroundImage || "").match(/url\(["']?(data:image\/[^"')]+)["']?\)/i);
+      if (m && m[1]) {
+        qrEl = bgEl;
+        qrSrc = m[1];
+      }
+    }
+  }
+  if (!qrSrc) {
+    const svgs = [...document.querySelectorAll("svg")];
+    for (let i = 0; i < svgs.length; i++) {
+      const svg = svgs[i];
+      if (qrHidden(svg)) continue;
+      const d = qrDims(svg);
+      if (!qrSquare(d, 80)) continue;
+      if (!qrHint(svg) && !loginContext) continue;
+      try {
+        const xml = new XMLSerializer().serializeToString(svg);
+        const svgUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml);
+        const png = await new Promise(resolve => {
+          const im = new Image();
+          im.onload = () => {
+            try {
+              const side = Math.max(200, Math.round(d.w));
+              const cv = document.createElement("canvas");
+              cv.width = side; cv.height = side;
+              const ctx = cv.getContext("2d");
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, side, side);
+              ctx.drawImage(im, 0, 0, side, side);
+              const out = cv.toDataURL("image/png");
+              resolve(out && out.startsWith("data:image/") && out.length > 200 ? out : "");
+            } catch (err) { resolve(""); }
+          };
+          im.onerror = () => resolve("");
+          im.src = svgUrl;
+        });
+        if (png) {
+          qrEl = svg;
+          qrSrc = png;
+          break;
+        }
+      } catch (err) {}
+    }
+  }
 }
 let qrPanel = qrEl;
 for (let i = 0; i < 4 && qrPanel && qrPanel.parentElement; i++) qrPanel = qrPanel.parentElement;

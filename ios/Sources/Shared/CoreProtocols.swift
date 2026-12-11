@@ -259,6 +259,7 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
     public let title: String
     public let loginURL: URL
     public let primaryCookieDomain: String
+    public let primaryCookieHost: String
     public let allowedHostSuffixes: [String]
     public let requiredCookieNames: Set<String>
 
@@ -268,17 +269,22 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
         loginURL: URL,
         allowedHostSuffixes: [String],
         requiredCookieNames: Set<String>,
-        primaryCookieDomain: String? = nil
+        primaryCookieDomain: String? = nil,
+        primaryCookieHost: String? = nil
     ) {
         self.mode = mode
         self.title = title
         self.loginURL = loginURL
         self.allowedHostSuffixes = allowedHostSuffixes
         self.requiredCookieNames = requiredCookieNames
-        self.primaryCookieDomain = primaryCookieDomain
+        let resolvedPrimaryDomain = primaryCookieDomain
             ?? allowedHostSuffixes.first
             ?? loginURL.host
             ?? ""
+        self.primaryCookieDomain = resolvedPrimaryDomain
+        self.primaryCookieHost = primaryCookieHost
+            ?? loginURL.host
+            ?? resolvedPrimaryDomain
     }
 
     /// True when `rawDomain` matches `primaryCookieDomain` (exact or subdomain), preventing cross-domain
@@ -296,7 +302,8 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
                 "douyin.com", "iesdouyin.com", "bytedance.com", "snssdk.com", "zijieapi.com",
             ],
             requiredCookieNames: ["sessionid", "sessionid_ss", "sid_tt"],
-            primaryCookieDomain: "douyin.com"
+            primaryCookieDomain: "douyin.com",
+            primaryCookieHost: "www.douyin.com"
         ),
         WebLoginSite(
             mode: .tiktok,
@@ -306,7 +313,8 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
                 "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokw.us", "byteoversea.com", "musical.ly",
             ],
             requiredCookieNames: ["sessionid", "sessionid_ss", "sid_tt"],
-            primaryCookieDomain: "tiktok.com"
+            primaryCookieDomain: "tiktok.com",
+            primaryCookieHost: "www.tiktok.com"
         ),
         WebLoginSite(
             mode: .fanqie,
@@ -319,7 +327,8 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
                 "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
                 "sid_ucp_v1", "ssid_ucp_v1", "tt_sessionid", "uid_tt", "uid_tt_ss",
             ],
-            primaryCookieDomain: "fanqienovel.com"
+            primaryCookieDomain: "fanqienovel.com",
+            primaryCookieHost: "fanqienovel.com"
         ),
         WebLoginSite(
             mode: .ximalaya,
@@ -327,7 +336,8 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
             loginURL: URL(string: "https://passport.ximalaya.com/page/web/login")!,
             allowedHostSuffixes: ["ximalaya.com", "xmcdn.com"],
             requiredCookieNames: ["1&_token", "1%26_token", "_token"],
-            primaryCookieDomain: "ximalaya.com"
+            primaryCookieDomain: "ximalaya.com",
+            primaryCookieHost: "www.ximalaya.com"
         ),
         WebLoginSite(
             mode: .bili,
@@ -337,7 +347,8 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
                 "bilibili.com", "b23.tv", "biligame.com", "biliapi.net", "biliapi.com", "hdslb.com",
             ],
             requiredCookieNames: ["SESSDATA", "bili_jct"],
-            primaryCookieDomain: "bilibili.com"
+            primaryCookieDomain: "bilibili.com",
+            primaryCookieHost: "www.bilibili.com"
         ),
     ]
 
@@ -351,7 +362,14 @@ public struct WebLoginSite: Identifiable, Hashable, Sendable {
 public enum AppDestination: Equatable {
     case browse
     case detail(MediaCard)
-    case shortFeed(cards: [MediaCard], startIndex: Int, initialRequest: PlayRequest? = nil, startAtSec: Double? = nil)
+    case creator(MediaCard)
+    case shortFeed(
+        cards: [MediaCard],
+        startIndex: Int,
+        initialRequest: PlayRequest? = nil,
+        startAtSec: Double? = nil,
+        paginationChannelId: String? = nil
+    )
     case longPlayer(card: MediaCard, initialRequest: PlayRequest, queue: [MediaCard], startAtSec: Double? = nil)
     case audioPlayer(card: MediaCard, initialRequest: PlayRequest, startAtSec: Double? = nil)
     case reader(book: MediaCard, initialItemId: String)

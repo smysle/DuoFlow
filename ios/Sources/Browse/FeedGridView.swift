@@ -2,6 +2,17 @@ import SwiftUI
 
 // MARK: - Shared Browse Helpers
 
+internal func isCancellationError(_ error: Error) -> Bool {
+    if error is CancellationError || Task.isCancelled {
+        return true
+    }
+    if let urlError = error as? URLError, urlError.code == .cancelled {
+        return true
+    }
+    let nsError = error as NSError
+    return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+}
+
 internal func browseErrorDetail(from error: Error) -> ErrorDetail {
     if let apiError = error as? CoreAPIError {
         let message = apiError.detail.message.isEmpty ? "请求失败 (HTTP \(apiError.status))" : apiError.detail.message
@@ -97,6 +108,10 @@ public final class FeedCacheStore: ObservableObject {
     @Published public private(set) var shelfErrors: [String: ErrorDetail] = [:]
 
     private weak var lastClient: (any CoreClientProtocol)?
+    private var globalInvalidationEpoch: Int = 0
+    private var allFeedsInvalidationEpoch: Int = 0
+    private var modeInvalidationEpochs: [CoreMode: Int] = [:]
+    private var feedInvalidationEpochs: [String: Int] = [:]
     private var feedAccessOrder: [String] = []
     private var requestTokens: [String: UUID] = [:]
     private var resetTokens: [String: UUID] = [:]
@@ -117,6 +132,15 @@ public final class FeedCacheStore: ObservableObject {
 
     public func feedKey(mode: CoreMode, channelId: String) -> String {
         "\(mode.id)/\(channelId)"
+    }
+
+    public func channelInvalidationToken(for mode: CoreMode) -> String {
+        "\(mode.id.count):\(mode.id)|g\(globalInvalidationEpoch)|m\(modeInvalidationEpochs[mode, default: 0])"
+    }
+
+    public func feedInvalidationToken(for mode: CoreMode, channelId: String) -> String {
+        let key = feedKey(mode: mode, channelId: channelId)
+        return "\(mode.id.count):\(mode.id)|\(channelId.count):\(channelId)|g\(globalInvalidationEpoch)|a\(allFeedsInvalidationEpoch)|m\(modeInvalidationEpochs[mode, default: 0])|f\(feedInvalidationEpochs[key, default: 0])"
     }
 
     public func shelfKey(mode: CoreMode, channelId: String, shelfId: String) -> String {
@@ -169,6 +193,38 @@ public final class FeedCacheStore: ObservableObject {
         }
     }
 
+    /// Updates a single `hero.extra` entry on a cached feed page in place without discarding
+    /// loaded items, cursors, or scroll state.
+    public func updateHeroExtra(
+        mode: CoreMode,
+        channelId: String,
+        key extraKey: String,
+        value: AnyCodableValue
+    ) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        guard var state = feeds[key], var page = state.page, var hero = page.hero else { return }
+        if hero.extra[extraKey] == value {
+            return
+        }
+        hero.extra[extraKey] = value
+        page.hero = hero
+        state.page = page
+        feeds[key] = state
+    }
+
+    /// Updates cached `author:<authorId>` creator hero follow state in place without discarding
+    /// loaded works or forcing a Profile+Posts refetch.
+    public func updateCreatorFollowState(mode: CoreMode, authorId: String, followed: Bool) {
+        let trimmed = authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        updateHeroExtra(
+            mode: mode,
+            channelId: "author:\(trimmed)",
+            key: "followed",
+            value: .bool(followed)
+        )
+    }
+
     public func ensureChannels(mode: CoreMode, client: any CoreClientProtocol, force: Bool = false) async {
         lastClient = client
         if !force, let cached = channelsByMode[mode], !cached.isEmpty {
@@ -190,14 +246,12 @@ public final class FeedCacheStore: ObservableObject {
                 return
             }
             selectedChannelIdByMode[mode] = loaded.first?.id
-        } catch is CancellationError {
-            if channelTokens[mode] == token {
-                loadingChannelsModes.remove(mode)
-            }
         } catch {
             guard channelTokens[mode] == token else { return }
             loadingChannelsModes.remove(mode)
-            channelErrors[mode] = browseErrorDetail(from: error)
+            if !isCancellationError(error) {
+                channelErrors[mode] = browseErrorDetail(from: error)
+            }
         }
     }
 
@@ -335,17 +389,13 @@ public final class FeedCacheStore: ObservableObject {
                 loadMoreError: nil
             )
             touchFeedKey(key)
-        } catch is CancellationError {
-            if requestTokens[key] == token {
-                var latest = feeds[key] ?? state
-                latest.isLoading = false
-                feeds[key] = latest
-            }
         } catch {
             guard requestTokens[key] == token else { return }
             var latest = feeds[key] ?? state
             latest.isLoading = false
-            latest.error = browseErrorDetail(from: error)
+            if !isCancellationError(error) {
+                latest.error = browseErrorDetail(from: error)
+            }
             feeds[key] = latest
         }
     }
@@ -415,20 +465,14 @@ public final class FeedCacheStore: ObservableObject {
                 loadMoreError: nil
             )
             touchFeedKey(key)
-        } catch is CancellationError {
-            if requestTokens[key] == token {
-                activeLoadMoreCursorByKey.removeValue(forKey: key)
-                if var latest = feeds[key] {
-                    latest.isLoadingMore = false
-                    feeds[key] = latest
-                }
-            }
         } catch {
             guard requestTokens[key] == token else { return }
             activeLoadMoreCursorByKey.removeValue(forKey: key)
             if var latest = feeds[key] {
                 latest.isLoadingMore = false
-                latest.loadMoreError = browseErrorDetail(from: error)
+                if !isCancellationError(error) {
+                    latest.loadMoreError = browseErrorDetail(from: error)
+                }
                 feeds[key] = latest
             }
         }
@@ -508,19 +552,14 @@ public final class FeedCacheStore: ObservableObject {
             latestState.page = latestPage
             feeds[key] = latestState
             touchFeedKey(key)
-        } catch is CancellationError {
-            if shelfRequestTokens[sKey] == shelfToken {
-                shelfRequestTokens.removeValue(forKey: sKey)
-                loadingShelfKeys.remove(sKey)
-                activeShelfCursorByKey.removeValue(forKey: sKey)
-            }
         } catch {
             guard shelfRequestTokens[sKey] == shelfToken else { return }
             shelfRequestTokens.removeValue(forKey: sKey)
             loadingShelfKeys.remove(sKey)
             activeShelfCursorByKey.removeValue(forKey: sKey)
-            guard resetTokens[key] == feedResetToken else { return }
-            shelfErrors[sKey] = browseErrorDetail(from: error)
+            if !isCancellationError(error), resetTokens[key] == feedResetToken {
+                shelfErrors[sKey] = browseErrorDetail(from: error)
+            }
         }
     }
 
@@ -557,6 +596,16 @@ public final class FeedCacheStore: ObservableObject {
 
     public func trimMemory(keepingActiveKey: String? = nil) {
         if let keep = keepingActiveKey, let activeState = feeds[keep] {
+            var evictedKeys = Set(feeds.keys)
+            evictedKeys.formUnion(folderStacksByKey.keys)
+            evictedKeys.formUnion(requestTokens.keys)
+            evictedKeys.formUnion(resetTokens.keys)
+            evictedKeys.formUnion(activeLoadMoreCursorByKey.keys)
+            evictedKeys.remove(keep)
+            for evictedKey in evictedKeys {
+                feedInvalidationEpochs[evictedKey, default: 0] &+= 1
+            }
+
             feeds = [keep: activeState]
             feedAccessOrder = [keep]
             if let stack = folderStacksByKey[keep] {
@@ -595,7 +644,44 @@ public final class FeedCacheStore: ObservableObject {
             shelfErrors.removeAll()
             activeShelfCursorByKey.removeAll()
             shelfRequestTokens.removeAll()
+            feedInvalidationEpochs.removeAll()
+            allFeedsInvalidationEpoch &+= 1
         }
+        invalidationEpoch &+= 1
+    }
+
+    public func invalidateFeed(mode: CoreMode, channelId: String) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        let hasActiveFeedState = feeds[key].map {
+            $0.page != nil
+                || $0.isLoading
+                || $0.isLoadingMore
+                || $0.error != nil
+                || $0.loadMoreError != nil
+                || $0.filter.isEmpty
+        } ?? false
+        let hasCachedState = hasActiveFeedState
+            || folderStacksByKey[key] != nil
+            || requestTokens[key] != nil
+            || resetTokens[key] != nil
+            || activeLoadMoreCursorByKey[key] != nil
+            || hasShelfTransientState(forFeedKey: key)
+        guard hasCachedState else { return }
+
+        let existingFilter = feeds[key]?.filter ?? [:]
+        folderStacksByKey.removeValue(forKey: key)
+        requestTokens.removeValue(forKey: key)
+        resetTokens.removeValue(forKey: key)
+        activeLoadMoreCursorByKey.removeValue(forKey: key)
+        clearShelfTransientState(forFeedKey: key)
+        if !existingFilter.isEmpty {
+            feeds[key] = CachedFeedState(filter: existingFilter)
+            touchFeedKey(key)
+        } else {
+            feeds.removeValue(forKey: key)
+            feedAccessOrder.removeAll { $0 == key }
+        }
+        feedInvalidationEpochs[key, default: 0] &+= 1
         invalidationEpoch &+= 1
     }
 
@@ -630,7 +716,11 @@ public final class FeedCacheStore: ObservableObject {
         for key in Array(shelfRequestTokens.keys) where key.hasPrefix(prefix) {
             shelfRequestTokens.removeValue(forKey: key)
         }
+        for key in Array(feedInvalidationEpochs.keys) where key.hasPrefix(prefix) {
+            feedInvalidationEpochs.removeValue(forKey: key)
+        }
         feedAccessOrder.removeAll { $0.hasPrefix(prefix) }
+        modeInvalidationEpochs[mode, default: 0] &+= 1
         invalidationEpoch &+= 1
     }
 
@@ -650,7 +740,18 @@ public final class FeedCacheStore: ObservableObject {
         shelfErrors.removeAll()
         activeShelfCursorByKey.removeAll()
         shelfRequestTokens.removeAll()
+        modeInvalidationEpochs.removeAll()
+        feedInvalidationEpochs.removeAll()
+        globalInvalidationEpoch &+= 1
         invalidationEpoch &+= 1
+    }
+
+    private func hasShelfTransientState(forFeedKey key: String) -> Bool {
+        let prefix = "\(key)#"
+        return loadingShelfKeys.contains(where: { $0.hasPrefix(prefix) })
+            || shelfErrors.keys.contains(where: { $0.hasPrefix(prefix) })
+            || activeShelfCursorByKey.keys.contains(where: { $0.hasPrefix(prefix) })
+            || shelfRequestTokens.keys.contains(where: { $0.hasPrefix(prefix) })
     }
 
     private func clearShelfTransientState(forFeedKey key: String) {
@@ -1182,7 +1283,7 @@ public struct FeedGridView: View {
     }
 
     private var taskKey: String {
-        "\(mode.id)|\(channel.id)|\(cacheStore.invalidationEpoch)"
+        cacheStore.feedInvalidationToken(for: mode, channelId: channel.id)
     }
 
     public var body: some View {
@@ -2001,6 +2102,23 @@ public struct FeedGridView: View {
             if !signedIn {
                 return ("书架还是空的。登录番茄小说账号可同步云端书架与阅读进度。", true)
             }
+        }
+        if mode == .bili && channelId == "dynamic" {
+            let msg = filter["type"] == "video" ? "暂无关注 UP 主的新视频" : "暂无关注 UP 主的新动态"
+            return (msg, false)
+        }
+        if mode == .douyin && channelId == "mine" {
+            let tab = (filter["tab"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg: String
+            switch tab {
+            case "", "following": msg = "还没有关注的创作者"
+            case "likes": msg = "还没有喜欢的视频"
+            case "collect": msg = "还没有收藏的视频"
+            case "watch_later": msg = "稍后再看还是空的"
+            case "posts": msg = "还没有发布作品"
+            default: msg = "这里还没有内容"
+            }
+            return (msg, false)
         }
         return ("这里还没有内容", false)
     }

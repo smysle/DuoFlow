@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"douyin/internal/hg"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestHGSeasonGroupingRules(t *testing.T) {
@@ -470,5 +472,98 @@ func TestHGTrackWaterfallToggleDenseAndPersistence(t *testing.T) {
 	}
 	if _, exists := rawMap2["futureToggle"]; !exists {
 		t.Fatalf("unknown settings key lost on second save: %s", raw2)
+	}
+}
+
+// #570: Large track and reservation collections in waterfall mode must be
+// virtualized so scrolling builds only a bounded window of cards per frame.
+func TestHGTrackWaterfallVirtualizesLargeCollections(t *testing.T) {
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.switchMode(modeHongguo)
+	a.setHGTrackWaterfall(true)
+
+	const total = 1500
+	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for i := range total {
+		id := fmt.Sprintf("bulk-%04d", i+1)
+		ts := baseTime.Add(-time.Duration(i) * time.Minute)
+		s := hg.Series{
+			ID:           id,
+			Title:        fmt.Sprintf("海量追剧项-%04d", i+1),
+			EpisodeCount: 80,
+		}
+		_, _ = a.hg.hist.ToggleFavorite(s)
+		_ = a.hg.res.Reserve(hg.ReservationEntry{
+			SeriesID:     "res-" + id,
+			Title:        fmt.Sprintf("海量预约项-%04d", i+1),
+			EpisodeCount: 60,
+			ExpectedText: "下周上线",
+		}, ts)
+	}
+	a.hg.trackRev++
+	a.hg.resRev++
+
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+
+	renderedTrack := 0
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, "海量追剧项-") {
+			renderedTrack++
+		}
+	}
+	if renderedTrack == 0 || renderedTrack > 120 {
+		t.Fatalf("expected virtualized track waterfall card count in (0, 120], got %d of %d", renderedTrack, total)
+	}
+	// ToggleFavorite orders newest-first, so the last-added item sits at the top
+	// while item 1 is far below the viewport and must not be built yet.
+	if !tt.HasText(fmt.Sprintf("海量追剧项-%04d", total)) {
+		t.Fatalf("newest track waterfall card (%d) should be visible at top", total)
+	}
+	if tt.HasText("海量追剧项-0001") {
+		t.Fatalf("oldest track waterfall card (1) should not be built while scrolled to top")
+	}
+	if len(a.hg.trackCache.trackWFSlabs) < 20 {
+		t.Fatalf("expected many cached masonry slabs, got %d", len(a.hg.trackCache.trackWFSlabs))
+	}
+
+	// Verify slab slice is reused across steady frames (no per-frame masonry recompute).
+	firstSlabPtr := &a.hg.trackCache.trackWFSlabs[0]
+	tt.Frame()
+	if &a.hg.trackCache.trackWFSlabs[0] != firstSlabPtr {
+		t.Fatalf("track waterfall slabs rebuilt unnecessarily on unchanged frame")
+	}
+
+	// Scroll to the last slab: bottom cards materialize and top cards are dropped.
+	a.hg.trackWaterfallList.ScrollTo(len(a.hg.trackCache.trackWFSlabs)-1, ui.Start)
+	tt.Frame()
+	if !tt.HasText("海量追剧项-0001") {
+		t.Fatalf("oldest track waterfall card (1) should appear after scrolling to bottom")
+	}
+	if tt.HasText(fmt.Sprintf("海量追剧项-%04d", total)) {
+		t.Fatalf("newest track waterfall card (%d) should be culled when scrolled to bottom", total)
+	}
+
+	// Switch to 我的预约 and confirm reservation waterfall is virtualized too.
+	if err := tt.Click(fmt.Sprintf("我的预约 (%d)", total)); err != nil {
+		t.Fatalf("click 我的预约: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	renderedRes := 0
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, "海量预约项-") {
+			renderedRes++
+		}
+	}
+	if renderedRes == 0 || renderedRes > 120 {
+		t.Fatalf("expected virtualized reservation waterfall card count in (0, 120], got %d of %d", renderedRes, total)
+	}
+	if tt.HasText(fmt.Sprintf("海量预约项-%04d", total)) {
+		t.Fatalf("last reservation waterfall card (%d) should not be built while scrolled to top", total)
+	}
+	resSlabPtr := &a.hg.trackCache.resWFSlabs[0]
+	tt.Frame()
+	if &a.hg.trackCache.resWFSlabs[0] != resSlabPtr {
+		t.Fatalf("reservation waterfall slabs rebuilt unnecessarily on unchanged frame")
 	}
 }

@@ -18,6 +18,7 @@ public final class NativeReverseBridge: NSObject {
     private static let lowMemoryIdleTeardownNanoseconds: UInt64 = 45_000_000_000
     private static let standardIdleTeardownNanoseconds: UInt64 = 90_000_000_000
     private static let defaultEvalTimeoutMs: Int64 = 20_000
+    private static let maxEvalTimeoutMs: Int64 = 3_600_000
     private static let defaultCookieLifetimeSeconds: TimeInterval = 180 * 24 * 60 * 60
 
     private static var idleTeardownNanoseconds: UInt64 {
@@ -45,6 +46,7 @@ public final class NativeReverseBridge: NSObject {
     private final class WebViewSlot {
         var webView: WKWebView?
         var currentPageKey: String?
+        var inFlightNavigation: WKNavigation?
     }
 
     private let client: CoreClient
@@ -142,6 +144,7 @@ public final class NativeReverseBridge: NSObject {
         }
 
         proxySlot.currentPageKey = nil
+        proxySlot.inFlightNavigation = nil
         if !isEvaluating || activeEvalWebView !== proxySlot.webView {
             tearDownSlot(proxySlot, reason: BridgeError.cancelled)
         }
@@ -304,23 +307,40 @@ public final class NativeReverseBridge: NSObject {
 
     // MARK: - Serialized WKWebView Evaluation & Idle Teardown
 
-    private func acquireEvalLock(deadline: Date) async throws {
+    private static func remainingDuration(until deadline: ContinuousClock.Instant) throws -> Duration {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else {
+            throw BridgeError.timedOut
+        }
+        return min(remaining, .milliseconds(maxEvalTimeoutMs))
+    }
+
+    private static func clampedMilliseconds(from duration: Duration) -> Int64 {
+        let (seconds, attoseconds) = duration.components
+        if seconds <= 0 && attoseconds <= 0 {
+            return 0
+        }
+        if seconds >= maxEvalTimeoutMs / 1_000 {
+            return maxEvalTimeoutMs
+        }
+        let msFromSeconds = seconds * 1_000
+        let msFromAttoseconds = attoseconds / 1_000_000_000_000_000
+        return min(maxEvalTimeoutMs, max(1, msFromSeconds + msFromAttoseconds))
+    }
+
+    private func acquireEvalLock(deadline: ContinuousClock.Instant) async throws {
         guard isRunning, !Task.isCancelled else {
             throw BridgeError.cancelled
         }
-        guard deadline.timeIntervalSinceNow > 0 else {
-            throw BridgeError.timedOut
-        }
+        let remaining = try Self.remainingDuration(until: deadline)
         if !isEvaluating {
             isEvaluating = true
             cancelIdleTeardownTimer()
             return
         }
         let waiterID = UUID()
-        let clampedSeconds = min(max(0.01, deadline.timeIntervalSinceNow), 3600.0)
         let waiterTimeoutTask = Task { @MainActor [weak self] in
-            let ns = UInt64(clampedSeconds * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: ns)
+            try? await Task.sleep(for: remaining, clock: .continuous)
             guard !Task.isCancelled else { return }
             self?.failEvalWaiter(id: waiterID, error: BridgeError.timedOut)
         }
@@ -333,7 +353,7 @@ public final class NativeReverseBridge: NSObject {
                     continuation.resume(throwing: BridgeError.cancelled)
                     return
                 }
-                guard deadline.timeIntervalSinceNow > 0 else {
+                guard ContinuousClock.now.duration(to: deadline) > .zero else {
                     continuation.resume(throwing: BridgeError.timedOut)
                     return
                 }
@@ -421,6 +441,7 @@ public final class NativeReverseBridge: NSObject {
         }
         slot.webView = nil
         slot.currentPageKey = nil
+        slot.inFlightNavigation = nil
         removeWebViewHostContainerIfUnused()
     }
 
@@ -459,10 +480,6 @@ public final class NativeReverseBridge: NSObject {
         return nil
     }
 
-    private func clearCurrentPageKey(for webView: WKWebView) {
-        slot(for: webView)?.currentPageKey = nil
-    }
-
     private func evalInWebView(_ params: WebEvalParams) async throws -> WebEvalResult {
         guard isRunning, !Task.isCancelled else {
             throw BridgeError.cancelled
@@ -472,8 +489,12 @@ public final class NativeReverseBridge: NSObject {
             throw BridgeError.invalidURL(params.url)
         }
 
-        let timeoutMs = params.timeoutMs > 0 ? params.timeoutMs : Self.defaultEvalTimeoutMs
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        let rawTimeoutMs = params.timeoutMs ?? Self.defaultEvalTimeoutMs
+        guard rawTimeoutMs > 0 else {
+            throw BridgeError.timedOut
+        }
+        let effectiveTimeoutMs = min(rawTimeoutMs, Self.maxEvalTimeoutMs)
+        let deadline = ContinuousClock.now + .milliseconds(effectiveTimeoutMs)
 
         try await acquireEvalLock(deadline: deadline)
         defer { releaseEvalLock() }
@@ -481,18 +502,14 @@ public final class NativeReverseBridge: NSObject {
         guard isRunning, !Task.isCancelled else {
             throw BridgeError.cancelled
         }
-        guard deadline.timeIntervalSinceNow > 0 else {
-            throw BridgeError.timedOut
-        }
+        _ = try Self.remainingDuration(until: deadline)
 
         if proxyDataStore != nil && Self.shouldUseProxyPool(for: targetURL) {
             await ensureProxyCookiesSynced()
             guard isRunning, !Task.isCancelled else {
                 throw BridgeError.cancelled
             }
-            guard deadline.timeIntervalSinceNow > 0 else {
-                throw BridgeError.timedOut
-            }
+            _ = try Self.remainingDuration(until: deadline)
         }
 
         let useProxyPool = (proxyDataStore != nil) && Self.shouldUseProxyPool(for: targetURL)
@@ -507,18 +524,29 @@ public final class NativeReverseBridge: NSObject {
             }
         }
 
-        try await ensurePageLoaded(in: view, slot: targetSlot, url: targetURL, blank: params.blank, deadline: deadline)
+        var value: String = ""
+        for attempt in 0...1 {
+            guard isRunning, !Task.isCancelled, targetSlot.webView === view, activeEvalWebView === view else {
+                throw BridgeError.cancelled
+            }
+            try await ensurePageLoaded(in: view, slot: targetSlot, url: targetURL, blank: params.blank, deadline: deadline)
 
-        guard isRunning, !Task.isCancelled, targetSlot.webView === view else {
-            throw BridgeError.cancelled
+            guard isRunning, !Task.isCancelled, targetSlot.webView === view, activeEvalWebView === view else {
+                throw BridgeError.cancelled
+            }
+
+            let remaining = try Self.remainingDuration(until: deadline)
+            let remainingMs = Self.clampedMilliseconds(from: remaining)
+
+            do {
+                value = try await evaluateScript(in: view, js: params.js, timeoutMs: remainingMs)
+                break
+            } catch BridgeError.pageReloaded where attempt == 0 {
+                // WAF challenge or redirect reloaded the page mid-eval: await the in-flight navigation and retry once (#574).
+                _ = try Self.remainingDuration(until: deadline)
+                continue
+            }
         }
-
-        let remainingMs = Int64(max(100, deadline.timeIntervalSinceNow * 1000.0))
-        if deadline.timeIntervalSinceNow <= 0 {
-            throw BridgeError.timedOut
-        }
-
-        let value = try await evaluateScript(in: view, js: params.js, timeoutMs: remainingMs)
         let cookies = await Self.matchingCookies(for: targetURL, from: view.configuration.websiteDataStore)
         return WebEvalResult(value: value, cookies: cookies)
     }
@@ -629,16 +657,77 @@ public final class NativeReverseBridge: NSObject {
         }
     }
 
+    private func awaitInFlightNavigationIfNeeded(
+        in view: WKWebView,
+        slot: WebViewSlot,
+        pageKey: String,
+        deadline: ContinuousClock.Instant
+    ) async throws {
+        while slot.currentPageKey == pageKey, slot.inFlightNavigation != nil {
+            guard isRunning, !Task.isCancelled, slot.webView === view, activeEvalWebView === view else {
+                throw BridgeError.cancelled
+            }
+            guard view.isLoading else {
+                slot.inFlightNavigation = nil
+                return
+            }
+
+            let remaining = try Self.remainingDuration(until: deadline)
+            let navID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    guard isRunning, !Task.isCancelled, slot.webView === view, activeEvalWebView === view else {
+                        continuation.resume(throwing: BridgeError.cancelled)
+                        return
+                    }
+                    guard let currentInFlight = slot.inFlightNavigation, view.isLoading else {
+                        slot.inFlightNavigation = nil
+                        continuation.resume()
+                        return
+                    }
+
+                    navigationID = navID
+                    navigationContinuation = continuation
+                    pendingNavigation = currentInFlight
+
+                    navigationTimeoutTask = Task { @MainActor [weak self, weak view, weak slot] in
+                        try? await Task.sleep(for: remaining, clock: .continuous)
+                        guard !Task.isCancelled, let self, self.navigationID == navID else { return }
+                        slot?.currentPageKey = nil
+                        slot?.inFlightNavigation = nil
+                        self.finishNavigation(id: navID, with: .failure(BridgeError.timedOut))
+                        view?.stopLoading()
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self, weak view, weak slot] in
+                    guard let self, self.navigationID == navID else { return }
+                    slot?.currentPageKey = nil
+                    slot?.inFlightNavigation = nil
+                    self.finishNavigation(id: navID, with: .failure(BridgeError.cancelled))
+                    view?.stopLoading()
+                }
+            }
+        }
+    }
+
     private func ensurePageLoaded(
         in view: WKWebView,
         slot: WebViewSlot,
         url: URL,
         blank: Bool,
-        deadline: Date
+        deadline: ContinuousClock.Instant
     ) async throws {
         let pageKey = blank ? "blank:\(url.absoluteString)" : url.absoluteString
         if slot.currentPageKey == pageKey {
-            return
+            try await awaitInFlightNavigationIfNeeded(in: view, slot: slot, pageKey: pageKey, deadline: deadline)
+            if slot.currentPageKey == pageKey {
+                return
+            }
+        }
+
+        guard isRunning, !Task.isCancelled, slot.webView === view, activeEvalWebView === view else {
+            throw BridgeError.cancelled
         }
 
         let desiredUserAgent = Self.usesDesktopChromeUserAgent(for: url) ? Self.desktopChromeUserAgent : nil
@@ -651,19 +740,23 @@ public final class NativeReverseBridge: NSObject {
 
         finishNavigation(with: .failure(BridgeError.cancelled))
         view.stopLoading()
+        slot.inFlightNavigation = nil
         slot.currentPageKey = pageKey
 
-        let remainingSeconds = deadline.timeIntervalSinceNow
-        guard remainingSeconds > 0 else {
+        let remaining: Duration
+        do {
+            remaining = try Self.remainingDuration(until: deadline)
+        } catch {
             slot.currentPageKey = nil
-            throw BridgeError.timedOut
+            throw error
         }
 
         let navID = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                guard isRunning, !Task.isCancelled else {
+                guard isRunning, !Task.isCancelled, slot.webView === view, activeEvalWebView === view else {
                     slot.currentPageKey = nil
+                    slot.inFlightNavigation = nil
                     continuation.resume(throwing: BridgeError.cancelled)
                     return
                 }
@@ -680,19 +773,23 @@ public final class NativeReverseBridge: NSObject {
                 }
                 guard let nav else {
                     slot.currentPageKey = nil
+                    slot.inFlightNavigation = nil
                     finishNavigation(id: navID, with: .failure(BridgeError.navigationFailed("无法发起页面加载")))
                     return
                 }
-                if pendingNavigation == nil, navigationID == navID {
+                guard navigationID == navID else { return }
+                if pendingNavigation == nil {
                     pendingNavigation = nav
                 }
-                guard navigationID == navID else { return }
+                if slot.inFlightNavigation == nil {
+                    slot.inFlightNavigation = nav
+                }
 
-                navigationTimeoutTask = Task { [weak self, weak view, weak slot] in
-                    let ns = UInt64(max(0.05, remainingSeconds) * 1_000_000_000)
-                    try? await Task.sleep(nanoseconds: ns)
+                navigationTimeoutTask = Task { @MainActor [weak self, weak view, weak slot] in
+                    try? await Task.sleep(for: remaining, clock: .continuous)
                     guard !Task.isCancelled, let self, self.navigationID == navID else { return }
                     slot?.currentPageKey = nil
+                    slot?.inFlightNavigation = nil
                     self.finishNavigation(id: navID, with: .failure(BridgeError.timedOut))
                     view?.stopLoading()
                 }
@@ -701,9 +798,14 @@ public final class NativeReverseBridge: NSObject {
             Task { @MainActor [weak self, weak view, weak slot] in
                 guard let self, self.navigationID == navID else { return }
                 slot?.currentPageKey = nil
+                slot?.inFlightNavigation = nil
                 self.finishNavigation(id: navID, with: .failure(BridgeError.cancelled))
                 view?.stopLoading()
             }
+        }
+
+        if slot.currentPageKey == pageKey {
+            try await awaitInFlightNavigationIfNeeded(in: view, slot: slot, pageKey: pageKey, deadline: deadline)
         }
     }
 
@@ -759,7 +861,10 @@ public final class NativeReverseBridge: NSObject {
         }
         """
 
-        let effectiveTimeoutMs = max(100, timeoutMs)
+        guard timeoutMs > 0 else {
+            throw BridgeError.timedOut
+        }
+        let effectiveTimeoutMs = min(Self.maxEvalTimeoutMs, max(100, timeoutMs))
         let evalID = UUID()
 
         return try await withTaskCancellationHandler {
@@ -771,10 +876,9 @@ public final class NativeReverseBridge: NSObject {
 
                 activeEvalID = evalID
                 activeEvalContinuation = continuation
-                activeEvalTimeoutTask = Task { [weak self, weak view] in
+                activeEvalTimeoutTask = Task { @MainActor [weak self, weak view] in
                     // Give JS-side setTimeout a tiny 250ms head start before forcibly settling from Swift.
-                    let ns = UInt64(effectiveTimeoutMs + 250) * 1_000_000
-                    try? await Task.sleep(nanoseconds: ns)
+                    try? await Task.sleep(for: .milliseconds(effectiveTimeoutMs + 250), clock: .continuous)
                     guard !Task.isCancelled, let self, self.activeEvalID == evalID else { return }
                     self.finishActiveEval(id: evalID, with: .failure(BridgeError.timedOut))
                     if let view, let hungSlot = self.slot(for: view) {
@@ -788,31 +892,29 @@ public final class NativeReverseBridge: NSObject {
                     in: nil,
                     in: .page
                 ) { [weak self] result in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        switch result {
-                        case .success(let rawValue):
-                            if let dict = rawValue as? [String: Any] {
-                                let ok = dict["ok"] as? Bool ?? false
-                                if ok {
-                                    self.finishActiveEval(id: evalID, with: .success(dict["value"] as? String ?? ""))
-                                } else {
-                                    let message = dict["error"] as? String ?? "script failed"
-                                    self.finishActiveEval(id: evalID, with: .failure(BridgeError.scriptFailed(message)))
-                                }
-                            } else if let str = rawValue as? String {
-                                self.finishActiveEval(id: evalID, with: .success(str))
+                    guard let self else { return }
+                    switch result {
+                    case .success(let rawValue):
+                        if let dict = rawValue as? [String: Any] {
+                            let ok = dict["ok"] as? Bool ?? false
+                            if ok {
+                                self.finishActiveEval(id: evalID, with: .success(dict["value"] as? String ?? ""))
                             } else {
-                                self.finishActiveEval(id: evalID, with: .success(""))
+                                let message = dict["error"] as? String ?? "script failed"
+                                self.finishActiveEval(id: evalID, with: .failure(BridgeError.scriptFailed(message)))
                             }
-                        case .failure(let error):
-                            let nsError = error as NSError
-                            let jsMessage = nsError.userInfo["WKJavaScriptExceptionMessage"] as? String
-                            self.finishActiveEval(
-                                id: evalID,
-                                with: .failure(BridgeError.scriptFailed(jsMessage ?? error.localizedDescription))
-                            )
+                        } else if let str = rawValue as? String {
+                            self.finishActiveEval(id: evalID, with: .success(str))
+                        } else {
+                            self.finishActiveEval(id: evalID, with: .success(""))
                         }
+                    case .failure(let error):
+                        let nsError = error as NSError
+                        let jsMessage = nsError.userInfo["WKJavaScriptExceptionMessage"] as? String
+                        self.finishActiveEval(
+                            id: evalID,
+                            with: .failure(BridgeError.scriptFailed(jsMessage ?? error.localizedDescription))
+                        )
                     }
                 }
             }
@@ -857,7 +959,7 @@ public final class NativeReverseBridge: NSObject {
 
         let now = Date()
         let persistedOverseas = defaultCookies.filter { cookie in
-            if let expires = cookie.expiresDate, expires < now {
+            if let expires = cookie.expiresDate, expires <= now {
                 return false
             }
             return Self.isOverseasCookieDomain(cookie.domain)
@@ -1011,33 +1113,195 @@ public final class NativeReverseBridge: NSObject {
         from dataStore: WKWebsiteDataStore
     ) async -> [BridgeCookie] {
         let allCookies = await dataStore.httpCookieStore.allCookies()
+        return filterMatchingCookies(allCookies, for: url)
+    }
+
+    private struct CookieMatchTarget {
+        let host: String
+        let path: String
+        let isHTTPS: Bool
+        let priority: Int
+    }
+
+    private struct CookieIdentityKey: Hashable {
+        let name: String
+        let domain: String
+        let path: String
+    }
+
+    private struct MatchedCookieCandidate {
+        let identity: CookieIdentityKey
+        let cookie: BridgeCookie
+        let targetPriority: Int
+        let isHostOnly: Bool
+        let normalizedDomainLength: Int
+        let pathLength: Int
+        let isSecure: Bool
+
+        func isPreferred(over other: MatchedCookieCandidate) -> Bool {
+            if targetPriority != other.targetPriority {
+                return targetPriority < other.targetPriority
+            }
+            if isHostOnly != other.isHostOnly {
+                return isHostOnly
+            }
+            if normalizedDomainLength != other.normalizedDomainLength {
+                return normalizedDomainLength > other.normalizedDomainLength
+            }
+            if pathLength != other.pathLength {
+                return pathLength > other.pathLength
+            }
+            if isSecure != other.isSecure {
+                return isSecure
+            }
+            if identity.domain != other.identity.domain {
+                return identity.domain < other.identity.domain
+            }
+            if identity.path != other.identity.path {
+                return identity.path < other.identity.path
+            }
+            return cookie.value < other.cookie.value
+        }
+    }
+
+    static func filterMatchingCookies(
+        _ allCookies: [HTTPCookie],
+        for url: URL,
+        now: Date = Date()
+    ) -> [BridgeCookie] {
         guard let host = url.host?.lowercased(), !host.isEmpty else {
             return []
         }
         let urlPath = url.path.isEmpty ? "/" : url.path
         let isHTTPS = url.scheme?.lowercased() == "https"
-        let now = Date()
 
-        return allCookies.compactMap { cookie in
-            if let expires = cookie.expiresDate, expires < now {
-                return nil
+        let allowsPrimaryOriginExpansion: Bool = {
+            guard isHTTPS,
+                  url.user == nil,
+                  url.password == nil,
+                  (url.port == nil || url.port == 443),
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+                  components.scheme?.lowercased() == "https",
+                  components.user == nil,
+                  components.password == nil,
+                  (components.port == nil || components.port == 443) else {
+                return false
             }
-            if cookie.isSecure && !isHTTPS {
-                return nil
+            return true
+        }()
+
+        // Also match the site's primary cookie origin when `url` is an eligible HTTPS subdomain
+        // (e.g. sso.douyin.com / creator.douyin.com -> www.douyin.com / douyin.com) so
+        // cross-subdomain login cookies like `sessionid` are never missed (#574).
+        // Primary-origin targets carry higher precedence than subdomain targets, matching
+        // Android `collectCookiesForUrl` where primary origin overwrites by cookie name.
+        var matchTargets: [CookieMatchTarget] = []
+        var nextPriority = 0
+        func appendTarget(host targetHost: String, path targetPath: String) {
+            guard !targetHost.isEmpty, !matchTargets.contains(where: { $0.host == targetHost }) else {
+                return
             }
-            guard domainMatches(host: host, cookieDomain: cookie.domain.lowercased()) else {
-                return nil
-            }
-            guard pathMatches(urlPath: urlPath, cookiePath: cookie.path) else {
-                return nil
-            }
-            return BridgeCookie(
-                name: cookie.name,
-                value: cookie.value,
-                domain: cookie.domain,
-                path: cookie.path.isEmpty ? "/" : cookie.path
+            matchTargets.append(
+                CookieMatchTarget(
+                    host: targetHost,
+                    path: targetPath,
+                    isHTTPS: isHTTPS,
+                    priority: nextPriority
+                )
             )
+            nextPriority += 1
         }
+
+        if allowsPrimaryOriginExpansion,
+           let site = WebLoginSite.all.first(where: { $0.matchesPrimaryCookieDomain(host) }) {
+            let primaryHosts = [
+                site.primaryCookieHost.lowercased(),
+                site.primaryCookieDomain.lowercased(),
+            ]
+            for primaryHost in primaryHosts where !primaryHost.isEmpty {
+                let targetPath = (primaryHost == host) ? urlPath : "/"
+                appendTarget(host: primaryHost, path: targetPath)
+            }
+        }
+        appendTarget(host: host, path: urlPath)
+
+        var bestByIdentity: [CookieIdentityKey: MatchedCookieCandidate] = [:]
+        for cookie in allCookies {
+            guard !cookie.name.isEmpty else {
+                continue
+            }
+            if let expires = cookie.expiresDate, expires <= now {
+                continue
+            }
+            let cookieDomain = cookie.domain.lowercased()
+            let normalizedPath = cookie.path.isEmpty ? "/" : cookie.path
+
+            var bestPriority: Int?
+            for target in matchTargets {
+                if cookie.isSecure && !target.isHTTPS {
+                    continue
+                }
+                if domainMatches(host: target.host, cookieDomain: cookieDomain)
+                    && pathMatches(urlPath: target.path, cookiePath: normalizedPath) {
+                    bestPriority = target.priority
+                    break
+                }
+            }
+            guard let targetPriority = bestPriority else { continue }
+
+            let identity = CookieIdentityKey(
+                name: cookie.name,
+                domain: cookieDomain,
+                path: normalizedPath
+            )
+            let isHostOnly = !cookieDomain.hasPrefix(".")
+            let bareDomain = isHostOnly ? cookieDomain : String(cookieDomain.dropFirst())
+            let candidate = MatchedCookieCandidate(
+                identity: identity,
+                cookie: BridgeCookie(
+                    name: cookie.name,
+                    value: cookie.value,
+                    domain: cookie.domain,
+                    path: normalizedPath
+                ),
+                targetPriority: targetPriority,
+                isHostOnly: isHostOnly,
+                normalizedDomainLength: bareDomain.count,
+                pathLength: normalizedPath.count,
+                isSecure: cookie.isSecure
+            )
+            if let existing = bestByIdentity[identity] {
+                if candidate.isPreferred(over: existing) {
+                    bestByIdentity[identity] = candidate
+                }
+            } else {
+                bestByIdentity[identity] = candidate
+            }
+        }
+
+        var bestByName: [String: MatchedCookieCandidate] = [:]
+        for candidate in bestByIdentity.values {
+            let name = candidate.cookie.name
+            if let existing = bestByName[name] {
+                if candidate.isPreferred(over: existing) {
+                    bestByName[name] = candidate
+                }
+            } else {
+                bestByName[name] = candidate
+            }
+        }
+
+        return bestByName.values
+            .map(\.cookie)
+            .sorted { lhs, rhs in
+                if lhs.name != rhs.name {
+                    return lhs.name < rhs.name
+                }
+                if lhs.domain != rhs.domain {
+                    return lhs.domain < rhs.domain
+                }
+                return lhs.path < rhs.path
+            }
     }
 
     /// RFC 6265 §5.1.3 domain matching:
@@ -1111,22 +1375,37 @@ public final class NativeReverseBridge: NSObject {
     }
 
     private func handleNavigationFailure(_ webView: WKWebView, navigation: WKNavigation?, error: Error) {
+        let nsError = error as NSError
+        let targetSlot = slot(for: webView)
+        let isCancelledError = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+        // WebKit frame-load-interrupted (code 102) occurs during client/policy redirects.
+        let isFrameLoadInterrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
+
+        if isCancelledError || isFrameLoadInterrupted {
+            if let targetSlot,
+               let navigation,
+               targetSlot.inFlightNavigation === navigation,
+               !webView.isLoading {
+                targetSlot.inFlightNavigation = nil
+            }
+            return
+        }
+
+        // Ignore superseded navigations when a newer redirect/client navigation is already active.
+        let trackedNavigation = (webView === activeEvalWebView && navigationContinuation != nil)
+            ? (pendingNavigation ?? targetSlot?.inFlightNavigation)
+            : targetSlot?.inFlightNavigation
+        if let trackedNavigation, let navigation, navigation !== trackedNavigation {
+            return
+        }
+
+        if let targetSlot {
+            targetSlot.inFlightNavigation = nil
+            targetSlot.currentPageKey = nil
+        }
         guard webView === activeEvalWebView, navigationContinuation != nil else {
             return
         }
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
-        }
-        // WebKit frame-load-interrupted (code 102) occurs during client/policy redirects.
-        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
-            return
-        }
-        // Ignore superseded navigations when a newer redirect/client navigation is already active.
-        if let pendingNavigation, let navigation, navigation !== pendingNavigation {
-            return
-        }
-        clearCurrentPageKey(for: webView)
         finishNavigation(with: .failure(BridgeError.navigationFailed(error.localizedDescription)))
     }
 }
@@ -1135,16 +1414,33 @@ public final class NativeReverseBridge: NSObject {
 
 extension NativeReverseBridge: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
+        if let targetSlot = slot(for: webView), let navigation {
+            targetSlot.inFlightNavigation = navigation
+        }
+        guard webView === activeEvalWebView else {
             return
         }
-        pendingNavigation = navigation
+        if navigationContinuation != nil {
+            if let navigation {
+                pendingNavigation = navigation
+            }
+            return
+        }
+        // A WAF challenge or redirect navigating the page mid-eval invalidates any in-flight
+        // callAsyncJavaScript promise; keep `currentPageKey` and track `inFlightNavigation` so
+        // evalInWebView's retry awaits the in-flight navigation instead of aborting it (#574).
+        if activeEvalContinuation != nil {
+            finishActiveEval(with: .failure(BridgeError.pageReloaded))
+        }
     }
 
     public func webView(
         _ webView: WKWebView,
         didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!
     ) {
+        if let targetSlot = slot(for: webView), let navigation {
+            targetSlot.inFlightNavigation = navigation
+        }
         guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
             return
         }
@@ -1152,6 +1448,9 @@ extension NativeReverseBridge: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let targetSlot = slot(for: webView), let navigation {
+            targetSlot.inFlightNavigation = navigation
+        }
         guard webView === activeEvalWebView, navigationContinuation != nil, let navigation else {
             return
         }
@@ -1159,6 +1458,11 @@ extension NativeReverseBridge: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let targetSlot = slot(for: webView) {
+            if targetSlot.inFlightNavigation == nil || navigation == nil || targetSlot.inFlightNavigation === navigation {
+                targetSlot.inFlightNavigation = nil
+            }
+        }
         guard webView === activeEvalWebView, navigationContinuation != nil else {
             return
         }
@@ -1181,7 +1485,10 @@ extension NativeReverseBridge: WKNavigationDelegate {
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        clearCurrentPageKey(for: webView)
+        if let targetSlot = slot(for: webView) {
+            targetSlot.inFlightNavigation = nil
+            targetSlot.currentPageKey = nil
+        }
         guard webView === activeEvalWebView else { return }
         finishNavigation(with: .failure(BridgeError.navigationFailed("WebContent process terminated")))
         finishActiveEval(with: .failure(BridgeError.navigationFailed("WebContent process terminated")))
@@ -1194,6 +1501,7 @@ private enum BridgeError: LocalizedError {
     case invalidURL(String)
     case navigationFailed(String)
     case scriptFailed(String)
+    case pageReloaded
     case timedOut
     case cancelled
 
@@ -1202,6 +1510,7 @@ private enum BridgeError: LocalizedError {
         case .invalidURL(let raw): return "页面地址无效：\(raw)"
         case .navigationFailed(let reason): return "页面打不开：\(reason)"
         case .scriptFailed(let reason): return reason
+        case .pageReloaded: return "页面正在跳转刷新"
         case .timedOut: return "网页脚本执行超时"
         case .cancelled: return "网页桥接已停止"
         }
@@ -1220,7 +1529,7 @@ private struct WebEvalRequest: Decodable {
 private struct WebEvalParams: Decodable {
     let url: String
     let js: String
-    let timeoutMs: Int64
+    let timeoutMs: Int64?
     let blank: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -1231,12 +1540,12 @@ private struct WebEvalParams: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = try c.decode(String.self, forKey: .url)
         js = try c.decode(String.self, forKey: .js)
-        timeoutMs = try c.decodeIfPresent(Int64.self, forKey: .timeoutMs) ?? 20_000
+        timeoutMs = try c.decodeIfPresent(Int64.self, forKey: .timeoutMs)
         blank = try c.decodeIfPresent(Bool.self, forKey: .blank) ?? false
     }
 }
 
-private struct BridgeCookie: Encodable {
+struct BridgeCookie: Encodable, Equatable, Sendable {
     let name: String
     let value: String
     let domain: String

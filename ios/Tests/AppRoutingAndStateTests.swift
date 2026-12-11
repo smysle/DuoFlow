@@ -10,6 +10,23 @@ fileprivate struct SendableExpectation: @unchecked Sendable {
     func fulfill() { expectation.fulfill() }
 }
 
+fileprivate final class RecordedFiltersBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [[String: String]] = []
+
+    func append(_ filter: [String: String]) {
+        lock.withLock {
+            values.append(filter)
+        }
+    }
+
+    var last: [String: String]? {
+        lock.withLock {
+            values.last
+        }
+    }
+}
+
 fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable {
     var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
     var playCallCount: Int = 0
@@ -35,6 +52,7 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     }
     var nextPlayResult: Result<PlaySession, Error>
     var feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
+    var interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)?
 
     init(
         nextPlayResult: Result<PlaySession, Error> = .failure(
@@ -86,7 +104,12 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         recordClosedSession(sessionId)
     }
     func reportProgress(_ report: ProgressReport) async throws {}
-    func interact(_ request: InteractRequest) async throws -> PlayActions { PlayActions() }
+    func interact(_ request: InteractRequest) async throws -> PlayActions {
+        if let interactHandler {
+            return try interactHandler(request)
+        }
+        return PlayActions()
+    }
     func danmaku(endpoint: String, segment: Int) async throws -> [DanmakuItem] { [] }
     func subtitleText(url: String) async throws -> String { "" }
     func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> { AsyncStream { $0.finish() } }
@@ -159,21 +182,23 @@ final class AppRoutingAndStateTests: XCTestCase {
         let queue = [vertical, landscape, liveRoom]
 
         let verticalDest = AppStore.resolveCardDestination(vertical, queue: queue, modeInfos: [])
-        if case .shortFeed(let cards, let idx, let req, let startSec)? = verticalDest {
+        if case .shortFeed(let cards, let idx, let req, let startSec, let paginationChannelId)? = verticalDest {
             XCTAssertEqual(cards.map(\.id), ["dy-v1", "dy-h1"])
             XCTAssertEqual(idx, 0)
             XCTAssertEqual(req?.id, "dy-v1")
             XCTAssertEqual(startSec, 18.0)
+            XCTAssertNil(paginationChannelId)
         } else {
             XCTFail("Expected vertical Douyin card to route to .shortFeed, got \(String(describing: verticalDest))")
         }
 
         let landscapeDest = AppStore.resolveCardDestination(landscape, queue: queue, modeInfos: [])
-        if case .shortFeed(let cards, let idx, let req, let startSec)? = landscapeDest {
+        if case .shortFeed(let cards, let idx, let req, let startSec, let paginationChannelId)? = landscapeDest {
             XCTAssertEqual(cards.map(\.id), ["dy-v1", "dy-h1"])
             XCTAssertEqual(idx, 1)
             XCTAssertEqual(req?.id, "dy-h1")
             XCTAssertEqual(startSec, 45.0)
+            XCTAssertNil(paginationChannelId)
         } else {
             XCTFail("Expected landscape Douyin card to route to .shortFeed, got \(String(describing: landscapeDest))")
         }
@@ -215,11 +240,12 @@ final class AppRoutingAndStateTests: XCTestCase {
             queue: [verticalResume, otherDrama],
             modeInfos: []
         )
-        if case .shortFeed(let cards, let idx, let req, let startSec)? = vResumeDest {
+        if case .shortFeed(let cards, let idx, let req, let startSec, let paginationChannelId)? = vResumeDest {
             XCTAssertEqual(cards, [verticalResume])
             XCTAssertEqual(idx, 0)
             XCTAssertEqual(req?.episodeIndex, 3)
             XCTAssertEqual(startSec, 25.0)
+            XCTAssertNil(paginationChannelId)
         } else {
             XCTFail("Expected vertical Hongguo resume to route to single-card .shortFeed, got \(String(describing: vResumeDest))")
         }
@@ -300,7 +326,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         }
 
         let shortDest = AppStore.resolveCardDestination(short1, queue: mixedQueue, modeInfos: [])
-        if case .shortFeed(let cards, let idx, let req, let startSec)? = shortDest {
+        if case .shortFeed(let cards, let idx, let req, let startSec, _)? = shortDest {
             XCTAssertEqual(cards.map(\.id), ["yt-s1", "yt-s2"])
             XCTAssertEqual(idx, 0)
             XCTAssertEqual(req?.id, "yt-s1")
@@ -382,7 +408,7 @@ final class AppRoutingAndStateTests: XCTestCase {
             isVertical: true
         )
 
-        if case .shortFeed(let cards, let idx, _, _)? = AppStore.resolveCardDestination(
+        if case .shortFeed(let cards, let idx, _, _, _)? = AppStore.resolveCardDestination(
             singleDongpian,
             queue: [singleDongpian, multiDongpian],
             modeInfos: []
@@ -709,12 +735,24 @@ final class AppRoutingAndStateTests: XCTestCase {
     // MARK: - 0.3.2 User Card Guard, Theme Luminance & Core URL Matching
 
     @MainActor
-    func testUserCardIsGuardedFromRoutingAndShowsToastOnOpen() {
+    func testUserCardRoutesToCreatorProfileForDouyinAndGuardsUnsupportedModes() {
         let idPrefixedUser = MediaCard(
             source: .douyin,
             id: "user:MS4wLjABAAAA1234",
             title: "抖音创作者",
             isVertical: true
+        )
+        let extraAuthorUser = MediaCard(
+            source: .douyin,
+            id: "u-fallback",
+            title: "抖音关注博主",
+            authorId: "MS4wLjABAAAA5678",
+            extra: ["kind": .string("user")]
+        )
+        let emptyAuthorDouyinUser = MediaCard(
+            source: .douyin,
+            id: "user:",
+            title: "无ID创作者"
         )
         let extraKindUser = MediaCard(
             source: .bili,
@@ -730,17 +768,42 @@ final class AppRoutingAndStateTests: XCTestCase {
         )
 
         XCTAssertTrue(idPrefixedUser.isUserCard)
+        XCTAssertEqual(idPrefixedUser.creatorAuthorId, "MS4wLjABAAAA1234")
+        XCTAssertTrue(idPrefixedUser.supportsCreatorProfile)
+
+        XCTAssertTrue(extraAuthorUser.isUserCard)
+        XCTAssertEqual(extraAuthorUser.creatorAuthorId, "MS4wLjABAAAA5678")
+        XCTAssertTrue(extraAuthorUser.supportsCreatorProfile)
+
+        XCTAssertTrue(emptyAuthorDouyinUser.isUserCard)
+        XCTAssertEqual(emptyAuthorDouyinUser.creatorAuthorId, "")
+        XCTAssertFalse(emptyAuthorDouyinUser.supportsCreatorProfile)
+
         XCTAssertTrue(extraKindUser.isUserCard)
+        XCTAssertFalse(extraKindUser.supportsCreatorProfile)
         XCTAssertFalse(normalVideo.isUserCard)
 
-        XCTAssertNil(AppStore.resolveCardDestination(idPrefixedUser, queue: [idPrefixedUser], modeInfos: []))
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(idPrefixedUser, queue: [idPrefixedUser], modeInfos: []),
+            .creator(idPrefixedUser)
+        )
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(extraAuthorUser, queue: [extraAuthorUser], modeInfos: []),
+            .creator(extraAuthorUser)
+        )
+        XCTAssertNil(AppStore.resolveCardDestination(emptyAuthorDouyinUser, queue: [emptyAuthorDouyinUser], modeInfos: []))
         XCTAssertNil(AppStore.resolveCardDestination(extraKindUser, queue: [extraKindUser], modeInfos: []))
         XCTAssertNotNil(AppStore.resolveCardDestination(normalVideo, queue: [normalVideo], modeInfos: []))
 
         let store = AppStore()
-        store.openCard(idPrefixedUser, queue: [idPrefixedUser])
+        // Unsupported user card (e.g. Bili UP) remains guarded and shows toast.
+        store.openCard(extraKindUser, queue: [extraKindUser])
         XCTAssertEqual(store.destination, .browse)
         XCTAssertEqual(store.toastState.message, "创作者主页功能敬请期待")
+
+        // Supported Douyin creator card opens CreatorProfileView directly.
+        store.openCard(idPrefixedUser, queue: [idPrefixedUser])
+        XCTAssertEqual(store.destination, .creator(idPrefixedUser))
     }
 
     func testDuoThemeOnAccentColorRespectsRelativeLuminance() {
@@ -849,7 +912,7 @@ final class AppRoutingAndStateTests: XCTestCase {
             queue: [otherVerticalCard],
             modeInfos: [pluginModeInfo]
         )
-        if case .shortFeed(let cards, let idx, _, _)? = pluginDest {
+        if case .shortFeed(let cards, let idx, _, _, _)? = pluginDest {
             XCTAssertEqual(cards, [tappedLandscapePluginCard])
             XCTAssertEqual(idx, 0)
         } else {
@@ -860,7 +923,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         let otherDouyin = MediaCard(source: .douyin, id: "dy-other", title: "其他抖音", isVertical: true)
         let tappedDouyin = MediaCard(source: .douyin, id: "dy-target", title: "目标抖音", totalEpisodes: 2, isVertical: true)
         let douyinDest = AppStore.resolveCardDestination(tappedDouyin, queue: [otherDouyin, tappedDouyin], modeInfos: [])
-        if case .shortFeed(let cards, let idx, _, _)? = douyinDest {
+        if case .shortFeed(let cards, let idx, _, _, _)? = douyinDest {
             XCTAssertEqual(cards, [tappedDouyin])
             XCTAssertEqual(idx, 0)
         } else {
@@ -871,7 +934,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         let otherShort = MediaCard(source: .youtube, id: "yt-s-other", title: "其他 Short", isVertical: true)
         let tappedShort = MediaCard(source: .youtube, id: "yt-s-target", title: "目标 Short", isVertical: true)
         let ytDest = AppStore.resolveCardDestination(tappedShort, queue: [otherShort], modeInfos: [])
-        if case .shortFeed(let cards, let idx, _, _)? = ytDest {
+        if case .shortFeed(let cards, let idx, _, _, _)? = ytDest {
             XCTAssertEqual(cards, [tappedShort])
             XCTAssertEqual(idx, 0)
         } else {
@@ -969,10 +1032,11 @@ final class AppRoutingAndStateTests: XCTestCase {
             lastRequest: PlayRequest(source: .douyin, id: "dy-1"),
             resumeSec: nil
         )
-        if case .shortFeed(let cards, let idx, let req, _) = inList {
+        if case .shortFeed(let cards, let idx, let req, _, let paginationChannelId) = inList {
             XCTAssertEqual(cards.map(\.id), ["dy-0", "dy-1", "dy-2"])
             XCTAssertEqual(idx, 1)
             XCTAssertNil(req)
+            XCTAssertNil(paginationChannelId)
         } else {
             XCTFail("Expected .shortFeed, got \(inList)")
         }
@@ -985,19 +1049,21 @@ final class AppRoutingAndStateTests: XCTestCase {
             savedRequest: nil,
             activeCard: c9,
             lastRequest: lastReq,
-            resumeSec: 12.5
+            resumeSec: 12.5,
+            paginationChannelId: "recommend"
         )
-        if case .shortFeed(let cards, let idx, let req, let startSec) = paginated {
+        if case .shortFeed(let cards, let idx, let req, let startSec, let paginationChannelId) = paginated {
             XCTAssertEqual(cards.map(\.id), ["dy-0", "dy-1", "dy-2", "dy-9"])
             XCTAssertEqual(idx, 3)
             XCTAssertNil(req)
             XCTAssertEqual(startSec, 12.5)
+            XCTAssertEqual(paginationChannelId, "recommend")
         } else {
             XCTFail("Expected .shortFeed, got \(paginated)")
         }
 
         // 3. Single-card episode-stepping short drama that advanced to next season:
-        //    must remain single-card `[drama2]` with explicit `lastRequest`.
+        //    must remain single-card `[drama2]` with explicit `lastRequest` and nil `paginationChannelId`.
         let drama1 = MediaCard(source: .hongguo, id: "hg-1", title: "第一季", totalEpisodes: 60, isVertical: true)
         let drama2 = MediaCard(source: .hongguo, id: "hg-2", title: "第二季", totalEpisodes: 50, isVertical: true)
         let savedDramaReq = PlayRequest(source: .hongguo, id: "hg-1", episodeIndex: 10)
@@ -1008,12 +1074,14 @@ final class AppRoutingAndStateTests: XCTestCase {
             savedRequest: savedDramaReq,
             activeCard: drama2,
             lastRequest: nextSeasonReq,
-            resumeSec: nil
+            resumeSec: nil,
+            paginationChannelId: "recommend"
         )
-        if case .shortFeed(let cards, let idx, let req, _) = singleDrama {
+        if case .shortFeed(let cards, let idx, let req, _, let paginationChannelId) = singleDrama {
             XCTAssertEqual(cards, [drama2])
             XCTAssertEqual(idx, 0)
             XCTAssertEqual(req, nextSeasonReq)
+            XCTAssertNil(paginationChannelId)
         } else {
             XCTFail("Expected .shortFeed, got \(singleDrama)")
         }
@@ -2119,5 +2187,467 @@ final class AppRoutingAndStateTests: XCTestCase {
         }
         XCTAssertTrue(DetailView.episodeGroupDescriptors(count: 0, reversed: false).isEmpty)
         XCTAssertTrue(DetailView.episodeSlice(episodes: episodes, groupOffset: 99, reversed: false).isEmpty)
+    }
+
+    // MARK: - 0.3.8 Douyin Personal Center, Creator Profile & Scoped Cache Invalidation
+
+    func testCreatorProfileCompactCountAndStatsFormatting() {
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(0), "")
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(-5), "")
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(842), "842")
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(12_400), "1.2万")
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(12_600), "1.3万")
+        XCTAssertEqual(CreatorProfileView.formatCompactCount(150_000_000), "1.5亿")
+
+        XCTAssertEqual(
+            CreatorProfileView.formatStats(followers: 25_000, liked: 120_000_000, works: 48),
+            "2.5万 粉丝 · 1.2亿 获赞 · 48 作品"
+        )
+        XCTAssertEqual(CreatorProfileView.formatStats(followers: 0, liked: 0, works: 12), "12 作品")
+        XCTAssertEqual(CreatorProfileView.formatStats(followers: 0, liked: 0, works: 0), "")
+    }
+
+    func testEmptyFeedStateInfoCoversDouyinMineAndBiliDynamicTabs() {
+        let followingDefault = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: [:], signedIn: true)
+        XCTAssertEqual(followingDefault.message, "还没有关注的创作者")
+        XCTAssertFalse(followingDefault.showFanqieLoginAction)
+
+        let followingExplicit = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "following"], signedIn: true)
+        XCTAssertEqual(followingExplicit.message, "还没有关注的创作者")
+
+        let likes = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "likes"], signedIn: true)
+        XCTAssertEqual(likes.message, "还没有喜欢的视频")
+
+        let collect = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "collect"], signedIn: true)
+        XCTAssertEqual(collect.message, "还没有收藏的视频")
+
+        let watchLater = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "watch_later"], signedIn: true)
+        XCTAssertEqual(watchLater.message, "稍后再看还是空的")
+
+        let posts = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "posts"], signedIn: true)
+        XCTAssertEqual(posts.message, "还没有发布作品")
+
+        let unknownTab = FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "future"], signedIn: true)
+        XCTAssertEqual(unknownTab.message, "这里还没有内容")
+
+        let biliDynAll = FeedGridView.emptyFeedStateInfo(mode: .bili, channelId: "dynamic", filter: [:], signedIn: true)
+        XCTAssertEqual(biliDynAll.message, "暂无关注 UP 主的新动态")
+
+        let biliDynVideo = FeedGridView.emptyFeedStateInfo(mode: .bili, channelId: "dynamic", filter: ["type": "video"], signedIn: true)
+        XCTAssertEqual(biliDynVideo.message, "暂无关注 UP 主的新视频")
+    }
+
+    @MainActor
+    func testFeedCacheInvalidateFeedIsScopedAndAppStoreInteractionsRefreshDouyinMine() async {
+        let stub = StubCoreClient()
+        stub.feedHandler = { mode, channel, _, _ in
+            FeedPage(items: [MediaCard(source: mode, id: "\(mode.id)-\(channel)-1", title: "Item")])
+        }
+
+        let store = AppStore()
+        await store.feedCache.loadFeed(mode: .douyin, channelId: "mine", filter: [:], client: stub, keepExistingOnRefresh: false)
+        await store.feedCache.loadFeed(mode: .douyin, channelId: "recommend", filter: [:], client: stub, keepExistingOnRefresh: false)
+        await store.feedCache.loadFeed(mode: .bili, channelId: "discover", filter: [:], client: stub, keepExistingOnRefresh: false)
+
+        XCTAssertNotNil(store.feedCache.feedState(mode: .douyin, channelId: "mine").page)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .bili, channelId: "discover").page)
+
+        let epochBefore = store.feedCache.invalidationEpoch
+        // Douyin follow/like/collect only invalidates `douyin/mine`, keeping `douyin/recommend` and `bili/discover`.
+        store.handlePlaybackInteraction(source: .douyin, action: .like)
+        XCTAssertNil(store.feedCache.feedState(mode: .douyin, channelId: "mine").page)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .bili, channelId: "discover").page)
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+
+        // Reload `douyin/mine` and verify CreatorProfile follow toggle also invalidates only `douyin/mine`.
+        await store.feedCache.loadFeed(mode: .douyin, channelId: "mine", filter: [:], client: stub, keepExistingOnRefresh: false)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .douyin, channelId: "mine").page)
+        store.handleCreatorFollowChanged(for: .douyin)
+        XCTAssertNil(store.feedCache.feedState(mode: .douyin, channelId: "mine").page)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page)
+
+        // Non-matching interaction (e.g. bili like) does not invalidate `douyin/recommend` or `bili/discover`.
+        let epochAfterFollow = store.feedCache.invalidationEpoch
+        store.handlePlaybackInteraction(source: .bili, action: .like)
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochAfterFollow)
+        XCTAssertNotNil(store.feedCache.feedState(mode: .bili, channelId: "discover").page)
+    }
+
+    @MainActor
+    func testFeedCacheInvalidateFeedPreservesActiveFilterAndSkipsAbsentKey() async {
+        let stub = StubCoreClient()
+        let recordedFilters = RecordedFiltersBox()
+        stub.feedHandler = { mode, channel, _, filter in
+            recordedFilters.append(filter)
+            return FeedPage(items: [MediaCard(source: mode, id: "\(mode.id)-\(channel)-1", title: "Item")])
+        }
+
+        let cache = FeedCacheStore()
+        // Absent key must NOT bump invalidationEpoch.
+        let initialEpoch = cache.invalidationEpoch
+        cache.invalidateFeed(mode: .douyin, channelId: "mine")
+        XCTAssertEqual(cache.invalidationEpoch, initialEpoch)
+        XCTAssertNil(cache.feeds["douyin/mine"])
+
+        // Load `douyin/mine` on the `likes` sub-tab.
+        await cache.setFilter(mode: .douyin, channelId: "mine", filterKey: "tab", value: "likes", client: stub)
+        XCTAssertEqual(cache.feedState(mode: .douyin, channelId: "mine").filter, ["tab": "likes"])
+        XCTAssertNotNil(cache.feedState(mode: .douyin, channelId: "mine").page)
+
+        // Invalidating `douyin/mine` drops the cached page, bumps epoch once, and preserves `["tab": "likes"]`.
+        let epochBefore = cache.invalidationEpoch
+        cache.invalidateFeed(mode: .douyin, channelId: "mine")
+        XCTAssertEqual(cache.invalidationEpoch, epochBefore + 1)
+        let invalidated = cache.feedState(mode: .douyin, channelId: "mine")
+        XCTAssertNil(invalidated.page)
+        XCTAssertEqual(invalidated.filter, ["tab": "likes"])
+
+        // Redundant invalidation while already cleared must NOT bump epoch again.
+        cache.invalidateFeed(mode: .douyin, channelId: "mine")
+        XCTAssertEqual(cache.invalidationEpoch, epochBefore + 1)
+
+        // Subsequent `ensureFeed` re-fetches using the preserved `["tab": "likes"]` filter.
+        await cache.ensureFeed(mode: .douyin, channelId: "mine", client: stub)
+        XCTAssertEqual(recordedFilters.last, ["tab": "likes"])
+        XCTAssertNotNil(cache.feedState(mode: .douyin, channelId: "mine").page)
+    }
+
+    @MainActor
+    func testFeedCacheHandlesURLErrorCancelledWithoutBogusError() async {
+        let stub = StubCoreClient()
+        let cache = FeedCacheStore()
+
+        // 1. `loadFeed` cancellation via `URLError(.cancelled)` clears `isLoading` without setting `error`.
+        stub.feedHandler = { _, _, _, _ in
+            throw URLError(.cancelled)
+        }
+        await cache.loadFeed(mode: .douyin, channelId: "author:sec-cancel", filter: [:], client: stub, keepExistingOnRefresh: false)
+        let afterCancelledInitial = cache.feedState(mode: .douyin, channelId: "author:sec-cancel")
+        XCTAssertFalse(afterCancelledInitial.isLoading)
+        XCTAssertNil(afterCancelledInitial.error)
+
+        // 2. Load page 1, then cancel `loadMore` via `URLError(.cancelled)` -> clears `isLoadingMore` & cursor without `loadMoreError`.
+        let work1 = MediaCard(source: .douyin, id: "aweme-1", title: "作品1", isVertical: true)
+        let work2 = MediaCard(source: .douyin, id: "aweme-2", title: "作品2", isVertical: true)
+        stub.feedHandler = { _, _, cursor, _ in
+            if cursor.isEmpty {
+                return FeedPage(items: [work1], nextCursor: "cursor-2", hasMore: true)
+            }
+            throw URLError(.cancelled)
+        }
+        await cache.loadFeed(mode: .douyin, channelId: "author:sec-cancel", filter: [:], client: stub, keepExistingOnRefresh: false)
+        await cache.loadMore(mode: .douyin, channelId: "author:sec-cancel", client: stub)
+        let afterCancelledMore = cache.feedState(mode: .douyin, channelId: "author:sec-cancel")
+        XCTAssertFalse(afterCancelledMore.isLoadingMore)
+        XCTAssertNil(afterCancelledMore.loadMoreError)
+        XCTAssertEqual(afterCancelledMore.page?.items.map(\.id), ["aweme-1"])
+
+        // Retry same cursor succeeds once transient cancellation passes.
+        stub.feedHandler = { _, _, cursor, _ in
+            XCTAssertEqual(cursor, "cursor-2")
+            return FeedPage(items: [work2], nextCursor: "", hasMore: false)
+        }
+        await cache.loadMore(mode: .douyin, channelId: "author:sec-cancel", client: stub)
+        XCTAssertEqual(cache.feedState(mode: .douyin, channelId: "author:sec-cancel").page?.items.map(\.id), ["aweme-1", "aweme-2"])
+    }
+
+    @MainActor
+    func testFeedCacheUpdateCreatorFollowStateUpdatesHeroInPlaceWithoutDiscardingItems() async {
+        let stub = StubCoreClient()
+        let hero = MediaCard(
+            source: .douyin,
+            id: "user:sec-abc",
+            title: "测试博主",
+            authorId: "sec-abc",
+            extra: ["canFollow": .bool(true), "followed": .bool(false)]
+        )
+        let w1 = MediaCard(source: .douyin, id: "w-1", title: "作品1", isVertical: true)
+        let w2 = MediaCard(source: .douyin, id: "w-2", title: "作品2", isVertical: true)
+        stub.feedHandler = { _, _, _, _ in
+            FeedPage(hero: hero, items: [w1, w2], nextCursor: "c-next", hasMore: true)
+        }
+
+        let cache = FeedCacheStore()
+        await cache.loadFeed(mode: .douyin, channelId: "author:sec-abc", filter: [:], client: stub, keepExistingOnRefresh: false)
+        let epochBefore = cache.invalidationEpoch
+
+        cache.updateCreatorFollowState(mode: .douyin, authorId: "sec-abc", followed: true)
+        let updated = cache.feedState(mode: .douyin, channelId: "author:sec-abc")
+        XCTAssertEqual(updated.page?.hero?.extra["followed"], .bool(true))
+        XCTAssertEqual(updated.page?.items.map(\.id), ["w-1", "w-2"])
+        XCTAssertEqual(updated.page?.nextCursor, "c-next")
+        XCTAssertEqual(updated.page?.hasMore, true)
+        XCTAssertEqual(cache.invalidationEpoch, epochBefore)
+
+        cache.updateCreatorFollowState(mode: .douyin, authorId: "sec-abc", followed: false)
+        XCTAssertEqual(cache.feedState(mode: .douyin, channelId: "author:sec-abc").page?.hero?.extra["followed"], .bool(false))
+        XCTAssertEqual(cache.feedState(mode: .douyin, channelId: "author:sec-abc").page?.items.map(\.id), ["w-1", "w-2"])
+    }
+
+    @MainActor
+    func testScopedPaginationChannelIdPreservedAcrossResolveOpenLaunchAndPiPRestore() {
+        let w1 = MediaCard(source: .douyin, id: "dy-w1", title: "作品1", isVertical: true)
+        let w2 = MediaCard(source: .douyin, id: "dy-w2", title: "作品2", isVertical: true)
+
+        // Creator profile channel ID preserved in resolveCardDestination & openCard.
+        let creatorDest = AppStore.resolveCardDestination(
+            w1,
+            queue: [w1, w2],
+            modeInfos: [],
+            paginationChannelId: "author:sec-creator-1"
+        )
+        if case .shortFeed(let cards, let idx, let req, _, let channelId)? = creatorDest {
+            XCTAssertEqual(cards.map(\.id), ["dy-w1", "dy-w2"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertNil(req)
+            XCTAssertEqual(channelId, "author:sec-creator-1")
+        } else {
+            XCTFail("Expected .shortFeed with author paginationChannelId, got \(String(describing: creatorDest))")
+        }
+
+        // Discover channel ID vs nil (Search/History/Detail).
+        let discoverDest = AppStore.resolveCardDestination(
+            w2,
+            queue: [w1, w2],
+            modeInfos: [],
+            paginationChannelId: "recommend"
+        )
+        if case .shortFeed(_, let idx, _, _, let channelId)? = discoverDest {
+            XCTAssertEqual(idx, 1)
+            XCTAssertEqual(channelId, "recommend")
+        } else {
+            XCTFail("Expected .shortFeed with recommend paginationChannelId")
+        }
+
+        let searchDest = AppStore.resolveCardDestination(w1, queue: [w1, w2], modeInfos: [])
+        if case .shortFeed(_, _, _, _, let channelId)? = searchDest {
+            XCTAssertNil(channelId)
+        } else {
+            XCTFail("Expected .shortFeed with nil paginationChannelId")
+        }
+
+        // Hongguo single-drama resume never inherits paginationChannelId.
+        let hgResume = MediaCard(source: .hongguo, id: "hg-r1", title: "短剧", progressSec: 30, episode: 2, totalEpisodes: 60, isVertical: true)
+        let hgDest = AppStore.resolveCardDestination(hgResume, queue: [hgResume], modeInfos: [], paginationChannelId: "track")
+        if case .shortFeed(_, _, _, _, let channelId)? = hgDest {
+            XCTAssertNil(channelId)
+        } else {
+            XCTFail("Expected .shortFeed with nil paginationChannelId for Hongguo resume")
+        }
+
+        // `AppStore.openCard` & `launchShortFeed` forward `paginationChannelId`.
+        let store = AppStore()
+        store.openCard(w1, queue: [w1, w2], paginationChannelId: "author:sec-creator-1")
+        if case .shortFeed(_, _, _, _, let channelId) = store.destination {
+            XCTAssertEqual(channelId, "author:sec-creator-1")
+        } else {
+            XCTFail("Expected store.destination .shortFeed with author paginationChannelId")
+        }
+
+        store.launchShortFeed(cards: [w1, w2], startIndex: 0, paginationChannelId: "recommend")
+        if case .shortFeed(_, _, _, _, let channelId) = store.destination {
+            XCTAssertEqual(channelId, "recommend")
+        } else {
+            XCTFail("Expected store.destination .shortFeed with recommend paginationChannelId")
+        }
+
+        // PiP restore preserves creator `author:...` paginationChannelId.
+        let restoredCreator = AppStore.resolveRestoredShortFeed(
+            savedCards: [w1, w2],
+            savedStartIndex: 0,
+            savedRequest: nil,
+            activeCard: w2,
+            lastRequest: PlayRequest(source: .douyin, id: "dy-w2"),
+            resumeSec: nil,
+            paginationChannelId: "author:sec-creator-1"
+        )
+        if case .shortFeed(let cards, let idx, let req, _, let channelId) = restoredCreator {
+            XCTAssertEqual(cards.map(\.id), ["dy-w1", "dy-w2"])
+            XCTAssertEqual(idx, 1)
+            XCTAssertNil(req)
+            XCTAssertEqual(channelId, "author:sec-creator-1")
+        } else {
+            XCTFail("Expected restored .shortFeed with author paginationChannelId")
+        }
+    }
+
+    @MainActor
+    func testPlaybackFollowUpdatesCachedCreatorHeroAndPreservesDouyinMineFilter() async {
+        let stub = StubCoreClient()
+        let authorId = "sec-follow-sync"
+        let hero = MediaCard(
+            source: .douyin,
+            id: "user:\(authorId)",
+            title: "同步测试博主",
+            authorId: authorId,
+            extra: ["canFollow": .bool(true), "followed": .bool(false)]
+        )
+        let w1 = MediaCard(source: .douyin, id: "aweme-sync-1", title: "视频1", isVertical: true)
+        let w2 = MediaCard(source: .douyin, id: "aweme-sync-2", title: "视频2", isVertical: true)
+        stub.feedHandler = { _, channel, _, _ in
+            if channel == "author:\(authorId)" {
+                return FeedPage(hero: hero, items: [w1, w2], nextCursor: "c1", hasMore: true)
+            }
+            return FeedPage(items: [w1])
+        }
+        stub.nextPlaySession = PlaySession(
+            sessionId: "sess-dy-follow",
+            source: .douyin,
+            id: "aweme-sync-1",
+            title: "视频1",
+            authorId: authorId,
+            streamUrl: "http://127.0.0.1:1/v.mp4",
+            streamType: "progressive",
+            actions: PlayActions(canFollow: true, followed: false)
+        )
+        stub.interactHandler = { req in
+            XCTAssertEqual(req.authorId, authorId)
+            return PlayActions(canFollow: true, followed: req.on)
+        }
+
+        let store = AppStore()
+        let controller = PlaybackController(client: stub, imageLoader: nil)
+        controller.onDidInteract = { [weak store] source, action, resolvedAuthorId, followed in
+            store?.handlePlaybackInteraction(
+                source: source,
+                action: action,
+                authorId: resolvedAuthorId,
+                followed: followed
+            )
+        }
+
+        // Populate both `douyin/mine` (with active `likes` filter) and `douyin/author:<id>`.
+        await store.feedCache.setFilter(mode: .douyin, channelId: "mine", filterKey: "tab", value: "likes", client: stub)
+        await store.feedCache.loadFeed(mode: .douyin, channelId: "author:\(authorId)", filter: [:], client: stub, keepExistingOnRefresh: false)
+        let epochBefore = store.feedCache.invalidationEpoch
+
+        // Card has empty `authorId` so `PlaybackController` falls back to `session.authorId`.
+        await controller.play(card: w1, request: PlayRequest(source: .douyin, id: w1.id), settings: CoreSettings(), autoPlay: false)
+        await controller.toggleInteraction(.follow)
+
+        let authorState = store.feedCache.feedState(mode: .douyin, channelId: "author:\(authorId)")
+        XCTAssertEqual(authorState.page?.hero?.extra["followed"], .bool(true))
+        XCTAssertEqual(authorState.page?.items.map(\.id), ["aweme-sync-1", "aweme-sync-2"])
+
+        let mineState = store.feedCache.feedState(mode: .douyin, channelId: "mine")
+        XCTAssertNil(mineState.page)
+        XCTAssertEqual(mineState.filter, ["tab": "likes"])
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+
+        // Direct unfollow when `douyin/mine` is already invalidated updates cached author hero without extra epoch bump.
+        store.handlePlaybackInteraction(source: .douyin, action: .follow, authorId: authorId, followed: false)
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "author:\(authorId)").page?.hero?.extra["followed"], .bool(false))
+        XCTAssertEqual(store.feedCache.invalidationEpoch, epochBefore + 1)
+
+        controller.stop()
+    }
+
+    func testCreatorProfileDisplayNameAndMajorityVoteGridAspect() {
+        XCTAssertEqual(
+            CreatorProfileView.resolveDisplayName(heroTitle: "主页昵称", cardTitle: "卡片名", cardAuthor: "作者名"),
+            "主页昵称"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveDisplayName(heroTitle: "  ", cardTitle: "卡片名", cardAuthor: "作者名"),
+            "卡片名"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveDisplayName(heroTitle: nil, cardTitle: "", cardAuthor: "作者名"),
+            "作者名"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveDisplayName(heroTitle: nil, cardTitle: " ", cardAuthor: ""),
+            "创作者"
+        )
+
+        // Single pinned 16:9 clip among predominantly 9:16 vertical works keeps vertical grid aspect.
+        let pinnedLandscape = MediaCard(source: .douyin, id: "pin-h", title: "置顶横屏", aspect: "16:9", isVertical: false)
+        let v1 = MediaCard(source: .douyin, id: "v1", title: "竖屏1", aspect: "9:16", isVertical: true)
+        let v2 = MediaCard(source: .douyin, id: "v2", title: "竖屏2", aspect: "9:16", isVertical: true)
+        let v3 = MediaCard(source: .douyin, id: "v3", title: "竖屏3", aspect: "9:16", isVertical: true)
+        XCTAssertEqual(
+            CreatorProfileView.resolveGridAspect(for: [pinnedLandscape, v1, v2, v3], fallbackSource: .douyin),
+            "9:16"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveGridAspect(for: [pinnedLandscape], fallbackSource: .douyin),
+            "16:9"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveGridAspect(for: [], fallbackSource: .douyin),
+            "9:16"
+        )
+        XCTAssertEqual(
+            CreatorProfileView.resolveGridAspect(for: [], fallbackSource: .bili),
+            "16:9"
+        )
+    }
+
+    @MainActor
+    func testFeedCacheScopedInvalidationTokensIsolateUnrelatedFeedsAndChannels() async {
+        let stub = StubCoreClient()
+        stub.feedHandler = { mode, channel, _, _ in
+            FeedPage(items: [MediaCard(source: mode, id: "\(mode.id)-\(channel)-1", title: "Item")])
+        }
+
+        let cache = FeedCacheStore()
+        await cache.loadFeed(mode: .douyin, channelId: "mine", filter: ["tab": "likes"], client: stub, keepExistingOnRefresh: false)
+        await cache.loadFeed(mode: .douyin, channelId: "author:sec-1", filter: [:], client: stub, keepExistingOnRefresh: false)
+        await cache.loadFeed(mode: .douyin, channelId: "recommend", filter: [:], client: stub, keepExistingOnRefresh: false)
+        await cache.loadFeed(mode: .bili, channelId: "discover", filter: [:], client: stub, keepExistingOnRefresh: false)
+
+        let mineBefore = cache.feedInvalidationToken(for: .douyin, channelId: "mine")
+        let authorBefore = cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1")
+        let recommendBefore = cache.feedInvalidationToken(for: .douyin, channelId: "recommend")
+        let biliBefore = cache.feedInvalidationToken(for: .bili, channelId: "discover")
+        let douyinChBefore = cache.channelInvalidationToken(for: .douyin)
+        let biliChBefore = cache.channelInvalidationToken(for: .bili)
+
+        // 1. Single-feed invalidation advances ONLY `douyin/mine`, leaving author/recommend/bili/channels untouched.
+        cache.invalidateFeed(mode: .douyin, channelId: "mine")
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "mine"), mineBefore)
+        XCTAssertEqual(cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1"), authorBefore)
+        XCTAssertEqual(cache.feedInvalidationToken(for: .douyin, channelId: "recommend"), recommendBefore)
+        XCTAssertEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliBefore)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .douyin), douyinChBefore)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
+
+        // 2. `trimMemory(keepingActiveKey:)` advances evicted feeds only, keeping the active feed and channels stable.
+        let mineAfterInv = cache.feedInvalidationToken(for: .douyin, channelId: "mine")
+        cache.trimMemory(keepingActiveKey: cache.feedKey(mode: .douyin, channelId: "author:sec-1"))
+        XCTAssertEqual(cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1"), authorBefore)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "recommend"), recommendBefore)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliBefore)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "mine"), mineAfterInv)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .douyin), douyinChBefore)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
+
+        // 3. `invalidate(mode: .douyin)` advances Douyin channel + all Douyin feed tokens, leaving Bili untouched.
+        let biliAfterTrim = cache.feedInvalidationToken(for: .bili, channelId: "discover")
+        cache.invalidate(mode: .douyin)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1"), authorBefore)
+        XCTAssertNotEqual(cache.channelInvalidationToken(for: .douyin), douyinChBefore)
+        XCTAssertEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliAfterTrim)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
+
+        // 4. `trimMemory()` full-clear advances all feed tokens without disturbing channel tokens.
+        let authorAfterMode = cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1")
+        let douyinChAfterMode = cache.channelInvalidationToken(for: .douyin)
+        cache.trimMemory()
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1"), authorAfterMode)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliAfterTrim)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .douyin), douyinChAfterMode)
+        XCTAssertEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
+
+        // 5. `invalidateAll()` advances both channel and feed tokens across all modes.
+        let authorAfterFullTrim = cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1")
+        let biliAfterFullTrim = cache.feedInvalidationToken(for: .bili, channelId: "discover")
+        cache.invalidateAll()
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .douyin, channelId: "author:sec-1"), authorAfterFullTrim)
+        XCTAssertNotEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliAfterFullTrim)
+        XCTAssertNotEqual(cache.channelInvalidationToken(for: .douyin), douyinChAfterMode)
+        XCTAssertNotEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
     }
 }

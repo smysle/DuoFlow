@@ -562,6 +562,7 @@ func (h *hgApp) toggleTrackGroupExpanded(tab int, groupKey string) {
 	} else {
 		h.trackExpanded[k] = true
 	}
+	h.trackExpandedRev++
 }
 
 // hgTrackLayoutToggle renders the 列表 / 瀑布流 segmented toggle shared by
@@ -593,6 +594,8 @@ func (a *app) hgTrackLayoutToggle(c *ui.Context, h *hgApp) {
 		}
 		if opt("hg-track-layout-waterfall", "瀑布流", "瀑布流视图", iconTrackWaterfall, waterfall) {
 			a.setHGTrackWaterfall(true)
+			h.trackWaterfallList = ui.ListState{}
+			h.resWaterfallList = ui.ListState{}
 		}
 	})
 }
@@ -1030,43 +1033,102 @@ func hgDistributeMasonry(n, cols int, gap float32, estimate func(i int) float32)
 	return buckets
 }
 
-// hgTrackWaterfallView renders 我的追剧 or 最近观看 as a multi-column masonry
-// waterfall with poster cards and inline expandable season lists.
+// hgWaterfallSlabSize returns the number of items grouped into one virtualized
+// masonry slab for ui.List. Using a small multiple of cols keeps slab bottoms
+// even while bounding per-frame widget and cover-decode work on large lists (#570).
+func hgWaterfallSlabSize(cols int) int {
+	if cols < 1 {
+		cols = 1
+	}
+	if cols >= 6 {
+		return cols * 2
+	}
+	return cols * 3
+}
+
+// hgBuildWaterfallSlabs splits 0..n-1 into masonry slabs of hgWaterfallSlabSize(cols)
+// items so ui.List can virtualize arbitrarily large waterfall collections.
+func hgBuildWaterfallSlabs(n, cols int, gap float32, estimate func(i int) float32) []hgWaterfallSlab {
+	if n <= 0 {
+		return nil
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	slabSize := hgWaterfallSlabSize(cols)
+	slabs := make([]hgWaterfallSlab, 0, (n+slabSize-1)/slabSize)
+	for start := 0; start < n; start += slabSize {
+		end := min(start+slabSize, n)
+		rel := hgDistributeMasonry(end-start, cols, gap, func(i int) float32 {
+			return estimate(start + i)
+		})
+		for col := range rel {
+			for k := range rel[col] {
+				rel[col][k] += start
+			}
+		}
+		slabs = append(slabs, hgWaterfallSlab{buckets: rel})
+	}
+	return slabs
+}
+
+// hgTrackWaterfallView renders 我的追剧 or 最近观看 as a virtualized multi-column
+// masonry waterfall with poster cards and inline expandable season lists.
 func (a *app) hgTrackWaterfallView(c *ui.Context, h *hgApp, tab int, groups []hgSeasonGroup[hgTrackEntry], showSource bool) {
 	cols, colW, gap := a.hgTrackWaterfallMetrics(c)
 	posterH := colW * 4.0 / 3.0
 	dense := a.hgDenseGrid
 	au := &h.auth
-
-	buckets := hgDistributeMasonry(len(groups), cols, gap, func(i int) float32 {
-		g := groups[i]
-		est := posterH + onOff(dense, float32(96), 116)
-		if len([]rune(g.BaseTitle)) > 11 {
-			est += 18
+	cache := &h.trackCache
+	slabKey := hgWaterfallSlabKey{
+		version:     cache.watch,
+		tab:         tab,
+		filter:      h.trackFilter,
+		cols:        cols,
+		colW:        int(colW + 0.5),
+		dense:       dense,
+		expandedRev: h.trackExpandedRev,
+		count:       len(groups),
+	}
+	if cache.trackWFKey != slabKey || len(cache.trackWFSlabs) == 0 {
+		if cache.trackWFKey.cols != 0 && (cache.trackWFKey.cols != cols || cache.trackWFKey.dense != dense) {
+			h.trackWaterfallList = ui.ListState{}
 		}
-		if au.signedIn && g.Primary.Item.InLocal && !g.Primary.Item.InCloud {
-			est += 22
-		}
-		if g.MultiSeason() && h.isTrackGroupExpanded(tab, g.Key) {
-			est += 18 + float32(len(g.Members))*64
-		}
-		return est
-	})
-
-	ui.Scroll(c.Key(fmt.Sprintf("hg-track-wf:%d:%d:%d", tab, h.trackSourceFilter, h.trackFilter))).Grow(1).Padding(6, 24+barGutter, 20, 24).Children(func() {
-		ui.Row(c.Key("hg-track-wf-cols")).FillWidth().Gap(gap).AlignItems(ui.Start).Children(func() {
+		cache.trackWFSlabs = hgBuildWaterfallSlabs(len(groups), cols, gap, func(i int) float32 {
+			g := groups[i]
+			est := posterH + onOff(dense, float32(96), 116)
+			if len([]rune(g.BaseTitle)) > 11 {
+				est += 18
+			}
+			if au.signedIn && g.Primary.Item.InLocal && !g.Primary.Item.InCloud {
+				est += 22
+			}
+			if g.MultiSeason() && h.isTrackGroupExpanded(tab, g.Key) {
+				est += 18 + float32(len(g.Members))*64
+			}
+			return est
+		})
+		cache.trackWFKey = slabKey
+	}
+	slabs := cache.trackWFSlabs
+	now := time.Now()
+	h.trackWaterfallList.KeepOffset = true
+	h.trackWaterfallList.Key = func(row int) any { return row }
+	ui.List(c.Key(fmt.Sprintf("hg-track-wf:%d:%d:%d:%t", tab, h.trackSourceFilter, h.trackFilter, dense)), &h.trackWaterfallList, len(slabs), func(row int) {
+		slab := slabs[row]
+		ui.Row(c.Key(fmt.Sprintf("hg-track-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {
 			for colIdx := range cols {
 				ui.Column(c.Key(fmt.Sprintf("wf-col:%d", colIdx))).Grow(1).Basis(0).MinWidth(0).Gap(gap).Children(func() {
-					for _, idx := range buckets[colIdx] {
-						a.hgTrackWaterfallCard(c, h, tab, groups[idx], dense, showSource)
+					for _, idx := range slab.buckets[colIdx] {
+						a.hgTrackWaterfallCard(c, h, tab, groups[idx], dense, showSource, now)
 					}
 				})
 			}
 		})
-	})
+	}).Grow(1).Padding(6, 0, 20, 0)
 }
 
-func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonGroup[hgTrackEntry], dense, showSource bool) {
+func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonGroup[hgTrackEntry], dense, showSource bool, now time.Time) {
 	au := &h.auth
 	primary := g.Primary.Item
 	ps := primary.series()
@@ -1133,7 +1195,7 @@ func (a *app) hgTrackWaterfallCard(c *ui.Context, h *hgApp, tab int, g hgSeasonG
 				a.hgOpenDetail(ps)
 			}
 
-			when := ago(primary.UpdatedAt, time.Now())
+			when := ago(primary.UpdatedAt, now)
 			if primary.EpisodeCount > 0 || onlyHere || (!dense && when != "") {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 					if primary.EpisodeCount > 0 {
@@ -1272,38 +1334,57 @@ func (a *app) hgTrackWaterfallSeasonItem(c *ui.Context, h *hgApp, tab int, m hgS
 	})
 }
 
-// hgResWaterfallView renders 我的预约 as a multi-column masonry waterfall.
+// hgResWaterfallView renders 我的预约 as a virtualized multi-column masonry waterfall.
 func (a *app) hgResWaterfallView(c *ui.Context, h *hgApp, groups []hgSeasonGroup[hgReservation]) {
 	cols, colW, gap := a.hgTrackWaterfallMetrics(c)
 	posterH := colW * 4.0 / 3.0
 	dense := a.hgDenseGrid
-
-	buckets := hgDistributeMasonry(len(groups), cols, gap, func(i int) float32 {
-		g := groups[i]
-		est := posterH + onOff(dense, float32(94), 112)
-		if len([]rune(g.BaseTitle)) > 11 {
-			est += 18
+	cache := &h.trackCache
+	slabKey := hgWaterfallSlabKey{
+		version:     cache.reservations,
+		tab:         2,
+		filter:      h.resFilter,
+		cols:        cols,
+		colW:        int(colW + 0.5),
+		dense:       dense,
+		expandedRev: h.trackExpandedRev,
+		count:       len(groups),
+	}
+	if cache.resWFKey != slabKey || len(cache.resWFSlabs) == 0 {
+		if cache.resWFKey.cols != 0 && (cache.resWFKey.cols != cols || cache.resWFKey.dense != dense) {
+			h.resWaterfallList = ui.ListState{}
 		}
-		if !g.Primary.Item.Online && g.Primary.Item.When != "" {
-			est += 18
-		}
-		if g.MultiSeason() && h.isTrackGroupExpanded(2, g.Key) {
-			est += 18 + float32(len(g.Members))*64
-		}
-		return est
-	})
-
-	ui.Scroll(c.Key(fmt.Sprintf("hg-res-wf:%d", h.resFilter))).Grow(1).Padding(6, 24+barGutter, 20, 24).Children(func() {
-		ui.Row(c.Key("hg-res-wf-cols")).FillWidth().Gap(gap).AlignItems(ui.Start).Children(func() {
+		cache.resWFSlabs = hgBuildWaterfallSlabs(len(groups), cols, gap, func(i int) float32 {
+			g := groups[i]
+			est := posterH + onOff(dense, float32(94), 112)
+			if len([]rune(g.BaseTitle)) > 11 {
+				est += 18
+			}
+			if !g.Primary.Item.Online && g.Primary.Item.When != "" {
+				est += 18
+			}
+			if g.MultiSeason() && h.isTrackGroupExpanded(2, g.Key) {
+				est += 18 + float32(len(g.Members))*64
+			}
+			return est
+		})
+		cache.resWFKey = slabKey
+	}
+	slabs := cache.resWFSlabs
+	h.resWaterfallList.KeepOffset = true
+	h.resWaterfallList.Key = func(row int) any { return row }
+	ui.List(c.Key(fmt.Sprintf("hg-res-wf:%d:%t", h.resFilter, dense)), &h.resWaterfallList, len(slabs), func(row int) {
+		slab := slabs[row]
+		ui.Row(c.Key(fmt.Sprintf("hg-res-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {
 			for colIdx := range cols {
 				ui.Column(c.Key(fmt.Sprintf("res-wf-col:%d", colIdx))).Grow(1).Basis(0).MinWidth(0).Gap(gap).Children(func() {
-					for _, idx := range buckets[colIdx] {
+					for _, idx := range slab.buckets[colIdx] {
 						a.hgResWaterfallCard(c, h, groups[idx], dense)
 					}
 				})
 			}
 		})
-	})
+	}).Grow(1).Padding(6, 0, 20, 0)
 }
 
 func (a *app) hgResWaterfallCard(c *ui.Context, h *hgApp, g hgSeasonGroup[hgReservation], dense bool) {

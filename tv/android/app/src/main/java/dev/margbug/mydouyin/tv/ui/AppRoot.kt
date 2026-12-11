@@ -672,6 +672,9 @@ private fun PhoneRemoteModal(vm: AppViewModel) {
 private fun LoginModal(vm: AppViewModel) {
     val login = vm.login ?: return
     val isTv = LocalIsTv.current
+    val readyQr = (login.start as? Load.Ready)?.value
+    val code = readyQr?.let { it.qrUrl.ifEmpty { it.verificationUrl } }.orEmpty()
+    val showFallbacks = login.retry || login.start is Load.Failed || (readyQr != null && code.isEmpty())
     ModalFrame("扫码登录 ${vm.modeInfo(login.mode).label}", vm::closeLogin) {
         when (val s = login.start) {
             Load.Loading -> Text("正在获取二维码…", color = TvColors.textDim)
@@ -679,8 +682,16 @@ private fun LoginModal(vm: AppViewModel) {
             is Load.Ready -> {
                 val q = s.value
                 Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val code = q.qrUrl.ifEmpty { q.verificationUrl }
-                    if (code.isNotEmpty() && !login.retry) QrCode(code, 220.dp)
+                    if (code.isNotEmpty() && !login.retry) {
+                        QrCode(code, 220.dp)
+                    } else if (!login.retry) {
+                        Box(
+                            Modifier.size(220.dp).background(TvColors.surfaceHigh, RoundedCornerShape(12.dp)).padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("正在加载二维码…", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                        }
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(300.dp)) {
                         if (q.userCode.isNotEmpty()) {
                             Text("设备码", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
@@ -688,13 +699,33 @@ private fun LoginModal(vm: AppViewModel) {
                             if (q.verificationUrl.isNotEmpty()) Text(q.verificationUrl, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
                         }
                         Text(q.hint.ifEmpty { "打开对应 App 扫一扫" }, style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
-                        Text(login.message.ifEmpty { "等待扫码…" }, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+                        Text(
+                            login.message.ifEmpty { if (code.isEmpty()) "正在获取二维码…" else "等待扫码…" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (login.retry) TvColors.danger else TvColors.textDim,
+                        )
                     }
                 }
             }
         }
-        if (login.retry || login.start is Load.Failed) {
-            PillButton("刷新二维码", { vm.startLogin(login.mode, preferWeb = !isTv) })
+        if (showFallbacks) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (login.retry || login.start is Load.Failed) {
+                    PillButton("刷新二维码", { vm.startLogin(login.mode, preferWeb = !isTv) }, selected = true)
+                }
+                if (WebLoginSite.forMode(login.mode) != null) {
+                    PillButton("网页登录", { vm.startLogin(login.mode, preferWeb = true) })
+                }
+                PillButton("手机扫码导入", {
+                    vm.closeLogin()
+                    vm.openPhoneRemote(login.mode)
+                })
+                PillButton("桌面伴侣同步", {
+                    vm.closeLogin()
+                    vm.showPage(Page.COMPANION)
+                    if (isTv) vm.intent(UiIntent.EnterContent)
+                })
+            }
         }
     }
 }

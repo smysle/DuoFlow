@@ -734,7 +734,7 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: "\(currentMode.id)|\(feedCache.invalidationEpoch)") {
+        .task(id: feedCache.channelInvalidationToken(for: currentMode)) {
             await feedCache.ensureChannels(mode: currentMode, client: client)
             applyRequestedChannelKindIfNeeded()
         }

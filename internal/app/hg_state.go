@@ -260,24 +260,27 @@ type hgApp struct {
 	newFilter hgNewFilterState
 
 	// Track (favorites, watch history & reservations)
-	trackTab          int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
-	trackPicked       bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
-	trackFilter       int  // the pill of hgWatchPills picked over 我的追剧 and 最近观看
-	trackSourceFilter int  // the pill of hgFavSourcePills picked over 我的追剧
-	resFilter         int  // the pill of hgResPills picked over 我的预约
-	trackList         ui.ListState
-	trackRev          uint64
-	resRev            uint64
-	trackCache        hgTrackCache
-	trackWaterfall    bool            // cached copy of settingsSave.hgTrackWaterfall for showsGrid()
-	trackExpanded     map[string]bool // keyed by "<tab>:<groupKey>", whether multi-season group is expanded
+	trackTab           int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
+	trackPicked        bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
+	trackFilter        int  // the pill of hgWatchPills picked over 我的追剧 and 最近观看
+	trackSourceFilter  int  // the pill of hgFavSourcePills picked over 我的追剧
+	resFilter          int  // the pill of hgResPills picked over 我的预约
+	trackList          ui.ListState
+	trackWaterfallList ui.ListState
+	trackRev           uint64
+	trackExpandedRev   uint64
+	resRev             uint64
+	trackCache         hgTrackCache
+	trackWaterfall     bool            // cached copy of settingsSave.hgTrackWaterfall for showsGrid()
+	trackExpanded      map[string]bool // keyed by "<tab>:<groupKey>", whether multi-season group is expanded
 
 	// Reservations of series to come, and the check whether they are out.
-	res          *hg.ReservationStore
-	resChecking  bool
-	resCheckedAt time.Time
-	resErr       string
-	resList      ui.ListState
+	res              *hg.ReservationStore
+	resChecking      bool
+	resCheckedAt     time.Time
+	resErr           string
+	resList          ui.ListState
+	resWaterfallList ui.ListState
 
 	// Search & suggest (the box's text is the app's one a.query)
 	searchBox    ui.Handle
@@ -582,6 +585,8 @@ func (a *app) hgRefreshRoot() {
 		a.hgLoadNewReleases(true)
 	case hgRootTrack:
 		h.trackList = ui.ListState{}
+		h.trackWaterfallList = ui.ListState{}
+		h.resWaterfallList = ui.ListState{}
 		a.hgRefreshCloud()
 		if a.fq != nil && a.fq.authStatus.Authenticated && !a.fq.authStatus.Expired {
 			a.fqSyncCloudShelf(true)

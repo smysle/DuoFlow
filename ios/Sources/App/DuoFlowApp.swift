@@ -327,7 +327,10 @@ private struct RootContentView: View {
                 onToast: { store.showToast($0) },
                 onSelectMode: { store.selectMode($0) },
                 onOpenCard: { card, queue in
-                    store.openCard(card, queue: queue)
+                    let paginationChannelId: String? = (store.activeTab == .discover && card.source == store.currentMode)
+                        ? store.feedCache.selectedChannel(for: card.source)?.id
+                        : nil
+                    store.openCard(card, queue: queue, paginationChannelId: paginationChannelId)
                 },
                 onOpenLogin: { mode in
                     store.openPreferredLogin(for: mode)
@@ -336,7 +339,8 @@ private struct RootContentView: View {
                     Task { await store.refreshCompanionAndAuth() }
                 },
                 onLaunchShortFeed: { cards, idx in
-                    store.launchShortFeed(cards: cards, startIndex: idx)
+                    let paginationChannelId = store.feedCache.selectedChannel(for: store.currentMode)?.id
+                    store.launchShortFeed(cards: cards, startIndex: idx, paginationChannelId: paginationChannelId)
                 },
                 settingsContent: {
                     SettingsView(
@@ -505,7 +509,50 @@ private struct RootContentView: View {
             .id("detail-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
             .transition(.opacity)
             .zIndex(20)
-        case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec):
+        case .creator(let card):
+            CreatorProfileView(
+                card: card,
+                client: client,
+                imageLoader: imageLoader,
+                postureStore: store.postureStore,
+                cacheStore: store.feedCache,
+                modeInfos: store.modeInfos,
+                oledBlack: store.settings.oledBlack,
+                onOpenCard: { targetCard, queue in
+                    let authorId = card.creatorAuthorId
+                    let paginationChannelId: String? = authorId.isEmpty ? nil : "author:\(authorId)"
+                    store.openCard(targetCard, queue: queue, paginationChannelId: paginationChannelId)
+                },
+                onOpenLogin: { mode in
+                    store.openPreferredLogin(for: mode)
+                },
+                onOpenSettings: {
+                    store.openSettingsTab()
+                },
+                onToast: { store.showToast($0) },
+                onDidFollowChanged: { mode in
+                    store.handleCreatorFollowChanged(for: mode)
+                },
+                onClose: {
+                    store.popDestination()
+                }
+            )
+            .id("creator-\(store.destinationTransitionID)-\(card.source.id)-\(card.creatorAuthorId)")
+            .transition(.opacity)
+            .zIndex(20)
+        case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId):
+            let loadMoreCards: (() async -> [MediaCard])? = {
+                guard let channelId = paginationChannelId,
+                      !channelId.isEmpty,
+                      initialRequest == nil,
+                      cards.count > 1 else {
+                    return nil
+                }
+                return {
+                    guard let mode = cards.first?.source else { return [] }
+                    return await store.feedCache.loadMoreForShortFeed(mode: mode, channelId: channelId, client: client)
+                }
+            }()
             ShortFeedStage(
                 cards: cards,
                 startIndex: startIndex,
@@ -521,10 +568,7 @@ private struct RootContentView: View {
                     store.openDetailFromShortFeed(selected)
                 },
                 onSettingsChange: { store.saveInlineSettings($0) },
-                onLoadMoreCards: (initialRequest == nil && cards.count > 1) ? {
-                    guard let mode = cards.first?.source else { return [] }
-                    return await store.feedCache.loadMoreForShortFeed(mode: mode, channelId: "", client: client)
-                } : nil,
+                onLoadMoreCards: loadMoreCards,
                 onOpenLogin: { mode in
                     store.openPreferredLogin(for: mode)
                 },

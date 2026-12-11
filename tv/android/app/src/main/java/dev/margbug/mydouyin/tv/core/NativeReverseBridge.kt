@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.core
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -12,6 +13,8 @@ import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -208,6 +211,8 @@ class NativeReverseBridge(
         }
     }
 
+    private class PageReloadedException : IllegalStateException("页面正在跳转刷新")
+
     /**
      * Runs [WebEvalParams.js] (an expression whose value may be a Promise resolving to a JSON string,
      * internal/core/web.go bridgeEval) in the page at [WebEvalParams.url]. `evaluateJavascript` does not
@@ -217,16 +222,24 @@ class NativeReverseBridge(
         withContext(Dispatchers.Main) {
             oldWebView?.let { throw IllegalStateException(it) }
             withTimeout(params.timeoutMs) {
-                val view = page(params.url, params.blank)
-                val value = suspendCancellableCoroutine { cont ->
-                    val id = "e${++seq}"
-                    pending[id] = cont
-                    cont.invokeOnCancellation { pending.remove(id) }
-                    view.evaluateJavascript(awaitScript(id, params.js), null)
+                var value: String? = null
+                for (attempt in 0..1) {
+                    val view = page(params.url, params.blank)
+                    try {
+                        value = suspendCancellableCoroutine { cont ->
+                            val id = "e${++seq}"
+                            pending[id] = cont
+                            cont.invokeOnCancellation { pending.remove(id) }
+                            view.evaluateJavascript(awaitScript(id, params.js), null)
+                        }
+                        break
+                    } catch (e: PageReloadedException) {
+                        // WAF or redirect reloaded the page mid-eval: await the new navigation and retry once (#574).
+                        if (attempt == 1) throw e
+                    }
                 }
-                val cookies = runCatching { CookieManager.getInstance().getCookie(params.url) }.getOrNull()
-                    ?.split(";")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-                WebEvalResult(value, cookies)
+                val cookies = collectCookiesForUrl(params.url)
+                WebEvalResult(value.orEmpty(), cookies)
             }
         }
     }
@@ -237,6 +250,7 @@ class NativeReverseBridge(
         val view = webView ?: try {
             WebView(context).also { v ->
                 configureReverseWebView(v)
+                v.webChromeClient = WebChromeClient()
                 v.addJavascriptInterface(object {
                     @JavascriptInterface fun done(id: String, value: String?) { pending.remove(id)?.resume(value.orEmpty()) }
                     @JavascriptInterface fun fail(id: String, message: String?) {
@@ -244,7 +258,20 @@ class NativeReverseBridge(
                     }
                 }, JS_CALLBACK)
                 v.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView, finished: String?) { pageReady?.complete(Unit) }
+                    override fun onPageStarted(view: WebView, startedUrl: String?, favicon: Bitmap?) {
+                        // A WAF challenge or redirect navigating the page invalidates any in-flight
+                        // evaluateJavascript promise; fail it immediately instead of waiting out the
+                        // full timeout, and make subsequent evals await the new page load (#574).
+                        if (pageReady?.isCompleted == true) {
+                            pageReady = CompletableDeferred()
+                        }
+                        cancelPendingEvals(PageReloadedException())
+                    }
+
+                    override fun onPageFinished(view: WebView, finished: String?) {
+                        runCatching { CookieManager.getInstance().flush() }
+                        pageReady?.complete(Unit)
+                    }
                     @RequiresApi(Build.VERSION_CODES.M)
                     override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                         if (request.isForMainFrame) failPage(error.description.toString())
@@ -255,9 +282,24 @@ class NativeReverseBridge(
                         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) failPage(description.orEmpty())
                     }
 
+                    @RequiresApi(Build.VERSION_CODES.O)
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                        if (webView === view) {
+                            webView = null
+                            pageUrl = null
+                            pageReady?.completeExceptionally(IllegalStateException("WebView 渲染进程已重启"))
+                            pageReady = null
+                            cancelPendingEvals(IllegalStateException("WebView 渲染进程已重启"))
+                        }
+                        runCatching { view.destroy() }
+                        return true
+                    }
+
                     private fun failPage(description: String) {
                         pageUrl = null // load it again next time
-                        pageReady?.completeExceptionally(IllegalStateException("页面打不开：$description"))
+                        val err = IllegalStateException("页面打不开：$description")
+                        pageReady?.completeExceptionally(err)
+                        cancelPendingEvals(err)
                     }
                 }
                 webView = v
@@ -292,6 +334,13 @@ class NativeReverseBridge(
         }
         pageReady?.await()
         return view
+    }
+
+    private fun cancelPendingEvals(cause: Throwable) {
+        val keys = pending.keys.toList()
+        for (k in keys) {
+            pending.remove(k)?.resumeWithException(cause)
+        }
     }
 
     companion object {
@@ -345,8 +394,42 @@ internal fun configureReverseWebView(
     view.settings.javaScriptEnabled = true
     view.settings.domStorageEnabled = true
     view.settings.databaseEnabled = true
+    view.settings.useWideViewPort = true
+    view.settings.loadWithOverviewMode = true
+    view.settings.javaScriptCanOpenWindowsAutomatically = false
     runCatching {
         cookieManager?.setAcceptCookie(true)
         cookieManager?.setAcceptThirdPartyCookies(view, true)
     }
+}
+
+/**
+ * Reads cookies for [url] plus the site's primary cookie origin when [url] is a subdomain
+ * (e.g. creator.douyin.com / sso.douyin.com -> https://www.douyin.com/) so cross-subdomain
+ * login cookies like `sessionid` are never missed on Android 9/10 WebViews (#574).
+ */
+internal fun collectCookiesForUrl(
+    url: String,
+    cookieManager: CookieManager? = runCatching { CookieManager.getInstance() }.getOrNull(),
+): List<String> {
+    if (cookieManager == null) return emptyList()
+    runCatching { cookieManager.flush() }
+    val urls = buildList {
+        add(url)
+        val site = WebLoginSite.entries.firstOrNull { it.allowsNavigation(url) }
+        if (site != null && site.cookieUrl != url) add(site.cookieUrl)
+    }
+    val merged = LinkedHashMap<String, String>()
+    for (u in urls) {
+        val raw = runCatching { cookieManager.getCookie(u) }.getOrNull().orEmpty()
+        for (part in raw.split(';')) {
+            val trimmed = part.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val name = trimmed.substring(0, eq).trim()
+                if (name.isNotEmpty()) merged[name] = trimmed
+            }
+        }
+    }
+    return merged.values.toList()
 }

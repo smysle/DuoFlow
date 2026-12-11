@@ -456,6 +456,7 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 			if f := hgSplitPills(a, c, "hg-res-filter", hgResPills, split, h.resFilter); f != h.resFilter {
 				h.resFilter = f
 				h.resList = ui.ListState{}
+				h.resWaterfallList = ui.ListState{}
 			}
 		}
 		status := ""

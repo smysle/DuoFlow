@@ -1606,6 +1606,9 @@ class AppViewModel internal constructor(
                             feeds[key] = st.copy(load = Load.Ready(page.copy(hero = hero.copy(extra = nextExtra))))
                         }
                     }
+                    if (ui.source == Mode.DOUYIN) {
+                        feeds.remove(feedKey(Mode.DOUYIN, "mine"))
+                    }
                     showToast(actionToast(ui.source, InteractAction.FOLLOW, a))
                 }
                 .onFailure { e ->
@@ -2112,6 +2115,9 @@ class AppViewModel internal constructor(
                     }
                     if (s.source == Mode.XIMALAYA && action == InteractAction.COLLECT) {
                         invalidateMode(Mode.XIMALAYA)
+                    }
+                    if (s.source == Mode.DOUYIN && (action == InteractAction.FOLLOW || action == InteractAction.LIKE || action == InteractAction.COLLECT)) {
+                        feeds.remove(feedKey(Mode.DOUYIN, "mine"))
                     }
                     showToast(actionToast(s.source, action, a))
                 }
@@ -2681,19 +2687,36 @@ class AppViewModel internal constructor(
                 return@launch
             }
             var code = start
-            login = login?.copy(start = Load.Ready(code))
+            val hasCode = code.qrUrl.isNotEmpty() || code.verificationUrl.isNotEmpty()
+            login = login?.copy(
+                start = Load.Ready(code),
+                message = if (hasCode) "等待扫码…" else "正在获取二维码…",
+            )
             val deadline = SystemClock.uptimeMillis() + start.expiresInSec * 1000L
             var interval = start.pollIntervalSec.coerceAtLeast(2) * 1_000L
+            var consecutiveErrors = 0
             while (SystemClock.uptimeMillis() < deadline) {
                 delay(interval)
                 if (SystemClock.uptimeMillis() >= deadline) break
                 val poll = runCatching { c.qrPoll(m, start.sessionId) }.getOrElse {
                     if (it is CancellationException) throw it
-                    null
-                } ?: continue
+                    consecutiveErrors++
+                    val errMsg = errorOf(it).message
+                    if (consecutiveErrors >= 3) {
+                        login = login?.copy(message = "二维码获取失败：$errMsg", retry = true)
+                        return@launch
+                    }
+                    login = login?.copy(message = "获取二维码重试中（$consecutiveErrors/3）：$errMsg")
+                    continue
+                }
+                consecutiveErrors = 0
                 if (poll.slowDown) interval += 5_000
                 if (poll.qrUrl.isNotEmpty()) code = code.copy(qrUrl = poll.qrUrl)
-                login = login?.copy(start = Load.Ready(code), message = poll.message.ifEmpty { pollLabel(poll.status) }, retry = poll.dead)
+                val readyCode = code.qrUrl.isNotEmpty() || code.verificationUrl.isNotEmpty()
+                val label = poll.message.ifEmpty {
+                    if (!readyCode && poll.status == "waiting") "正在获取二维码…" else pollLabel(poll.status)
+                }
+                login = login?.copy(start = Load.Ready(code), message = label, retry = poll.dead)
                 if (poll.done) {
                     showToast("${modeInfo(m).label} 登录成功 ${poll.account}")
                     refreshAuth()

@@ -167,6 +167,15 @@ public enum AnyCodableValue: Hashable, Codable, Sendable {
         }
     }
 
+    public var intValue: Int? {
+        switch self {
+        case .int(let i): return Int(clamping: i)
+        case .double(let d): return Int(exactly: d.rounded(.towardZero))
+        case .string(let s): return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
     public var boolValue: Bool? {
         switch self {
         case .bool(let b): return b
@@ -540,6 +549,23 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// True when this card represents a creator/user search result (`extra["kind"] == "user"` or `"user:..."`).
     public var isUserCard: Bool {
         extra["kind"]?.stringValue == "user" || id.hasPrefix("user:")
+    }
+
+    /// Canonical creator identifier (`authorId`, or the suffix after `"user:"` on `id`).
+    public var creatorAuthorId: String {
+        let trimmedAuthor = authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAuthor.isEmpty {
+            return trimmedAuthor
+        }
+        if id.hasPrefix("user:") {
+            return String(id.dropFirst("user:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    /// True when tapping this user card can open a native creator profile (`author:<id>` feed).
+    public var supportsCreatorProfile: Bool {
+        isUserCard && source == .douyin && !creatorAuthorId.isEmpty
     }
 
     /// True when this card represents a non-video Bilibili dynamic post (word / draw / forward)

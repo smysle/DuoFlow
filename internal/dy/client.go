@@ -105,6 +105,11 @@ func (c *Client) generalBlocked() bool {
 	return !c.onPage() && c.now().UnixNano() < c.generalVerifyUntil.Load()
 }
 
+// GeneralBlocked reports whether 综合 search is currently on verify cooldown.
+func (c *Client) GeneralBlocked() bool {
+	return c.generalBlocked()
+}
+
 func (c *Client) markGeneralVerify() {
 	c.generalVerifyUntil.Store(c.now().Add(c.cooldown()).UnixNano())
 }

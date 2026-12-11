@@ -924,11 +924,155 @@ func TestMFServerNotFoundLogIncludesURLAndListenAddr(t *testing.T) {
 		"requests=0",
 		"system_proxy=(",
 		"locator_calls=",
+		"self_probe=(ok)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("log missing %q:\n%s", want, got)
 		}
 	}
+}
+
+// #572: When the first loopback listener is unreachable (e.g. blocked by a
+// local WFP driver or low-port rule), streamProxy must self-probe and fall back
+// to an alternate reachable loopback listener (high IPv4 port or IPv6 [::1]),
+// serving streams end-to-end and reporting diagnostics if all candidates fail.
+func TestStreamProxyLoopbackSelfProbeFallback(t *testing.T) {
+	t.Parallel()
+	payload := "loopback-fallback-stream-payload"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "clip.mp4", time.Now(), strings.NewReader(payload))
+	}))
+	defer upstream.Close()
+
+	t.Run("falls back to reachable candidate when first probe fails", func(t *testing.T) {
+		var listened []string
+		var probed []string
+		var opened []net.Listener
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				listened = append(listened, network+":"+address)
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				probed = append(probed, addr)
+				if len(probed) == 1 {
+					return errors.New("simulated loopback SynSent timeout")
+				}
+				return probeLoopbackProxy(addr, time.Second)
+			},
+		}
+		t.Cleanup(func() {
+			p.suspend()
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		pu, rel, err := p.register(context.Background(), upstream.URL+"/clip.mp4", nil, true)
+		if err != nil {
+			t.Fatalf("register after fallback: %v", err)
+		}
+		defer rel()
+
+		if len(listened) != 2 || len(probed) != 2 {
+			t.Fatalf("expected 2 listen/probe attempts, got listened=%v probed=%v", listened, probed)
+		}
+		if got := p.listenAddr(); got != probed[1] {
+			t.Fatalf("active addr = %q, want second candidate %q", got, probed[1])
+		}
+		if !strings.Contains(p.probeStatus(), "ok; startup=fallback=") {
+			t.Fatalf("unexpected probeStatus = %q", p.probeStatus())
+		}
+		if got := getText(t, pu); got != payload {
+			t.Fatalf("fallback stream payload = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("keeps first listener and records failure diagnostics when all candidates fail", func(t *testing.T) {
+		var opened []net.Listener
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				return errors.New("loopback blocked")
+			},
+		}
+		t.Cleanup(func() {
+			p.suspend()
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		if _, err := p.ensureStarted(); err != nil {
+			t.Fatalf("ensureStarted should keep first listener when probes fail: %v", err)
+		}
+		if p.listenAddr() == "<stopped>" {
+			t.Fatal("expected first listener address to remain active")
+		}
+		status := p.probeStatus()
+		if !strings.Contains(status, "loopback blocked") || !strings.Contains(status, "startup=failed(") {
+			t.Fatalf("probeStatus = %q, want failure diagnostics", status)
+		}
+	})
+
+	t.Run("IPv6 loopback candidate serves streams when available", func(t *testing.T) {
+		ln6, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable in this environment: %v", err)
+		}
+		_ = ln6.Close()
+
+		var opened []net.Listener
+		p := &streamProxy{
+			routes: make(map[string]*proxyRoute),
+			client: upstream.Client(),
+			listenFn: func(network, address string) (net.Listener, error) {
+				ln, err := net.Listen(network, address)
+				if err == nil {
+					opened = append(opened, ln)
+				}
+				return ln, err
+			},
+			probeFn: func(addr string) error {
+				if !strings.HasPrefix(addr, "[::1]:") {
+					return errors.New("ipv4 loopback blocked")
+				}
+				return probeLoopbackProxy(addr, time.Second)
+			},
+		}
+		t.Cleanup(func() {
+			p.suspend()
+			for _, ln := range opened {
+				_ = ln.Close()
+			}
+		})
+
+		pu, rel, err := p.register(context.Background(), upstream.URL+"/clip.mp4", nil, true)
+		if err != nil {
+			t.Fatalf("register on IPv6 fallback: %v", err)
+		}
+		defer rel()
+		if !strings.HasPrefix(p.listenAddr(), "[::1]:") {
+			t.Fatalf("expected IPv6 loopback addr, got %q", p.listenAddr())
+		}
+		if got := getText(t, pu); got != payload {
+			t.Fatalf("IPv6 fallback stream payload = %q, want %q", got, payload)
+		}
+	})
 }
 
 // #408: a slow VOD stream actively trickle-feeding bytes must complete
