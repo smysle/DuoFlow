@@ -3,6 +3,8 @@ package core
 import (
 	"encoding/json"
 	"time"
+
+	"douyin/internal/media"
 )
 
 // Wire JSON types shared with tv/android (Models.kt), verified by
@@ -244,6 +246,7 @@ type PlaySession struct {
 	StreamType          string            `json:"streamType"` // hls dash progressive
 	Headers             map[string]string `json:"headers"`
 	AudioURL            string            `json:"audioUrl"`
+	VolumeGain          float64           `json:"volumeGain,omitempty"`
 	DurationSec         int               `json:"durationSec"`
 	ResumePositionSec   int               `json:"resumePositionSec"`
 	SkipIntroSec        int               `json:"skipIntroSec"`
@@ -256,6 +259,13 @@ type PlaySession struct {
 	Danmaku             DanmakuInfo       `json:"danmaku"`
 	Actions             PlayActions       `json:"actions"`
 	NextCard            *MediaCard        `json:"nextCard"`
+}
+
+// Send the stream gain even when normalization is off so the client can toggle it mid-playback.
+func (s *PlaySession) setVolumeGain(meta media.LoudnessMeta) {
+	if !s.IsLive && meta.Valid {
+		s.VolumeGain = media.MetadataGainLinear(meta, media.LoudnessTargetLUFS, media.LoudnessPCMMaxBoostDB, media.LoudnessPCMMaxCutDB)
+	}
 }
 
 // ProgressReport is POST /api/v1/play/progress.
@@ -277,7 +287,7 @@ type Interaction struct {
 	Source   Mode   `json:"source"`
 	ID       string `json:"id"`
 	AuthorID string `json:"authorId"`
-	Action   string `json:"action"` // like collect follow coin triple
+	Action   string `json:"action"` // like collect follow coin triple dislike
 	On       bool   `json:"on"`
 }
 
@@ -290,11 +300,12 @@ type DanmakuItem struct {
 }
 
 type SearchSection struct {
-	Source Mode        `json:"source"`
-	Kind   string      `json:"kind,omitempty"`
-	Label  string      `json:"label"`
-	Items  []MediaCard `json:"items"`
-	Error  string      `json:"error"`
+	Source    Mode        `json:"source"`
+	Kind      string      `json:"kind,omitempty"`
+	Label     string      `json:"label"`
+	Items     []MediaCard `json:"items"`
+	Error     string      `json:"error"`
+	ErrorCode string      `json:"errorCode,omitempty"`
 	// NextCursor pages a single-mode search; "" when there is no more.
 	NextCursor string `json:"nextCursor,omitempty"`
 }

@@ -743,7 +743,9 @@ func (s *Service) syncCloudShelf(ctx context.Context) (CloudShelfSyncResult, err
 			warnings = append(warnings, fmt.Sprintf("read_history: %v", perr))
 		}
 	}
-	allProgress := s.hydrateCloudProgress(mergeCloudProgressSlices(shelfProgress, historyProgress))
+	known := mergeCloudProgressSlices(shelfProgress, historyProgress)
+	mobile := s.recentBookProgress(ctx, items, known)
+	allProgress := s.hydrateCloudProgress(mergeCloudProgressSlices(known, mobile))
 	if len(allProgress) > 0 {
 		if _, merr := s.store.MergeCloudProgress(allProgress); merr != nil {
 			warnings = append(warnings, fmt.Sprintf("read_history: %v", merr))

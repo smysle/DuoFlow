@@ -254,8 +254,8 @@ type liveApp struct {
 	autoHighest            bool
 	danmakuOn              bool
 	chatOpen               bool
-	pipSlot                int // the cell 小窗 plays, -1 for none
-	cells                  [4]liveCell
+	pipSlot                int          // the cell 小窗 plays, -1 for none
+	cells                  [4]*liveCell // Moving a room keeps its player and in-flight callbacks together.
 
 	// A delete asked once: its button's key and when (liveConfirmBtn).
 	confirmKey string
@@ -337,7 +337,7 @@ func newLiveApp() *liveApp {
 		statuses:      map[string]livepkg.RoomStatus{},
 	}
 	for i := range l.cells {
-		l.cells[i] = liveCell{
+		l.cells[i] = &liveCell{
 			idx:       i,
 			volume:    1.0,
 			muted:     i > 0, // slot 0 audible by default; slots 1..3 start muted so multi-open doesn't blast 4 streams at once
@@ -602,8 +602,7 @@ func (a *app) liveEnsureActiveLoaded() {
 		}
 	}
 	if wasSuspended {
-		for i := range l.cells {
-			cell := &l.cells[i]
+		for i, cell := range l.cells {
 			if cell.hasRoom() && cell.occludedSuspended {
 				cell.occludedSuspended = false
 				cell.occludedSince = time.Time{}
@@ -620,8 +619,7 @@ func (a *app) liveDetachCellSurfaces() {
 	if a.ml == nil {
 		return
 	}
-	for i := range a.ml.cells {
-		cell := &a.ml.cells[i]
+	for _, cell := range a.ml.cells {
 		cell.menuOpen = ""
 		cell.surface.hide()
 		cell.surface.player = nil
@@ -635,8 +633,7 @@ func (a *app) liveSuspend() {
 		a.liveClosePip()
 		l.modeSuspended = true
 		l.fullscreenRestoresGrid = false
-		for i := range l.cells {
-			cell := &l.cells[i]
+		for _, cell := range l.cells {
 			cell.menuOpen = ""
 			cell.surface.hide()
 			cell.surface.player = nil
@@ -1249,7 +1246,7 @@ func (a *app) liveSubscribeCell(slotIdx int) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) || l.follows == nil {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -1534,7 +1531,7 @@ func (l *liveApp) liveCounts() (liveNow, total int) {
 func (l *liveApp) isChannelPlaying(ch livepkg.Channel) bool {
 	vis := l.layout.visibleCount()
 	for i := range vis {
-		c := &l.cells[i]
+		c := l.cells[i]
 		if c.hasRoom() && c.platform == ch.Platform && strings.EqualFold(c.roomID, ch.RoomID) {
 			return true
 		}

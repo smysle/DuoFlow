@@ -261,19 +261,18 @@ func TestRestoreNativeCloseBeforeSwapClosesRestoredPlayer(t *testing.T) {
 	}
 }
 
-// If background openVideoURL fails, restoreNative clears s.native and stops
-// retrying so the error surfaces to the owner instead of looping forever (#393).
-func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
+func TestRestoreNativeFailureSurfacesAndStopsRetrying(t *testing.T) {
 	l, _, _, cleanup := openTestMP4Live(t)
 	defer cleanup()
 
+	want := errors.New("simulated native open failure")
 	var calls atomic.Int32
 	done := make(chan struct{})
 	origOpen := openNativeVideoURL
 	openNativeVideoURL = func(string) (*ui.VideoPlayer, error) {
 		calls.Add(1)
 		defer close(done)
-		return nil, errors.New("simulated native open failure")
+		return nil, want
 	}
 	defer func() { openNativeVideoURL = origOpen }()
 
@@ -290,10 +289,7 @@ func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		l.mu.Lock()
-		doneFlag := l.split != nil && !l.split.restoring && l.split.native == ""
-		l.mu.Unlock()
-		if doneFlag {
+		if _, err := l.Frame(); errors.Is(err, want) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -301,6 +297,9 @@ func TestRestoreNativeFailureClearsNativeAndStopsRetrying(t *testing.T) {
 
 	l.Sync()
 	l.Sync()
+	if _, err := l.Frame(); !errors.Is(err, want) {
+		t.Fatalf("Frame error = %v, want %v", err, want)
+	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("openNativeVideoURL called %d times after failure, want 1", got)
 	}

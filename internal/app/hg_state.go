@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/dy"
 	"douyin/internal/hg"
 	"douyin/internal/hub"
 	"douyin/internal/media"
@@ -213,9 +214,11 @@ type hgApp struct {
 	err  string
 	img  *images
 
-	root  hgRootKind
-	stack []*hgPage
-	orbit hgOrbitState
+	root       hgRootKind
+	stack      []*hgPage
+	orbit      hgOrbitState
+	share      *hgShare
+	shareChats func() ([]dy.Chat, error)
 
 	// Discover
 	discChannel string
@@ -271,6 +274,7 @@ type hgApp struct {
 	trackExpandedRev   uint64
 	resRev             uint64
 	trackCache         hgTrackCache
+	updates            hgTrackUpdates
 	trackWaterfall     bool            // cached copy of settingsSave.hgTrackWaterfall for showsGrid()
 	trackExpanded      map[string]bool // keyed by "<tab>:<groupKey>", whether multi-season group is expanded
 
@@ -309,6 +313,7 @@ type hgApp struct {
 func newHGApp(cfg hg.Config) *hgApp {
 	return &hgApp{
 		cfg:            cfg,
+		updates:        loadHGTrackUpdates(cfg.ProfileDir),
 		discChannel:    hgDiscoverChannels[0],
 		discPages:      map[string]*hgSeriesList{},
 		feedSeen:       map[string]bool{},
@@ -1334,6 +1339,7 @@ func (a *app) hgOpenDetail(seed hg.Series) {
 	h := a.ensureHG()
 	a.hgCheckAuth()
 	a.hgSeenRelease(seed.ID)
+	h.seenTrackUpdate(seed.ID, seed.EpisodeCount)
 	title := seed.Title
 	if title == "" {
 		title = "剧集详情"
@@ -1393,6 +1399,7 @@ func (a *app) hgSwitchSeason(p *hgPage, s hg.Season) {
 	}
 	p.closePrefetch()
 	p.seriesID = s.SeriesID
+	a.hg.seenTrackUpdate(s.SeriesID, s.EpisodeCount)
 	statusText := s.StatusText
 	if s.IsUpcoming() && statusText == "待上线" {
 		statusText = ""
@@ -1569,6 +1576,9 @@ func (a *app) hgLoadDetail(p *hgPage) {
 			}
 			p.err = hg.ErrorInfo{}
 			p.series = mergeHGSeries(p.series, detail)
+			if h.top() == p {
+				h.seenTrackUpdate(id, detail.EpisodeCount)
+			}
 			if detail.ContentType != 0 {
 				p.series.ContentType = detail.ContentType
 			}
@@ -1743,6 +1753,15 @@ func (a *app) hgSetFavorite(series hg.Series, on bool) {
 			return
 		}
 	}
+	if on {
+		if h.updates.byID == nil {
+			h.updates = loadHGTrackUpdates(h.cfg.ProfileDir)
+		}
+		h.updates.byID[series.ID] = hgTrackSnapshot{SeenEpisodes: series.EpisodeCount, LatestEpisodes: series.EpisodeCount, Finished: series.Finished || series.ReleaseStatus == hg.ReleaseFinished}
+	} else {
+		delete(h.updates.byID, series.ID)
+	}
+	h.saveTrackUpdates()
 	a.toast = onOff(on, "已加入追剧", "已取消追剧")
 	a.hgSyncFavorite(series, on)
 }

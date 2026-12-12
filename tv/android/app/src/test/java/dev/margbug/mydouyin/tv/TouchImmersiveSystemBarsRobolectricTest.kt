@@ -3,6 +3,9 @@ package dev.margbug.mydouyin.tv
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
@@ -19,9 +22,14 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.player.TOUCH_STATUS_BAR_SCRIM_TAG
 import dev.margbug.mydouyin.tv.player.TouchPlayerHeader
+import dev.margbug.mydouyin.tv.remote.RemoteState
+import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
@@ -165,6 +173,41 @@ class TouchImmersiveSystemBarsRobolectricTest {
         controller.pause().stop().destroy()
     }
 
+    private fun MainActivity.pressScreen(source: Int) {
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(0, 1, action, 50f, 50f, 0)
+            event.source = source
+            dispatchTouchEvent(event)
+            event.recycle()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun tabletDpadDockReturnsToTouchPlaybackOnFingerButNotMouse() {
+        val pm = Shadows.shadowOf(RuntimeEnvironment.getApplication().packageManager)
+        pm.setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, true)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val vm = MainActivity::class.java.getDeclaredMethod("getVm").apply { isAccessible = true }.invoke(activity) as AppViewModel
+        val original = activity.requestedOrientation
+        composeRule.runOnIdle {
+            vm.intent(UiIntent.PlayShort)
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
+        }
+        composeRule.runOnIdle {
+            activity.pressScreen(InputDevice.SOURCE_MOUSE)
+            assertEquals(ShortPhase.ACTION_DOCK, (vm.remote as RemoteState.ShortFeed).phase)
+            activity.window.decorView.systemUiVisibility = 0
+            activity.pressScreen(InputDevice.SOURCE_TOUCHSCREEN)
+            assertEquals(ShortPhase.FEED_PLAYING, (vm.remote as RemoteState.ShortFeed).phase)
+            assertEquals(original, activity.requestedOrientation)
+            assertTrue(activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION != 0)
+        }
+        controller.pause().stop().destroy()
+    }
+
     @Test
     fun mainActivityLeavesTvModeSystemBarsUntouched() {
         val pm = Shadows.shadowOf(RuntimeEnvironment.getApplication().packageManager)
@@ -180,6 +223,8 @@ class TouchImmersiveSystemBarsRobolectricTest {
 
         composeRule.runOnIdle { vm.intent(UiIntent.PlayLong(live = false)) }
         composeRule.waitForIdle()
+        composeRule.runOnIdle { activity.pressScreen(InputDevice.SOURCE_TOUCHSCREEN) }
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, activity.requestedOrientation)
         assertEquals("TV playback must not modify touch system UI flags", initialFlags, decorView.systemUiVisibility)
 
         composeRule.runOnIdle { vm.intent(UiIntent.ClosePlayer) }
@@ -193,6 +238,8 @@ class TouchImmersiveSystemBarsRobolectricTest {
     fun touchPlayerHeaderOmitsHiddenStatusBarScrimInLandscapeAndKeepsItInPortrait() {
         var orientation by mutableStateOf(Configuration.ORIENTATION_PORTRAIT)
         var visible by mutableStateOf(false)
+        val activity = composeRule.activity
+        val pb = PlaybackController(activity, activity.lifecycleScope, { null }, { TvSettings() }, {})
 
         composeRule.setContent {
             val config = Configuration(LocalConfiguration.current).apply {
@@ -202,6 +249,7 @@ class TouchImmersiveSystemBarsRobolectricTest {
                 MyDouyinTvTheme(accentOf(Mode.BILI, null), darkTheme = true) {
                     Box(Modifier.fillMaxSize()) {
                         TouchPlayerHeader(
+                            pb = pb,
                             title = "哔哩哔哩测试视频",
                             visible = visible,
                             modifier = Modifier.align(Alignment.TopCenter),

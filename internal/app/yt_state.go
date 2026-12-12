@@ -635,9 +635,12 @@ func (a *app) ytLogout() {
 		return
 	}
 	y.logoutBusy = true
+	a.ytCloseVerify()
+	session := a.overseas.session
 	svc := y.svc
 	go func() {
 		_ = svc.Logout()
+		clearOverseasCookies(session, "youtube.com")
 		a.post(func() {
 			if a.yt != y {
 				return

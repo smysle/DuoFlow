@@ -11,35 +11,81 @@ fileprivate struct SendableExpectation: @unchecked Sendable {
     func fulfill() { expectation.fulfill() }
 }
 
-fileprivate final class RecordedFiltersBox: @unchecked Sendable {
+fileprivate final class RecordedValuesBox<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var values: [[String: String]] = []
+    private var values: [Value] = []
 
-    func append(_ filter: [String: String]) {
-        lock.withLock {
-            values.append(filter)
-        }
-    }
-
-    var last: [String: String]? {
-        lock.withLock {
-            values.last
-        }
-    }
-}
-
-fileprivate final class RecordedStringsBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String] = []
-
-    func append(_ value: String) {
+    func append(_ value: Value) {
         lock.withLock {
             values.append(value)
         }
     }
 
-    var all: [String] {
+    var all: [Value] {
         lock.withLock { values }
+    }
+
+    var last: Value? {
+        lock.withLock { values.last }
+    }
+}
+
+fileprivate final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waitContinuations: [CheckedContinuation<Void, Never>] = []
+    private var entered = false
+    private var enterContinuations: [CheckedContinuation<Void, Never>] = []
+
+    func waitForEntry() async {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if entered {
+                lock.unlock()
+                cont.resume()
+            } else {
+                enterContinuations.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    func markEnteredAndWait() async {
+        let (toWakeEnter, alreadyOpen): ([CheckedContinuation<Void, Never>], Bool) = lock.withLock {
+            entered = true
+            let pending = enterContinuations
+            enterContinuations.removeAll()
+            return (pending, isOpen)
+        }
+
+        for cont in toWakeEnter {
+            cont.resume()
+        }
+        if alreadyOpen { return }
+
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if isOpen {
+                lock.unlock()
+                cont.resume()
+            } else {
+                waitContinuations.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        let toWake: [CheckedContinuation<Void, Never>]
+        lock.lock()
+        isOpen = true
+        toWake = waitContinuations
+        waitContinuations.removeAll()
+        lock.unlock()
+
+        for cont in toWake {
+            cont.resume()
+        }
     }
 }
 
@@ -104,30 +150,53 @@ fileprivate final class LoopbackHoldListener {
 fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable {
     var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
     var playCallCount: Int = 0
-    private let closedLock = NSLock()
+    private let stateLock = NSLock()
     private var _closedSessionIds: [String] = []
     private var _onClosePlay: (@Sendable (String) -> Void)?
+    private var _playHandler: (@Sendable (PlayRequest) throws -> PlaySession)?
+    private var _asyncPlayHandler: (@Sendable (PlayRequest) async throws -> PlaySession)?
+    private var _feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
+    private var _asyncFeedHandler: (@Sendable (CoreMode, String, String, [String: String]) async throws -> FeedPage)?
+    private var _commentsHandler: (@Sendable (CoreMode, String, String) throws -> CommentPage)?
+    private var _interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)?
+    private var _asyncInteractHandler: (@Sendable (InteractRequest) async throws -> PlayActions)?
+
     var closedSessionIds: [String] {
-        closedLock.lock()
-        defer { closedLock.unlock() }
-        return _closedSessionIds
+        stateLock.withLock { _closedSessionIds }
     }
     var onClosePlay: (@Sendable (String) -> Void)? {
-        get {
-            closedLock.lock()
-            defer { closedLock.unlock() }
-            return _onClosePlay
-        }
-        set {
-            closedLock.lock()
-            _onClosePlay = newValue
-            closedLock.unlock()
-        }
+        get { stateLock.withLock { _onClosePlay } }
+        set { stateLock.withLock { _onClosePlay = newValue } }
     }
     var nextPlayResult: Result<PlaySession, Error>
-    var playHandler: (@Sendable (PlayRequest) throws -> PlaySession)?
-    var feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
-    var interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)?
+    var playHandler: (@Sendable (PlayRequest) throws -> PlaySession)? {
+        get { stateLock.withLock { _playHandler } }
+        set { stateLock.withLock { _playHandler = newValue } }
+    }
+    var asyncPlayHandler: (@Sendable (PlayRequest) async throws -> PlaySession)? {
+        get { stateLock.withLock { _asyncPlayHandler } }
+        set { stateLock.withLock { _asyncPlayHandler = newValue } }
+    }
+    var feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)? {
+        get { stateLock.withLock { _feedHandler } }
+        set { stateLock.withLock { _feedHandler = newValue } }
+    }
+    var asyncFeedHandler: (@Sendable (CoreMode, String, String, [String: String]) async throws -> FeedPage)? {
+        get { stateLock.withLock { _asyncFeedHandler } }
+        set { stateLock.withLock { _asyncFeedHandler = newValue } }
+    }
+    var commentsHandler: (@Sendable (CoreMode, String, String) throws -> CommentPage)? {
+        get { stateLock.withLock { _commentsHandler } }
+        set { stateLock.withLock { _commentsHandler = newValue } }
+    }
+    var interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)? {
+        get { stateLock.withLock { _interactHandler } }
+        set { stateLock.withLock { _interactHandler = newValue } }
+    }
+    var asyncInteractHandler: (@Sendable (InteractRequest) async throws -> PlayActions)? {
+        get { stateLock.withLock { _asyncInteractHandler } }
+        set { stateLock.withLock { _asyncInteractHandler = newValue } }
+    }
 
     init(
         nextPlayResult: Result<PlaySession, Error> = .failure(
@@ -152,29 +221,42 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func modes() async throws -> [ModeInfo] { [] }
     func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
     func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage {
-        if let feedHandler {
-            return try feedHandler(mode, channel, cursor, filter)
+        let (asyncHandler, syncHandler) = stateLock.withLock { (_asyncFeedHandler, _feedHandler) }
+        if let asyncHandler {
+            return try await asyncHandler(mode, channel, cursor, filter)
+        }
+        if let syncHandler {
+            return try syncHandler(mode, channel, cursor, filter)
         }
         return FeedPage()
     }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
-    func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage { CommentPage() }
+    func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage {
+        let handler = stateLock.withLock { _commentsHandler }
+        if let handler {
+            return try handler(mode, id, cursor)
+        }
+        return CommentPage()
+    }
     func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse { SearchResponse() }
     func suggest(query: String, mode: CoreMode) async throws -> SuggestResponse { SuggestResponse() }
     func deleteRecent(query: String) async throws {}
     func play(request: PlayRequest) async throws -> PlaySession {
         playCallCount += 1
-        if let playHandler {
-            return try playHandler(request)
+        let (asyncHandler, syncHandler) = stateLock.withLock { (_asyncPlayHandler, _playHandler) }
+        if let asyncHandler {
+            return try await asyncHandler(request)
+        }
+        if let syncHandler {
+            return try syncHandler(request)
         }
         return try nextPlayResult.get()
     }
     private func recordClosedSession(_ sessionId: String) {
-        let handler: (@Sendable (String) -> Void)?
-        closedLock.lock()
-        _closedSessionIds.append(sessionId)
-        handler = _onClosePlay
-        closedLock.unlock()
+        let handler: (@Sendable (String) -> Void)? = stateLock.withLock {
+            _closedSessionIds.append(sessionId)
+            return _onClosePlay
+        }
         handler?(sessionId)
     }
 
@@ -183,8 +265,12 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     }
     func reportProgress(_ report: ProgressReport) async throws {}
     func interact(_ request: InteractRequest) async throws -> PlayActions {
-        if let interactHandler {
-            return try interactHandler(request)
+        let (asyncHandler, syncHandler) = stateLock.withLock { (_asyncInteractHandler, _interactHandler) }
+        if let asyncHandler {
+            return try await asyncHandler(request)
+        }
+        if let syncHandler {
+            return try syncHandler(request)
         }
         return PlayActions()
     }
@@ -2356,7 +2442,7 @@ final class AppRoutingAndStateTests: XCTestCase {
     @MainActor
     func testFeedCacheInvalidateFeedPreservesActiveFilterAndSkipsAbsentKey() async {
         let stub = StubCoreClient()
-        let recordedFilters = RecordedFiltersBox()
+        let recordedFilters = RecordedValuesBox<[String: String]>()
         stub.feedHandler = { mode, channel, _, filter in
             recordedFilters.append(filter)
             return FeedPage(items: [MediaCard(source: mode, id: "\(mode.id)-\(channel)-1", title: "Item")])
@@ -2847,8 +2933,8 @@ final class AppRoutingAndStateTests: XCTestCase {
         defer { listener.close() }
 
         let client = StubCoreClient()
-        let requestedRoutes = RecordedStringsBox()
-        let toasts = RecordedStringsBox()
+        let requestedRoutes = RecordedValuesBox<String>()
+        let toasts = RecordedValuesBox<String>()
         let streamURLs = [
             "route-0": listener.url("route0.m3u8"),
             "live-1": listener.url("live1.m3u8"),
@@ -2939,7 +3025,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         defer { listener.close() }
 
         let client = StubCoreClient()
-        let requestedRoutes = RecordedStringsBox()
+        let requestedRoutes = RecordedValuesBox<String>()
         let streamURLs = [
             "route-0": listener.url("dup0.m3u8"),
             "live-1": listener.url("dup1.m3u8"),
@@ -3015,7 +3101,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         // 1. API error (502) on live-1 continues cleanly to live-2.
         do {
             let client = StubCoreClient()
-            let requestedRoutes = RecordedStringsBox()
+            let requestedRoutes = RecordedValuesBox<String>()
             let hls0 = listener.url("api0.m3u8")
             let hls2 = listener.url("api2.m3u8")
 
@@ -3063,7 +3149,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         // 2. Unsupported `.flv` (`requiresExternalPlayer`) on live-1 and empty `streamUrl` on live-2 continue to live-3.
         do {
             let client = StubCoreClient()
-            let requestedRoutes = RecordedStringsBox()
+            let requestedRoutes = RecordedValuesBox<String>()
             let hls0 = listener.url("flv0.m3u8")
             let flv1 = listener.url("flv1.flv")
             let hls3 = listener.url("flv3.m3u8")
@@ -3121,7 +3207,7 @@ final class AppRoutingAndStateTests: XCTestCase {
         // 3. Exhausting all fallback routes via API errors leaves `session == nil` AND restores `lastRequest?.routeId == ""`.
         do {
             let client = StubCoreClient()
-            let requestedRoutes = RecordedStringsBox()
+            let requestedRoutes = RecordedValuesBox<String>()
             let hls0 = listener.url("dead0.m3u8")
 
             client.playHandler = { req in
@@ -3171,8 +3257,8 @@ final class AppRoutingAndStateTests: XCTestCase {
         defer { listener.close() }
 
         let client = StubCoreClient()
-        let requestedRoutes = RecordedStringsBox()
-        let toasts = RecordedStringsBox()
+        let requestedRoutes = RecordedValuesBox<String>()
+        let toasts = RecordedValuesBox<String>()
         let streamURLs = [
             "route-0": listener.url("stall0.m3u8"),
             "live-1": listener.url("stall1.m3u8"),
@@ -3332,6 +3418,1779 @@ final class AppRoutingAndStateTests: XCTestCase {
             XCTAssertNil(controller.transientToast)
             XCTAssertFalse(controller.isPlaying)
             XCTAssertFalse(controller.isBuffering)
+        }
+    }
+
+    // MARK: - Default Speed, Loudness Norm, Collections, Dislike & Search Recovery
+
+    @MainActor
+    func testPlaybackControllerDefaultSpeedInheritanceManualOverrideAndLiveBypass() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let streamURL = listener.url("vod.m3u8")
+        client.playHandler = { req in
+            PlaySession(
+                sessionId: "s-\(req.source.id)-\(req.id)-\(req.routeId)-\(req.episodeIndex)-\(req.quality)",
+                source: req.source,
+                id: req.id,
+                title: req.id,
+                isLive: req.source == .live,
+                streamUrl: streamURL,
+                streamType: "hls",
+                episodes: [
+                    Episode(index: 0, id: "\(req.id)-ep0", title: "第1集"),
+                    Episode(index: 1, id: "\(req.id)-ep1", title: "第2集"),
+                ],
+                currentEpisodeIndex: req.episodeIndex
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+
+        // 1. Inherit global defaultSpeed when no manual override is set.
+        let card1 = MediaCard(source: .hongguo, id: "first", title: "剧集一", totalEpisodes: 2, isVertical: true)
+        await controller.play(
+            card: card1,
+            request: PlayRequest(source: .hongguo, id: "first", episodeIndex: 0),
+            settings: CoreSettings(defaultSpeed: 1.25),
+            autoPlay: false
+        )
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 1.25, accuracy: 0.001)
+
+        // 2. Updating defaultSpeed mid-playback takes effect immediately while manualSpeedOverride == nil,
+        //    and MUST keep a paused player paused (`player.rate == 0`).
+        XCTAssertEqual(controller.player.timeControlStatus, .paused)
+        XCTAssertEqual(controller.player.rate, 0, accuracy: 0.001)
+        controller.applySettings(CoreSettings(defaultSpeed: 1.5))
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(controller.player.timeControlStatus, .paused)
+        XCTAssertEqual(controller.player.rate, 0, accuracy: 0.001)
+
+        // 2b. Active 2× hold boost is preserved across defaultSpeed changes, and releasing boost restores the updated defaultSpeed.
+        controller.setBoost2x(true)
+        XCTAssertTrue(controller.isBoosted2x)
+        XCTAssertEqual(controller.player.defaultRate, 2.0, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(defaultSpeed: 1.25))
+        XCTAssertTrue(controller.isBoosted2x)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 2.0, accuracy: 0.001)
+
+        controller.setBoost2x(false)
+        XCTAssertFalse(controller.isBoosted2x)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 1.25, accuracy: 0.001)
+        XCTAssertEqual(controller.player.rate, 0, accuracy: 0.001)
+
+        // 2c. Non-finite rates (`.nan`, `.infinity`, `-.infinity`) are safely ignored.
+        controller.setRate(.nan)
+        controller.setRate(.infinity)
+        controller.setRate(-.infinity)
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 1.25, accuracy: 0.001)
+
+        // 3. Manual pick sets override and ignores subsequent global defaultSpeed changes for this title.
+        controller.setRate(0.75)
+        XCTAssertEqual(controller.manualSpeedOverride ?? 0, 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.playbackRate, 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 0.75, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(defaultSpeed: 2.0))
+        XCTAssertEqual(controller.playbackRate, 0.75, accuracy: 0.001)
+
+        // 4. Manual override survives episode, quality, and route switches of the SAME title.
+        await controller.selectEpisode(1)
+        XCTAssertEqual(controller.manualSpeedOverride ?? 0, 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.playbackRate, 0.75, accuracy: 0.001)
+
+        await controller.selectQuality("1080P")
+        XCTAssertEqual(controller.manualSpeedOverride ?? 0, 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.playbackRate, 0.75, accuracy: 0.001)
+
+        await controller.selectRoute("route-2")
+        XCTAssertEqual(controller.manualSpeedOverride ?? 0, 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.playbackRate, 0.75, accuracy: 0.001)
+
+        // 5. Switching to a DIFFERENT title resets manualSpeedOverride and inherits global defaultSpeed (2.0x).
+        let card2 = MediaCard(source: .hongguo, id: "second", title: "剧集二", isVertical: true)
+        await controller.play(
+            card: card2,
+            request: PlayRequest(source: .hongguo, id: "second"),
+            settings: controller.currentSettings,
+            autoPlay: false
+        )
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 2.0, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 2.0, accuracy: 0.001)
+
+        // 6. Live streams always run at 1.0x and ignore manual setRate, setBoost2x, & defaultSpeed changes
+        //    both while loading (`session == nil, currentCard.isLive == true`) and once active.
+        let liveCard = MediaCard(source: .live, id: "room-617", title: "直播间", isLive: true)
+        let liveLoadGate = AsyncGate()
+        defer { liveLoadGate.open() }
+        client.asyncPlayHandler = { req in
+            await liveLoadGate.markEnteredAndWait()
+            return PlaySession(
+                sessionId: "s-live-617",
+                source: req.source,
+                id: req.id,
+                title: req.id,
+                isLive: true,
+                streamUrl: streamURL,
+                streamType: "hls"
+            )
+        }
+        let livePlayTask = Task {
+            await controller.play(
+                card: liveCard,
+                request: PlayRequest(source: .live, id: "room-617"),
+                settings: CoreSettings(defaultSpeed: 1.5),
+                autoPlay: false
+            )
+        }
+        await liveLoadGate.waitForEntry()
+        XCTAssertNil(controller.session)
+        XCTAssertEqual(controller.currentCard?.isLive, true)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        controller.setBoost2x(true)
+        controller.setRate(1.5)
+        controller.applySettings(CoreSettings(defaultSpeed: 2.0))
+        XCTAssertFalse(controller.isBoosted2x)
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        XCTAssertEqual(controller.player.defaultRate, 1.0, accuracy: 0.001)
+
+        liveLoadGate.open()
+        await livePlayTask.value
+        client.asyncPlayHandler = nil
+
+        XCTAssertEqual(controller.session?.isLive, true)
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        controller.setBoost2x(true)
+        XCTAssertFalse(controller.isBoosted2x)
+        controller.setRate(1.5)
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        controller.applySettings(CoreSettings(defaultSpeed: 2.0))
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+
+        // 7. Audio-only mode exposes 0.5x..3.0x speeds, inherits defaultSpeed initially, supports manual picks up to 3.0x, and resets on stop().
+        XCTAssertTrue(PlaybackController.availableAudioSpeeds.contains(0.5))
+        XCTAssertTrue(PlaybackController.availableAudioSpeeds.contains(3.0))
+        XCTAssertEqual(PlaybackController.availableAudioSpeeds, [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0])
+        let audioCard = MediaCard(source: .ximalaya, id: "xm-617", title: "有声书")
+        await controller.play(
+            card: audioCard,
+            request: PlayRequest(source: .ximalaya, id: "xm-617", episodeIndex: 0),
+            settings: CoreSettings(defaultSpeed: 1.25),
+            autoPlay: false
+        )
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+
+        controller.setRate(3.0)
+        XCTAssertEqual(controller.manualSpeedOverride ?? 0, 3.0, accuracy: 0.001)
+        XCTAssertEqual(controller.playbackRate, 3.0, accuracy: 0.001)
+
+        await controller.selectEpisode(1)
+        XCTAssertEqual(controller.playbackRate, 3.0, accuracy: 0.001)
+
+        controller.stop()
+        XCTAssertNil(controller.manualSpeedOverride)
+        XCTAssertEqual(controller.playbackRate, 1.25, accuracy: 0.001)
+
+        // 8. Non-standard defaultSpeed (e.g. 1.75) normalizes cleanly back to 1.0x.
+        var badSpeedSettings = CoreSettings()
+        badSpeedSettings.defaultSpeed = 1.75
+        await controller.play(
+            card: card1,
+            request: PlayRequest(source: .hongguo, id: "first"),
+            settings: badSpeedSettings,
+            autoPlay: false
+        )
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testPlaybackControllerLoudnessNormalizationClampingLiveBypassAndMidPlaybackToggle() async throws {
+        // 1. Pure scalar loudness gain helper contract.
+        XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: nil, loudnessNorm: true), 1.0, accuracy: 0.0001)
+
+        let loudVod = PlaySession(source: .bili, id: "BVloud", volumeGain: 0.55)
+        XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: loudVod, loudnessNorm: true), 0.55, accuracy: 0.0001)
+        XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: loudVod, loudnessNorm: false), 1.0, accuracy: 0.0001)
+
+        let extremeLoudVod = PlaySession(source: .bili, id: "BVmin", volumeGain: 0.01)
+        XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: extremeLoudVod, loudnessNorm: true), 0.08, accuracy: 0.0001)
+
+        for nonAttenuatingGain in [0.0, -0.5, 1.0, 1.8, Double.nan, Double.infinity] {
+            let s = PlaySession(source: .bili, id: "BVbypass", volumeGain: nonAttenuatingGain)
+            XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: s, loudnessNorm: true), 1.0, accuracy: 0.0001)
+        }
+
+        let liveSession = PlaySession(source: .live, id: "live-604", isLive: true, volumeGain: 0.4)
+        XCTAssertEqual(PlaybackController.effectiveAudioVolume(session: liveSession, loudnessNorm: true), 1.0, accuracy: 0.0001)
+
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+
+        // 2. Single-track VOD applies scalar volumeGain and updates live on mid-playback toggle.
+        let singleCard = MediaCard(source: .douyin, id: "dy-loud", title: "高响度视频", isVertical: true)
+        client.nextPlaySession = PlaySession(
+            sessionId: "sess-single",
+            source: .douyin,
+            id: "dy-loud",
+            streamUrl: listener.url("single.mp4"),
+            streamType: "progressive",
+            volumeGain: 0.5
+        )
+        await controller.play(
+            card: singleCard,
+            request: PlayRequest(source: .douyin, id: "dy-loud"),
+            settings: CoreSettings(loudnessNorm: true),
+            autoPlay: false
+        )
+        XCTAssertFalse(controller.player.isMuted)
+        XCTAssertEqual(controller.player.volume, 0.5, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(loudnessNorm: false))
+        XCTAssertEqual(controller.player.volume, 1.0, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(loudnessNorm: true))
+        XCTAssertEqual(controller.player.volume, 0.5, accuracy: 0.001)
+
+        // 3. Split-audio VOD keeps primary video muted and applies scalar volumeGain to secondary audioPlayer.
+        let splitCard = MediaCard(source: .bili, id: "BVsplit", title: "分轨视频")
+        client.nextPlaySession = PlaySession(
+            sessionId: "sess-split",
+            source: .bili,
+            id: "BVsplit",
+            streamUrl: listener.url("video.mp4"),
+            streamType: "progressive",
+            audioUrl: listener.url("audio.m4a"),
+            volumeGain: 0.4
+        )
+        await controller.play(
+            card: splitCard,
+            request: PlayRequest(source: .bili, id: "BVsplit"),
+            settings: CoreSettings(loudnessNorm: true),
+            autoPlay: false
+        )
+        XCTAssertTrue(controller.player.isMuted)
+        let splitAudio = try XCTUnwrap(controller.splitAudioPlayer)
+        XCTAssertEqual(splitAudio.volume, 0.4, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(loudnessNorm: false))
+        XCTAssertTrue(controller.player.isMuted)
+        XCTAssertEqual(splitAudio.volume, 1.0, accuracy: 0.001)
+
+        controller.applySettings(CoreSettings(loudnessNorm: true))
+        XCTAssertEqual(splitAudio.volume, 0.4, accuracy: 0.001)
+
+        // 4. Transitioning from split-audio to a live stream unmutes primary player and bypasses loudness gain.
+        let liveCard = MediaCard(source: .live, id: "room-loud", title: "直播间", isLive: true)
+        client.nextPlaySession = PlaySession(
+            sessionId: "sess-live-loud",
+            source: .live,
+            id: "room-loud",
+            isLive: true,
+            streamUrl: listener.url("live.m3u8"),
+            streamType: "hls",
+            volumeGain: 0.35
+        )
+        await controller.play(
+            card: liveCard,
+            request: PlayRequest(source: .live, id: "room-loud"),
+            settings: CoreSettings(loudnessNorm: true),
+            autoPlay: false
+        )
+        XCTAssertNil(controller.splitAudioPlayer)
+        XCTAssertFalse(controller.player.isMuted)
+        XCTAssertEqual(controller.player.volume, 1.0, accuracy: 0.001)
+
+        // 5. Stopping playback directly from split-audio cleanly unmutes primary player and restores volume to 1.0.
+        client.nextPlaySession = PlaySession(
+            sessionId: "sess-split-stop",
+            source: .bili,
+            id: "BVsplitStop",
+            streamUrl: listener.url("video-stop.mp4"),
+            streamType: "progressive",
+            audioUrl: listener.url("audio-stop.m4a"),
+            volumeGain: 0.35
+        )
+        await controller.play(
+            card: splitCard,
+            request: PlayRequest(source: .bili, id: "BVsplitStop"),
+            settings: CoreSettings(loudnessNorm: true),
+            autoPlay: false
+        )
+        XCTAssertTrue(controller.player.isMuted)
+        XCTAssertEqual(try XCTUnwrap(controller.splitAudioPlayer).volume, 0.35, accuracy: 0.001)
+
+        controller.stop()
+        XCTAssertNil(controller.splitAudioPlayer)
+        XCTAssertFalse(controller.player.isMuted)
+        XCTAssertEqual(controller.player.volume, 1.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testCollectionSessionCommentTargetInteractionTargetAndAutoAdvanceWhenAutoNextDisabled() async throws {
+        let douyinMixSession = PlaySession(
+            sessionId: "mix-ep0",
+            source: .douyin,
+            id: "mix:7001",
+            title: "合集第一集",
+            streamUrl: "http://127.0.0.1:1/ep0.mp4",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "aweme-101", title: "第1集"),
+                Episode(index: 1, id: "aweme-102", title: "第2集"),
+            ],
+            currentEpisodeIndex: 0
+        )
+        XCTAssertTrue(douyinMixSession.isCollectionSession)
+        XCTAssertEqual(douyinMixSession.commentTargetId, "aweme-101")
+        XCTAssertEqual(PlaybackController.interactionTargetId(for: douyinMixSession), "aweme-101")
+        XCTAssertEqual(PlaybackController.nextEpisodeIndex(in: douyinMixSession), 1)
+        XCTAssertTrue(PlaybackController.shouldAutoAdvanceEpisodeAfterEnd(session: douyinMixSession, autoNext: false))
+
+        var douyinMixLastEp = douyinMixSession
+        douyinMixLastEp.currentEpisodeIndex = 1
+        XCTAssertEqual(douyinMixLastEp.commentTargetId, "aweme-102")
+        XCTAssertNil(PlaybackController.nextEpisodeIndex(in: douyinMixLastEp))
+        XCTAssertFalse(PlaybackController.shouldAutoAdvanceEpisodeAfterEnd(session: douyinMixLastEp, autoNext: false))
+
+        let biliCollection = PlaySession(
+            sessionId: "bili-col-0",
+            source: .bili,
+            id: "ugc_season:88",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "BV1first", title: "P1"),
+                Episode(index: 1, id: "BV1second", title: "P2"),
+            ],
+            currentEpisodeIndex: 0
+        )
+        XCTAssertTrue(biliCollection.isCollectionSession)
+        XCTAssertEqual(biliCollection.commentTargetId, "BV1first")
+        XCTAssertEqual(PlaybackController.interactionTargetId(for: biliCollection), "BV1first")
+        XCTAssertTrue(PlaybackController.shouldAutoAdvanceEpisodeAfterEnd(session: biliCollection, autoNext: false))
+
+        let regularSeries = PlaySession(
+            sessionId: "bili-reg-0",
+            source: .bili,
+            id: "BV1series",
+            routes: [RouteRef(id: "episodes", name: "选集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "ep100", title: "第1集"),
+                Episode(index: 1, id: "ep101", title: "第2集"),
+            ],
+            currentEpisodeIndex: 0
+        )
+        XCTAssertFalse(regularSeries.isCollectionSession)
+        XCTAssertEqual(regularSeries.commentTargetId, "ep100")
+        XCTAssertEqual(PlaybackController.interactionTargetId(for: regularSeries), "BV1series")
+        XCTAssertFalse(PlaybackController.shouldAutoAdvanceEpisodeAfterEnd(session: regularSeries, autoNext: false))
+        XCTAssertTrue(PlaybackController.shouldAutoAdvanceEpisodeAfterEnd(session: regularSeries, autoNext: true))
+
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let commentIds = RecordedValuesBox<String>()
+        let interactIds = RecordedValuesBox<String>()
+        let playedEpisodeIds = RecordedValuesBox<String>()
+        let ep0Url = listener.url("mix-ep0.mp4")
+        let ep1Url = listener.url("mix-ep1.mp4")
+
+        client.commentsHandler = { _, id, _ in
+            commentIds.append(id)
+            return CommentPage(items: [Comment(id: "c1", author: "viewer", text: "好看")], nextCursor: "", hasMore: false)
+        }
+        client.interactHandler = { req in
+            interactIds.append(req.id)
+            return PlayActions(canLike: true, liked: req.on)
+        }
+        client.playHandler = { req in
+            let epIdx = req.episodeIndex
+            playedEpisodeIds.append("\(epIdx):\(req.episodeId)")
+            return PlaySession(
+                sessionId: "mix-sess-\(epIdx)",
+                source: .douyin,
+                id: "mix:7001",
+                title: "合集第\(epIdx + 1)集",
+                streamUrl: epIdx == 1 ? ep1Url : ep0Url,
+                streamType: "progressive",
+                routes: [RouteRef(id: "collection", name: "合集", active: true)],
+                episodes: [
+                    Episode(index: 0, id: "aweme-101", title: "第1集"),
+                    Episode(index: 1, id: "aweme-102", title: "第2集"),
+                ],
+                currentEpisodeIndex: epIdx,
+                actions: PlayActions(canLike: true, liked: false)
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+
+        let mixCard = MediaCard(source: .douyin, id: "mix:7001", title: "测试合集", totalEpisodes: 2, isVertical: true)
+        await controller.play(
+            card: mixCard,
+            request: PlayRequest(source: .douyin, id: "mix:7001", routeId: "collection", episodeIndex: 0),
+            settings: CoreSettings(autoNext: false),
+            autoPlay: false
+        )
+
+        await controller.loadComments(reset: true)
+        XCTAssertEqual(commentIds.all, ["aweme-101"])
+        XCTAssertEqual(controller.comments.count, 1)
+
+        await controller.toggleInteraction(.like)
+        XCTAssertEqual(interactIds.all, ["aweme-101"])
+
+        // End-of-playback advances collection to ep 1 even though `autoNext == false`.
+        let item0 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item0)
+        let advanced = await waitUntil { controller.session?.sessionId == "mix-sess-1" }
+        XCTAssertTrue(advanced, "Collection session must auto-advance to next episode even when autoNext is false")
+        XCTAssertEqual(playedEpisodeIds.all, ["0:", "1:aweme-102"])
+
+        // Non-collection VOD with autoNext == false must NOT auto-advance.
+        client.playHandler = { req in
+            PlaySession(
+                sessionId: "noncol-\(req.episodeIndex)",
+                source: .bili,
+                id: "BVnoncol",
+                streamUrl: ep0Url,
+                streamType: "progressive",
+                routes: [RouteRef(id: "episodes", name: "选集", active: true)],
+                episodes: [
+                    Episode(index: 0, id: "ep1", title: "第1集"),
+                    Episode(index: 1, id: "ep2", title: "第2集"),
+                ],
+                currentEpisodeIndex: req.episodeIndex
+            )
+        }
+        let callsBefore = client.playCallCount
+        await controller.play(
+            card: MediaCard(source: .bili, id: "BVnoncol", title: "普通多P"),
+            request: PlayRequest(source: .bili, id: "BVnoncol", episodeIndex: 0),
+            settings: CoreSettings(autoNext: false),
+            autoPlay: false
+        )
+        let regularItem = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: regularItem)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(client.playCallCount, callsBefore + 1, "Non-collection VOD must not auto-advance when autoNext is false")
+    }
+
+    @MainActor
+    func testCollectionInteractionAuthorIdAndFollowPreferEpisodeCreatorOverFolderOwner() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let ep0Url = listener.url("fav-ep0.mp4")
+        let favFolderCard = MediaCard(
+            source: .bili,
+            id: "fav_folder:500",
+            title: "订阅收藏夹",
+            author: "收藏夹主人",
+            authorId: "folder-owner-111"
+        )
+        let favFolderSession = PlaySession(
+            sessionId: "bili-fav-0",
+            source: .bili,
+            id: "fav_folder:500",
+            title: "分P视频",
+            author: "视频UP主",
+            authorId: "episode-up-999",
+            streamUrl: ep0Url,
+            streamType: "progressive",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "BV1favEp0", title: "第1集"),
+                Episode(index: 1, id: "BV1favEp1", title: "第2集"),
+            ],
+            currentEpisodeIndex: 0,
+            actions: PlayActions(canFollow: true, followed: false)
+        )
+        XCTAssertEqual(
+            PlaybackController.interactionAuthorId(for: favFolderSession, currentCard: favFolderCard),
+            "episode-up-999"
+        )
+        var favSessionWithoutAuthor = favFolderSession
+        favSessionWithoutAuthor.authorId = "   "
+        XCTAssertEqual(
+            PlaybackController.interactionAuthorId(for: favSessionWithoutAuthor, currentCard: favFolderCard),
+            "",
+            "Collection sessions must never fall back to folder owner card.authorId when session.authorId is empty"
+        )
+
+        let singleVideoCard = MediaCard(source: .bili, id: "BV1single", authorId: "  single-up-222 ")
+        let singleSessionWithoutAuthor = PlaySession(source: .bili, id: "BV1single", authorId: "")
+        XCTAssertEqual(
+            PlaybackController.interactionAuthorId(for: singleSessionWithoutAuthor, currentCard: singleVideoCard),
+            "single-up-222"
+        )
+        let mismatchedCard = MediaCard(source: .bili, id: "BV1other", authorId: "other-up-333")
+        XCTAssertEqual(
+            PlaybackController.interactionAuthorId(for: singleSessionWithoutAuthor, currentCard: mismatchedCard),
+            ""
+        )
+
+        let client = StubCoreClient()
+        let recordedFollowRequests = RecordedValuesBox<InteractRequest>()
+        let recordedDidInteract = RecordedValuesBox<String>()
+        client.interactHandler = { req in
+            recordedFollowRequests.append(req)
+            return PlayActions(canFollow: true, followed: req.on)
+        }
+        client.playHandler = { _ in favFolderSession }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        controller.onDidInteract = { source, action, authorId, followed in
+            recordedDidInteract.append("\(source.id)|\(action.rawValue)|\(authorId)|\(followed)")
+        }
+
+        await controller.play(
+            card: favFolderCard,
+            request: PlayRequest(source: .bili, id: "fav_folder:500", routeId: "collection", episodeIndex: 0),
+            settings: CoreSettings(),
+            autoPlay: false
+        )
+        await controller.toggleInteraction(.follow)
+        let followReq = try XCTUnwrap(recordedFollowRequests.last)
+        XCTAssertEqual(followReq.id, "BV1favEp0")
+        XCTAssertEqual(followReq.action, .follow)
+        XCTAssertTrue(followReq.on)
+        XCTAssertEqual(followReq.authorId, "episode-up-999")
+        XCTAssertEqual(recordedDidInteract.all, ["bili|follow|episode-up-999|true"])
+        XCTAssertEqual(controller.session?.actions.followed, true)
+    }
+
+    @MainActor
+    func testPlaybackControllerSelectRoutePreservesPositionForDouyinMixOnly() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let requestedRoutePlayRequests = RecordedValuesBox<PlayRequest>()
+        let ep0Url = listener.url("route-ep0.mp4")
+        client.playHandler = { req in
+            requestedRoutePlayRequests.append(req)
+            return PlaySession(
+                sessionId: "route-\(req.routeId)",
+                source: req.source,
+                id: req.routeId.hasPrefix("mix:") ? req.routeId : req.id,
+                title: "抖音视频",
+                streamUrl: ep0Url,
+                streamType: "progressive",
+                resumePositionSec: 33,
+                routes: [
+                    RouteRef(id: "mix:7001", name: "合集", active: req.routeId == "mix:7001"),
+                    RouteRef(id: "line-2", name: "备用线", active: req.routeId == "line-2"),
+                ]
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+
+        let douyinCard = MediaCard(source: .douyin, id: "aweme-555", title: "测试抖音", isVertical: true)
+        await controller.play(
+            card: douyinCard,
+            request: PlayRequest(source: .douyin, id: "aweme-555", quality: "1080P"),
+            settings: CoreSettings(),
+            startAtSec: 0,
+            autoPlay: false
+        )
+        controller.seek(to: 42.5)
+        XCTAssertEqual(controller.currentTimeSec, 42.5, accuracy: 0.01)
+
+        await controller.selectRoute("mix:7001")
+        let mixReq = try XCTUnwrap(requestedRoutePlayRequests.last)
+        XCTAssertEqual(mixReq.routeId, "mix:7001")
+        XCTAssertEqual(mixReq.episodeId, "")
+        XCTAssertEqual(mixReq.quality, "")
+        XCTAssertEqual(controller.currentTimeSec, 42.5, accuracy: 0.01)
+
+        await controller.selectRoute("line-2")
+        let nonMixReq = try XCTUnwrap(requestedRoutePlayRequests.last)
+        XCTAssertEqual(nonMixReq.routeId, "line-2")
+        XCTAssertEqual(controller.currentTimeSec, 0.0, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testShortFeedResolveDouyinRefreshTransitions() {
+        let a = MediaCard(source: .douyin, id: "dy-a", title: "视频 A", isVertical: true)
+        let b = MediaCard(source: .douyin, id: "dy-b", title: "视频 B", isVertical: true)
+        let c = MediaCard(source: .douyin, id: "dy-c", title: "视频 C", isVertical: true)
+        let d = MediaCard(source: .douyin, id: "dy-d", title: "新视频 D", isVertical: true)
+        let e = MediaCard(source: .douyin, id: "dy-e", title: "新视频 E", isVertical: true)
+
+        let nilRefresh = ShortFeedStage.resolveDouyinRefresh(
+            fetched: nil,
+            existingCards: [a, b, c],
+            currentIndex: 1,
+            showConfirmation: true
+        )
+        XCTAssertEqual(nilRefresh.cards, [a, b, c])
+        XCTAssertEqual(nilRefresh.nextIndex, 1)
+        XCTAssertNil(nilRefresh.toast)
+        XCTAssertFalse(nilRefresh.shouldReload)
+
+        let emptyRefresh = ShortFeedStage.resolveDouyinRefresh(
+            fetched: [],
+            existingCards: [a, b, c],
+            currentIndex: 2,
+            showConfirmation: true
+        )
+        XCTAssertEqual(emptyRefresh.cards, [a, b, c])
+        XCTAssertEqual(emptyRefresh.nextIndex, 2)
+        XCTAssertEqual(emptyRefresh.toast, "暂无新推荐")
+        XCTAssertFalse(emptyRefresh.shouldReload)
+
+        let confirmedRefresh = ShortFeedStage.resolveDouyinRefresh(
+            fetched: [d, e],
+            existingCards: [a, b, c],
+            currentIndex: 2,
+            showConfirmation: true
+        )
+        XCTAssertEqual(confirmedRefresh.cards, [d, e])
+        XCTAssertEqual(confirmedRefresh.nextIndex, 0)
+        XCTAssertEqual(confirmedRefresh.toast, "已刷新推荐")
+        XCTAssertTrue(confirmedRefresh.shouldReload)
+
+        let silentRefresh = ShortFeedStage.resolveDouyinRefresh(
+            fetched: [d, e],
+            existingCards: [],
+            currentIndex: 0,
+            showConfirmation: false
+        )
+        XCTAssertEqual(silentRefresh.cards, [d, e])
+        XCTAssertEqual(silentRefresh.nextIndex, 0)
+        XCTAssertNil(silentRefresh.toast)
+        XCTAssertTrue(silentRefresh.shouldReload)
+    }
+
+    @MainActor
+    func testShortFeedApplyDislikeRemovalTransitions() {
+        let a = MediaCard(source: .douyin, id: "dy-a", title: "视频 A", isVertical: true)
+        let b = MediaCard(source: .douyin, id: "dy-b", title: "视频 B", isVertical: true)
+        let c = MediaCard(source: .douyin, id: "dy-c", title: "视频 C", isVertical: true)
+
+        let dislikeFirst = ShortFeedStage.applyDislikeRemoval(
+            feedCards: [a, b, c],
+            currentIndex: 0,
+            dislikedCardId: "dy-a"
+        )
+        XCTAssertEqual(dislikeFirst.remainingCards, [b, c])
+        XCTAssertEqual(dislikeFirst.nextIndex, 0)
+        XCTAssertTrue(dislikeFirst.removedActiveCard)
+        XCTAssertFalse(dislikeFirst.needsRefreshOrClose)
+
+        let dislikeLast = ShortFeedStage.applyDislikeRemoval(
+            feedCards: [a, b, c],
+            currentIndex: 2,
+            dislikedCardId: "dy-c"
+        )
+        XCTAssertEqual(dislikeLast.remainingCards, [a, b])
+        XCTAssertEqual(dislikeLast.nextIndex, 1)
+        XCTAssertTrue(dislikeLast.removedActiveCard)
+        XCTAssertFalse(dislikeLast.needsRefreshOrClose)
+
+        let dislikeAfterSwipingAway = ShortFeedStage.applyDislikeRemoval(
+            feedCards: [a, b, c],
+            currentIndex: 1,
+            dislikedCardId: "dy-a"
+        )
+        XCTAssertEqual(dislikeAfterSwipingAway.remainingCards, [b, c])
+        XCTAssertEqual(dislikeAfterSwipingAway.nextIndex, 0)
+        XCTAssertFalse(dislikeAfterSwipingAway.removedActiveCard)
+        XCTAssertFalse(dislikeAfterSwipingAway.needsRefreshOrClose)
+
+        let dislikeOnlyCard = ShortFeedStage.applyDislikeRemoval(
+            feedCards: [a],
+            currentIndex: 0,
+            dislikedCardId: "dy-a"
+        )
+        XCTAssertTrue(dislikeOnlyCard.remainingCards.isEmpty)
+        XCTAssertEqual(dislikeOnlyCard.nextIndex, 0)
+        XCTAssertTrue(dislikeOnlyCard.removedActiveCard)
+        XCTAssertTrue(dislikeOnlyCard.needsRefreshOrClose)
+    }
+
+    @MainActor
+    func testCollectionCardsRouteToDetailAndExcludeFromShortFeed() {
+        let a = MediaCard(source: .douyin, id: "dy-a", title: "视频 A", isVertical: true)
+        let b = MediaCard(source: .douyin, id: "dy-b", title: "视频 B", isVertical: true)
+        let douyinMix = MediaCard(source: .douyin, id: "mix:9001", title: "抖音合集", isVertical: true)
+        let biliSeason = MediaCard(source: .bili, id: "ugc_season:42", title: "B站合集")
+        let biliFav = MediaCard(source: .bili, id: "fav_folder:99", title: "B站收藏夹")
+
+        XCTAssertTrue(douyinMix.isCollection)
+        XCTAssertTrue(biliSeason.isCollection)
+        XCTAssertTrue(biliFav.isCollection)
+        XCTAssertFalse(a.isCollection)
+        XCTAssertFalse(CoreMode.douyin.supportsVerticalShortStage(card: douyinMix))
+
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(douyinMix, queue: [a, douyinMix, b], modeInfos: []),
+            .detail(douyinMix)
+        )
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(biliSeason, queue: [biliSeason], modeInfos: []),
+            .detail(biliSeason)
+        )
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(biliFav, queue: [biliFav], modeInfos: []),
+            .detail(biliFav)
+        )
+
+        if case .shortFeed(let feedCards, let idx, _, _, _)? = AppStore.resolveCardDestination(
+            a,
+            queue: [a, douyinMix, b],
+            modeInfos: []
+        ) {
+            XCTAssertEqual(feedCards.map(\.id), ["dy-a", "dy-b"])
+            XCTAssertEqual(idx, 0)
+        } else {
+            XCTFail("Expected non-collection Douyin card to route to .shortFeed excluding mix cards")
+        }
+        XCTAssertEqual(FeedCacheStore.filterShortFeedCards([douyinMix, a, b]).map(\.id), ["dy-a", "dy-b"])
+    }
+
+    @MainActor
+    func testShortFeedAutoScrollTargetWhileOptingIntoMixAndSingleCardPaginationGuard() {
+        let a = MediaCard(source: .douyin, id: "dy-a", title: "视频 A", isVertical: true)
+        let b = MediaCard(source: .douyin, id: "dy-b", title: "视频 B", isVertical: true)
+        let c = MediaCard(source: .douyin, id: "dy-c", title: "视频 C", isVertical: true)
+
+        XCTAssertEqual(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: [a, b, c],
+                currentIndex: 1,
+                isLoadingSession: true,
+                preferEpisodesWhileLoading: false
+            ),
+            ShortFeedStage.feedCardScrollTargetID(for: 1)
+        )
+        XCTAssertNil(
+            ShortFeedStage.resolveAutoScrollTarget(
+                episodes: [],
+                currentEpisodeIndex: nil,
+                feedCards: [a, b, c],
+                currentIndex: 1,
+                isLoadingSession: false,
+                preferEpisodesWhileLoading: true
+            )
+        )
+
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: false
+            )
+        )
+        XCTAssertTrue(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: false,
+                allowSingleCard: true
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 1,
+                isEpisodeStepping: true,
+                hasEpisodes: false,
+                hasInitialRequest: false,
+                allowSingleCard: true
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.shouldAllowFeedPagination(
+                feedCount: 0,
+                isEpisodeStepping: false,
+                hasEpisodes: false,
+                hasInitialRequest: false,
+                allowSingleCard: true
+            )
+        )
+    }
+
+    @MainActor
+    func testDetailPlayActionLabelsForCollectionsResumeAndEdgeCases() {
+        let mixCard = MediaCard(source: .douyin, id: "mix:101", title: "精选合集", isVertical: true)
+        let normalDouyin = MediaCard(source: .douyin, id: "dy-1", title: "普通视频", isVertical: true)
+        let bookCard = MediaCard(source: .fanqie, id: "book-1", title: "测试小说")
+        let episodes = [
+            Episode(index: 0, id: "e1", title: "第一集"),
+            Episode(index: 1, id: "e2", title: "第二集"),
+            Episode(index: 2, id: "e3", title: "第三集"),
+        ]
+
+        let freshCollection = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 0, resumePositionSec: 0),
+            fallbackCard: mixCard,
+            episodes: episodes,
+            isBook: false
+        )
+        XCTAssertEqual(freshCollection.primaryTitle, "全部播放")
+        XCTAssertNil(freshCollection.secondaryRestartTitle)
+
+        let resumeEpisodeOnly = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 2, resumePositionSec: 0),
+            fallbackCard: mixCard,
+            episodes: episodes,
+            isBook: false
+        )
+        XCTAssertEqual(resumeEpisodeOnly.primaryTitle, "从第3集连播")
+        XCTAssertEqual(resumeEpisodeOnly.secondaryRestartTitle, "从头全部播放")
+
+        let resumeWithPosition = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 1, resumePositionSec: 75),
+            fallbackCard: mixCard,
+            episodes: episodes,
+            isBook: false
+        )
+        XCTAssertEqual(resumeWithPosition.primaryTitle, "继续播放 第2集 01:15")
+        XCTAssertEqual(resumeWithPosition.secondaryRestartTitle, "从头全部播放")
+
+        // Out-of-bounds resumeEpisodeIndex safely falls back to fresh start.
+        let outOfBoundsCollection = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 99, resumePositionSec: 45),
+            fallbackCard: mixCard,
+            episodes: episodes,
+            isBook: false
+        )
+        XCTAssertEqual(outOfBoundsCollection.primaryTitle, "全部播放")
+        XCTAssertNil(outOfBoundsCollection.secondaryRestartTitle)
+
+        let outOfBoundsNormal = DetailView.playActionLabels(
+            detail: Detail(card: normalDouyin, resumeEpisodeIndex: 99, resumePositionSec: 45),
+            fallbackCard: normalDouyin,
+            episodes: episodes,
+            isBook: false
+        )
+        XCTAssertEqual(outOfBoundsNormal.primaryTitle, "立即播放")
+        XCTAssertNil(outOfBoundsNormal.secondaryRestartTitle)
+
+        // Empty episodes never claims collection binge-playback or resumable state.
+        let emptyEpisodes = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 1, resumePositionSec: 30),
+            fallbackCard: mixCard,
+            episodes: [],
+            isBook: false
+        )
+        XCTAssertEqual(emptyEpisodes.primaryTitle, "立即播放")
+        XCTAssertNil(emptyEpisodes.secondaryRestartTitle)
+
+        // 1-episode collection behaves as single-item playback.
+        let singleEpisode = [Episode(index: 0, id: "e1", title: "第一集")]
+        let singleEpCollectionFresh = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 0, resumePositionSec: 0),
+            fallbackCard: mixCard,
+            episodes: singleEpisode,
+            isBook: false
+        )
+        XCTAssertEqual(singleEpCollectionFresh.primaryTitle, "立即播放")
+        XCTAssertNil(singleEpCollectionFresh.secondaryRestartTitle)
+
+        let singleEpCollectionResume = DetailView.playActionLabels(
+            detail: Detail(card: mixCard, resumeEpisodeIndex: 0, resumePositionSec: 45),
+            fallbackCard: mixCard,
+            episodes: singleEpisode,
+            isBook: false
+        )
+        XCTAssertEqual(singleEpCollectionResume.primaryTitle, "继续播放 第一集 00:45")
+        XCTAssertEqual(singleEpCollectionResume.secondaryRestartTitle, "从头播放")
+
+        // Book fresh vs resumed secondary restart label.
+        let chapters = [
+            Episode(index: 0, id: "ch1", title: "第一章"),
+            Episode(index: 1, id: "ch2", title: "第二章"),
+        ]
+        let freshBook = DetailView.playActionLabels(
+            detail: Detail(card: bookCard, resumeEpisodeIndex: 0, resumePositionSec: 0),
+            fallbackCard: bookCard,
+            episodes: chapters,
+            isBook: true
+        )
+        XCTAssertEqual(freshBook.primaryTitle, "开始阅读")
+        XCTAssertNil(freshBook.secondaryRestartTitle)
+
+        let resumeBook = DetailView.playActionLabels(
+            detail: Detail(card: bookCard, resumeEpisodeIndex: 1, resumePositionSec: 0),
+            fallbackCard: bookCard,
+            episodes: chapters,
+            isBook: true
+        )
+        XCTAssertEqual(resumeBook.primaryTitle, "继续阅读 第二章")
+        XCTAssertEqual(resumeBook.secondaryRestartTitle, "从第一章读")
+    }
+
+    @MainActor
+    func testDouyinMineEmptyCopyAndDislikeEligibility() {
+        XCTAssertEqual(
+            FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "mix"], signedIn: true).message,
+            "还没有收藏的合集"
+        )
+        XCTAssertEqual(
+            FeedGridView.emptyFeedStateInfo(mode: .douyin, channelId: "mine", filter: ["tab": "public_posts"], signedIn: true).message,
+            "没有标记为公开的作品"
+        )
+
+        let normalDouyin = MediaCard(source: .douyin, id: "dy-1", title: "普通视频", isVertical: true)
+        let emptyIdDouyin = MediaCard(source: .douyin, id: "", title: "空ID", isVertical: true)
+        let liveDouyin = MediaCard(source: .douyin, id: "live-1", title: "直播", isLive: true)
+        let mixCard = MediaCard(source: .douyin, id: "mix:101", title: "精选合集", isVertical: true)
+
+        XCTAssertTrue(FeedGridView.canDislikeCard(normalDouyin, mode: .douyin, channelId: "recommend"))
+        XCTAssertTrue(FeedGridView.canDislikeCard(normalDouyin, mode: .douyin, channelId: "picks"))
+        XCTAssertFalse(FeedGridView.canDislikeCard(normalDouyin, mode: .douyin, channelId: "mine"))
+        XCTAssertFalse(FeedGridView.canDislikeCard(emptyIdDouyin, mode: .douyin, channelId: "recommend"))
+        XCTAssertFalse(FeedGridView.canDislikeCard(liveDouyin, mode: .douyin, channelId: "recommend"))
+        XCTAssertFalse(FeedGridView.canDislikeCard(mixCard, mode: .douyin, channelId: "recommend"))
+
+        let store = AppStore()
+        store.activeTab = .discover
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: "recommend"))
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: "picks"))
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: nil))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "mine"))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "history"))
+
+        store.activeTab = .history
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: "recommend"))
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: "picks"))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: nil))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "mine"))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "history"))
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "author:sec-1"))
+    }
+
+    @MainActor
+    func testSearchViewMergeSectionPageErrorRecoveryDedupeAndCap() {
+        let firstClip = MediaCard(source: .douyin, id: "dy-1", title: "第一个", isVertical: true)
+        let secondClip = MediaCard(source: .douyin, id: "dy-2", title: "第二个", isVertical: true)
+        let thirdClip = MediaCard(source: .douyin, id: "dy-3", title: "第三个", isVertical: true)
+
+        let baseSec = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [firstClip],
+            error: "",
+            errorCode: "",
+            nextCursor: "cursor-page-2"
+        )
+        let blockedNext = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [],
+            error: "需要验证",
+            errorCode: "need_companion",
+            nextCursor: ""
+        )
+        let mergedBlocked = SearchView.mergeSectionPage(baseSec, next: blockedNext)
+        XCTAssertEqual(mergedBlocked.items.map(\.id), ["dy-1"])
+        XCTAssertEqual(mergedBlocked.error, "需要验证")
+        XCTAssertEqual(mergedBlocked.errorCode, "need_companion")
+        XCTAssertEqual(mergedBlocked.nextCursor, "cursor-page-2")
+
+        let recoveredNext = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [firstClip, secondClip],
+            error: "",
+            errorCode: "",
+            nextCursor: "cursor-page-3"
+        )
+        let mergedRecovered = SearchView.mergeSectionPage(mergedBlocked, next: recoveredNext)
+        XCTAssertEqual(mergedRecovered.items.map(\.id), ["dy-1", "dy-2"])
+        XCTAssertEqual(mergedRecovered.error, "")
+        XCTAssertEqual(mergedRecovered.errorCode, "")
+        XCTAssertEqual(mergedRecovered.nextCursor, "cursor-page-3")
+
+        // Partial items + unchanged cursor + error preserves retry cursor instead of dropping it.
+        let partialUnchangedError = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [secondClip],
+            error: "需要验证",
+            errorCode: "need_companion",
+            nextCursor: "cursor-page-2"
+        )
+        let mergedPartialErr = SearchView.mergeSectionPage(baseSec, next: partialUnchangedError)
+        XCTAssertEqual(mergedPartialErr.items.map(\.id), ["dy-1", "dy-2"])
+        XCTAssertEqual(mergedPartialErr.error, "需要验证")
+        XCTAssertEqual(mergedPartialErr.errorCode, "need_companion")
+        XCTAssertEqual(mergedPartialErr.nextCursor, "cursor-page-2")
+
+        // Intra-page duplicates inside `next.items` are deduplicated before counting toward capacity.
+        let duplicateNext = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [firstClip, secondClip, secondClip, thirdClip],
+            error: "",
+            errorCode: "",
+            nextCursor: "cursor-page-3"
+        )
+        let mergedDeduped = SearchView.mergeSectionPage(baseSec, next: duplicateNext, maxItems: 3)
+        XCTAssertEqual(mergedDeduped.items.map(\.id), ["dy-1", "dy-2", "dy-3"])
+        XCTAssertEqual(mergedDeduped.nextCursor, "")
+        XCTAssertEqual(mergedDeduped.error, "")
+        XCTAssertEqual(mergedDeduped.errorCode, "")
+
+        // Reaching `maxItems` cap clears `nextCursor`, `error`, and `errorCode` so no stale retry wipes items.
+        let cappedWithError = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [thirdClip],
+            error: "需要验证",
+            errorCode: "need_companion",
+            nextCursor: "cursor-page-4"
+        )
+        let mergedCapped = SearchView.mergeSectionPage(mergedRecovered, next: cappedWithError, maxItems: 3)
+        XCTAssertEqual(mergedCapped.items.map(\.id), ["dy-1", "dy-2", "dy-3"])
+        XCTAssertEqual(mergedCapped.nextCursor, "")
+        XCTAssertEqual(mergedCapped.error, "")
+        XCTAssertEqual(mergedCapped.errorCode, "")
+
+        // Error-free page echoing an unchanged cursor still clears `nextCursor` to prevent infinite loops.
+        let unchangedNoError = SearchSection(
+            source: .douyin,
+            kind: "video",
+            label: "视频",
+            items: [secondClip],
+            error: "",
+            errorCode: "",
+            nextCursor: "cursor-page-2"
+        )
+        let mergedNoAdvance = SearchView.mergeSectionPage(baseSec, next: unchangedNoError)
+        XCTAssertEqual(mergedNoAdvance.items.map(\.id), ["dy-1", "dy-2"])
+        XCTAssertEqual(mergedNoAdvance.nextCursor, "")
+        XCTAssertEqual(mergedNoAdvance.error, "")
+    }
+
+    @MainActor
+    func testWebLoginInitialURLAndAppStoreSearchVerificationLogin() throws {
+        let douyinSite = try XCTUnwrap(WebLoginSite.site(for: .douyin))
+        let biliSite = try XCTUnwrap(WebLoginSite.site(for: .bili))
+
+        let verifyURL = try XCTUnwrap(WebLoginSheet.initialURL(for: douyinSite, searchQuery: "三体 动画/测试"))
+        XCTAssertEqual(
+            verifyURL.absoluteString,
+            "https://www.douyin.com/search/%E4%B8%89%E4%BD%93%20%E5%8A%A8%E7%94%BB%2F%E6%B5%8B%E8%AF%95"
+        )
+        XCTAssertTrue(WebLoginSheet.allowsNavigation(url: verifyURL, site: douyinSite))
+        XCTAssertNil(WebLoginSheet.initialURL(for: douyinSite, searchQuery: "   "))
+        XCTAssertNil(WebLoginSheet.initialURL(for: biliSite, searchQuery: "三体"))
+
+        let store = AppStore()
+        store.openPreferredLogin(for: .douyin, searchQuery: " 三体 ")
+        XCTAssertEqual(store.loginSheet, .web(douyinSite, searchQuery: "三体"))
+        store.openWebLogin(for: .douyin, searchQuery: "  流浪地球  ")
+        XCTAssertEqual(store.loginSheet, .web(douyinSite, searchQuery: "流浪地球"))
+        store.openWebLogin(for: .douyin, searchQuery: "   ")
+        XCTAssertEqual(store.loginSheet, .web(douyinSite, searchQuery: nil))
+    }
+
+    @MainActor
+    private func reflectedSuspendedPiPDestination(of store: AppStore) throws -> AppDestination? {
+        let child = try XCTUnwrap(
+            Mirror(reflecting: store).children.first(where: { $0.label == "suspendedPiPDestination" }),
+            "Expected AppStore to contain suspendedPiPDestination storage"
+        )
+        return try XCTUnwrap(
+            child.value as? Optional<AppDestination>,
+            "Expected suspendedPiPDestination to be AppDestination?"
+        )
+    }
+
+    @MainActor
+    func testAppStoreDislikeDouyinCardUpdatesFeedsAndRollsBackUnchangedOnly() async {
+        let stub = StubCoreClient()
+        let recordedRequests = RecordedValuesBox<InteractRequest>()
+        stub.interactHandler = { req in
+            recordedRequests.append(req)
+            return PlayActions()
+        }
+
+        let store = AppStore()
+        let cardA = MediaCard(source: .douyin, id: "dy-a", title: "A", authorId: "u-a", isVertical: true)
+        let cardB = MediaCard(source: .douyin, id: "dy-b", title: "B", authorId: "u-b", isVertical: true)
+        let cardMix = MediaCard(source: .douyin, id: "mix:99", title: "Mix", isVertical: true)
+        let emptyIdCard = MediaCard(source: .douyin, id: "", title: "Empty", isVertical: true)
+
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "recommend", page: FeedPage(items: [cardA, cardB]), filter: [:])
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "picks", page: FeedPage(items: [cardA, cardB]), filter: ["tab": "300213"])
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "mine", page: FeedPage(items: [cardA, cardB]), filter: [:])
+
+        // Success: removes from recommend & picks only, keeps mine intact, sends .dislike, toasts confirmation.
+        let ok = await store.dislikeDouyinCard(cardA, client: stub)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(recordedRequests.last?.action, .dislike)
+        XCTAssertEqual(recordedRequests.last?.id, "dy-a")
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id), ["dy-b"])
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "picks").page?.items.map(\.id), ["dy-b"])
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "mine").page?.items.map(\.id), ["dy-a", "dy-b"])
+        XCTAssertEqual(store.toastState.message, "已标记不感兴趣")
+
+        // Failure: rolls back only unchanged feeds (e.g., if `recommend` changed mid-flight, only `picks` rolls back).
+        let cardChanged = MediaCard(source: .douyin, id: "dy-new-midflight", title: "Midflight", isVertical: true)
+        stub.asyncInteractHandler = { req in
+            recordedRequests.append(req)
+            await MainActor.run {
+                store.feedCache.replaceFeedPage(
+                    mode: .douyin,
+                    channelId: "recommend",
+                    page: FeedPage(items: [cardChanged]),
+                    filter: [:]
+                )
+            }
+            throw CoreAPIError(status: 500, detail: ErrorDetail(code: "io", message: "写入失败"))
+        }
+        let failed = await store.dislikeDouyinCard(cardB, client: stub)
+        stub.asyncInteractHandler = nil
+        XCTAssertFalse(failed)
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id), ["dy-new-midflight"])
+        XCTAssertEqual(store.feedCache.feedState(mode: .douyin, channelId: "picks").page?.items.map(\.id), ["dy-b"])
+        XCTAssertEqual(store.toastState.message, "写入失败")
+
+        // Ineligible cards (mix collection, empty ID) are ignored without invoking `interact`.
+        let callsBeforeIneligible = recordedRequests.all.count
+        let ignoredMix = await store.dislikeDouyinCard(cardMix, client: stub)
+        let ignoredEmpty = await store.dislikeDouyinCard(emptyIdCard, client: stub)
+        XCTAssertFalse(ignoredMix)
+        XCTAssertFalse(ignoredEmpty)
+        XCTAssertEqual(recordedRequests.all.count, callsBeforeIneligible)
+    }
+
+    @MainActor
+    func testAppStoreDislikeDouyinCardPrunesActiveSuspendedPiPAndStackedDestinations() async throws {
+        let stub = StubCoreClient()
+        let store = AppStore()
+        let controller = PlaybackController(client: stub, imageLoader: nil)
+        store.playbackController = controller
+        defer {
+            controller.isPiPActive = false
+            controller.stop()
+        }
+
+        let cardA = MediaCard(source: .douyin, id: "dy-a", title: "A", isVertical: true)
+        let cardB = MediaCard(source: .douyin, id: "dy-b", title: "B", isVertical: true)
+        let cardC = MediaCard(source: .douyin, id: "dy-c", title: "C", isVertical: true)
+
+        // 1. Active `destination`: prunes disliked card in place WITHOUT bumping `destinationTransitionID`,
+        //    clears matching `initialRequest`/`startAtSec`, and clamps `startIndex`.
+        store.pushDestination(
+            .shortFeed(
+                cards: [cardA, cardB, cardC],
+                startIndex: 0,
+                initialRequest: PlayRequest(source: .douyin, id: cardA.id),
+                startAtSec: 12,
+                paginationChannelId: "recommend"
+            )
+        )
+        let transitionBeforeActive = store.destinationTransitionID
+        let prunedActiveFirst = await store.dislikeDouyinCard(cardA, client: stub)
+        XCTAssertTrue(prunedActiveFirst)
+        XCTAssertEqual(store.destinationTransitionID, transitionBeforeActive)
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [cardB, cardC],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        // Disliking the last card while `startIndex` points at it clamps `startIndex` without bumping transition ID.
+        store.destination = .shortFeed(
+            cards: [cardB, cardC],
+            startIndex: 1,
+            initialRequest: nil,
+            startAtSec: nil,
+            paginationChannelId: "recommend"
+        )
+        let transitionBeforeClamp = store.destinationTransitionID
+        let prunedActiveLast = await store.dislikeDouyinCard(cardC, client: stub)
+        XCTAssertTrue(prunedActiveLast)
+        XCTAssertEqual(store.destinationTransitionID, transitionBeforeClamp)
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [cardB],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        // 2. `destinationStack`: disliking while Detail is pushed over ShortFeed prunes the stacked entry
+        //    so popping never resurrects the disliked video, and drops emptied stacked entries cleanly.
+        store.popDestination() // back to .browse
+        store.pushDestination(
+            .shortFeed(
+                cards: [cardA, cardB],
+                startIndex: 1,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        store.pushDestination(.detail(cardA))
+        XCTAssertEqual(store.destination, .detail(cardA))
+
+        let prunedStackedA = await store.dislikeDouyinCard(cardA, client: stub)
+        XCTAssertTrue(prunedStackedA)
+        store.popDestination()
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [cardB],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        // Emptying the sole card in a stacked ShortFeed drops that stack frame so pop returns to `.browse`.
+        store.pushDestination(.detail(cardB))
+        let prunedStackedB = await store.dislikeDouyinCard(cardB, client: stub)
+        XCTAssertTrue(prunedStackedB)
+        store.popDestination()
+        XCTAssertEqual(store.destination, .browse)
+
+        // 3. `suspendedPiPDestination`: prunes disliked card (shifting `startIndex`) and clears to `nil` when emptied.
+        store.pushDestination(
+            .shortFeed(
+                cards: [cardA, cardB],
+                startIndex: 1,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        controller.isPiPActive = true
+        store.closeStage()
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(
+            try reflectedSuspendedPiPDestination(of: store),
+            .shortFeed(
+                cards: [cardA, cardB],
+                startIndex: 1,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        let prunedPiPA = await store.dislikeDouyinCard(cardA, client: stub)
+        XCTAssertTrue(prunedPiPA)
+        XCTAssertEqual(
+            try reflectedSuspendedPiPDestination(of: store),
+            .shortFeed(
+                cards: [cardB],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        let prunedPiPB = await store.dislikeDouyinCard(cardB, client: stub)
+        XCTAssertTrue(prunedPiPB)
+        XCTAssertNil(try reflectedSuspendedPiPDestination(of: store))
+    }
+
+    @MainActor
+    func testRefreshDouyinRecommendForShortFeedUpdatesDestinationAndPreservesPicksFilter() async {
+        let stub = StubCoreClient()
+        let recordedChannels = RecordedValuesBox<String>()
+        let recordedFilters = RecordedValuesBox<[String: String]>()
+        let store = AppStore()
+
+        let cardSeed = MediaCard(source: .douyin, id: "dy-seed", title: "初始视频", isVertical: true)
+        let cardFresh = MediaCard(source: .douyin, id: "dy-fresh", title: "Fresh", isVertical: true)
+        let cardMix = MediaCard(source: .douyin, id: "mix:99", title: "Mix", isVertical: true)
+        let histCard = MediaCard(source: .douyin, id: "dy-hist", title: "历史视频", progressSec: 15, isVertical: true)
+        let mineCard = MediaCard(source: .douyin, id: "dy-mine", title: "我的喜欢", isVertical: true)
+        let fresh1 = MediaCard(source: .douyin, id: "dy-rec-1", title: "推荐1", isVertical: true)
+        let fresh2 = MediaCard(source: .douyin, id: "dy-rec-2", title: "推荐2", isVertical: true)
+
+        // 1. Refresh `picks` while on `.shortFeed`: preserves cached tab filter, filters out mix collections,
+        //    updates `feedCache` and `destination` in place without bumping `destinationTransitionID`.
+        store.feedCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "picks",
+            page: FeedPage(items: [cardSeed]),
+            filter: ["tab": "300213"]
+        )
+        store.pushDestination(
+            .shortFeed(
+                cards: [cardSeed],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "picks"
+            )
+        )
+        let picksTransitionID = store.destinationTransitionID
+        stub.feedHandler = { _, channel, _, filter in
+            recordedChannels.append(channel)
+            recordedFilters.append(filter)
+            return FeedPage(items: [cardFresh, cardMix])
+        }
+
+        let refreshedPicks = await store.refreshDouyinRecommendForShortFeed(channelId: "picks", client: stub)
+        XCTAssertEqual(recordedChannels.last, "picks")
+        XCTAssertEqual(recordedFilters.last, ["tab": "300213"])
+        XCTAssertEqual(refreshedPicks?.map(\.id), ["dy-fresh"])
+        XCTAssertEqual(store.destinationTransitionID, picksTransitionID)
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "picks").page?.items.map(\.id),
+            ["dy-fresh", "mix:99"]
+        )
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [cardFresh],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "picks"
+            )
+        )
+
+        // 2. Refresh error while on `.shortFeed` toasts and returns nil without wiping cached feed.
+        stub.feedHandler = { _, _, _, _ in
+            throw CoreAPIError(status: 503, detail: ErrorDetail(code: "upstream", message: "推荐刷新失败"))
+        }
+        let failedRefresh = await store.refreshDouyinRecommendForShortFeed(channelId: "picks", client: stub)
+        XCTAssertNil(failedRefresh)
+        XCTAssertEqual(store.toastState.message, "推荐刷新失败")
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "picks").page?.items.map(\.id),
+            ["dy-fresh", "mix:99"]
+        )
+
+        // 3. Opened from History tab with `initialRequest != nil` & `paginationChannelId == nil`:
+        //    refresh updates destination in place without bumping `destinationTransitionID`, clears `initialRequest`,
+        //    binds `paginationChannelId` to `"recommend"`, and enables dislike even on History tab.
+        store.activeTab = .history
+        store.openCard(histCard, queue: [histCard], paginationChannelId: nil)
+        let histTransitionID = store.destinationTransitionID
+        if case .shortFeed(_, _, let initialReq, _, let channelId) = store.destination {
+            XCTAssertNotNil(initialReq)
+            XCTAssertNil(channelId)
+            XCTAssertFalse(store.canShowDouyinDislike(channelId: channelId))
+        } else {
+            XCTFail("Expected .shortFeed destination")
+        }
+
+        stub.feedHandler = { _, _, _, _ in
+            FeedPage(items: [fresh1, fresh2], nextCursor: "rec-p2", hasMore: true)
+        }
+        let refreshedFromHistory = await store.refreshDouyinRecommendForShortFeed(channelId: nil, client: stub)
+        XCTAssertEqual(refreshedFromHistory?.map(\.id), ["dy-rec-1", "dy-rec-2"])
+        XCTAssertEqual(store.destinationTransitionID, histTransitionID)
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [fresh1, fresh2],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        XCTAssertTrue(store.canShowDouyinDislike(channelId: "recommend"))
+
+        // 4. Opened from Douyin `"mine"` -> refresh switches `paginationChannelId` from `"mine"` to `"recommend"` in place.
+        store.activeTab = .discover
+        store.openCard(mineCard, queue: [mineCard, fresh1], paginationChannelId: "mine")
+        let mineTransitionID = store.destinationTransitionID
+        XCTAssertFalse(store.canShowDouyinDislike(channelId: "mine"))
+        let refreshedFromMine = await store.refreshDouyinRecommendForShortFeed(channelId: "mine", client: stub)
+        XCTAssertEqual(refreshedFromMine?.map(\.id), ["dy-rec-1", "dy-rec-2"])
+        XCTAssertEqual(store.destinationTransitionID, mineTransitionID)
+        if case .shortFeed(let cards, let startIdx, let req, let startSec, let channelId) = store.destination {
+            XCTAssertEqual(cards.map(\.id), ["dy-rec-1", "dy-rec-2"])
+            XCTAssertEqual(startIdx, 0)
+            XCTAssertNil(req)
+            XCTAssertNil(startSec)
+            XCTAssertEqual(channelId, "recommend")
+            XCTAssertTrue(store.canShowDouyinDislike(channelId: channelId))
+        } else {
+            XCTFail("Expected updated .shortFeed destination")
+        }
+
+        // 5. PiP restore preserves `paginationChannelId` & `nil` `initialRequest` even on a 1-card Douyin recommend feed.
+        let restoredSingleRec = AppStore.resolveRestoredShortFeed(
+            savedCards: [fresh1],
+            savedStartIndex: 0,
+            savedRequest: nil,
+            activeCard: fresh1,
+            lastRequest: PlayRequest(source: .douyin, id: fresh1.id),
+            resumeSec: nil,
+            paginationChannelId: "recommend"
+        )
+        if case .shortFeed(let cards, let idx, let req, _, let channelId) = restoredSingleRec {
+            XCTAssertEqual(cards.map(\.id), ["dy-rec-1"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertNil(req)
+            XCTAssertEqual(channelId, "recommend")
+        } else {
+            XCTFail("Expected restored .shortFeed for single-card Douyin recommend")
+        }
+    }
+
+    @MainActor
+    func testRefreshDouyinRecommendForShortFeedIgnoresStaleCancelledFilterChangedAndInvalidatedResponses() async {
+        let stub = StubCoreClient()
+        let store = AppStore()
+
+        let existing = MediaCard(source: .douyin, id: "dy-existing", title: "已有推荐", isVertical: true)
+        let fresh = MediaCard(source: .douyin, id: "dy-fresh-stale", title: "过期响应", isVertical: true)
+        let otherTabCard = MediaCard(source: .douyin, id: "dy-other-tab", title: "切换标签后", isVertical: true)
+        let otherDrama = MediaCard(source: .hongguo, id: "hg-1", title: "短剧", isVertical: true)
+
+        // 1. Not currently on `.shortFeed` (`.browse`) -> returns `nil` and leaves `feedCache` untouched.
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "recommend", page: FeedPage(items: [existing]), filter: [:])
+        stub.feedHandler = { _, _, _, _ in FeedPage(items: [fresh]) }
+        let whileBrowsing = await store.refreshDouyinRecommendForShortFeed(channelId: "recommend", client: stub)
+        XCTAssertNil(whileBrowsing)
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id),
+            ["dy-existing"]
+        )
+
+        // 2. Navigating to another destination mid-flight bumps `destinationTransitionID` ->
+        //    returns `nil`, preserves new destination, and does NOT overwrite `feedCache`.
+        store.pushDestination(
+            .shortFeed(
+                cards: [existing],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await MainActor.run {
+                store.pushDestination(
+                    .shortFeed(
+                        cards: [otherDrama],
+                        startIndex: 0,
+                        initialRequest: PlayRequest(source: .hongguo, id: "hg-1"),
+                        startAtSec: nil,
+                        paginationChannelId: nil
+                    )
+                )
+            }
+            return FeedPage(items: [fresh])
+        }
+        let afterNavigate = await store.refreshDouyinRecommendForShortFeed(channelId: "recommend", client: stub)
+        stub.asyncFeedHandler = nil
+        XCTAssertNil(afterNavigate)
+        if case .shortFeed(let cards, _, _, _, let channelId) = store.destination {
+            XCTAssertEqual(cards.map(\.id), ["hg-1"])
+            XCTAssertNil(channelId)
+        } else {
+            XCTFail("Expected Hongguo .shortFeed destination to remain intact")
+        }
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id),
+            ["dy-existing"]
+        )
+
+        // 3. Task cancellation mid-flight -> returns `nil` and does NOT overwrite `feedCache` or `destination`.
+        store.pushDestination(
+            .shortFeed(
+                cards: [existing],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        let cancelGate = AsyncGate()
+        defer { cancelGate.open() }
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await cancelGate.markEnteredAndWait()
+            return FeedPage(items: [fresh])
+        }
+        let cancelledTask = Task { @MainActor in
+            await store.refreshDouyinRecommendForShortFeed(channelId: "recommend", client: stub)
+        }
+        await cancelGate.waitForEntry()
+        cancelledTask.cancel()
+        cancelGate.open()
+        let cancelledResult = await cancelledTask.value
+        stub.asyncFeedHandler = nil
+        XCTAssertNil(cancelledResult)
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id),
+            ["dy-existing"]
+        )
+        XCTAssertEqual(
+            store.destination,
+            .shortFeed(
+                cards: [existing],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+
+        // 4. Filter changed mid-flight on `picks` -> returns `nil` and does NOT overwrite the newer tab's `feedCache`.
+        store.feedCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "picks",
+            page: FeedPage(items: [existing]),
+            filter: ["tab": "300213"]
+        )
+        store.pushDestination(
+            .shortFeed(
+                cards: [existing],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "picks"
+            )
+        )
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await MainActor.run {
+                store.feedCache.replaceFeedPage(
+                    mode: .douyin,
+                    channelId: "picks",
+                    page: FeedPage(items: [otherTabCard]),
+                    filter: ["tab": "300214"]
+                )
+            }
+            return FeedPage(items: [fresh])
+        }
+        let afterFilterChange = await store.refreshDouyinRecommendForShortFeed(channelId: "picks", client: stub)
+        stub.asyncFeedHandler = nil
+        XCTAssertNil(afterFilterChange)
+        let picksState = store.feedCache.feedState(mode: .douyin, channelId: "picks")
+        XCTAssertEqual(picksState.filter, ["tab": "300214"])
+        XCTAssertEqual(picksState.page?.items.map(\.id), ["dy-other-tab"])
+
+        // 5. Feed invalidated mid-flight (e.g., logout / `invalidateFeed`) -> returns `nil` and leaves cache cleared.
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "recommend", page: FeedPage(items: [existing]), filter: [:])
+        store.pushDestination(
+            .shortFeed(
+                cards: [existing],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await MainActor.run {
+                store.feedCache.invalidateFeed(mode: .douyin, channelId: "recommend")
+            }
+            return FeedPage(items: [fresh])
+        }
+        let afterInvalidate = await store.refreshDouyinRecommendForShortFeed(channelId: "recommend", client: stub)
+        stub.asyncFeedHandler = nil
+        XCTAssertNil(afterInvalidate)
+        XCTAssertNil(store.feedCache.feedState(mode: .douyin, channelId: "recommend").page)
+
+        // 6. Stale error after invalidation suppresses stale error toast and returns `nil`.
+        store.toastState.message = nil
+        store.feedCache.replaceFeedPage(mode: .douyin, channelId: "recommend", page: FeedPage(items: [existing]), filter: [:])
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await MainActor.run {
+                store.feedCache.invalidateFeed(mode: .douyin, channelId: "recommend")
+            }
+            throw CoreAPIError(status: 503, detail: ErrorDetail(code: "upstream", message: "过期错误不应弹窗"))
+        }
+        let staleErrResult = await store.refreshDouyinRecommendForShortFeed(channelId: "recommend", client: stub)
+        stub.asyncFeedHandler = nil
+        XCTAssertNil(staleErrResult)
+        XCTAssertNil(store.toastState.message)
+    }
+
+    @MainActor
+    func testFeedCacheLoadMoreDedupeShouldExcludeCardAndRollbackWhileLoadingMore() async {
+        let stub = StubCoreClient()
+        let store = AppStore()
+        let c1 = MediaCard(source: .douyin, id: "dy-1", title: "1", isVertical: true)
+        let c2 = MediaCard(source: .douyin, id: "dy-2", title: "2", isVertical: true)
+        let c3 = MediaCard(source: .douyin, id: "dy-3", title: "3", isVertical: true)
+        let c4 = MediaCard(source: .douyin, id: "dy-4", title: "4", isVertical: true)
+
+        // 1. Intra-page duplicates in `nextPage.items` are deduplicated, and pending disliked card is excluded via `shouldExcludeCard`.
+        store.feedCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "recommend",
+            page: FeedPage(items: [c1, c2], nextCursor: "p2", hasMore: true),
+            filter: [:]
+        )
+        stub.feedHandler = { _, _, _, _ in
+            FeedPage(items: [c1, c3, c3, c4], nextCursor: "p3", hasMore: true)
+        }
+        stub.asyncInteractHandler = { _ in
+            await store.feedCache.loadMore(mode: .douyin, channelId: "recommend", client: stub)
+            return PlayActions()
+        }
+        let disliked = await store.dislikeDouyinCard(c1, client: stub)
+        stub.asyncInteractHandler = nil
+        XCTAssertTrue(disliked)
+        XCTAssertEqual(
+            store.feedCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id),
+            ["dy-2", "dy-3", "dy-4"]
+        )
+
+        // 2. Standalone `FeedCacheStore.shouldExcludeCard` filters excluded cards while deduplicating intra-page items.
+        let standaloneCache = FeedCacheStore()
+        standaloneCache.shouldExcludeCard = { mode, channelId, card in
+            mode == .douyin && channelId == "recommend" && card.id == "dy-3"
+        }
+        standaloneCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "recommend",
+            page: FeedPage(items: [c1], nextCursor: "p2", hasMore: true),
+            filter: [:]
+        )
+        stub.feedHandler = { _, _, _, _ in
+            FeedPage(items: [c2, c2, c3, c4], nextCursor: "p3", hasMore: true)
+        }
+        await standaloneCache.loadMore(mode: .douyin, channelId: "recommend", client: stub)
+        XCTAssertEqual(
+            standaloneCache.feedState(mode: .douyin, channelId: "recommend").page?.items.map(\.id),
+            ["dy-1", "dy-2", "dy-4"]
+        )
+
+        // 3. If `loadMore` starts while `dislikeDouyinCard` is in-flight (flipping `isLoadingMore = true` without
+        //    mutating `page`) and `interact(.dislike)` fails, rollback restores the removed card AND keeps `isLoadingMore == true`.
+        let loadMoreGate = AsyncGate()
+        defer { loadMoreGate.open() }
+        let spawnedLoadMore = RecordedValuesBox<Task<Void, Never>>()
+        store.feedCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "recommend",
+            page: FeedPage(items: [c1, c2], nextCursor: "p2", hasMore: true),
+            filter: [:]
+        )
+        stub.asyncFeedHandler = { _, _, _, _ in
+            await loadMoreGate.markEnteredAndWait()
+            return FeedPage(items: [c1, c3], nextCursor: "p3", hasMore: true)
+        }
+        stub.asyncInteractHandler = { _ in
+            let task = Task { @MainActor in
+                await store.feedCache.loadMore(mode: .douyin, channelId: "recommend", client: stub)
+            }
+            spawnedLoadMore.append(task)
+            await loadMoreGate.waitForEntry()
+            throw CoreAPIError(status: 500, detail: ErrorDetail(code: "io", message: "请求失败"))
+        }
+
+        let failedDislike = await store.dislikeDouyinCard(c1, client: stub)
+        stub.asyncInteractHandler = nil
+        XCTAssertFalse(failedDislike)
+        let stateDuringLoadMore = store.feedCache.feedState(mode: .douyin, channelId: "recommend")
+        XCTAssertTrue(stateDuringLoadMore.isLoadingMore)
+        XCTAssertEqual(stateDuringLoadMore.page?.items.map(\.id), ["dy-1", "dy-2"])
+
+        // Let the in-flight `loadMore` complete: `dy-1` is already restored so it isn't duplicated, and `dy-3` appends cleanly.
+        loadMoreGate.open()
+        await spawnedLoadMore.last?.value
+        stub.asyncFeedHandler = nil
+        let stateAfterLoadMore = store.feedCache.feedState(mode: .douyin, channelId: "recommend")
+        XCTAssertFalse(stateAfterLoadMore.isLoadingMore)
+        XCTAssertEqual(stateAfterLoadMore.page?.items.map(\.id), ["dy-1", "dy-2", "dy-3"])
+    }
+
+    @MainActor
+    func testShortFeedPaginationUpdatesDestinationInPlaceSoDislikingInitialCardsKeepsQueue() async {
+        let stub = StubCoreClient()
+        let store = AppStore()
+        let a = MediaCard(source: .douyin, id: "dy-a", title: "初始1", isVertical: true)
+        let b = MediaCard(source: .douyin, id: "dy-b", title: "分页2", isVertical: true)
+        let c = MediaCard(source: .douyin, id: "dy-c", title: "分页3", isVertical: true)
+
+        store.feedCache.replaceFeedPage(
+            mode: .douyin,
+            channelId: "recommend",
+            page: FeedPage(items: [a], nextCursor: "p2", hasMore: true),
+            filter: [:]
+        )
+        store.pushDestination(
+            .shortFeed(
+                cards: [a],
+                startIndex: 0,
+                initialRequest: nil,
+                startAtSec: nil,
+                paginationChannelId: "recommend"
+            )
+        )
+        let transitionBefore = store.destinationTransitionID
+
+        stub.feedHandler = { _, _, cursor, _ in
+            XCTAssertEqual(cursor, "p2")
+            return FeedPage(items: [b, c], nextCursor: "p3", hasMore: true)
+        }
+        let paginated = await store.loadMoreForShortFeed(mode: .douyin, channelId: "recommend", client: stub)
+        XCTAssertEqual(paginated.map(\.id), ["dy-a", "dy-b", "dy-c"])
+        XCTAssertEqual(store.destinationTransitionID, transitionBefore)
+        if case .shortFeed(let cards, let idx, _, _, let ch) = store.destination {
+            XCTAssertEqual(cards.map(\.id), ["dy-a", "dy-b", "dy-c"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(ch, "recommend")
+        } else {
+            XCTFail("Expected .shortFeed destination to hold paginated cards")
+        }
+
+        // Disliking the only initial card `a` prunes `a` while preserving paginated `[b, c]` in destination.
+        stub.interactHandler = { _ in PlayActions() }
+        let ok = await store.dislikeDouyinCard(a, client: stub)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(store.destinationTransitionID, transitionBefore)
+        if case .shortFeed(let remaining, let idx, _, _, let ch) = store.destination {
+            XCTAssertEqual(remaining.map(\.id), ["dy-b", "dy-c"])
+            XCTAssertEqual(idx, 0)
+            XCTAssertEqual(ch, "recommend")
+        } else {
+            XCTFail("Expected .shortFeed destination to preserve paginated cards after disliking initial card")
         }
     }
 }

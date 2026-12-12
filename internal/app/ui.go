@@ -762,6 +762,8 @@ func (a *app) view(c *ui.Context) {
 						switch {
 						case p == a.picks:
 							a.tabsRow(c)
+						case p == a.live:
+							a.liveCategoriesRow(c)
 						case p == a.lv.page:
 							a.localHeader(c)
 						case p == a.follow || p == a.ttFollow:
@@ -2936,8 +2938,10 @@ func (a *app) inPip(c *ui.Context, cover *ui.Bitmap) {
 // leaves the main window minimized (#177), as a browser's
 // picture-in-picture does (#178). Escape is 回到主窗口.
 func (a *app) pipView(c *ui.Context) {
+	s := a.shownVideo()
+	shortVOD := s != nil && s.v.Live == nil && !s.v.IsAlbum()
 	var hp *hgPlayer
-	if a.mode == modeHongguo && a.hg != nil && a.hg.player != nil && a.hg.player.pl.vp != nil {
+	if a.mode == modeHongguo && a.hg != nil {
 		hp = a.hg.player
 	}
 	// B 站's video, 番剧 or live room (#297), as the player page shows it.
@@ -2985,6 +2989,7 @@ func (a *app) pipView(c *ui.Context) {
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { a.pickSeeThrough(a.seeThrough - 0.1); a.redraw() })
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.pickSeeThrough(a.seeThrough + 0.1); a.redraw() })
 	t := *ui.DarkTheme()
+	t.Inverse, t.InverseText = t.Text, t.Background // keep tooltip text opaque over the transparent video surface
 	t.Background = ui.Color{}
 	t.Font = a.effectiveUIFont()
 	c.SetTheme(&t)
@@ -2992,7 +2997,25 @@ func (a *app) pipView(c *ui.Context) {
 	a.pipVideo.begin(a.pip)
 	defer a.pipVideo.end()
 	box := ui.Box(c).Fill().Font(t.Font).HandleInput(func(ev ui.InputEvent) bool {
-		if nav == nil || ev.Kind != ui.InputScroll || ev.Momentum || ev.DY == 0 {
+		delta, ok := wheelVolume(ev)
+		if !ok {
+			return false
+		}
+		if ev.Mods&ui.Alt != 0 {
+			switch {
+			case lcell != nil:
+				a.liveNudgeCellVolume(ls, delta)
+			case bp != nil && bp.owner != nil:
+				bp.owner.nudgeVolume(delta)
+			case s != nil || hp != nil || bp != nil || lp != nil:
+				a.nudgeVolume(delta)
+			default:
+				return false
+			}
+			a.redraw()
+			return true
+		}
+		if nav == nil {
 			return false
 		}
 		if ev.Precise { // a trackpad's swipe: one step
@@ -3010,11 +3033,6 @@ func (a *app) pipView(c *ui.Context) {
 		// Over the background, which takes the wheel: it comes up to box
 		// whatever shows, as the next video loads too.
 		ui.Box(c.Key("pip-wheel")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
-		p := a.cur()
-		var s *slot
-		if a.isShortVideo() && p.plays() && p.idx < len(p.list) {
-			s = p.list[p.idx]
-		}
 		paused, title := a.paused, ""
 		// What the bar has for what plays: the progress, the step to the
 		// previous (-1) or next (+1) one, and the comments flying at w×h.
@@ -3031,15 +3049,24 @@ func (a *app) pipView(c *ui.Context) {
 			}
 			return flying, next
 		}
-		if s != nil && hp == nil {
+		var waiting string
+		if s != nil {
+			p := a.cur()
 			step = func(d int) { a.stepVideo(p, d, time.Now()) }
 			canPrev, canNext = p.idx > 0, p.idx+1 < len(p.list)
 		}
 		defer func() { nav = step }() // set below for 红果 and B 站
 		switch {
 		case hp != nil:
-			a.pipVideo.video(c, hp.pl.vp, false, ui.Element{}, 0).Fill().Fit(ui.Contain)
-			a.fitPip(hp.pl.vp.Size())
+			vp := hp.displayVP()
+			if vp != nil {
+				a.pipVideo.video(c, vp, false, ui.Element{}, 0).Fill().Fit(ui.Contain)
+				a.fitPip(vp.Size())
+			}
+			if !videoPictureReady(vp) {
+				a.hgPlaybackCover(c, a.hg, hp.coverOf(hp.epIdx))
+				waiting = onOff(hp.errInfo.Message == "" && hp.listErr.Message == "", "正在加载…", "视频暂时无法播放")
+			}
 			paused, title = hp.paused, hp.series.Title
 			if _, ok := hp.currentEpisode(); ok {
 				title += fmt.Sprintf(" · 第%d集", hp.episodeNumber(hp.epIdx))
@@ -3093,9 +3120,7 @@ func (a *app) pipView(c *ui.Context) {
 				a.fitPip(lcell.pl.vp.Size())
 			}
 			if !videoPictureReady(lcell.pl.vp) {
-				ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
-					ui.Text(c, tl(onOff(lcell.paused, "已暂停", "正在连接直播流…"))).FontSize(13).TextColor(vid.muted)
-				})
+				waiting = onOff(lcell.paused, "已暂停", "正在连接直播流…")
 			}
 			if len(a.ml.visibleRoomSlots()) > 1 {
 				step = a.liveStepPip
@@ -3107,7 +3132,7 @@ func (a *app) pipView(c *ui.Context) {
 					return a.liveCellFly(lcell, w, h, late, dmPointer{})
 				}
 			}
-		case s == nil || !s.opened():
+		case s == nil:
 			box.Center().Children(func() {
 				ui.Text(c, tl(onOff(a.mode == modeHongguo, "在主窗口里选一部剧播放", "在主窗口里选一个视频播放"))).FontSize(13).TextColor(vid.muted)
 			})
@@ -3120,18 +3145,25 @@ func (a *app) pipView(c *ui.Context) {
 			a.albumPicture(c, s, &a.pipVideo, 0)
 			title = "@" + s.v.Author
 		default:
-			a.pipVideo.video(c, s.vp, false, ui.Element{}, 0).Fill().Fit(ui.Contain)
-			a.switchStream(s)
 			if s.vp != nil {
+				a.pipVideo.video(c, s.vp, false, ui.Element{}, 0).Fill().Fit(ui.Contain)
+				a.switchStream(s)
 				a.fitPip(s.vp.Size())
 			}
+			if !videoPictureReady(s.vp) {
+				a.playbackCover(c, a.img.get(s.v.Poster), ui.Contain)
+				waiting = onOff(s.err == nil, "正在加载…", "视频暂时无法播放")
+			}
 			title = "@" + s.v.Author
-			if s.v.Live == nil {
+			if shortVOD {
 				at, of := s.at(), s.v.Duration
 				if s.ap != nil && s.ap.Duration() > 0 {
 					of = s.ap.Duration()
 				}
 				progress = func() { a.progress(c, s, at, of, false) }
+				if s.vp == nil {
+					break
+				}
 				dmAt := at
 				if s.seeking {
 					dmAt = s.seekTarget
@@ -3146,7 +3178,12 @@ func (a *app) pipView(c *ui.Context) {
 				}
 			}
 		}
-		if fly != nil && (hp != nil || !a.clear) {
+		if waiting != "" {
+			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
+				ui.Text(c, tl(waiting)).FontSize(13).TextColor(white).PassThrough()
+			})
+		}
+		if fly != nil && (hp != nil || lcell != nil || !a.clear) {
 			a.danmakuLayer(c, "pip-danmaku", !paused, func(w, h float32, late time.Duration, _ dmPointer) ([]dmFlying, time.Duration) {
 				return fly(w, h, late)
 			})
@@ -3162,7 +3199,7 @@ func (a *app) pipView(c *ui.Context) {
 			if progress != nil {
 				progress()
 			}
-			ui.Row(c).Height(36).PaddingX(8).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Wrap().Padding(2, 6).GapX(4).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				stepButton := func(key string, icon *ui.SVG, label string, can bool, d int) {
 					b := iconButton(c.Key(key), icon, 15, onOff(can, white, vid.faint), label)
 					if !can {
@@ -3182,28 +3219,33 @@ func (a *app) pipView(c *ui.Context) {
 				if step != nil {
 					stepButton("pip-next", iconNext, nextLabel, canNext, 1)
 				}
-				ui.Text(c, tl(title)).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-				a.pipShapeButton(c)
-				pipPinLabel := onOff(a.pipPinned(), "取消置顶", "窗口置顶")
-				if iconButton(c.Key("pip-pin"), onOff(a.pipPinned(), iconPinFilled, iconPin), 16, onOff(a.pipPinned(), vid.accent, white), pipPinLabel).
-					Tooltip(tl(pipPinLabel)).Clicked() {
-					a.togglePipAlwaysOnTop()
+				ui.Text(c, tl(title)).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85)).SingleLine().Basis(0).Grow(1).MinWidth(0)
+				if hp != nil || bp != nil || shortVOD {
+					a.pipSpeedButton(c, bp)
 				}
-				if iconButton(c.Key("pip-stealth"), iconEyeOff, 16, onOff(a.stealth.on, vid.accent, white), onOff(a.stealth.on, "关闭隐身模式", "隐身模式")).Clicked() {
-					a.toggleStealth()
-					a.redraw()
-				}
-				if iconButton(c.Key("pip-back"), iconPipBack, 16, white, "回到主窗口").Clicked() {
-					a.leavePip()
-					a.redraw()
-				}
-				if iconButton(c.Key("pip-close"), iconClose, 15, white, "关闭小窗").Clicked() {
-					if !paused {
-						toggle()
+				ui.Row(c).Wrap().GapX(4).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					a.pipShapeButton(c)
+					pipPinLabel := onOff(a.pipPinned(), "取消置顶", "窗口置顶")
+					if iconButton(c.Key("pip-pin"), onOff(a.pipPinned(), iconPinFilled, iconPin), 16, onOff(a.pipPinned(), vid.accent, white), pipPinLabel).
+						Tooltip(tl(pipPinLabel)).Clicked() {
+						a.togglePipAlwaysOnTop()
 					}
-					a.setPip(false)
-					a.redraw()
-				}
+					if iconButton(c.Key("pip-stealth"), iconEyeOff, 16, onOff(a.stealth.on, vid.accent, white), onOff(a.stealth.on, "关闭隐身模式", "隐身模式")).Clicked() {
+						a.toggleStealth()
+						a.redraw()
+					}
+					if iconButton(c.Key("pip-back"), iconPipBack, 16, white, "回到主窗口").Clicked() {
+						a.leavePip()
+						a.redraw()
+					}
+					if iconButton(c.Key("pip-close"), iconClose, 15, white, "关闭小窗").Clicked() {
+						if !paused {
+							toggle()
+						}
+						a.setPip(false)
+						a.redraw()
+					}
+				})
 			})
 		})
 	})
@@ -3212,6 +3254,7 @@ func (a *app) pipView(c *ui.Context) {
 type pipPress struct {
 	x, y          float32
 	down, dragged bool
+	clicked       bool // the OS counts presses even when the first one was a drag
 }
 
 // DragWindow hands the press to the OS immediately, losing the release of a
@@ -3222,7 +3265,7 @@ func (a *app) pipPictureInput(ev ui.InputEvent, toggle func()) bool {
 		return false
 	}
 	if ev.Kind == ui.InputPointerDown {
-		*p = pipPress{x: ev.X, y: ev.Y, down: true}
+		p.x, p.y, p.down, p.dragged = ev.X, ev.Y, true, false
 		return true
 	}
 	if !p.down || (ev.Kind != ui.InputPointerMove && ev.Kind != ui.InputPointerUp) {
@@ -3232,8 +3275,13 @@ func (a *app) pipPictureInput(ev ui.InputEvent, toggle func()) bool {
 	p.dragged = p.dragged || dx*dx+dy*dy >= 16
 	if ev.Kind == ui.InputPointerUp {
 		p.down = false
-		if !p.dragged && !ev.Canceled {
-			toggle()
+		double := p.clicked && ev.Clicks == 2
+		p.clicked = !p.dragged && !ev.Canceled
+		if p.clicked {
+			toggle() // the second click undoes the first before returning
+			if double {
+				a.leavePip()
+			}
 			a.redraw()
 		}
 	} else if p.dragged && a.pip != nil {
@@ -3252,17 +3300,45 @@ func (a *app) pipShapeButton(c *ui.Context) {
 			i = j
 		}
 	}
-	b := ui.ButtonBase(c.Key("pip-shape")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).
-		Label(tl("小窗方向：" + pipShapes[i].label)).Tooltip(tl("小窗方向：自动跟随视频 / 固定竖屏 / 固定横屏，点一下切换"))
+	label := pipShapes[i].label
+	if pipChip(c.Key("pip-shape"), label, "小窗方向："+label, "小窗方向：自动跟随视频 / 固定竖屏 / 固定横屏，点一下切换") {
+		a.setPipShape(pipShapes[(i+1)%len(pipShapes)].value)
+	}
+}
+
+func (a *app) pipSpeedButton(c *ui.Context, bp *biliPlayer) {
+	speed := a.playSpeed()
+	if bp != nil {
+		speed = a.biliSpeedFor(bp)
+	}
+	label := strings.TrimSuffix(fmt.Sprintf("%.2f", speed), "0") + "x"
+	if !pipChip(c.Key("pip-speed"), label, "倍速："+label, "倍速") {
+		return
+	}
+	next := 1.0
+	for _, rate := range []float64{1, 1.25, 1.5, 2} {
+		if rate > speed {
+			next = rate
+			break
+		}
+	}
+	if bp != nil {
+		a.biliSetSpeedFor(bp, next)
+	} else {
+		a.setSpeed(a.mode, next)
+	}
+	a.redraw()
+}
+
+func pipChip(c *ui.Context, text, label, tip string) bool {
+	b := ui.ButtonBase(c).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl(label)).Tooltip(tl(tip))
 	if b.Hovered() {
 		b.Background(ui.RGBA(255, 255, 255, 0.16))
 	}
 	b.Children(func() {
-		ui.Text(c, tl(pipShapes[i].label)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
+		ui.Text(c, tl(text)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
 	})
-	if b.Clicked() {
-		a.setPipShape(pipShapes[(i+1)%len(pipShapes)].value)
-	}
+	return b.Clicked()
 }
 
 // redraw has both windows build again, after a change in the other one.

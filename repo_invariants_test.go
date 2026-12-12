@@ -315,6 +315,73 @@ func TestPRTemplateMatchesCI(t *testing.T) {
 // TestNoCommittedAgentSkillTooling prevents local agent skill installations
 // (e.g. `npx skills add` dumping .agents/skills and skills-lock.json) from
 // polluting the repository.
+func TestIssueTemplatesMatchTriageWorkflow(t *testing.T) {
+	triageRaw, err := os.ReadFile(filepath.Join(".github", "workflows", "issue-triage.yml"))
+	if err != nil {
+		t.Fatalf("read issue-triage.yml: %v", err)
+	}
+	triage := string(triageRaw)
+
+	parseSet := func(varName string) map[string]bool {
+		t.Helper()
+		re := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(varName) + `\s*=\s*new Set\(\[(.*?)\]\)`)
+		m := re.FindStringSubmatch(triage)
+		if len(m) < 2 {
+			t.Fatalf("could not locate %s in issue-triage.yml", varName)
+		}
+		out := map[string]bool{}
+		for _, sm := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(m[1], -1) {
+			out[sm[1]] = true
+		}
+		return out
+	}
+
+	extractTemplateLabels := func(file string) []string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(".github", "ISSUE_TEMPLATE", file))
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		var labels []string
+		// Top-level form field labels sit at 6-space indentation under attributes.
+		re := regexp.MustCompile(`(?m)^ {6}label:\s*(.+?)\s*$`)
+		for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+			labels = append(labels, strings.Trim(m[1], `"'`))
+		}
+		if len(labels) == 0 {
+			t.Fatalf("no field labels parsed from %s", file)
+		}
+		return labels
+	}
+
+	bugSet := parseSet("BUG_SECTIONS")
+	for _, lbl := range extractTemplateLabels("bug.yml") {
+		if !bugSet[lbl] {
+			t.Errorf("bug.yml field label %q missing from BUG_SECTIONS in issue-triage.yml", lbl)
+		}
+	}
+
+	featSet := parseSet("FEATURE_SECTIONS")
+	for _, lbl := range extractTemplateLabels("feature.yml") {
+		if !featSet[lbl] {
+			t.Errorf("feature.yml field label %q missing from FEATURE_SECTIONS in issue-triage.yml", lbl)
+		}
+	}
+
+	for _, wantLabel := range []string{
+		"platform:android",
+		"platform:android-tv",
+		"mode:live",
+		"mode:ximalaya",
+		"mode:plugin",
+		"area:window",
+	} {
+		if !strings.Contains(triage, `"`+wantLabel+`"`) {
+			t.Errorf("issue-triage.yml missing label definition %q", wantLabel)
+		}
+	}
+}
+
 func TestNoCommittedAgentSkillTooling(t *testing.T) {
 	forbiddenPaths := []string{
 		"skills-lock.json",

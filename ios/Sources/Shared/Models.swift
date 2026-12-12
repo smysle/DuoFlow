@@ -90,6 +90,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
         let isDynamicAudio = !isReaderMode
             && modeInfo?.group.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "read_listen"
         guard !card.isLive
+            && !card.isCollection
             && !isReaderMode
             && !isAudioMode
             && !isDynamicAudio
@@ -521,6 +522,25 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// True when this card represents a browseable TVBox folder (`extra["folder"] == true`).
     public var isFolder: Bool {
         extra["folder"]?.boolValue == true
+    }
+
+    /// True when this card represents a Douyin collected mix (`mix:...`) or Bilibili collection/subscribed folder (`ugc_season:...` / `fav_folder:...`).
+    public var isCollection: Bool {
+        (source == .douyin && id.hasPrefix("mix:"))
+            || (source == .bili && (id.hasPrefix("ugc_season:") || id.hasPrefix("fav_folder:")))
+    }
+
+    /// True when this Douyin card is eligible for the "不感兴趣" action.
+    public var isDouyinDislikeEligible: Bool {
+        source == .douyin
+            && !id.isEmpty
+            && !isLive
+            && !isCollection
+            && !isUserCard
+            && !isFolder
+            && !isReservationOnly
+            && !isDynamicPostCard
+            && !isRadioCard
     }
 
     /// True when this card is an unreleased Hongguo reservation item (`extra["reservationOnly"] == true`).
@@ -1245,6 +1265,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
     public var streamType: String
     public var headers: [String: String]
     public var audioUrl: String
+    public var volumeGain: Double
     public var durationSec: Int
     public var resumePositionSec: Int
     public var skipIntroSec: Int
@@ -1275,6 +1296,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
         streamType: String = "progressive",
         headers: [String: String] = [:],
         audioUrl: String = "",
+        volumeGain: Double = 1.0,
         durationSec: Int = 0,
         resumePositionSec: Int = 0,
         skipIntroSec: Int = 0,
@@ -1293,7 +1315,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
         self.authorId = authorId; self.authorAvatar = authorAvatar; self.cover = cover
         self.isLive = isLive; self.isVertical = isVertical; self.aspectRatio = aspectRatio
         self.streamUrl = streamUrl; self.streamType = streamType; self.headers = headers
-        self.audioUrl = audioUrl; self.durationSec = durationSec
+        self.audioUrl = audioUrl; self.volumeGain = volumeGain; self.durationSec = durationSec
         self.resumePositionSec = resumePositionSec; self.skipIntroSec = skipIntroSec
         self.skipOutroSec = skipOutroSec; self.qualities = qualities; self.routes = routes
         self.episodes = episodes; self.currentEpisodeIndex = currentEpisodeIndex
@@ -1302,7 +1324,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case sessionId, source, id, title, subtitle, author, authorId, authorAvatar, cover, isLive, isVertical, aspectRatio
-        case streamUrl, streamType, headers, audioUrl, durationSec, resumePositionSec
+        case streamUrl, streamType, headers, audioUrl, volumeGain, durationSec, resumePositionSec
         case skipIntroSec, skipOutroSec, qualities, routes, episodes, currentEpisodeIndex
         case subtitles, danmaku, actions, nextCard
     }
@@ -1325,6 +1347,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
         streamType = try c.decodeIfPresent(String.self, forKey: .streamType) ?? "progressive"
         headers = try c.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
         audioUrl = try c.decodeIfPresent(String.self, forKey: .audioUrl) ?? ""
+        let decodedGain = try c.decodeIfPresent(Double.self, forKey: .volumeGain) ?? 1.0
+        volumeGain = decodedGain > 0 ? decodedGain : 1.0
         durationSec = try c.decodeIfPresent(Int.self, forKey: .durationSec) ?? 0
         resumePositionSec = try c.decodeIfPresent(Int.self, forKey: .resumePositionSec) ?? 0
         skipIntroSec = try c.decodeIfPresent(Int.self, forKey: .skipIntroSec) ?? 0
@@ -1337,6 +1361,35 @@ public struct PlaySession: Codable, Equatable, Sendable {
         danmaku = try c.decodeIfPresent(DanmakuInfo.self, forKey: .danmaku) ?? DanmakuInfo()
         actions = try c.decodeIfPresent(PlayActions.self, forKey: .actions) ?? PlayActions()
         nextCard = try c.decodeIfPresent(MediaCard.self, forKey: .nextCard)
+    }
+
+    /// True when this session is a standalone Douyin short video (not live, not multi-episode, not a mix).
+    public var isDouyinShortVideo: Bool {
+        source == .douyin && !isLive && episodes.count <= 1 && !id.hasPrefix("mix:")
+    }
+
+    /// True when playing from a Douyin/Bilibili collection route (`id == "collection"` and active).
+    public var isCollectionSession: Bool {
+        routes.contains(where: { $0.id == "collection" && $0.active })
+    }
+
+    /// Optional Douyin mix route (`mix:...`) offered on single short-feed videos for opt-in binge playback.
+    public var douyinMixRoute: RouteRef? {
+        routes.first(where: { source == .douyin && $0.id.hasPrefix("mix:") })
+    }
+
+    /// Target video ID for comments and collection-item interactions (history uses the series ID while comments/actions target the active video).
+    public var commentTargetId: String {
+        if source == .bili || source == .douyin {
+            let epId = episodes.first(where: { $0.index == currentEpisodeIndex })?.id ?? ""
+            if source == .douyin && !epId.isEmpty {
+                return epId
+            }
+            if epId.hasPrefix("ep") || epId.lowercased().hasPrefix("bv") {
+                return epId
+            }
+        }
+        return id
     }
 }
 
@@ -1382,7 +1435,7 @@ public struct ProgressReport: Codable, Equatable, Sendable {
 }
 
 public enum InteractAction: String, Codable, Sendable {
-    case like, collect, follow, coin, triple
+    case like, dislike, collect, follow, coin, triple
 }
 
 public struct InteractRequest: Codable, Equatable, Sendable {
@@ -1457,9 +1510,28 @@ public struct SearchSection: Codable, Equatable, Identifiable, Sendable {
     public var label: String
     public var items: [MediaCard]
     public var error: String
+    public var errorCode: String
     public var nextCursor: String
 
-    enum CodingKeys: String, CodingKey { case source, kind, label, items, error, nextCursor }
+    public init(
+        source: CoreMode,
+        kind: String = "",
+        label: String = "",
+        items: [MediaCard] = [],
+        error: String = "",
+        errorCode: String = "",
+        nextCursor: String = ""
+    ) {
+        self.source = source
+        self.kind = kind
+        self.label = label.isEmpty ? source.fallbackLabel : label
+        self.items = items
+        self.error = error
+        self.errorCode = errorCode
+        self.nextCursor = nextCursor
+    }
+
+    enum CodingKeys: String, CodingKey { case source, kind, label, items, error, errorCode, nextCursor }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         source = try c.decode(CoreMode.self, forKey: .source)
@@ -1467,6 +1539,7 @@ public struct SearchSection: Codable, Equatable, Identifiable, Sendable {
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? source.fallbackLabel
         items = try c.decodeIfPresent([MediaCard].self, forKey: .items) ?? []
         error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode) ?? ""
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor) ?? ""
     }
 }
@@ -1921,6 +1994,27 @@ public enum DuoPlaybackLimits {
     public static let danmakuOpacity: ClosedRange<Double> = 0.2...1.0
     public static let danmakuArea: ClosedRange<Double> = 0.2...1.0
     public static let subtitleSize: ClosedRange<Double> = 0.7...1.8
+    public static let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    public static func normalizeDefaultSpeed(_ value: Double) -> Double {
+        playbackSpeeds.first(where: { abs($0 - value) < 0.001 }) ?? 1.0
+    }
+
+    /// Formats a playback speed cleanly without rounding away quarter steps (e.g. `1×`, `1.25×`, `0.75×`, `1.5×`).
+    public static func formatSpeed(_ speed: Double) -> String {
+        let hundredths = Int((speed * 100.0).rounded())
+        if hundredths % 100 == 0 {
+            return "\(hundredths / 100)×"
+        } else if hundredths % 10 == 0 {
+            return String(format: "%.1f×", Double(hundredths) / 100.0)
+        } else {
+            return String(format: "%.2f×", Double(hundredths) / 100.0)
+        }
+    }
+
+    public static func formatSpeed(_ speed: Float) -> String {
+        formatSpeed(Double(speed))
+    }
 
     public static let danmakuAreaChoices: [(value: Double, label: String)] = [
         (0.25, "顶部 1/4"),
@@ -1986,6 +2080,8 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     public var subtitleBilingual: Bool
     public var subtitleSize: Double
     public var skipIntroOutro: Bool
+    public var loudnessNorm: Bool
+    public var defaultSpeed: Double
     public var tiktokRegion: String
     public var defaultMode: CoreMode
     public var preferredQuality: String
@@ -2012,6 +2108,8 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         subtitleBilingual: Bool = true,
         subtitleSize: Double = 1.0,
         skipIntroOutro: Bool = true,
+        loudnessNorm: Bool = true,
+        defaultSpeed: Double = 1.0,
         tiktokRegion: String = "US",
         defaultMode: CoreMode = .tvbox,
         preferredQuality: String = "",
@@ -2027,7 +2125,8 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         self.danmakuOpacity = danmakuOpacity; self.danmakuArea = danmakuArea
         self.danmakuBlock = danmakuBlock; self.subtitles = subtitles
         self.subtitleBilingual = subtitleBilingual; self.subtitleSize = subtitleSize
-        self.skipIntroOutro = skipIntroOutro; self.tiktokRegion = tiktokRegion
+        self.skipIntroOutro = skipIntroOutro; self.loudnessNorm = loudnessNorm
+        self.defaultSpeed = DuoPlaybackLimits.normalizeDefaultSpeed(defaultSpeed); self.tiktokRegion = tiktokRegion
         self.defaultMode = defaultMode; self.preferredQuality = preferredQuality
         self.hiddenModes = hiddenModes; self.newModesDisabled = newModesDisabled
         self.knownModes = knownModes
@@ -2036,7 +2135,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hideDouyinPicks, autoNext, danmaku
         case danmakuDensity, danmakuSize, danmakuOpacity, danmakuArea, danmakuBlock
-        case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro
+        case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro, loudnessNorm, defaultSpeed
         case tiktokRegion, defaultMode, preferredQuality, hiddenModes, newModesDisabled, knownModes
     }
 
@@ -2060,6 +2159,9 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         subtitleBilingual = try c.decodeIfPresent(Bool.self, forKey: .subtitleBilingual) ?? true
         subtitleSize = try c.decodeIfPresent(Double.self, forKey: .subtitleSize) ?? 1.0
         skipIntroOutro = try c.decodeIfPresent(Bool.self, forKey: .skipIntroOutro) ?? true
+        loudnessNorm = try c.decodeIfPresent(Bool.self, forKey: .loudnessNorm) ?? true
+        let decodedSpeed = try c.decodeIfPresent(Double.self, forKey: .defaultSpeed) ?? 1.0
+        defaultSpeed = DuoPlaybackLimits.normalizeDefaultSpeed(decodedSpeed)
         tiktokRegion = try c.decodeIfPresent(String.self, forKey: .tiktokRegion) ?? "US"
         defaultMode = try c.decodeIfPresent(CoreMode.self, forKey: .defaultMode) ?? .tvbox
         preferredQuality = try c.decodeIfPresent(String.self, forKey: .preferredQuality) ?? ""

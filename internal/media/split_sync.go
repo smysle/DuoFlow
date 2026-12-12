@@ -59,8 +59,7 @@ func (s *splitSync) resetAfterWake(target time.Duration, now time.Time) {
 	s.hasLastV = false
 	s.needResync = false
 	s.waitingVideo = false
-	s.rateAnchorAt = time.Time{}
-	s.hasVRate, s.vRate = false, 0
+	s.resetPace()
 }
 
 // onSeek records an explicit seek discontinuity so the next active sync
@@ -69,20 +68,14 @@ func (s *splitSync) onSeek() {
 	s.hasLastV = false
 	s.needResync = true
 	s.waitingVideo = false
+	s.resetPace()
+}
+
+// A pause or stall ends the measured stretch of video, but audio already
+// ahead of it must still wait instead of rewinding over the same dialogue.
+func (s *splitSync) resetPace() {
 	s.rateAnchorAt = time.Time{}
 	s.hasVRate, s.vRate = false, 0
-}
-
-// onPause clears the active rate sampling window across a user pause without
-// discarding waitingVideo state.
-func (s *splitSync) onPause() {
-	s.rateAnchorAt = time.Time{}
-}
-
-// onStall clears the active rate sampling window across a video stall so
-// buffering pauses do not drag down the measured video pace.
-func (s *splitSync) onStall() {
-	s.rateAnchorAt = time.Time{}
 }
 
 // onSpeedChange resets video pace estimation when the requested playback speed
@@ -92,8 +85,7 @@ func (s *splitSync) onSpeedChange(speed float64) {
 		return
 	}
 	s.targetSpeed = speed
-	s.rateAnchorAt = time.Time{}
-	s.hasVRate, s.vRate = false, 0
+	s.resetPace()
 }
 
 // observe records the latest video playhead position v at wall time now,

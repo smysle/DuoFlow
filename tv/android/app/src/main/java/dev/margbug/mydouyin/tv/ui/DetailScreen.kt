@@ -178,7 +178,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
     val route = det.routes.firstOrNull { it.id == ui.routeId } ?: det.routes.firstOrNull()
     val episodes = route?.episodes.orEmpty()
     val resumeEp = episodes.firstOrNull { it.index == det.resumeEpisodeIndex }
-    val source = (det.card ?: ui.card).source
+    val card = det.card ?: ui.card
+    val source = card.source
+    val collection = card.isCollection && episodes.size > 1
     // A book (MyFanqie) reads its chapters; it has been read when the core names a resume route.
     val book = source == Mode.FANQIE
     val audio = source == Mode.XIMALAYA
@@ -190,6 +192,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                 when {
                     book && canResume -> "继续阅读 ${resumeEp.title}"
                     book -> "开始阅读"
+                    collection && canResume -> "继续播放 第${resumeEp.index + 1}集 ${formatTime(det.resumePositionSec.toLong())}"
+                    collection && det.resumeEpisodeIndex > 0 -> "从第${det.resumeEpisodeIndex + 1}集连播"
+                    collection -> "全部播放"
                     canResume -> "继续播放 ${resumeEp.title.ifEmpty { "第${resumeEp.index + 1}集" }} ${formatTime(det.resumePositionSec.toLong())}"
                     audio && resumeEp != null && det.resumeEpisodeIndex > 0 -> "播放 ${resumeEp.title.ifEmpty { "第${resumeEp.index + 1}集" }}"
                     else -> "播放"
@@ -199,7 +204,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.detailBody(
                 selected = true,
                 leading = "▶",
             )
-            if (canResume) PillButton(if (book) "从第一章读" else "从头播放", { vm.playFromDetail(episodes.firstOrNull()?.index ?: 0, resume = false) })
+            if (collection && (canResume || det.resumeEpisodeIndex > 0)) {
+                PillButton("从头全部播放", { vm.playFromDetail(episodes.first().index, resume = false) })
+            } else if (canResume) {
+                PillButton(if (book) "从第一章读" else "从头播放", { vm.playFromDetail(episodes.firstOrNull()?.index ?: 0, resume = false) })
+            }
             if (det.canCollect) {
                 val label = when {
                     book -> if (det.collected) "已在书架" else "加入书架"

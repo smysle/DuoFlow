@@ -120,6 +120,8 @@ func (c *Client) SendAttachment(ch Chat, a *DMAttachment, progress func(int)) (M
 	return c.sendIM(ch, a.kind, a.content, a.sent, a.clientID)
 }
 
+const imUploadConfigPath = "/aweme/v1/web/im/upload/config/v2"
+
 type vodSpace struct {
 	Name    string `json:"space_name"`
 	Access  string `json:"access_key_id"`
@@ -165,9 +167,9 @@ func (c *Client) uploadDM(session login, uid string, a *DMAttachment, progress f
 		Inner  vodSpace `json:"inner_image_config"`
 		Object vodSpace `json:"public_file_config"`
 	}
-	raw, err := c.callWithLogin(session, "GET", "/aweme/v1/web/im/upload/config/v2", "", "")
-	if errors.Is(err, ErrVerify) {
-		return nil, ErrVerify
+	raw, err := c.callWithLogin(session, "GET", imUploadConfigPath, "", "")
+	if errors.Is(err, ErrVerify) || errors.Is(err, ErrVerifyPassport) {
+		return nil, err
 	}
 	if err != nil || json.Unmarshal(raw, &cfg) != nil {
 		return nil, errors.New("抖音未返回附件上传授权")

@@ -21,20 +21,24 @@ type resumeWatch struct {
 	paused   time.Duration
 	v, a     time.Duration // the picture's and the sound's positions then
 	seeks    int
+	rate     float64
+	changed  bool
+	jumped   bool
 }
 
 // pause notes the stream paused at now, unless it already was.
 func (w *resumeWatch) pause(now time.Time) {
 	if w.pausedAt.IsZero() {
+		w.since = time.Time{}
 		w.pausedAt = now
 	}
 }
 
 // resume notes the stream plays again at now, the picture at v and the
 // sound at a, sought there as it resumed or not.
-func (w *resumeWatch) resume(now time.Time, v, a time.Duration, sought bool) {
+func (w *resumeWatch) resume(now time.Time, v, a time.Duration, rate float64, sought bool) {
 	if !w.pausedAt.IsZero() && now.Sub(w.pausedAt) >= resumeWatchPause {
-		w.since, w.paused, w.v, w.a, w.seeks = now, now.Sub(w.pausedAt), v, a, 0
+		*w = resumeWatch{since: now, paused: now.Sub(w.pausedAt), v: v, a: a, rate: rate}
 		if sought {
 			w.seeks = 1
 		}
@@ -58,6 +62,6 @@ func (w *resumeWatch) report(now time.Time, v, a time.Duration) string {
 	}
 	w.since = time.Time{}
 	ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
-	return fmt.Sprintf("split: resumed after %v paused: in %v the picture moved %v and the sound %v, the sound sought %d times",
-		w.paused.Round(time.Second), ms(took), ms(v-w.v), ms(a-w.a), w.seeks)
+	return fmt.Sprintf("split: resumed after %v paused: in %v the picture moved %v and the sound %v, the sound sought %d times, target %.2fx, speed changed=%t, video seek=%t, picture minus sound %v to %v",
+		w.paused.Round(time.Second), ms(took), ms(v-w.v), ms(a-w.a), w.seeks, w.rate, w.changed, w.jumped, ms(w.v-w.a), ms(v-a))
 }

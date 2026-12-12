@@ -22,6 +22,7 @@ import (
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/bili"
 	"douyin/internal/hg"
 	"douyin/internal/media"
 	"douyin/internal/tvbox"
@@ -195,14 +196,13 @@ func newHGPlayerTestEnv(t *testing.T, svc *playerStubHGService, dur time.Duratio
 	var opened []openedStreamRecord
 
 	a := withRoots(&app{
-		pages:        []*page{stub("推荐", 1)},
-		posted:       make(chan func(), 128),
-		settingsFile: filepath.Join(dir, "settings.json"),
-		hgDirect:     true,
-		volume:       0.8,
-		newHGService: func(hg.Config) (hg.Service, error) {
-			return svc, nil
-		},
+		pages:          []*page{stub("推荐", 1)},
+		posted:         make(chan func(), 128),
+		settingsFile:   filepath.Join(dir, "settings.json"),
+		hgDirect:       true,
+		volume:         0.8,
+		newBiliService: func(bili.Config) bili.Service { return &stubBiliService{} },
+		newHGService:   func(hg.Config) (hg.Service, error) { return svc, nil },
 		openHGStream: func(_ context.Context, rawURL string, opts media.StreamOptions, _ bool) (players, error) {
 			fp := &fakeHGVideoPlayer{url: rawURL, opts: opts, dur: dur}
 			mu.Lock()
@@ -215,6 +215,7 @@ func newHGPlayerTestEnv(t *testing.T, svc *playerStubHGService, dur time.Duratio
 		if a.hg != nil && a.hg.hist != nil {
 			_ = a.hg.hist.Flush()
 		}
+		flushTestSettings(t, a)
 	})
 	return a, newTester(a), &opened, &mu
 }
@@ -2303,6 +2304,7 @@ func TestHGPlayerPip(t *testing.T) {
 	if !a.hg.player.paused {
 		t.Fatal("clicking the picture did not pause the episode")
 	}
+	pip.Advance(time.Second) // two separate single clicks
 	pip.ClickAt(160, 90)
 	pip.Frame()
 	if a.hg.player.paused {
@@ -2402,6 +2404,21 @@ func TestHGPipControlsAndDanmaku(t *testing.T) {
 	}
 	if a.hg.player.epIdx != 1 || !a.pipOn {
 		t.Fatalf("下一集: episode %d, 小窗 %v", a.hg.player.epIdx, a.pipOn)
+	}
+	// Only the main window drains the resolved episode. Inspect the gap first.
+	pip.Frame()
+	if a.hg.player.pl.vp != nil || pip.HasText("在主窗口里") || !pip.HasText("闪婚总裁 · 第2集") {
+		t.Fatalf("waiting for episode 2: %q", pip.Texts())
+	}
+	if _, ok := pip.Find("进度"); !ok {
+		t.Fatal("progress disappeared between episodes")
+	}
+	if err := pip.Click("倍速：1.0x"); err != nil || a.speedOf(modeHongguo) != 1.25 {
+		t.Fatalf("红果 speed %g, click: %v", a.speedOf(modeHongguo), err)
+	}
+	pip.Wheel(240, 100, 0, -40)
+	if a.hg.player.epIdx != 0 {
+		t.Fatal("wheel could not return to episode 1 while loading")
 	}
 }
 
@@ -2607,6 +2624,53 @@ func TestHGNextDramaKeyInFeed(t *testing.T) {
 	}
 }
 
+func TestHGWheelVolumeAndDrawer(t *testing.T) {
+	svc := &playerStubHGService{resolveFn: func(_ context.Context, id string) (hg.Playback, error) {
+		return hg.Playback{EpisodeID: id, Duration: time.Minute, ExpiresAt: time.Now().Add(time.Hour),
+			Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + id + ".mp4"}}}, nil
+	}}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, time.Minute)
+	a.switchMode(modeHongguo)
+	a.hgWheelVolume = true
+	tt.SetSize(1600, 390)
+	eps := make([]hg.Episode, 30)
+	for i := range eps {
+		eps[i] = hg.Episode{ID: fmt.Sprint(i + 1), Index: i + 1}
+	}
+	a.hgOpenPlayer(hg.Series{ID: "wheel", Title: "滚轮短剧"}, eps, 0)
+	hp := a.hg.player
+	hp.showEpisodes()
+	tt.Frame()
+	waitUntil(t, a, tt, "first episode", func() bool { return hp.pl.vp != nil && !hp.loading })
+	a.setVolume(0.5, false)
+	tt.Move(300, 200)
+	tt.Advance(250 * time.Millisecond)
+	tt.Wheel(300, 200, 0, -40)
+	if hp.epIdx != 0 || a.volume != 0.6 || !tt.HasText("60%") {
+		t.Fatalf("volume mode: episode %d, volume %v, want first episode and 60%%", hp.epIdx, a.volume)
+	}
+	for _, label := range []string{"弹幕内容", "第7集"} {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		tt.Wheel(r.X+r.W/2, r.Y+r.H/2, 0, 40)
+		tt.Advance(300 * time.Millisecond)
+		if hp.epIdx != 0 || a.volume != 0.6 {
+			t.Fatalf("wheel over %s reached picture: episode %d, volume %v", label, hp.epIdx, a.volume)
+		}
+		if after, ok := tt.Find(label); label == "第7集" && ok && after.Y >= r.Y {
+			t.Fatal("episode list did not scroll")
+		}
+	}
+	tt.HoldModifiers(ui.Alt)
+	tt.Wheel(300, 200, 0, 40)
+	tt.HoldModifiers(0)
+	if hp.epIdx != 1 || a.volume != 0.6 {
+		t.Fatalf("Alt+wheel in volume mode: episode %d, volume %v", hp.epIdx, a.volume)
+	}
+}
+
 func TestHGPictureWheelAndDoubleClick(t *testing.T) {
 	t.Parallel()
 	drama := hg.Series{ID: "ser-w", Title: "滚轮短剧"}
@@ -2647,6 +2711,13 @@ func TestHGPictureWheelAndDoubleClick(t *testing.T) {
 	a.setVolume(0.5, false)
 	const x, y = 300, 300
 
+	tt.HoldModifiers(ui.Alt)
+	tt.Wheel(x, y, 0, 40)
+	tt.HoldModifiers(0)
+	if hp.epIdx != 0 || a.volume != 0.4 || !tt.HasText("40%") {
+		t.Fatalf("Alt+wheel: episode %d, volume %v, want first episode and 40%%", hp.epIdx, a.volume)
+	}
+	a.setVolume(0.5, false)
 	tt.Wheel(x, y, 0, 40)
 	tt.Frame()
 	if hp.epIdx != 1 || a.volume != 0.5 {

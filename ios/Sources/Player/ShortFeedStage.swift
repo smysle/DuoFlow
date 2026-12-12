@@ -19,14 +19,24 @@ public struct ShortFeedStage: View {
     public let onClose: () -> Void
     public let onSelectCard: (MediaCard) -> Void
     public let onSettingsChange: (CoreSettings) -> Void
-    public let onLoadMoreCards: (() async -> [MediaCard])?
+    public let onLoadMoreCards: (@MainActor () async -> [MediaCard])?
     public let onOpenLogin: ((CoreMode) -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let canDislikeDouyin: Bool
+    public let onRefreshDouyinRecommend: (@MainActor () async -> [MediaCard]?)?
+    public let onDislikeDouyinCard: (@MainActor (MediaCard) async -> Bool)?
 
     private enum SideTab: String, CaseIterable, Identifiable {
         case comments = "评论"
         case episodes = "选集"
         case info = "信息与画质"
+
+        var id: String { rawValue }
+    }
+
+    private enum FoldedDrawerTab: String, CaseIterable, Identifiable {
+        case episodes = "选集"
+        case comments = "评论"
 
         var id: String { rawValue }
     }
@@ -53,18 +63,32 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private static let maxSessionDislikedKeys: Int = 500
+
     @State private var stageOwnerID = UUID()
     @State private var feedCards: [MediaCard]
     @State private var currentIndex: Int
+    @State private var feedReloadNonce: Int = 0
     @State private var hasConsumedInitialRequest: Bool = false
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
     @State private var paginationTask: Task<Void, Never>?
+    @State private var paginationGeneration: UInt64 = 0
+    @State private var sessionDislikedKeys: Set<String> = []
+    @State private var sessionDislikedOrder: [String] = []
+    @State private var isRefreshingDouyin: Bool = false
+    @State private var isDislikingDouyin: Bool = false
+    @State private var isSwitchingDouyinMix: Bool = false
+    @State private var douyinActionTask: Task<Void, Never>?
+    @State private var douyinActionGeneration: UInt64 = 0
+    @State private var mixSwitchTask: Task<Void, Never>?
+    @State private var mixSwitchGeneration: UInt64 = 0
     @State private var isFullCinema: Bool = false
     @State private var sessionPreferredQuality: String? = nil
     @State private var lockState: PlayerTouchLock = .open
     @State private var isScrubbing: Bool = false
     @State private var selectedSideTab: SideTab = .comments
+    @State private var foldedDrawerTab: FoldedDrawerTab = .comments
     @State private var activeSheet: ActiveSheet?
     @State private var pendingSheetAfterDismiss: ActiveSheet?
     @State private var landscapeOrientation = PlayerLandscapeOrientationState()
@@ -90,9 +114,12 @@ public struct ShortFeedStage: View {
         onClose: @escaping () -> Void,
         onSelectCard: @escaping (MediaCard) -> Void,
         onSettingsChange: @escaping (CoreSettings) -> Void,
-        onLoadMoreCards: (() async -> [MediaCard])? = nil,
+        onLoadMoreCards: (@MainActor () async -> [MediaCard])? = nil,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        canDislikeDouyin: Bool = true,
+        onRefreshDouyinRecommend: (@MainActor () async -> [MediaCard]?)? = nil,
+        onDislikeDouyinCard: (@MainActor (MediaCard) async -> Bool)? = nil
     ) {
         self.cards = cards
         self.startIndex = startIndex
@@ -109,11 +136,15 @@ public struct ShortFeedStage: View {
         self.onLoadMoreCards = onLoadMoreCards
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+        self.canDislikeDouyin = canDislikeDouyin
+        self.onRefreshDouyinRecommend = onRefreshDouyinRecommend
+        self.onDislikeDouyinCard = onDislikeDouyinCard
         let clamped = cards.isEmpty ? 0 : min(max(startIndex, 0), cards.count - 1)
         _feedCards = State(initialValue: cards)
         _currentIndex = State(initialValue: clamped)
         let preferEpisodes = cards.count <= 1 && ((cards.first?.totalEpisodes ?? 0) > 1 || (initialRequest?.episodeIndex ?? 0) > 0)
         _selectedSideTab = State(initialValue: preferEpisodes ? .episodes : .comments)
+        _foldedDrawerTab = State(initialValue: preferEpisodes ? .episodes : .comments)
     }
 
     private var effectiveSettings: CoreSettings {
@@ -231,7 +262,7 @@ public struct ShortFeedStage: View {
                 disableVerticalBar: true
             )
         )
-        .task(id: "\(currentIndex)|\(currentCard?.uniqueKey ?? "")") {
+        .task(id: "\(feedReloadNonce)|\(currentCard?.uniqueKey ?? "")") {
             await loadCurrentCard()
             triggerPaginationIfNeeded()
         }
@@ -342,9 +373,9 @@ public struct ShortFeedStage: View {
         .onDisappear {
             pendingSheetAfterDismiss = nil
             settingsActions.flush()
-            paginationTask?.cancel()
-            paginationTask = nil
-            isLoadingMoreCards = false
+            cancelPaginationTask()
+            cancelDouyinActionTask()
+            cancelDouyinMixSwitch()
             hud.cancelAll()
             if controller.clearStageCallbacks(ownerID: stageOwnerID) {
                 controller.setBoost2x(false)
@@ -405,7 +436,7 @@ public struct ShortFeedStage: View {
                 Color.black
 
                 // First-frame shutter backdrop: stays visible until AVPlayerLayer renders its first frame.
-                if let card = currentCard, !card.cover.isEmpty, !controller.hasRenderedFirstFrame {
+                if !isReplacingDislikedLastCard, let card = currentCard, !card.cover.isEmpty, !controller.hasRenderedFirstFrame {
                     CoverAsyncImage(
                         urlString: card.cover,
                         source: card.source,
@@ -491,6 +522,7 @@ public struct ShortFeedStage: View {
                     && !controller.showsPauseControl
                     && !controller.isLoading
                     && !controller.isBuffering
+                    && !isRefreshingDouyin
                     && !hasError
                 {
                     Button {
@@ -506,7 +538,7 @@ public struct ShortFeedStage: View {
                     .buttonStyle(.plain)
                 }
 
-                if controller.isLoading || controller.isBuffering {
+                if controller.isLoading || controller.isBuffering || isRefreshingDouyin {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.15)
@@ -649,23 +681,25 @@ public struct ShortFeedStage: View {
                         if showFloatingDock {
                             HStack(alignment: .bottom, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    if !displayAuthor.isEmpty {
-                                        Text("@\(displayAuthor)")
-                                            .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
+                                    if !isReplacingDislikedLastCard {
+                                        if !displayAuthor.isEmpty {
+                                            Text("@\(displayAuthor)")
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                                .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
+                                        }
+                                        Text(displayTitle)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.white.opacity(0.94))
+                                            .lineLimit(3)
                                             .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                                    }
-                                    Text(displayTitle)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.white.opacity(0.94))
-                                        .lineLimit(3)
-                                        .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                                    if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
-                                        Text(subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.78))
-                                            .lineLimit(1)
+                                        if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                                            Text(subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.white.opacity(0.78))
+                                                .lineLimit(1)
+                                        }
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -690,16 +724,18 @@ public struct ShortFeedStage: View {
                                         scheduleHUDAutoHide()
                                     }
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(displayTitle)
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
-                                            Text(subtitle)
-                                                .font(.caption2)
-                                                .foregroundStyle(.white.opacity(0.72))
+                                    if !isReplacingDislikedLastCard {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(displayTitle)
+                                                .font(.footnote.weight(.semibold))
+                                                .foregroundStyle(.white)
                                                 .lineLimit(1)
+                                            if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                                                Text(subtitle)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.72))
+                                                    .lineLimit(1)
+                                            }
                                         }
                                     }
 
@@ -831,14 +867,35 @@ public struct ShortFeedStage: View {
                         scheduleHUDAutoHide()
                     }
                 }
-                cinemaPillButton(icon: "bubble.right.fill", label: "评论", tint: .white) {
+                cinemaPillButton(
+                    icon: "bubble.right.fill",
+                    label: controller.session?.douyinMixRoute != nil ? "合集/评论" : "评论",
+                    tint: .white
+                ) {
+                    foldedDrawerTab = .comments
                     activeSheet = .comments
-                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
                 }
                 if hasEpisodes || feedCards.count > 1 {
                     cinemaPillButton(icon: "list.number", label: "选集", tint: .white) {
+                        foldedDrawerTab = .episodes
                         activeSheet = .episodes
                     }
+                }
+                if showDouyinRefreshAction {
+                    cinemaPillButton(icon: "arrow.clockwise", label: "刷新推荐", tint: .white) {
+                        triggerDouyinRefresh(showConfirmation: true)
+                        scheduleHUDAutoHide()
+                    }
+                    .disabled(isDouyinActionBusy)
+                    .opacity(isDouyinActionBusy ? 0.5 : 1)
+                }
+                if showDouyinDislikeAction {
+                    cinemaPillButton(icon: "hand.thumbsdown", label: "不感兴趣", tint: .white) {
+                        triggerDouyinDislike()
+                        scheduleHUDAutoHide()
+                    }
+                    .disabled(isDouyinActionBusy)
+                    .opacity(isDouyinActionBusy ? 0.5 : 1)
                 }
                 if hasRoutes {
                     cinemaPillButton(icon: "point.3.connected.trianglepath.dotted", label: "线路", tint: .white) {
@@ -862,7 +919,7 @@ public struct ShortFeedStage: View {
                 }
             }
 
-            Button(String(format: "%.2g×", controller.playbackRate)) {
+            Button(DuoPlaybackLimits.formatSpeed(controller.playbackRate)) {
                 activeSheet = .qualitySpeed
             }
             .font(.caption.weight(.semibold).monospacedDigit())
@@ -1012,6 +1069,13 @@ public struct ShortFeedStage: View {
 
             Divider().overlay(DuoTheme.stroke)
 
+            if let mix = controller.session?.douyinMixRoute {
+                douyinMixOptInBanner(mix: mix)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                Divider().overlay(DuoTheme.stroke)
+            }
+
             switch selectedSideTab {
             case .comments:
                 PlayerCommentsPanel(
@@ -1028,7 +1092,7 @@ public struct ShortFeedStage: View {
                         sideInfoHeader
                         sideQuickInteractionRow
                         Divider().overlay(DuoTheme.stroke)
-                        qualityAndSpeedContent
+                        qualityAndSpeedContent(includeDouyinRecommendActions: false)
                     }
                     .padding(16)
                 }
@@ -1051,16 +1115,18 @@ public struct ShortFeedStage: View {
                         action: onClose
                     )
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(displayTitle)
-                            .font(.headline)
-                            .foregroundStyle(DuoTheme.textPrimary)
-                            .lineLimit(1)
-                        if !displayAuthor.isEmpty {
-                            Text("@\(displayAuthor)")
-                                .font(.caption)
-                                .foregroundStyle(DuoTheme.textSecondary)
+                    if !isReplacingDislikedLastCard {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(displayTitle)
+                                .font(.headline)
+                                .foregroundStyle(DuoTheme.textPrimary)
                                 .lineLimit(1)
+                            if !displayAuthor.isEmpty {
+                                Text("@\(displayAuthor)")
+                                    .font(.caption)
+                                    .foregroundStyle(DuoTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                     Spacer()
@@ -1155,12 +1221,40 @@ public struct ShortFeedStage: View {
                         }
 
                         Button {
+                            foldedDrawerTab = .comments
                             activeSheet = .comments
-                            Task { await controller.loadComments(reset: controller.comments.isEmpty) }
                         } label: {
-                            Label("评论", systemImage: "bubble.right.fill")
+                            Label(
+                                controller.session?.douyinMixRoute != nil ? "合集/评论" : "评论",
+                                systemImage: "bubble.right.fill"
+                            )
                         }
                         .buttonStyle(DuoPillButtonStyle(accent: accent))
+
+                        if let mix = controller.session?.douyinMixRoute {
+                            let isMixDisabled = isSwitchingDouyinMix || isDouyinActionBusy
+                            Button {
+                                optIntoDouyinMix(mix, openEpisodesSheet: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if isSwitchingDouyinMix {
+                                        ProgressView()
+                                            .tint(accent)
+                                            .scaleEffect(0.75)
+                                    } else {
+                                        Image(systemName: "play.square.stack.fill")
+                                    }
+                                    Text("从本集连播 · \(mixDisplayName(for: mix))")
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: 220, alignment: .leading)
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+                            .disabled(isMixDisabled)
+                            .opacity(isMixDisabled ? 0.5 : 1)
+                        }
+
+                        douyinRecommendPillButtons()
 
                         if controller.session?.danmaku.supported == true {
                             Button {
@@ -1182,6 +1276,7 @@ public struct ShortFeedStage: View {
 
                         if hasEpisodes || feedCards.count > 1 {
                             Button {
+                                foldedDrawerTab = .episodes
                                 activeSheet = .episodes
                             } label: {
                                 Label("选集", systemImage: "list.number")
@@ -1275,20 +1370,53 @@ public struct ShortFeedStage: View {
                 }
             }
 
+            let hasDouyinMix = controller.session?.douyinMixRoute != nil
             dockButton(
                 icon: "bubble.right.fill",
                 label: actions.commentCount > 0 ? DuoFormatters.count(actions.commentCount) : "评论",
-                tint: .white,
-                compact: compact
+                tint: hasDouyinMix ? accent : .white,
+                compact: compact,
+                accessibilityLabel: hasDouyinMix ? "合集与评论" : "评论"
             ) {
+                foldedDrawerTab = .comments
                 activeSheet = .comments
-                Task { await controller.loadComments(reset: controller.comments.isEmpty) }
             }
 
             if hasEpisodes {
                 dockButton(icon: "list.number", label: "选集", tint: .white, compact: compact) {
+                    foldedDrawerTab = .episodes
                     activeSheet = .episodes
                 }
+            }
+
+            if showDouyinRefreshAction {
+                dockButton(
+                    icon: "arrow.clockwise",
+                    label: "刷新",
+                    tint: .white,
+                    compact: compact,
+                    accessibilityLabel: "刷新推荐"
+                ) {
+                    triggerDouyinRefresh(showConfirmation: true)
+                    scheduleHUDAutoHide()
+                }
+                .disabled(isDouyinActionBusy)
+                .opacity(isDouyinActionBusy ? 0.5 : 1)
+            }
+
+            if showDouyinDislikeAction {
+                dockButton(
+                    icon: "hand.thumbsdown",
+                    label: "不喜欢",
+                    tint: .white,
+                    compact: compact,
+                    accessibilityLabel: "不感兴趣"
+                ) {
+                    triggerDouyinDislike()
+                    scheduleHUDAutoHide()
+                }
+                .disabled(isDouyinActionBusy)
+                .opacity(isDouyinActionBusy ? 0.5 : 1)
             }
 
             if !(controller.session?.subtitles.isEmpty ?? true) {
@@ -1315,6 +1443,7 @@ public struct ShortFeedStage: View {
         label: String,
         tint: Color,
         compact: Bool,
+        accessibilityLabel: String? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -1327,12 +1456,14 @@ public struct ShortFeedStage: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
             }
             .frame(width: compact ? 44 : 46, height: compact ? 38 : 42)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel ?? label)
     }
 
     // MARK: - Side Panels & Sheets
@@ -1341,18 +1472,13 @@ public struct ShortFeedStage: View {
     private func sheetView(for sheet: ActiveSheet) -> some View {
         switch sheet {
         case .comments:
-            PlayerSheetChrome(title: "评论", onDismiss: { activeSheet = nil }) {
-                PlayerCommentsPanel(
-                    controller: controller,
-                    imageLoader: imageLoader,
-                    source: activeSource,
-                    accent: accent
-                )
+            PlayerSheetChrome(title: foldedDrawerTitle(defaultTab: .comments), onDismiss: { activeSheet = nil }) {
+                foldedCommentsOrEpisodesDrawer(defaultTab: .comments)
             }
             .presentationDetents([.medium, .large])
         case .episodes:
-            PlayerSheetChrome(title: "选集与片单", onDismiss: { activeSheet = nil }) {
-                episodesAndQueuePanel
+            PlayerSheetChrome(title: foldedDrawerTitle(defaultTab: .episodes), onDismiss: { activeSheet = nil }) {
+                foldedCommentsOrEpisodesDrawer(defaultTab: .episodes)
             }
             .presentationDetents([.medium, .large])
         case .qualitySpeed:
@@ -1429,36 +1555,38 @@ public struct ShortFeedStage: View {
 
     private var sideInfoHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(displayTitle)
-                .font(.headline)
-                .foregroundStyle(DuoTheme.textPrimary)
-            HStack(spacing: 10) {
-                if !displayAuthor.isEmpty {
-                    Text("@\(displayAuthor)")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                }
-                if let source = currentCard?.source {
-                    Text(source.fallbackLabel)
-                        .font(.caption)
-                        .foregroundStyle(DuoTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(DuoTheme.surfaceElevated))
-                }
-                Spacer()
-                if let card = currentCard, card.totalEpisodes > 1 {
-                    Button("详情") {
-                        onSelectCard(card)
+            if !isReplacingDislikedLastCard {
+                Text(displayTitle)
+                    .font(.headline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                HStack(spacing: 10) {
+                    if !displayAuthor.isEmpty {
+                        Text("@\(displayAuthor)")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(DuoPillButtonStyle(accent: accent))
+                    if let source = currentCard?.source {
+                        Text(source.fallbackLabel)
+                            .font(.caption)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(DuoTheme.surfaceElevated))
+                    }
+                    Spacer()
+                    if let card = currentCard, card.totalEpisodes > 1 {
+                        Button("详情") {
+                            onSelectCard(card)
+                        }
+                        .buttonStyle(DuoPillButtonStyle(accent: accent))
+                    }
                 }
-            }
-            if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(DuoTheme.textSecondary)
+                if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(DuoTheme.textSecondary)
+                }
             }
         }
     }
@@ -1491,35 +1619,39 @@ public struct ShortFeedStage: View {
                 .disabled(!canStepNext)
             }
 
-            HStack(spacing: 10) {
-                if actions.canLike {
-                    Button {
-                        Task { await controller.toggleInteraction(.like) }
-                    } label: {
-                        Label(
-                            actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "点赞",
-                            systemImage: actions.liked ? "heart.fill" : "heart"
-                        )
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if actions.canLike {
+                        Button {
+                            Task { await controller.toggleInteraction(.like) }
+                        } label: {
+                            Label(
+                                actions.likeCount > 0 ? DuoFormatters.count(actions.likeCount) : "点赞",
+                                systemImage: actions.liked ? "heart.fill" : "heart"
+                            )
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: actions.liked, accent: accent))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: actions.liked, accent: accent))
-                }
 
-                if actions.canCollect {
-                    Button {
-                        Task { await controller.toggleInteraction(.collect) }
-                    } label: {
-                        Label(actions.collected ? "已收藏" : "收藏", systemImage: actions.collected ? "star.fill" : "star")
+                    if actions.canCollect {
+                        Button {
+                            Task { await controller.toggleInteraction(.collect) }
+                        } label: {
+                            Label(actions.collected ? "已收藏" : "收藏", systemImage: actions.collected ? "star.fill" : "star")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: actions.collected, accent: accent))
-                }
 
-                if actions.canFollow {
-                    Button {
-                        Task { await controller.toggleInteraction(.follow) }
-                    } label: {
-                        Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "person.fill.checkmark" : "person.badge.plus")
+                    if actions.canFollow {
+                        Button {
+                            Task { await controller.toggleInteraction(.follow) }
+                        } label: {
+                            Label(actions.followed ? "已关注" : "关注", systemImage: actions.followed ? "person.fill.checkmark" : "person.badge.plus")
+                        }
+                        .buttonStyle(DuoPillButtonStyle(active: actions.followed, accent: accent))
                     }
-                    .buttonStyle(DuoPillButtonStyle(active: actions.followed, accent: accent))
+
+                    douyinRecommendPillButtons()
                 }
             }
         }
@@ -1545,7 +1677,8 @@ public struct ShortFeedStage: View {
         currentEpisodeIndex: Int?,
         feedCards: [MediaCard],
         currentIndex: Int,
-        isLoadingSession: Bool = false
+        isLoadingSession: Bool = false,
+        preferEpisodesWhileLoading: Bool = false
     ) -> String? {
         if episodes.count > 1 || (!episodes.isEmpty && feedCards.count <= 1) {
             guard let currentEpisodeIndex,
@@ -1557,7 +1690,9 @@ public struct ShortFeedStage: View {
         let activeCardTotalEpisodes = feedCards.indices.contains(currentIndex)
             ? feedCards[currentIndex].totalEpisodes
             : 0
-        if episodes.isEmpty && (feedCards.count <= 1 || activeCardTotalEpisodes > 1) && isLoadingSession {
+        if episodes.isEmpty
+            && ((isLoadingSession && (feedCards.count <= 1 || activeCardTotalEpisodes > 1)) || preferEpisodesWhileLoading)
+        {
             return nil
         }
         if feedCards.indices.contains(currentIndex) {
@@ -1567,12 +1702,18 @@ public struct ShortFeedStage: View {
     }
 
     private var shortEpisodesScrollTarget: String? {
-        Self.resolveAutoScrollTarget(
+        let preferEpisodesWhileLoading = isSwitchingDouyinMix
+            || (controller.isLoading && (
+                controller.lastRequest?.routeId == "collection"
+                || (controller.lastRequest?.routeId.hasPrefix("mix:") == true)
+            ))
+        return Self.resolveAutoScrollTarget(
             episodes: controller.session?.episodes ?? [],
             currentEpisodeIndex: controller.session?.currentEpisodeIndex,
             feedCards: feedCards,
             currentIndex: currentIndex,
-            isLoadingSession: controller.isLoading
+            isLoadingSession: controller.isLoading,
+            preferEpisodesWhileLoading: preferEpisodesWhileLoading
         )
     }
 
@@ -1585,7 +1726,11 @@ public struct ShortFeedStage: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if let episodes = controller.session?.episodes, !episodes.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("剧集选集 (\(episodes.count))")
+                            Text(
+                                controller.session?.isCollectionSession == true
+                                    ? "合集选集 (\(episodes.count))"
+                                    : "剧集选集 (\(episodes.count))"
+                            )
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(DuoTheme.textSecondary)
 
@@ -1617,8 +1762,14 @@ public struct ShortFeedStage: View {
                                 let idx = entry.offset
                                 let item = entry.card
                                 let selected = idx == currentIndex
+                                let isOptedIntoMixForCard = controller.session?.isCollectionSession == true
+                                    && item.id != controller.session?.id
                                 Button {
-                                    currentIndex = idx
+                                    if idx != currentIndex {
+                                        selectFeedIndex(idx)
+                                    } else if isOptedIntoMixForCard {
+                                        selectFeedIndex(idx, forceReload: true)
+                                    }
                                     activeSheet = nil
                                 } label: {
                                     HStack(spacing: 10) {
@@ -1672,12 +1823,12 @@ public struct ShortFeedStage: View {
 
     private var qualityAndSpeedPanel: some View {
         ScrollView {
-            qualityAndSpeedContent
+            qualityAndSpeedContent(includeDouyinRecommendActions: true)
                 .padding(16)
         }
     }
 
-    private var qualityAndSpeedContent: some View {
+    private func qualityAndSpeedContent(includeDouyinRecommendActions: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             if !isLive {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1768,7 +1919,27 @@ public struct ShortFeedStage: View {
                 }
             }
 
+            if includeDouyinRecommendActions && (showDouyinRefreshAction || showDouyinDislikeAction) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("推荐操作")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    HStack(spacing: 10) {
+                        douyinRecommendPillButtons(expandWidth: true, dismissSheet: true)
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
+                if !isLive {
+                    PlayerLoudnessToggle(
+                        isOn: effectiveSettings.loudnessNorm,
+                        accent: accent
+                    ) { newVal in
+                        settingsActions.immediate { $0.loudnessNorm = newVal }
+                    }
+                }
+
                 Toggle(
                     isOn: Binding(
                         get: { effectiveSettings.autoNext },
@@ -1803,6 +1974,445 @@ public struct ShortFeedStage: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textSecondary)
                     PlayerExternalPlayerPicker(controller: controller, accent: accent) {
+                        activeSheet = nil
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Douyin Mix & Recommend Helpers
+
+    private var isDouyinShortVideo: Bool {
+        controller.session?.isDouyinShortVideo == true
+    }
+
+    private var showDouyinRefreshAction: Bool {
+        isDouyinShortVideo && onRefreshDouyinRecommend != nil
+    }
+
+    private var showDouyinDislikeAction: Bool {
+        isDouyinShortVideo && canDislikeDouyin && onDislikeDouyinCard != nil && (currentCard?.isDouyinDislikeEligible == true)
+    }
+
+    private var isDouyinActionBusy: Bool {
+        isRefreshingDouyin || isDislikingDouyin
+    }
+
+    private var isReplacingDislikedLastCard: Bool {
+        isDislikingDouyin && isRefreshingDouyin
+    }
+
+    private var showsDouyinEpisodesAndCommentsTabs: Bool {
+        controller.session?.source == .douyin && (controller.session?.episodes.count ?? 0) > 1
+    }
+
+    private func foldedDrawerTitle(defaultTab: FoldedDrawerTab) -> String {
+        let activeTab = showsDouyinEpisodesAndCommentsTabs ? foldedDrawerTab : defaultTab
+        switch activeTab {
+        case .episodes:
+            return controller.session?.isCollectionSession == true ? "合集选集" : "选集与片单"
+        case .comments:
+            return controller.session?.douyinMixRoute != nil ? "合集/评论" : "评论"
+        }
+    }
+
+    @ViewBuilder
+    private func douyinRecommendPillButtons(
+        expandWidth: Bool = false,
+        dismissSheet: Bool = false
+    ) -> some View {
+        if showDouyinRefreshAction {
+            Button {
+                if dismissSheet { activeSheet = nil }
+                triggerDouyinRefresh(showConfirmation: true)
+            } label: {
+                Label("刷新推荐", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: expandWidth ? .infinity : nil)
+            }
+            .buttonStyle(DuoPillButtonStyle(accent: accent))
+            .disabled(isDouyinActionBusy)
+            .opacity(isDouyinActionBusy ? 0.5 : 1)
+        }
+
+        if showDouyinDislikeAction {
+            Button {
+                if dismissSheet { activeSheet = nil }
+                triggerDouyinDislike()
+            } label: {
+                Label("不感兴趣", systemImage: "hand.thumbsdown")
+                    .frame(maxWidth: expandWidth ? .infinity : nil)
+            }
+            .buttonStyle(DuoPillButtonStyle(accent: accent))
+            .disabled(isDouyinActionBusy)
+            .opacity(isDouyinActionBusy ? 0.5 : 1)
+        }
+    }
+
+    private func mixDisplayName(for mix: RouteRef) -> String {
+        let trimmed = mix.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "合集" : trimmed
+    }
+
+    private func douyinMixOptInBanner(mix: RouteRef) -> some View {
+        let displayName = mixDisplayName(for: mix)
+        let isMixDisabled = isSwitchingDouyinMix || isDouyinActionBusy
+        return Button {
+            optIntoDouyinMix(mix, openEpisodesSheet: false)
+        } label: {
+            HStack(spacing: 8) {
+                if isSwitchingDouyinMix {
+                    ProgressView()
+                        .tint(accent)
+                        .scaleEffect(0.8)
+                } else {
+                    Image(systemName: "play.square.stack.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                Text("从本集连播 · \(displayName)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DuoTheme.textTertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(accent.opacity(0.18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(accent.opacity(0.45), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isMixDisabled)
+        .opacity(isMixDisabled ? 0.5 : 1)
+    }
+
+    private func foldedCommentsOrEpisodesDrawer(defaultTab: FoldedDrawerTab) -> some View {
+        let showTabs = showsDouyinEpisodesAndCommentsTabs
+        let activeTab = showTabs ? foldedDrawerTab : defaultTab
+        return VStack(spacing: 0) {
+            if let mix = controller.session?.douyinMixRoute {
+                douyinMixOptInBanner(mix: mix)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                Divider().overlay(DuoTheme.stroke)
+            }
+            if showTabs {
+                PlayerPanelTabs(
+                    tabs: FoldedDrawerTab.allCases,
+                    selection: $foldedDrawerTab,
+                    accent: accent,
+                    compact: true,
+                    title: \.rawValue
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                Divider().overlay(DuoTheme.stroke)
+            }
+            switch activeTab {
+            case .episodes:
+                episodesAndQueuePanel
+            case .comments:
+                PlayerCommentsPanel(
+                    controller: controller,
+                    imageLoader: imageLoader,
+                    source: activeSource,
+                    accent: accent
+                )
+            }
+        }
+    }
+
+    public struct ShortFeedRefreshTransition: Equatable, Sendable {
+        public let cards: [MediaCard]
+        public let nextIndex: Int
+        public let toast: String?
+        public let shouldReload: Bool
+    }
+
+    public struct ShortFeedDislikeTransition: Equatable, Sendable {
+        public let remainingCards: [MediaCard]
+        public let nextIndex: Int
+        public let removedActiveCard: Bool
+        public let needsRefreshOrClose: Bool
+    }
+
+    /// Pure state transition for Douyin recommend refresh:
+    /// - `nil` fetched array keeps the existing queue (error already toasted by store).
+    /// - empty fetched array keeps the existing queue and emits `"暂无新推荐"`.
+    /// - non-empty fetched array replaces the queue, resets index to 0, reloads playback, and optionally emits `"已刷新推荐"`.
+    nonisolated public static func resolveDouyinRefresh(
+        fetched: [MediaCard]?,
+        existingCards: [MediaCard],
+        currentIndex: Int,
+        showConfirmation: Bool
+    ) -> ShortFeedRefreshTransition {
+        let safeExistingIndex = existingCards.isEmpty ? 0 : min(max(currentIndex, 0), existingCards.count - 1)
+        guard let fetched else {
+            return ShortFeedRefreshTransition(
+                cards: existingCards,
+                nextIndex: safeExistingIndex,
+                toast: nil,
+                shouldReload: false
+            )
+        }
+        if fetched.isEmpty {
+            return ShortFeedRefreshTransition(
+                cards: existingCards,
+                nextIndex: safeExistingIndex,
+                toast: "暂无新推荐",
+                shouldReload: false
+            )
+        }
+        return ShortFeedRefreshTransition(
+            cards: fetched,
+            nextIndex: 0,
+            toast: showConfirmation ? "已刷新推荐" : nil,
+            shouldReload: true
+        )
+    }
+
+    /// Pure queue/index transition after a confirmed Douyin dislike removal:
+    /// - Removes matching `(source, id)` cards from `feedCards`.
+    /// - If the viewer stayed on the disliked card, clamps `currentIndex` to the remaining range.
+    /// - If the viewer swiped to another card while dislike was in flight, preserves their current card index.
+    /// - Signals `needsRefreshOrClose` when `remainingCards` becomes empty.
+    nonisolated public static func applyDislikeRemoval(
+        feedCards: [MediaCard],
+        currentIndex: Int,
+        dislikedCardId: String,
+        source: CoreMode = .douyin
+    ) -> ShortFeedDislikeTransition {
+        let activeCard = feedCards.indices.contains(currentIndex) ? feedCards[currentIndex] : nil
+        let remaining = feedCards.filter { !($0.source == source && $0.id == dislikedCardId) }
+        let removedActive = activeCard?.source == source && activeCard?.id == dislikedCardId
+        if remaining.isEmpty {
+            return ShortFeedDislikeTransition(
+                remainingCards: [],
+                nextIndex: 0,
+                removedActiveCard: removedActive,
+                needsRefreshOrClose: true
+            )
+        }
+        if !removedActive, let activeCard,
+           let preservedIdx = remaining.firstIndex(where: { $0.uniqueKey == activeCard.uniqueKey })
+               ?? remaining.firstIndex(where: { $0.source == activeCard.source && $0.id == activeCard.id })
+        {
+            return ShortFeedDislikeTransition(
+                remainingCards: remaining,
+                nextIndex: preservedIdx,
+                removedActiveCard: false,
+                needsRefreshOrClose: false
+            )
+        }
+        let clamped = min(max(currentIndex, 0), remaining.count - 1)
+        return ShortFeedDislikeTransition(
+            remainingCards: remaining,
+            nextIndex: clamped,
+            removedActiveCard: removedActive,
+            needsRefreshOrClose: false
+        )
+    }
+
+    private static func sourceScopedKey(for card: MediaCard) -> String {
+        "\(card.source.id)::\(card.id)"
+    }
+
+    private func recordDislikedCard(_ card: MediaCard) {
+        guard !card.id.isEmpty else { return }
+        let key = Self.sourceScopedKey(for: card)
+        guard sessionDislikedKeys.insert(key).inserted else { return }
+        sessionDislikedOrder.append(key)
+        while sessionDislikedOrder.count > Self.maxSessionDislikedKeys {
+            let oldest = sessionDislikedOrder.removeFirst()
+            sessionDislikedKeys.remove(oldest)
+        }
+    }
+
+    private func isCardDislikedInSession(_ card: MediaCard) -> Bool {
+        guard !card.id.isEmpty else { return false }
+        return sessionDislikedKeys.contains(Self.sourceScopedKey(for: card))
+    }
+
+    private func filterDislikedCards(_ cards: [MediaCard]) -> [MediaCard] {
+        guard !sessionDislikedKeys.isEmpty else { return cards }
+        return cards.filter { !isCardDislikedInSession($0) }
+    }
+
+    private func cancelPaginationTask() {
+        paginationGeneration &+= 1
+        paginationTask?.cancel()
+        paginationTask = nil
+        isLoadingMoreCards = false
+    }
+
+    private func cancelDouyinActionTask() {
+        douyinActionGeneration &+= 1
+        douyinActionTask?.cancel()
+        douyinActionTask = nil
+        isRefreshingDouyin = false
+        isDislikingDouyin = false
+    }
+
+    private func cancelDouyinMixSwitch() {
+        mixSwitchGeneration &+= 1
+        mixSwitchTask?.cancel()
+        mixSwitchTask = nil
+        isSwitchingDouyinMix = false
+    }
+
+    private func beginDouyinAction(
+        refreshing: Bool = false,
+        disliking: Bool = false,
+        _ work: @escaping @MainActor (UInt64) async -> Void
+    ) {
+        cancelDouyinMixSwitch()
+        douyinActionGeneration &+= 1
+        let gen = douyinActionGeneration
+        douyinActionTask?.cancel()
+        if refreshing { isRefreshingDouyin = true }
+        if disliking { isDislikingDouyin = true }
+        douyinActionTask = Task { @MainActor in
+            defer {
+                if douyinActionGeneration == gen {
+                    if refreshing { isRefreshingDouyin = false }
+                    if disliking { isDislikingDouyin = false }
+                    douyinActionTask = nil
+                }
+            }
+            guard !Task.isCancelled, douyinActionGeneration == gen else { return }
+            await work(gen)
+        }
+    }
+
+    private func triggerDouyinRefresh(showConfirmation: Bool) {
+        guard !isDouyinActionBusy, onRefreshDouyinRecommend != nil else { return }
+        beginDouyinAction(refreshing: true) { gen in
+            _ = await performDouyinRefresh(showConfirmation: showConfirmation, generation: gen)
+        }
+    }
+
+    @discardableResult
+    private func performDouyinRefresh(showConfirmation: Bool, generation: UInt64) async -> Bool {
+        guard let onRefreshDouyinRecommend,
+              !Task.isCancelled,
+              douyinActionGeneration == generation
+        else {
+            return false
+        }
+        let wasRefreshing = isRefreshingDouyin
+        if !wasRefreshing {
+            isRefreshingDouyin = true
+        }
+        defer {
+            if !wasRefreshing && douyinActionGeneration == generation {
+                isRefreshingDouyin = false
+            }
+        }
+        let rawFetched = await onRefreshDouyinRecommend()
+        guard !Task.isCancelled, douyinActionGeneration == generation else { return false }
+        let filteredFetched = rawFetched.map { filterDislikedCards($0) }
+        let transition = Self.resolveDouyinRefresh(
+            fetched: filteredFetched,
+            existingCards: feedCards,
+            currentIndex: currentIndex,
+            showConfirmation: showConfirmation
+        )
+        if transition.shouldReload {
+            cancelPaginationTask()
+            paginationExhausted = false
+            hasConsumedInitialRequest = true
+            feedCards = transition.cards
+            currentIndex = transition.nextIndex
+            feedReloadNonce &+= 1
+        }
+        if let toast = transition.toast {
+            controller.showToast(toast)
+        }
+        return transition.shouldReload
+    }
+
+    private func triggerDouyinDislike() {
+        guard !isDouyinActionBusy,
+              showDouyinDislikeAction,
+              let card = currentCard,
+              let onDislikeDouyinCard
+        else {
+            return
+        }
+        beginDouyinAction(disliking: true) { gen in
+            let ok = await onDislikeDouyinCard(card)
+            guard !Task.isCancelled, douyinActionGeneration == gen, ok else { return }
+            recordDislikedCard(card)
+            cancelPaginationTask()
+            let transition = Self.applyDislikeRemoval(
+                feedCards: feedCards,
+                currentIndex: currentIndex,
+                dislikedCardId: card.id,
+                source: card.source
+            )
+            hasConsumedInitialRequest = true
+            if transition.needsRefreshOrClose {
+                // Stop disliked audio immediately while keeping `feedCards` non-empty so `AVPlayerSurface` stays mounted during refresh.
+                controller.stop()
+                if onRefreshDouyinRecommend != nil {
+                    let didReload = await performDouyinRefresh(showConfirmation: false, generation: gen)
+                    guard !Task.isCancelled, douyinActionGeneration == gen else { return }
+                    if didReload { return }
+                }
+                feedCards = []
+                currentIndex = 0
+                onClose()
+            } else {
+                feedCards = transition.remainingCards
+                currentIndex = transition.nextIndex
+                if !transition.removedActiveCard {
+                    triggerPaginationIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func optIntoDouyinMix(_ mix: RouteRef, openEpisodesSheet: Bool) {
+        guard !isSwitchingDouyinMix, !isDouyinActionBusy else { return }
+        mixSwitchGeneration &+= 1
+        let gen = mixSwitchGeneration
+        mixSwitchTask?.cancel()
+        isSwitchingDouyinMix = true
+        mixSwitchTask = Task { @MainActor in
+            defer {
+                if mixSwitchGeneration == gen {
+                    isSwitchingDouyinMix = false
+                    mixSwitchTask = nil
+                }
+            }
+            await controller.selectRoute(mix.id)
+            guard !Task.isCancelled, mixSwitchGeneration == gen else { return }
+            if controller.errorMessage != nil {
+                activeSheet = nil
+                return
+            }
+            if controller.session?.isCollectionSession == true,
+               (controller.session?.episodes.count ?? 0) > 1
+            {
+                selectedSideTab = .episodes
+                foldedDrawerTab = .episodes
+                if openEpisodesSheet {
+                    switch activeSheet {
+                    case nil:
+                        activeSheet = .episodes
+                    case .comments, .episodes:
+                        break
+                    case .some:
+                        pendingSheetAfterDismiss = .episodes
                         activeSheet = nil
                     }
                 }
@@ -1874,7 +2484,9 @@ public struct ShortFeedStage: View {
     }
 
     private var isEpisodeStepping: Bool {
-        feedCards.count <= 1 && (controller.session?.episodes.count ?? 0) > 1
+        let episodeCount = controller.session?.episodes.count ?? 0
+        guard episodeCount > 1 else { return false }
+        return feedCards.count <= 1 || controller.session?.isCollectionSession == true
     }
 
     private var currentEpisodePosition: Int? {
@@ -1919,19 +2531,17 @@ public struct ShortFeedStage: View {
     }
 
     private func syncExternalCards(_ incoming: [MediaCard]) {
-        if incoming.isEmpty {
-            feedCards = []
-            currentIndex = 0
+        guard !isRefreshingDouyin, !isDislikingDouyin, !incoming.isEmpty else { return }
+        let filtered = filterDislikedCards(incoming)
+        guard !filtered.isEmpty else { return }
+        if feedCards.first?.uniqueKey != filtered.first?.uniqueKey {
+            cancelDouyinMixSwitch()
+            feedCards = filtered
+            currentIndex = min(max(startIndex, 0), filtered.count - 1)
             paginationExhausted = false
-            return
-        }
-        if feedCards.first?.uniqueKey != incoming.first?.uniqueKey {
-            feedCards = incoming
-            currentIndex = min(max(startIndex, 0), incoming.count - 1)
-            paginationExhausted = false
-        } else if incoming.count > feedCards.count {
-            let existing = Set(feedCards.map { "\($0.source.id)::\($0.id)" })
-            let extra = incoming.filter { !existing.contains("\($0.source.id)::\($0.id)") }
+        } else if filtered.count > feedCards.count {
+            let existing = Set(feedCards.map(Self.sourceScopedKey(for:)))
+            let extra = filtered.filter { !existing.contains(Self.sourceScopedKey(for: $0)) }
             if !extra.isEmpty {
                 feedCards.append(contentsOf: extra)
             }
@@ -1945,9 +2555,11 @@ public struct ShortFeedStage: View {
         feedCount: Int,
         isEpisodeStepping: Bool,
         hasEpisodes: Bool,
-        hasInitialRequest: Bool
+        hasInitialRequest: Bool,
+        allowSingleCard: Bool = false
     ) -> Bool {
-        !isEpisodeStepping && !hasEpisodes && !hasInitialRequest && feedCount > 1
+        let hasPaginatableCount = feedCount > 1 || (allowSingleCard && feedCount == 1)
+        return !isEpisodeStepping && !hasEpisodes && !hasInitialRequest && hasPaginatableCount
     }
 
     private func triggerPaginationIfNeeded() {
@@ -1958,26 +2570,32 @@ public struct ShortFeedStage: View {
                 feedCount: feedCards.count,
                 isEpisodeStepping: isEpisodeStepping,
                 hasEpisodes: hasEpisodes,
-                hasInitialRequest: initialRequest != nil
+                hasInitialRequest: initialRequest != nil,
+                allowSingleCard: currentCard?.source == .douyin && onRefreshDouyinRecommend != nil
               ),
               currentIndex >= max(0, feedCards.count - 3)
         else {
             return
         }
 
+        paginationGeneration &+= 1
+        let gen = paginationGeneration
         isLoadingMoreCards = true
         paginationTask?.cancel()
         paginationTask = Task { @MainActor in
             defer {
-                isLoadingMoreCards = false
-                paginationTask = nil
+                if paginationGeneration == gen {
+                    isLoadingMoreCards = false
+                    paginationTask = nil
+                }
             }
             let fetched = await onLoadMoreCards()
-            guard !Task.isCancelled else { return }
-            let existingKeys = Set(feedCards.map { "\($0.source.id)::\($0.id)" })
+            guard !Task.isCancelled, paginationGeneration == gen else { return }
+            let existingKeys = Set(feedCards.map(Self.sourceScopedKey(for:)))
             var seenNew = Set<String>()
             let fresh = fetched.filter { card in
-                let key = "\(card.source.id)::\(card.id)"
+                guard !isCardDislikedInSession(card) else { return false }
+                let key = Self.sourceScopedKey(for: card)
                 return !existingKeys.contains(key) && seenNew.insert(key).inserted
             }
             if fresh.isEmpty {
@@ -1988,9 +2606,20 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private func selectFeedIndex(_ idx: Int, forceReload: Bool = false) {
+        guard feedCards.indices.contains(idx) else { return }
+        let previousKey = currentCard?.uniqueKey
+        cancelDouyinMixSwitch()
+        currentIndex = idx
+        if forceReload || feedCards[idx].uniqueKey == previousKey {
+            feedReloadNonce &+= 1
+        }
+    }
+
     private func advanceToNextSeason(_ nextSeason: MediaCard) {
+        let sameKey = nextSeason.uniqueKey == currentCard?.uniqueKey
         feedCards = [nextSeason]
-        currentIndex = 0
+        selectFeedIndex(0, forceReload: sameKey)
     }
 
     private func stepCard(by delta: Int) {
@@ -2006,12 +2635,14 @@ public struct ShortFeedStage: View {
             }
             if delta > 0, let nextSeason = session.nextCard {
                 advanceToNextSeason(nextSeason)
+            } else {
+                controller.showToast(delta > 0 ? "已经是最后一集" : "已经是第一集")
             }
             return
         }
         let next = currentIndex + delta
         if feedCards.indices.contains(next) {
-            currentIndex = next
+            selectFeedIndex(next)
             return
         }
         if delta > 0, let nextSeason = controller.session?.nextCard {
@@ -2021,6 +2652,9 @@ public struct ShortFeedStage: View {
 
     private func loadCurrentCard() async {
         guard let card = currentCard else { return }
+        if mixSwitchTask != nil || isSwitchingDouyinMix {
+            cancelDouyinMixSwitch()
+        }
 
         let request: PlayRequest
         let initialStartSec: Double?
@@ -2100,23 +2734,13 @@ public struct ShortFeedStage: View {
             ownerID: stageOwnerID,
             onPlaybackEnded: {
                 if controller.currentSettings.autoNext {
-                    if isEpisodeStepping {
-                        if let session = controller.session,
-                           let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
-                           idx + 1 < session.episodes.count
-                        {
-                            let nextEp = session.episodes[idx + 1].index
-                            Task { await controller.selectEpisode(nextEp) }
-                            return
-                        }
-                    } else if currentIndex + 1 < feedCards.count {
-                        currentIndex += 1
+                    if !isEpisodeStepping && currentIndex + 1 < feedCards.count {
+                        selectFeedIndex(currentIndex + 1)
                         return
-                    } else if let session = controller.session,
-                              let idx = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
-                              idx + 1 < session.episodes.count
+                    }
+                    if let session = controller.session,
+                       let nextEp = PlaybackController.nextEpisodeIndex(in: session)
                     {
-                        let nextEp = session.episodes[idx + 1].index
                         Task { await controller.selectEpisode(nextEp) }
                         return
                     }

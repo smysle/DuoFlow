@@ -538,45 +538,44 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 	if page < 1 {
 		page = 1
 	}
-	params := map[string]string{
-		"media_id": strconv.FormatInt(folderID, 10),
-		"pn":       itoa(page),
-		"ps":       "20",
-		"platform": "web",
-	}
-	data, _, err := c.getAPI(ctx, "/x/v3/fav/resource/list", params, false, defaultReferer)
+	p, err := c.collectionPage(ctx, Collection{ID: folderID}, 0, page)
 	if err != nil {
 		return nil, false, err
 	}
-	var payload struct {
-		HasMore bool `json:"has_more"`
-		Medias  []struct {
-			ID       flexInt64 `json:"id"`
-			BVID     string    `json:"bvid"`
-			Title    string    `json:"title"`
-			Cover    string    `json:"cover"`
-			Intro    string    `json:"intro"`
-			Duration flexInt64 `json:"duration"`
-			PubTime  flexInt64 `json:"pubtime"`
-			Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
-			Upper    struct {
-				MID  flexInt64 `json:"mid"`
-				Name string    `json:"name"`
-				Face string    `json:"face"`
-			} `json:"upper"`
-			CntInfo struct {
-				Play    flexInt64 `json:"play"`
-				Danmaku flexInt64 `json:"danmaku"`
-				Collect flexInt64 `json:"collect"`
-			} `json:"cnt_info"`
-		} `json:"medias"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false, err
-	}
+	return p.videos(), p.more((page-1)*20 + len(p.Medias)), nil
+}
+
+type favPage struct {
+	Info    rawCollection `json:"info"`
+	HasMore *flexBool     `json:"has_more"`
+	Medias  []struct {
+		ID       flexInt64 `json:"id"`
+		CID      flexInt64 `json:"cid"`
+		BVID     string    `json:"bvid"`
+		LegacyBV string    `json:"bv_id"`
+		Title    string    `json:"title"`
+		Cover    string    `json:"cover"`
+		Intro    string    `json:"intro"`
+		Duration flexInt64 `json:"duration"`
+		PubTime  flexInt64 `json:"pubtime"`
+		Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
+		Upper    struct {
+			MID  flexInt64 `json:"mid"`
+			Name string    `json:"name"`
+			Face string    `json:"face"`
+		} `json:"upper"`
+		CntInfo struct {
+			Play    flexInt64 `json:"play"`
+			Danmaku flexInt64 `json:"danmaku"`
+			Collect flexInt64 `json:"collect"`
+		} `json:"cnt_info"`
+	} `json:"medias"`
+}
+
+func (payload favPage) videos() []Video {
 	out := make([]Video, 0, len(payload.Medias))
 	for _, m := range payload.Medias {
-		bvid := strings.TrimSpace(m.BVID)
+		bvid := strings.TrimSpace(cmp.Or(m.BVID, m.LegacyBV))
 		if m.ID <= 0 && bvid == "" {
 			continue
 		}
@@ -591,6 +590,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 		}
 		out = append(out, Video{
 			AID:      int64(m.ID),
+			CID:      int64(m.CID),
 			BVID:     bvid,
 			Title:    title,
 			Cover:    NormalizeImageURL(m.Cover),
@@ -610,7 +610,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 			},
 		})
 	}
-	return out, payload.HasMore && len(payload.Medias) > 0, nil
+	return out
 }
 
 // WatchLater fetches the signed-in user's "稍后再看" queue (/x/v2/history/toview).

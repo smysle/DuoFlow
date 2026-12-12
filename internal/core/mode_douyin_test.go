@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 
 	"douyin/internal/dy"
 	"douyin/internal/hub"
+	"douyin/internal/media"
 )
 
 // A failed page keeps its cursor: the retry gets the page, not 列表已过期 (#267).
@@ -66,6 +68,95 @@ func TestVodQualityPicksTheNamedElseTheFinestBelowElseSmart(t *testing.T) {
 	}
 	if _, ok := vodQuality(dy.Video{Qualities: []dy.Quality{{Name: "1080P", URL: "1080"}}}, "540P"); ok {
 		t.Error("nothing at or below 540P should fall back to 智能")
+	}
+}
+
+func TestDouyinPlayAfterTrimAndDetailRefusal(t *testing.T) {
+	cdn := fakeCDN(t)
+	dir := t.TempDir()
+	var details atomic.Int32
+	tr := &http.Transport{}
+	tr.RegisterProtocol("https", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		h := make(http.Header)
+		status, body := http.StatusOK, ""
+		switch r.URL.Path {
+		case "/ttwid/union/register/":
+			h.Set("Set-Cookie", "ttwid=guest; Path=/")
+		case "/aweme/v1/web/tab/feed/":
+			body = fmt.Sprintf(`{"aweme_list":[{"aweme_id":"42","video":{"play_addr":{"url_list":["%s/ok/aweme/v1/play/42"]}}}]}`, cdn.URL)
+		case "/aweme/v1/web/aweme/detail/":
+			details.Add(1)
+			status = http.StatusForbidden
+		default:
+			return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	c, err := dy.NewAt(dir, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &dyMode{e: &env{profileDir: dir, settings: openSettings(filepath.Join(dir, "settings.json"))}, c: c,
+		pages: newCursorPages[dy.Video](), notes: newCursorPages[dy.Comment](), videos: newVideoCache(), users: newUserCache()}
+	t.Cleanup(m.Close)
+	// Load the visible card just before the cache rolls over.
+	for i := range keepVideos - 1 {
+		id := fmt.Sprintf("old-%d", i)
+		m.videos.put(id, dy.Video{ID: id})
+	}
+	page, err := m.Feed(t.Context(), FeedQuery{Channel: "recommend"})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("feed items=%d err=%v", len(page.Items), err)
+	}
+	scope := newScope(m.e)
+	t.Cleanup(scope.release)
+	play := func(id string) (PlaySession, error) {
+		return m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: id})
+	}
+	m.videos.put("next", dy.Video{ID: "next"})
+	m.Trim()
+	s, err := play(page.Items[0].ID)
+	if err != nil || details.Load() != 0 || httpGet(t, s.StreamURL) != "FAKE-VIDEO:/ok/aweme/v1/play/42" {
+		t.Fatalf("play after trim: detail requests=%d, err=%v", details.Load(), err)
+	}
+	_, err = play("43")
+	if details.Load() != 2 || err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "刷新") || strings.Contains(err.Error(), "/aweme/") {
+		t.Fatalf("guest: detail requests=%d, err=%v", details.Load(), err)
+	}
+	if err := c.SaveCookies([]dy.Cookie{{Name: "sessionid", Value: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = play("44")
+	if details.Load() != 3 || err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "重新扫码") || strings.Contains(err.Error(), "/aweme/") {
+		t.Fatalf("signed in: detail requests=%d, err=%v", details.Load(), err)
+	}
+}
+
+func TestDouyinVODGainEvenWhenNormalizationDisabled(t *testing.T) {
+	cdn := fakeCDN(t)
+	dir := t.TempDir()
+	settings := openSettings(filepath.Join(dir, "settings.json"))
+	if _, _, err := settings.Patch([]byte(`{"loudnessNorm":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	m := &dyMode{e: &env{profileDir: dir, settings: settings}, videos: newVideoCache()}
+	for _, tc := range []struct {
+		id   string
+		meta media.LoudnessMeta
+		want float64
+	}{
+		{"loud", media.NewLoudnessMeta(-7, 1), 0.446683592},
+		{"quiet", media.NewLoudnessMeta(-22, 0.2), 2.511886432},
+		{"peak", media.NewLoudnessMeta(-22, 0.8), 0.89125 / 0.8},
+		{"unknown", media.LoudnessMeta{}, 0},
+	} {
+		m.videos.put(tc.id, dy.Video{ID: tc.id, PlayURL: cdn.URL + "/ok/video.mp4", Loudness: tc.meta})
+		scope := newScope(m.e)
+		t.Cleanup(scope.release)
+		s, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: tc.id})
+		if err != nil || math.Abs(s.VolumeGain-tc.want) > 1e-8 {
+			t.Errorf("%s: gain = %v, want %v, err = %v", tc.id, s.VolumeGain, tc.want, err)
+		}
 	}
 }
 
@@ -128,6 +219,7 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 }
 
 type fakeDYAPI struct {
+	recommend       []dy.Video
 	picksPages      map[int][][]dy.Video
 	picksErr        error
 	picksCalls      []int
@@ -201,6 +293,8 @@ func sliceUserPager(pages [][]dy.User, err error) dy.Pager[dy.User] {
 	}
 }
 
+func (f *fakeDYAPI) Feed() ([]dy.Video, error) { return f.recommend, nil }
+
 func (f *fakeDYAPI) Picks(tab int) dy.Pager[dy.Video] {
 	f.picksCalls = append(f.picksCalls, tab)
 	return slicePager(f.picksPages[tab], f.picksErr)
@@ -233,6 +327,9 @@ func (f *fakeDYAPI) Following(secUID string) dy.Pager[dy.User] {
 func (f *fakeDYAPI) Liked(secUID string) dy.Pager[dy.Video] {
 	return slicePager(f.likedPages[secUID], f.likedErr)
 }
+
+func (f *fakeDYAPI) CollectedMixes() dy.Pager[dy.CollectedMix] { return nil }
+func (f *fakeDYAPI) MixVideos(string) dy.Pager[dy.Video]       { return slicePager(nil, nil) }
 
 func (f *fakeDYAPI) Collected() dy.Pager[dy.Video] {
 	return slicePager(f.collectedPages, f.collectedErr)
@@ -299,23 +396,30 @@ func (f *fakeDYAPI) SetFollowed(uid, secUID string, on bool) (int, error) {
 	return 0, nil
 }
 
+func signInTestDY(t *testing.T, dir string) {
+	t.Helper()
+	raw, _ := json.Marshal([]dy.Cookie{{Name: "sessionid", Value: "test-session"}})
+	if err := writeFileAtomic(filepath.Join(dir, "cookies.json"), raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newTestDYMode(t *testing.T, api dyAPI, signedIn bool) *dyMode {
 	t.Helper()
 	dir := t.TempDir()
 	if signedIn {
-		raw, _ := json.Marshal([]dy.Cookie{{Name: "sessionid", Value: "test-session"}})
-		if err := os.WriteFile(filepath.Join(dir, "cookies.json"), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		signInTestDY(t, dir)
 	}
 	settings := openSettings(filepath.Join(dir, "settings.json"))
 	return &dyMode{
-		e:       &env{profileDir: dir, apiBase: "http://127.0.0.1:43210", token: "tok", settings: settings},
-		testAPI: api,
-		pages:   newCursorPages[dy.Video](),
-		notes:   newCursorPages[dy.Comment](),
-		videos:  newVideoCache(),
-		users:   newUserCache(),
+		e:        &env{profileDir: dir, apiBase: "http://127.0.0.1:43210", token: "tok", settings: settings},
+		mixPages: newCursorPages[dy.CollectedMix](),
+		mixes:    newAdaptCache[Detail](8),
+		testAPI:  api,
+		pages:    newCursorPages[dy.Video](),
+		notes:    newCursorPages[dy.Comment](),
+		videos:   newVideoCache(),
+		users:    newUserCache(),
 	}
 }
 
@@ -491,6 +595,89 @@ func TestDouyinAuthorFeedAndFollowInteract(t *testing.T) {
 	}
 }
 
+func TestDouyinDislikeHTTP(t *testing.T) {
+	for _, signedIn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("signedIn=%t", signedIn), func(t *testing.T) {
+			c := startCore(t, Config{})
+			videos := makeDYVideos("v", 1, 2)
+			api := &fakeDYAPI{
+				recommend:      videos,
+				picksPages:     map[int][][]dy.Video{0: {videos}},
+				selfUser:       dy.User{ID: "me"},
+				likedPages:     map[string][][]dy.Video{"me": {videos}},
+				collectedPages: [][]dy.Video{videos},
+				historyPages:   [][]dy.Video{videos},
+			}
+			if signedIn {
+				signInTestDY(t, c.env.profileDir)
+			}
+			open := func() {
+				a, err := c.modeLocked(ModeDouyin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.(*dyMode).testAPI = api
+			}
+			open()
+			check := func(channel string, want ...string) {
+				t.Helper()
+				var page FeedPage
+				code := call(t, c, "GET", "/api/v1/modes/douyin/feed?channel="+channel, nil, &page)
+				var ids []string
+				for _, card := range page.Items {
+					ids = append(ids, card.ID)
+				}
+				if code != http.StatusOK || !slices.Equal(ids, want) {
+					t.Fatalf("%s: HTTP %d, ids=%v want %v", channel, code, ids, want)
+				}
+			}
+			check("recommend", "v1", "v2")
+			in := Interaction{Source: ModeDouyin, ID: "v1", Action: "dislike", On: true}
+			var actions PlayActions
+			if code := call(t, c, "POST", "/api/v1/play/interact", in, &actions); code != http.StatusOK || actions.CanLike != signedIn {
+				t.Fatalf("dislike HTTP %d, actions=%+v", code, actions)
+			}
+			check("recommend", "v2")
+			c.modes[ModeDouyin].reset()
+			open()
+			check("recommend", "v2")
+			check("picks", "v2")
+			if signedIn {
+				check("mine&filter=tab%3Dlikes", "v1", "v2")
+				check("mine&filter=tab%3Dcollect", "v1", "v2")
+				check("history", "v1", "v2")
+			}
+		})
+	}
+}
+
+func TestDouyinDislikesKeepLatest500DistinctVideos(t *testing.T) {
+	c := startCore(t, Config{})
+	path := filepath.Join(c.env.dataDir, "douyin-disliked.json")
+	ids := make([]string, 500)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("v%d", i)
+	}
+	raw, _ := json.Marshal(ids)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"v499", "new"} {
+		in := Interaction{Source: ModeDouyin, ID: id, Action: "dislike", On: true}
+		if code := call(t, c, "POST", "/api/v1/play/interact", in, nil); code != http.StatusOK {
+			t.Fatalf("dislike HTTP %d", code)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved []string
+	if err := json.Unmarshal(raw, &saved); err != nil || !slices.Equal(saved, append([]string{"new", "v499"}, ids[:498]...)) {
+		t.Fatalf("expected the 500 most recent distinct IDs, got %d entries, err=%v", len(saved), err)
+	}
+}
+
 func TestDouyinSearchAndAuthorFeedHTTP(t *testing.T) {
 	api := &fakeDYAPI{
 		videoPages: [][]dy.Video{makeDYVideos("v", 1, 8), makeDYVideos("v", 9, 6), makeDYVideos("v", 15, 3)},
@@ -606,16 +793,19 @@ func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
 	}
 }
 
-func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]       { return slicePager(nil, nil) }
-func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]     { return slicePager(nil, nil) }
-func (f *tracingDYAPI) FollowLive() ([]dy.Video, error)    { return nil, nil }
-func (f *tracingDYAPI) History() dy.Pager[dy.Video]        { return slicePager(nil, nil) }
-func (f *tracingDYAPI) Self() (dy.User, error)             { return dy.User{}, errors.New("unused") }
-func (f *tracingDYAPI) Following(string) dy.Pager[dy.User] { return sliceUserPager(nil, nil) }
-func (f *tracingDYAPI) Liked(string) dy.Pager[dy.Video]    { return slicePager(nil, nil) }
-func (f *tracingDYAPI) Collected() dy.Pager[dy.Video]      { return slicePager(nil, nil) }
-func (f *tracingDYAPI) WatchLater() dy.Pager[dy.Video]     { return slicePager(nil, nil) }
-func (f *tracingDYAPI) MyPosts(string) dy.Pager[dy.Video]  { return slicePager(nil, nil) }
+func (f *tracingDYAPI) Feed() ([]dy.Video, error)                 { return nil, nil }
+func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]              { return slicePager(nil, nil) }
+func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]            { return slicePager(nil, nil) }
+func (f *tracingDYAPI) FollowLive() ([]dy.Video, error)           { return nil, nil }
+func (f *tracingDYAPI) History() dy.Pager[dy.Video]               { return slicePager(nil, nil) }
+func (f *tracingDYAPI) Self() (dy.User, error)                    { return dy.User{}, errors.New("unused") }
+func (f *tracingDYAPI) Following(string) dy.Pager[dy.User]        { return sliceUserPager(nil, nil) }
+func (f *tracingDYAPI) Liked(string) dy.Pager[dy.Video]           { return slicePager(nil, nil) }
+func (f *tracingDYAPI) CollectedMixes() dy.Pager[dy.CollectedMix] { return nil }
+func (f *tracingDYAPI) MixVideos(string) dy.Pager[dy.Video]       { return slicePager(nil, nil) }
+func (f *tracingDYAPI) Collected() dy.Pager[dy.Video]             { return slicePager(nil, nil) }
+func (f *tracingDYAPI) WatchLater() dy.Pager[dy.Video]            { return slicePager(nil, nil) }
+func (f *tracingDYAPI) MyPosts(string) dy.Pager[dy.Video]         { return slicePager(nil, nil) }
 func (f *tracingDYAPI) LiveRoom(context.Context, string) (dy.Video, error) {
 	return dy.Video{}, errors.New("unused")
 }
@@ -741,6 +931,32 @@ func TestDouyinSearchMultiPrimaryVerifyAndCursorPreservation(t *testing.T) {
 		}
 	})
 
+	t.Run("verification during top-up keeps page and blocks auxiliary requests", func(t *testing.T) {
+		calls := 0
+		api := &tracingDYAPI{videoPages: func(string) dy.Pager[dy.Video] {
+			return func() ([]dy.Video, error) {
+				calls++
+				switch calls {
+				case 1:
+					return makeDYVideos("v", 1, 5), nil
+				case 2:
+					return nil, dy.ErrVerify
+				default:
+					return makeDYVideos("v", 6, 1), nil
+				}
+			}
+		}}
+		m := newTestDYMode(t, api, true)
+		secs, err := m.SearchMulti(t.Context(), "分页", "")
+		if err != nil || len(secs) != 1 || len(secs[0].Items) != 5 || secs[0].ErrorCode != "need_companion" || secs[0].NextCursor == "" || api.usersCalls+api.liveCalls != 0 {
+			t.Fatalf("partial result=%+v err=%v calls=%v", secs, err, api.order)
+		}
+		next, err := m.SearchMulti(t.Context(), "分页", secs[0].NextCursor)
+		if err != nil || len(next) != 1 || len(next[0].Items) != 1 || next[0].Items[0].ID != "v6" {
+			t.Fatalf("retry=%+v err=%v", next, err)
+		}
+	})
+
 	t.Run("low-yield initial fetch keeps valid cursor if page 2 fails transiently", func(t *testing.T) {
 		calls := 0
 		api := &tracingDYAPI{
@@ -850,7 +1066,7 @@ func TestDouyinMinePersonalCenterTabsAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mine default: %v", err)
 	}
-	if len(p1.Filters) != 1 || p1.Filters[0].Key != "tab" || len(p1.Filters[0].Options) != 5 {
+	if len(p1.Filters) != 1 || p1.Filters[0].Key != "tab" || len(p1.Filters[0].Options) != 7 {
 		t.Fatalf("unexpected mine filters: %+v", p1.Filters)
 	}
 	if len(p1.Items) != 2 || p1.Items[0].ID != "user:sec-c1" || p1.Items[0].AuthorID != "sec-c1" || !p1.HasMore {
@@ -875,6 +1091,10 @@ func TestDouyinMinePersonalCenterTabsAndPagination(t *testing.T) {
 		t.Fatalf("selfCalls after page 2 = %d, want 1", api.selfCalls)
 	}
 
+	public := makeDYVideos("visible-", 1, 2)
+	public[1].Public = true
+	api.myPostPages["sec-self"] = append(api.myPostPages["sec-self"], public)
+
 	// Verify likes, collect, watch_later, and posts tabs.
 	for _, tc := range []struct {
 		tab     string
@@ -885,6 +1105,7 @@ func TestDouyinMinePersonalCenterTabsAndPagination(t *testing.T) {
 		{"collect", "col-1", 2},
 		{"watch_later", "wl-1", 2},
 		{"posts", "post-1", 4},
+		{"public_posts", "visible-2", 1},
 	} {
 		fp, err := m.Feed(t.Context(), FeedQuery{Channel: "mine", Filter: url.Values{"tab": {tc.tab}}})
 		if err != nil {

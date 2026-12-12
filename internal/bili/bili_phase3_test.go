@@ -184,8 +184,12 @@ func TestPGCAndLiveAPIs(t *testing.T) {
 		t.Fatalf("LiveRoomInfo: %+v err=%v", ri, err)
 	}
 	lpb, err := c.LivePlayURL(ctx, 1001, 250)
-	if err != nil || len(lpb.URLs) == 0 || !strings.HasPrefix(lpb.URLs[0], "https://hls.example/live.m3u8") {
-		t.Fatalf("expected http_hls+ts+avc selected over flv, got %+v err=%v", lpb, err)
+	wantStream := "https://hls.example/live.m3u8"
+	if runtime.GOOS == "windows" {
+		wantStream = "https://flv.example/live.flv"
+	}
+	if err != nil || len(lpb.URLs) == 0 || !strings.HasPrefix(lpb.URLs[0], wantStream) {
+		t.Fatalf("expected %s first, got %+v err=%v", wantStream, lpb, err)
 	}
 	di, err := c.LiveDanmuInfo(ctx, 1001)
 	if err != nil || di.Token != "DM_TOKEN_XYZ" || len(di.Hosts) != 1 || di.Hosts[0].WSSPort != 2245 {
@@ -677,12 +681,12 @@ func TestScoreLiveStream(t *testing.T) {
 		t.Fatalf("windows HEVC-only ordering wrong: fmp4=%d flv=%d ts=%d", winHEVCFMP4, winHEVCFLV, winHEVCTS)
 	}
 
-	// Windows AVC+HEVC live room: ts/avc > fmp4/avc > fmp4/hevc > ts/hevc.
+	winAVCFLV := scoreLiveStream("windows", "http_stream", "flv", "avc")
 	winAVCTS := scoreLiveStream("windows", "http_hls", "ts", "avc")
 	winAVCFMP4 := scoreLiveStream("windows", "http_hls", "fmp4", "avc")
-	if !(winAVCTS > winAVCFMP4 && winAVCFMP4 > winHEVCFMP4 && winHEVCFMP4 > winHEVCTS) {
-		t.Fatalf("windows AVC+HEVC ordering wrong: ts/avc=%d fmp4/avc=%d fmp4/hevc=%d ts/hevc=%d",
-			winAVCTS, winAVCFMP4, winHEVCFMP4, winHEVCTS)
+	if !(winAVCFLV > winAVCFMP4 && winAVCFMP4 > winHEVCFMP4 && winHEVCFMP4 > winAVCTS) {
+		t.Fatalf("windows ordering wrong: flv/avc=%d fmp4/avc=%d fmp4/hevc=%d ts/avc=%d",
+			winAVCFLV, winAVCFMP4, winHEVCFMP4, winAVCTS)
 	}
 
 	// macOS: fmp4/avc > ts/avc.

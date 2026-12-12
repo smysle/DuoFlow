@@ -181,7 +181,11 @@ data class MediaCard(
     /** RFC 3339 or absent: the core reads it as Go `*time.Time`, which rejects "". */
     val watchedAt: String? = null,
     val extra: JsonObject = EmptyExtra,
-)
+) {
+    val isCollection: Boolean get() =
+        (source == Mode.DOUYIN && id.startsWith("mix:")) ||
+            (source == Mode.BILI && (id.startsWith("ugc_season:") || id.startsWith("fav_folder:")))
+}
 
 @Serializable
 enum class ChannelKind {
@@ -348,6 +352,7 @@ data class PlaySession(
     val streamType: String = "",
     val headers: Map<String, String> = emptyMap(),
     val audioUrl: String = "",
+    val volumeGain: Float = 1f,
     val durationSec: Int = 0,
     val resumePositionSec: Int = 0,
     val skipIntroSec: Int = 0,
@@ -395,9 +400,13 @@ data class ProgressReport(
     val card: MediaCard,
 )
 
+internal val PlaySession.isDouyinShortVideo: Boolean
+    get() = source == Mode.DOUYIN && !isLive && episodes.size <= 1 && !id.startsWith("mix:")
+
 @Serializable
 enum class InteractAction {
     @SerialName("like") LIKE,
+    @SerialName("dislike") DISLIKE,
     @SerialName("collect") COLLECT,
     @SerialName("follow") FOLLOW,
     @SerialName("coin") COIN,
@@ -435,6 +444,7 @@ data class SearchSection(
     val items: List<MediaCard> = emptyList(),
     val error: String = "",
     val nextCursor: String = "",
+    val errorCode: String = "",
 ) {
     /** Stable key within a SearchResponse when a mode returns multiple categorized sections. */
     val sectionKey: String get() = if (kind.isEmpty()) source.id else "${source.id}:$kind"
@@ -655,6 +665,8 @@ data class TvSettings(
     @SerialName("subtitleBilingual") val subtitlesBilingual: Boolean = true,
     @SerialName("subtitleSize") val subtitleFontScale: Float = 1.0f,
     val skipIntroOutro: Boolean = true,
+    val loudnessNorm: Boolean = true,
+    val defaultSpeed: Float = 1f,
     val tiktokRegion: String = "US",
     val defaultMode: Mode = Mode.TVBOX,
     /** The definition Douyin and TikTok videos play in unless picked in the player; "" is 智能. */

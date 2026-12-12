@@ -8,7 +8,9 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -33,6 +35,8 @@ import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.KeyRepeatFilter
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
+import dev.margbug.mydouyin.tv.remote.ShortPhase
+import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
@@ -43,6 +47,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
+    private val nativeTv by lazy { detectIsTvDevice(this) }
     private var isTv by mutableStateOf(false)
     private var orientation by mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED)
 
@@ -55,7 +60,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        isTv = detectIsTvDevice(this)
+        isTv = nativeTv
         orientation = resources.configuration.orientation
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
@@ -158,6 +163,22 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) syncTouchSystemBars()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (isTv && shouldRestoreTouchMode(nativeTv, ev.actionMasked, ev.source, ev.getToolType(0))) {
+            isTv = false
+            // The remote action dock pins the short feed and intercepts vertical steps.
+            if ((vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) {
+                vm.intent(UiIntent.PickedFromList)
+            }
+            if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            configureTouchEdgeToEdge()
+            syncTouchSystemBars()
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     /** Every key passes the remote state machine first; what it does not consume goes to Compose focus. */
@@ -302,6 +323,11 @@ internal fun applyTouchSystemBars(
         controller.show(WindowInsetsCompat.Type.systemBars())
     }
 }
+
+internal fun shouldRestoreTouchMode(nativeTv: Boolean, action: Int, source: Int, tool: Int): Boolean =
+    !nativeTv && action == MotionEvent.ACTION_DOWN &&
+        (source and InputDevice.SOURCE_TOUCHSCREEN == InputDevice.SOURCE_TOUCHSCREEN ||
+            tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_STYLUS)
 
 /** Hardware remote / D-pad keys that promote an undetected AOSP TV box into TV focus mode. */
 internal fun isTvPromotionKey(code: Int): Boolean = when (code) {

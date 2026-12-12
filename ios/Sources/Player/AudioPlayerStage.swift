@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// Dedicated Ximalaya / spoken-audio player stage with lock-screen & background playback indicator,
-/// AirPlay routing, playback speed (`0.75×`–`2.5×`), audio quality & route pickers, sleep timer,
+/// AirPlay routing, playback speed (`0.5×`–`3×`), audio quality & route pickers, sleep timer,
 /// and iPhone Duo posture adaptation:
 /// - **Unfolded**: Side-by-side artwork + controls on left, live chapter/episode playlist on right.
 /// - **Tabletop**: Top ambient artwork stage + bottom dedicated scrub/transport/speed/sleep deck.
@@ -74,6 +74,13 @@ public struct AudioPlayerStage: View {
         self.onSettingsChange = onSettingsChange
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+    }
+
+    private func updateSettings(_ mutate: (inout CoreSettings) -> Void) {
+        var copy = settings
+        mutate(&copy)
+        controller.applySettings(copy)
+        onSettingsChange(copy)
     }
 
     private var accent: Color {
@@ -165,13 +172,14 @@ public struct AudioPlayerStage: View {
     // MARK: - Warm Obsidian + Subtle Coral/Accent Radial Glow Backdrop (`PlayerScreens.kt` style)
 
     private var ambientBackdrop: some View {
-        let warmObsidian = settings.oledBlack ? DuoTheme.oledBackground : DuoTheme.audioStageBackdrop
+        let oledBlack = settings.oledBlack
+        let warmObsidian = oledBlack ? DuoTheme.oledBackground : DuoTheme.audioStageBackdrop
 
         return ZStack {
             warmObsidian
                 .ignoresSafeArea()
 
-            if !settings.oledBlack && !displayCover.isEmpty {
+            if !oledBlack && !displayCover.isEmpty {
                 CoverAsyncImage(
                     urlString: displayCover,
                     source: card.source,
@@ -185,8 +193,8 @@ public struct AudioPlayerStage: View {
 
             RadialGradient(
                 colors: [
-                    accent.opacity(settings.oledBlack ? 0.16 : 0.28),
-                    accent.opacity(settings.oledBlack ? 0.06 : 0.11),
+                    accent.opacity(oledBlack ? 0.16 : 0.28),
+                    accent.opacity(oledBlack ? 0.06 : 0.11),
                     .clear
                 ],
                 center: UnitPoint(x: 0.36, y: 0.44),
@@ -199,7 +207,7 @@ public struct AudioPlayerStage: View {
                 stops: [
                     .init(color: Color.black.opacity(0.68), location: 0.0),
                     .init(color: Color.black.opacity(0.18), location: 0.45),
-                    .init(color: DuoTheme.canvasBackground(oledBlack: settings.oledBlack).opacity(0.90), location: 1.0)
+                    .init(color: DuoTheme.canvasBackground(oledBlack: oledBlack).opacity(0.90), location: 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -700,7 +708,7 @@ public struct AudioPlayerStage: View {
                     Button {
                         activeSheet = .speed
                     } label: {
-                        Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                        Label(DuoPlaybackLimits.formatSpeed(controller.playbackRate), systemImage: "speedometer")
                     }
                     .buttonStyle(DuoPillButtonStyle(active: abs(controller.playbackRate - 1.0) > 0.01, accent: accent))
                 }
@@ -746,10 +754,7 @@ public struct AudioPlayerStage: View {
 
                 if !isLiveAudio {
                     Button {
-                        var copy = settings
-                        copy.autoNext.toggle()
-                        controller.applySettings(copy)
-                        onSettingsChange(copy)
+                        updateSettings { $0.autoNext.toggle() }
                     } label: {
                         Label(settings.autoNext ? "自动连播" : "单集停止", systemImage: "repeat")
                     }
@@ -1112,28 +1117,50 @@ public struct AudioPlayerStage: View {
             switch sheet {
             case .speed:
                 ScrollView {
-                    PlayerSpeedPicker(
-                        speeds: PlaybackController.availableAudioSpeeds,
-                        currentRate: controller.playbackRate,
-                        accent: accent,
-                        minimumItemWidth: 84
-                    ) { rate in
-                        controller.setRate(rate)
-                        activeSheet = nil
+                    VStack(alignment: .leading, spacing: 16) {
+                        PlayerSpeedPicker(
+                            speeds: PlaybackController.availableAudioSpeeds,
+                            currentRate: controller.playbackRate,
+                            accent: accent,
+                            minimumItemWidth: 84
+                        ) { rate in
+                            controller.setRate(rate)
+                            activeSheet = nil
+                        }
+                        if !isLiveAudio {
+                            Divider().overlay(DuoTheme.stroke)
+                            PlayerLoudnessToggle(
+                                isOn: settings.loudnessNorm,
+                                accent: accent
+                            ) { newVal in
+                                updateSettings { $0.loudnessNorm = newVal }
+                            }
+                        }
                     }
                     .padding(16)
                 }
             case .quality:
                 ScrollView {
-                    PlayerOptionPicker(
-                        items: controller.session?.qualities ?? [],
-                        accent: accent,
-                        style: .list,
-                        title: \.label,
-                        isActive: \.active
-                    ) { quality in
-                        Task { await controller.selectQuality(quality.id) }
-                        activeSheet = nil
+                    VStack(alignment: .leading, spacing: 16) {
+                        PlayerOptionPicker(
+                            items: controller.session?.qualities ?? [],
+                            accent: accent,
+                            style: .list,
+                            title: \.label,
+                            isActive: \.active
+                        ) { quality in
+                            Task { await controller.selectQuality(quality.id) }
+                            activeSheet = nil
+                        }
+                        if !isLiveAudio {
+                            Divider().overlay(DuoTheme.stroke)
+                            PlayerLoudnessToggle(
+                                isOn: settings.loudnessNorm,
+                                accent: accent
+                            ) { newVal in
+                                updateSettings { $0.loudnessNorm = newVal }
+                            }
+                        }
                     }
                     .padding(16)
                 }
@@ -1253,7 +1280,7 @@ public struct AudioPlayerStage: View {
 
     private func sheetTitle(for sheet: ActiveSheet) -> String {
         switch sheet {
-        case .speed: return "播放倍速 (0.75×–2.5×)"
+        case .speed: return "播放倍速"
         case .quality: return "选择音质"
         case .route: return "选集区间 / 线路"
         case .sleepTimer: return "睡眠定时"

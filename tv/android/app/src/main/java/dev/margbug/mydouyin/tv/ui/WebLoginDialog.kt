@@ -52,9 +52,9 @@ private const val OFF_SITE_LOGIN = "这里打不开 Google、Facebook、Apple �
 fun WebLoginDialog(vm: AppViewModel) {
     val login = vm.webLogin ?: return
     val site = login.site
-    key(site) {
+    key(site, login.startUrl) {
         var pageError by remember { mutableStateOf("") }
-        var currentUrl by remember { mutableStateOf(site.loginUrl) }
+        var currentUrl by remember { mutableStateOf(login.startUrl) }
         Dialog(onDismissRequest = vm::closeWebLogin, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Column(
                 Modifier.widthIn(max = 1000.dp).fillMaxWidth(0.95f).fillMaxHeight(0.94f)
@@ -125,7 +125,7 @@ fun WebLoginDialog(vm: AppViewModel) {
                                     }
                                 }
                             }
-                            loadUrl(site.loginUrl)
+                            loadUrl(login.startUrl)
                         } ?: View(context)
                     },
                     modifier = Modifier.fillMaxWidth().weight(1f),

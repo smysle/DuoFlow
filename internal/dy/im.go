@@ -160,6 +160,11 @@ func (c *Client) imPost(path string, req []byte, session login) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	if path == "/v1/message/send" {
+		if pe := passportDecision(resp.Header.Get("X-Tt-Verify-Passport-Decision")); pe != nil {
+			return nil, pe
+		}
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrNeedLogin
 	}

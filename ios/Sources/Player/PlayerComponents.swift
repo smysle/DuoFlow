@@ -686,7 +686,9 @@ internal final class PlayerDebouncedSettingsBuffer: ObservableObject {
         debounceTask?.cancel()
         debounceTask = nil
         var copy = draft ?? base
-        draft = nil
+        if draft != nil {
+            draft = nil
+        }
         mutate(&copy)
         controller.applySettings(copy, autoSelectSubtitleIfNeeded: autoSelectSubtitle)
         onCommit(copy)
@@ -1193,12 +1195,38 @@ internal struct PlayerSpeedPicker: View {
                 Button {
                     onSelect(rate)
                 } label: {
-                    Text(String(format: "%.2g×", rate))
+                    Text(DuoPlaybackLimits.formatSpeed(rate))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(DuoPillButtonStyle(active: active, accent: accent))
             }
         }
+    }
+}
+
+/// Shared VOD loudness normalization toggle used inside playback options sheets across all player stages.
+internal struct PlayerLoudnessToggle: View {
+    let isOn: Bool
+    let accent: Color
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        Toggle(
+            isOn: Binding(
+                get: { isOn },
+                set: { onChange($0) }
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("音量均衡")
+                    .font(.subheadline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                Text("平衡不同内容响度，减少切换音量骤变")
+                    .font(.caption2)
+                    .foregroundStyle(DuoTheme.textTertiary)
+            }
+        }
+        .tint(accent)
     }
 }
 
@@ -1324,7 +1352,7 @@ internal struct PlayerCommentsPanel: View {
                 }
             }
         }
-        .task(id: controller.session?.sessionId) {
+        .task(id: "\(controller.session?.sessionId ?? "")|\(controller.session?.commentTargetId ?? "")") {
             guard controller.session != nil,
                   controller.comments.isEmpty,
                   controller.commentsHasMore,

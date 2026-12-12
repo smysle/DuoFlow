@@ -354,7 +354,7 @@ func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []
 	select {
 	case ans := <-got:
 		if ans.err != nil {
-			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error()}}
+			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}, Error: ans.err.Error(), ErrorCode: asError(ans.err).Code}}
 		}
 		if len(ans.sections) == 0 {
 			return []SearchSection{{Source: m, Label: label, Items: []MediaCard{}}}
@@ -397,6 +397,7 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 	case ans := <-got:
 		if ans.err != nil {
 			sec.Error = ans.err.Error()
+			sec.ErrorCode = asError(ans.err).Code
 			return sec
 		}
 		sec.Items, sec.NextCursor = ans.s.Items, ans.s.NextCursor

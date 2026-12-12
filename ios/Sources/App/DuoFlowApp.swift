@@ -335,12 +335,18 @@ private struct RootContentView: View {
                 onOpenLogin: { mode in
                     store.openPreferredLogin(for: mode)
                 },
+                onOpenWebLoginWithQuery: { mode, searchQuery in
+                    store.openWebLogin(for: mode, searchQuery: searchQuery)
+                },
                 onOpenSettingsTab: {
                     Task { await store.refreshCompanionAndAuth() }
                 },
                 onLaunchShortFeed: { cards, idx in
                     let paginationChannelId = store.feedCache.selectedChannel(for: store.currentMode)?.id
                     store.launchShortFeed(cards: cards, startIndex: idx, paginationChannelId: paginationChannelId)
+                },
+                onDislikeDouyinCard: { card in
+                    await store.dislikeDouyinCard(card)
                 },
                 settingsContent: {
                     SettingsView(
@@ -541,16 +547,20 @@ private struct RootContentView: View {
             .transition(.opacity)
             .zIndex(20)
         case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId):
-            let loadMoreCards: (() async -> [MediaCard])? = {
+            let loadMoreCards: (@MainActor () async -> [MediaCard])? = {
                 guard let channelId = paginationChannelId,
                       !channelId.isEmpty,
-                      initialRequest == nil,
-                      cards.count > 1 else {
+                      initialRequest == nil else {
+                    return nil
+                }
+                let isDouyinRecommend = cards.first?.source == .douyin
+                    && (channelId == "recommend" || channelId == "picks")
+                guard cards.count > 1 || (isDouyinRecommend && !cards.isEmpty) else {
                     return nil
                 }
                 return {
                     guard let mode = cards.first?.source else { return [] }
-                    return await store.feedCache.loadMoreForShortFeed(mode: mode, channelId: channelId, client: client)
+                    return await store.loadMoreForShortFeed(mode: mode, channelId: channelId)
                 }
             }()
             ShortFeedStage(
@@ -574,6 +584,13 @@ private struct RootContentView: View {
                 },
                 onOpenSettings: {
                     store.openSettingsTab()
+                },
+                canDislikeDouyin: store.canShowDouyinDislike(channelId: paginationChannelId),
+                onRefreshDouyinRecommend: {
+                    await store.refreshDouyinRecommendForShortFeed(channelId: paginationChannelId)
+                },
+                onDislikeDouyinCard: { card in
+                    await store.dislikeDouyinCard(card)
                 }
             )
             .id("short-\(store.destinationTransitionID)")
@@ -656,9 +673,10 @@ private struct RootContentView: View {
     @ViewBuilder
     private func loginSheetView(for req: LoginSheetRequest, client: CoreClient) -> some View {
         switch req {
-        case .web(let site):
+        case .web(let site, let searchQuery):
             WebLoginSheet(
                 site: site,
+                initialURL: WebLoginSheet.initialURL(for: site, searchQuery: searchQuery),
                 client: client,
                 modeInfos: store.modeInfos,
                 oledBlack: store.settings.oledBlack,

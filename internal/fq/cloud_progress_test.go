@@ -18,6 +18,39 @@ import (
 	"time"
 )
 
+func TestShelfMobileProgressSurvivesStaleHistory(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reading/bookapi/bookshelf/info/v:version/":
+			io.WriteString(w, `{"code":0,"data":{"book_shelf_info":[{"book_id":"7100000584","book_type":0,"add_shelf_time":1796600000,"last_operate_time":1796609000}]}}`)
+		case "/api/bookshelf/multidetail":
+			io.WriteString(w, `{"code":0,"data":{"detail_list":[{"book_id":"7100000584","book_name":"跨端阅读"}]}}`)
+		case "/reading/bookapi/read_history/list/v:version/":
+			io.WriteString(w, `{"code":0,"data":{"data_list":[{"book_id":"7100000584","item_id":"3352","read_timestamp_ms":1796601000000}]}}`)
+		case "/api/reader/book/progress":
+			requests.Add(1)
+			io.WriteString(w, `{"code":0,"data":{"item_id":"3439","read_timestamp":"1796609000"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc := newTestCloudService(t, srv, time.Now)
+	if _, err := svc.SetAuthCookieString("sessionid=test"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := svc.SyncCloudShelf(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		it, _ := svc.GetShelfItem(BuiltinSourceID, "7100000584")
+		if it.CloudProgress == nil || it.CloudProgress.ItemID != "3439" || it.LastItemID != "3439" || requests.Load() != 1 {
+			t.Fatalf("progress=%+v last=%s requests=%d", it.CloudProgress, it.LastItemID, requests.Load())
+		}
+	}
+}
+
 func TestSyncCloudShelfMergesCloudProgressAndIsolatesCustomSources(t *testing.T) {
 	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	cloudUnreadTS := base.Add(-10 * time.Minute)

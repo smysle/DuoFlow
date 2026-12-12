@@ -493,7 +493,7 @@ func (a *app) ytConfig() yt.Config {
 		ProxyURL:   strings.TrimSpace(a.proxyURL),
 		AllowAV1:   ytSupportsAV1Hardware(),
 		PreferH264: !ytSupportsAV1Hardware(),
-		WebCookies: ytWebSignIn,
+		WebCookies: a.ytWebSignIn,
 	}
 }
 

@@ -100,7 +100,7 @@ public final class PlaybackMiniBarState: ObservableObject {
 @MainActor
 public final class PlaybackController: ObservableObject {
     public static let availableVideoSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-    public static let availableAudioSpeeds: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5]
+    public static let availableAudioSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
     private static let progressReportIntervalSec: Double = 15.0
     private static let maxCommentsCount: Int = 500
     private static let maxTransientRetries: Int = 2
@@ -129,6 +129,7 @@ public final class PlaybackController: ObservableObject {
         didSet { syncMiniBarMetadata() }
     }
     @Published public var playbackRate: Float = 1.0
+    public private(set) var manualSpeedOverride: Float? = nil
     @Published public var errorMessage: String?
     @Published public var errorAction: ErrorAction = .none
     @Published public var needsExternalPlayer: Bool = false
@@ -303,10 +304,14 @@ public final class PlaybackController: ObservableObject {
 
     // Synchronized secondary audio player for split video+audio streams (`PlaySession.audioUrl`).
     private var audioPlayer: AVPlayer?
+    private var mutedPrimaryForSplitAudio: Bool = false
     private var audioPendingSeekSec: Double?
     private var isAudioSeeking: Bool = false
     private var audioSeekRequestID: UInt64 = 0
     private var lastAudioDriftSeekClock: Double = 0
+
+    /// Internal accessor for unit tests verifying split-audio loudness volume application.
+    internal var splitAudioPlayer: AVPlayer? { audioPlayer }
 
     // Background task keeping `127.0.0.1` alive during Infuse/VLC external player handoff.
     private var externalHandoffBgTask: UIBackgroundTaskIdentifier = .invalid
@@ -466,22 +471,161 @@ public final class PlaybackController: ObservableObject {
         commentsRequestID &+= 1
     }
 
+    /// Pure scalar loudness gain resolver matching Go `internal/media/loudness.go` `ScalarLeveler`
+    /// (-14 LUFS ceiling model, safe for AVPlayer HLS + progressive + split audio without distortion).
+    nonisolated public static func effectiveAudioVolume(session: PlaySession?, loudnessNorm: Bool) -> Float {
+        guard let session,
+              !session.isLive,
+              loudnessNorm,
+              session.volumeGain.isFinite,
+              session.volumeGain > 0,
+              session.volumeGain < 1.0
+        else {
+            return 1.0
+        }
+        return min(max(Float(session.volumeGain), 0.08), 1.0)
+    }
+
+    /// Resolves the target ID sent to `/api/v1/interact`: collection sessions target the active episode video ID
+    /// while history/detail stay keyed on the collection series ID.
+    nonisolated public static func interactionTargetId(for session: PlaySession) -> String {
+        session.isCollectionSession ? session.commentTargetId : session.id
+    }
+
+    /// Resolves the author ID sent to `/api/v1/interact` and emitted to `onDidInteract`:
+    /// prefers `session.authorId` first so multi-creator collections / subscribed folders target
+    /// the active episode's creator instead of the folder owner, falling back to `currentCard?.authorId`
+    /// only for non-collection sessions whose card matches the active session.
+    nonisolated public static func interactionAuthorId(
+        for session: PlaySession,
+        currentCard: MediaCard?
+    ) -> String {
+        let fromSession = session.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromSession.isEmpty {
+            return fromSession
+        }
+        guard !session.isCollectionSession,
+              let card = currentCard,
+              card.source == session.source,
+              card.id == session.id
+        else {
+            return ""
+        }
+        return card.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns the next episode's `index` in `session.episodes` after `session.currentEpisodeIndex`, if any.
+    nonisolated public static func nextEpisodeIndex(in session: PlaySession) -> Int? {
+        guard !session.episodes.isEmpty,
+              let pos = session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex }),
+              pos + 1 < session.episodes.count
+        else {
+            return nil
+        }
+        return session.episodes[pos + 1].index
+    }
+
+    /// Returns whether end-of-playback should auto-advance to the next episode.
+    /// Collection sessions (`routes` has active `"collection"`) advance automatically even when `autoNext` is off.
+    nonisolated public static func shouldAutoAdvanceEpisodeAfterEnd(
+        session: PlaySession?,
+        autoNext: Bool
+    ) -> Bool {
+        guard let session, !session.isLive else { return false }
+        guard nextEpisodeIndex(in: session) != nil else { return false }
+        return autoNext || session.isCollectionSession
+    }
+
+    private func resolvedDefaultSpeed(for settings: CoreSettings) -> Float {
+        Float(DuoPlaybackLimits.normalizeDefaultSpeed(settings.defaultSpeed))
+    }
+
+    private var isCurrentSessionAudioOnly: Bool {
+        isAudioBackgroundActive
+            || (currentCard?.isRadioCard == true)
+            || (currentCard?.source.isAudioMode(modeInfos: modeInfos) == true)
+            || (session?.source.isAudioMode(modeInfos: modeInfos) == true)
+            || (currentCard?.isAudioFile == true)
+    }
+
+    private var isLiveSession: Bool {
+        session?.isLive ?? currentCard?.isLive ?? false
+    }
+
+    private func syncPlaybackRate(isLive liveOverride: Bool? = nil) {
+        let live = liveOverride ?? isLiveSession
+        let target: Float
+        if live {
+            target = 1.0
+            if isBoosted2x {
+                isBoosted2x = false
+            }
+        } else if let manual = manualSpeedOverride {
+            let maxRate: Float = isCurrentSessionAudioOnly ? 3.0 : 2.0
+            let clamped = min(max(manual, 0.5), maxRate)
+            if abs(clamped - manual) > 0.001 {
+                manualSpeedOverride = clamped
+            }
+            target = clamped
+        } else {
+            target = resolvedDefaultSpeed(for: currentSettings)
+        }
+        if abs(playbackRate - target) > 0.001 {
+            playbackRate = target
+        }
+        let rate = effectiveRate
+        if abs(player.defaultRate - rate) > 0.001 {
+            player.defaultRate = rate
+        }
+        if let audioPlayer, abs(audioPlayer.defaultRate - rate) > 0.001 {
+            audioPlayer.defaultRate = rate
+        }
+    }
+
+    private func applyAudioVolume() {
+        let volume = Self.effectiveAudioVolume(session: session, loudnessNorm: currentSettings.loudnessNorm)
+        if let secondary = audioPlayer {
+            if !player.isMuted {
+                player.isMuted = true
+                mutedPrimaryForSplitAudio = true
+            }
+            if abs(secondary.volume - volume) > 0.0001 {
+                secondary.volume = volume
+            }
+        } else {
+            if mutedPrimaryForSplitAudio {
+                player.isMuted = false
+                mutedPrimaryForSplitAudio = false
+            }
+            if abs(player.volume - volume) > 0.0001 {
+                player.volume = volume
+            }
+        }
+    }
+
     private func applyEffectiveRate(startPlaying: Bool) {
         let rate = effectiveRate
-        player.defaultRate = rate
-        audioPlayer?.defaultRate = rate
+        if abs(player.defaultRate - rate) > 0.001 {
+            player.defaultRate = rate
+        }
+        if let audioPlayer, abs(audioPlayer.defaultRate - rate) > 0.001 {
+            audioPlayer.defaultRate = rate
+        }
         if startPlaying {
             player.play()
-            if player.rate != rate {
+            if abs(player.rate - rate) > 0.001 {
                 player.rate = rate
             }
             isPlaying = (player.timeControlStatus == .playing)
             isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         } else {
-            if player.timeControlStatus != .paused {
+            if player.timeControlStatus != .paused && abs(player.rate - rate) > 0.001 {
                 player.rate = rate
             }
-            if let audioPlayer, audioPlayer.timeControlStatus != .paused {
+            if let audioPlayer,
+               audioPlayer.timeControlStatus != .paused,
+               abs(audioPlayer.rate - rate) > 0.001
+            {
                 audioPlayer.rate = rate
             }
         }
@@ -626,6 +770,9 @@ public final class PlaybackController: ObservableObject {
         // Immediately clear stale state & detach previous AVPlayerItem + secondary audio BEFORE awaiting network I/O
         // so old video/audio/subtitles/comments never bleed into the incoming item.
         let isSwitchingItem = currentCard?.source != card.source || currentCard?.id != card.id
+        if isSwitchingItem || card.isLive {
+            manualSpeedOverride = nil
+        }
         let targetIsAudio = card.isRadioCard
             || request.source.isAudioMode(modeInfos: modeInfos)
             || (request.id.hasPrefix("remote:") && card.isAudioFile)
@@ -671,6 +818,8 @@ public final class PlaybackController: ObservableObject {
         needsExternalPlayer = false
         endedFired = false
         isBoosted2x = false
+        syncPlaybackRate(isLive: card.isLive)
+        applyAudioVolume()
 
         danmakuEngine.clear()
         danmakuEngine.apply(settings: settings)
@@ -878,13 +1027,15 @@ public final class PlaybackController: ObservableObject {
 
         player.pause()
         player.replaceCurrentItem(with: nil)
-        playbackRate = 1.0
-        player.defaultRate = 1.0
+        manualSpeedOverride = nil
+        isBoosted2x = false
         danmakuEngine.clear()
 
         session = nil
         currentCard = nil
         lastRequest = nil
+        syncPlaybackRate(isLive: false)
+        applyAudioVolume()
         setMiniBarSession(isAudioActive: false, card: nil, request: nil)
         backgroundEpisodeQueue = []
         cachedArtwork = nil
@@ -904,7 +1055,6 @@ public final class PlaybackController: ObservableObject {
         errorMessage = nil
         errorAction = .none
         needsExternalPlayer = false
-        isBoosted2x = false
         subtitleCues = []
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
@@ -1097,16 +1247,19 @@ public final class PlaybackController: ObservableObject {
     }
 
     public func setRate(_ rate: Float) {
-        guard session?.isLive != true else { return }
-        let maxRate: Float = isAudioBackgroundActive ? 2.5 : 2.0
+        guard !isLiveSession, rate.isFinite else { return }
+        let maxRate: Float = isCurrentSessionAudioOnly ? 3.0 : 2.0
         let clamped = min(max(rate, 0.5), maxRate)
+        manualSpeedOverride = clamped
         playbackRate = clamped
         applyEffectiveRate(startPlaying: false)
         updateNowPlayingInfo()
     }
 
     public func setBoost2x(_ active: Bool) {
-        guard session?.isLive != true else { return }
+        if active && isLiveSession {
+            return
+        }
         guard isBoosted2x != active else { return }
         isBoosted2x = active
         applyEffectiveRate(startPlaying: false)
@@ -1116,18 +1269,26 @@ public final class PlaybackController: ObservableObject {
     public func selectQuality(_ qualityId: String) async {
         guard var req = lastRequest, let card = currentCard else { return }
         req.quality = qualityId
-        let resumePos = (session?.isLive == true) ? nil : currentTimeSec
+        let resumePos = isLiveSession ? nil : currentTimeSec
         await play(card: card, request: req, settings: currentSettings, startAtSec: resumePos)
     }
 
     public func selectRoute(_ routeId: String) async {
         guard var req = lastRequest, let card = currentCard else { return }
         req.routeId = routeId
-        // Clear episodeId/quality and restart at 0 when switching routes so Bili 选集->合集
+        // Clear episodeId/quality when switching routes so Bili 选集->合集
         // or plugin route tokens never leak across mismatched routes.
+        // For Douyin opt-in mix binge (`mix:...`), resume smoothly from the current video position.
         req.episodeId = ""
         req.quality = ""
-        let startSec: Double? = (session?.isLive == true) ? nil : 0
+        let startSec: Double?
+        if isLiveSession {
+            startSec = nil
+        } else if routeId.hasPrefix("mix:") && currentTimeSec > 0 {
+            startSec = currentTimeSec
+        } else {
+            startSec = 0
+        }
         await play(card: card, request: req, settings: currentSettings, startAtSec: startSec)
     }
 
@@ -1224,18 +1385,14 @@ public final class PlaybackController: ObservableObject {
         case .like: desiredOn = !currentSession.actions.liked
         case .collect: desiredOn = !currentSession.actions.collected
         case .follow: desiredOn = !currentSession.actions.followed
-        case .coin, .triple: desiredOn = true
+        case .coin, .triple, .dislike: desiredOn = true
         }
 
-        let resolvedAuthorId: String = {
-            let fromCard = currentCard?.authorId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !fromCard.isEmpty { return fromCard }
-            return currentSession.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
-        }()
-
+        let resolvedAuthorId = Self.interactionAuthorId(for: currentSession, currentCard: currentCard)
+        let targetId = Self.interactionTargetId(for: currentSession)
         let request = InteractRequest(
             source: currentSession.source,
-            id: currentSession.id,
+            id: targetId,
             action: action,
             on: desiredOn,
             authorId: resolvedAuthorId
@@ -1246,12 +1403,14 @@ public final class PlaybackController: ObservableObject {
             if session?.sessionId == currentSession.sessionId {
                 session?.actions = updated
             }
-            onDidInteract?(currentSession.source, action, request.authorId, updated.followed)
+            onDidInteract?(currentSession.source, action, resolvedAuthorId, updated.followed)
             switch action {
             case .coin:
                 emitToast("投币成功")
             case .triple:
                 emitToast("一键三连成功")
+            case .dislike:
+                emitToast("已标记不感兴趣")
             default:
                 break
             }
@@ -1278,7 +1437,8 @@ public final class PlaybackController: ObservableObject {
             commentsHasMore = true
         }
 
-        let expectedId = currentSession.id
+        let expectedSessionId = currentSession.sessionId
+        let expectedTargetId = currentSession.commentTargetId
         let expectedSource = currentSession.source
         let cursorToFetch = commentsCursor
         let generation = playGeneration
@@ -1295,11 +1455,12 @@ public final class PlaybackController: ObservableObject {
                 }
             }
             do {
-                let page = try await self.client.comments(mode: expectedSource, id: expectedId, cursor: cursorToFetch)
+                let page = try await self.client.comments(mode: expectedSource, id: expectedTargetId, cursor: cursorToFetch)
                 guard !Task.isCancelled,
                       self.playGeneration == generation,
                       self.commentsRequestID == requestID,
-                      self.session?.id == expectedId,
+                      self.session?.sessionId == expectedSessionId,
+                      self.session?.commentTargetId == expectedTargetId,
                       self.session?.source == expectedSource
                 else {
                     return
@@ -1339,6 +1500,23 @@ public final class PlaybackController: ObservableObject {
         currentSettings = settings
         lastAppliedSettings = settings
         danmakuEngine.apply(settings: settings)
+
+        if manualSpeedOverride == nil && !isLiveSession {
+            let previousRate = playbackRate
+            let previousDefaultRate = player.defaultRate
+            let previousAudioDefaultRate = audioPlayer?.defaultRate
+            syncPlaybackRate()
+            let rateChanged = abs(previousRate - playbackRate) > 0.001
+            let defaultRateChanged = abs(previousDefaultRate - player.defaultRate) > 0.001
+                || (audioPlayer != nil && abs((previousAudioDefaultRate ?? 0) - (audioPlayer?.defaultRate ?? 0)) > 0.001)
+            if rateChanged || defaultRateChanged {
+                applyEffectiveRate(startPlaying: false)
+            }
+            if rateChanged {
+                updateNowPlayingInfo()
+            }
+        }
+        applyAudioVolume()
 
         if let currentSession = session {
             if settings.danmaku && currentSession.danmaku.supported {
@@ -1714,21 +1892,15 @@ public final class PlaybackController: ObservableObject {
 
         if resolved.isLive {
             sleepAfterCurrentTrack = false
-            if abs(playbackRate - 1.0) > 0.01 {
-                playbackRate = 1.0
-                player.defaultRate = 1.0
-            }
+            manualSpeedOverride = nil
+            isBoosted2x = false
         }
 
         if !isAudioMode {
             backgroundEpisodeQueue = []
             setMiniBarSession(isAudioActive: false, card: nil, request: nil)
-            // Reset audio-only (> 2.0×) playback rate back to 1.0× when switching to video/HLS.
-            if playbackRate > 2.0 {
-                playbackRate = 1.0
-                player.defaultRate = 1.0
-            }
         }
+        syncPlaybackRate(isLive: resolved.isLive)
 
         guard let streamURL = parsedStreamURL else {
             isLoading = false
@@ -1857,11 +2029,17 @@ public final class PlaybackController: ObservableObject {
         attachItemObservers(to: item, sessionId: resolved.sessionId, generation: generation)
         player.replaceCurrentItem(with: item)
 
-        player.defaultRate = effectiveRate
+        applyAudioVolume()
+        let rate = effectiveRate
+        player.defaultRate = rate
+        audioPlayer?.defaultRate = rate
         // When `pendingSeekSec` is set, defer playback start until `.readyToPlay` completes the seek
         // so the stream does not flash 0:00 before jumping to the resume point.
         if autoPlay && pendingSeekSec == nil {
             player.play()
+            if player.rate > 0 && abs(player.rate - rate) > 0.001 {
+                player.rate = rate
+            }
             isPlaying = (player.timeControlStatus == .playing)
             isBuffering = (player.timeControlStatus != .playing)
         } else if !autoPlay {
@@ -1986,6 +2164,10 @@ public final class PlaybackController: ObservableObject {
             secondary.pause()
             secondary.replaceCurrentItem(with: nil)
             audioPlayer = nil
+        }
+        if mutedPrimaryForSplitAudio {
+            player.isMuted = false
+            mutedPrimaryForSplitAudio = false
         }
     }
 
@@ -3036,13 +3218,15 @@ public final class PlaybackController: ObservableObject {
             danmakuEngine.syncRecentItems(currentTimeSec: currentTimeSec, force: false)
         }
 
-        // Skip-outro check: only skip outro early when `autoNext` is enabled AND a next item exists
+        // Skip-outro check: only skip outro early when auto-advance is active AND a next item exists
         // so the final episode never cuts off prematurely or leaves video playing muted.
         let hasNextItemForOutro = hasNextBuiltInItem(for: currentSession) || (canAutoAdvanceNext?() ?? false)
+        let allowOutroAutoAdvance = currentSettings.autoNext
+            || Self.shouldAutoAdvanceEpisodeAfterEnd(session: currentSession, autoNext: currentSettings.autoNext)
         if !currentSession.isLive,
            pendingSeekSec == nil,
            currentSettings.skipIntroOutro,
-           currentSettings.autoNext,
+           allowOutroAutoAdvance,
            hasNextItemForOutro,
            currentSession.skipOutroSec > 0,
            durationSec > Double(currentSession.skipOutroSec) + 2,
@@ -3141,8 +3325,25 @@ public final class PlaybackController: ObservableObject {
             return
         }
 
+        // Collection sessions advance automatically across episodes even when `autoNext` is disabled.
+        if let currentSession = session,
+           currentSession.isCollectionSession,
+           let nextIndex = Self.nextEpisodeIndex(in: currentSession)
+        {
+            Task { await selectEpisode(nextIndex) }
+            return
+        }
+
         if let onPlaybackEnded {
             onPlaybackEnded()
+            return
+        }
+
+        if let currentSession = session,
+           Self.shouldAutoAdvanceEpisodeAfterEnd(session: currentSession, autoNext: currentSettings.autoNext),
+           let nextIndex = Self.nextEpisodeIndex(in: currentSession)
+        {
+            Task { await selectEpisode(nextIndex) }
             return
         }
 

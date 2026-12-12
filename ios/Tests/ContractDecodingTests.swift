@@ -72,6 +72,7 @@ final class ContractDecodingTests: XCTestCase {
             session.authorAvatar,
             "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg&source=bili"
         )
+        XCTAssertEqual(session.volumeGain, 0.75, accuracy: 0.0001)
 
         _ = try decodeFixture(ProgressReport.self, key: "progressReport", from: fixtures)
         _ = try decodeFixture(InteractRequest.self, key: "interaction", from: fixtures)
@@ -83,6 +84,7 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(search.sections.isEmpty)
         XCTAssertEqual(search.sections[0].kind, "video")
         XCTAssertEqual(search.sections[0].id, "bili:video")
+        XCTAssertEqual(search.sections[0].errorCode, "")
 
         _ = try decodeFixture(SuggestResponse.self, key: "suggestResponse", from: fixtures)
         _ = try decodeFixture(HistoryResponse.self, key: "historyResponse", from: fixtures)
@@ -126,6 +128,8 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(settings.tvboxUseProxy)
         XCTAssertTrue(settings.hideDouyinPicks)
         XCTAssertEqual(settings.shortVideoScale, .fitCenter)
+        XCTAssertTrue(settings.loudnessNorm)
+        XCTAssertEqual(settings.defaultSpeed, 1.0, accuracy: 0.0001)
         XCTAssertTrue(settings.hiddenModes.contains(.tiktok))
         XCTAssertEqual(settings.danmakuBlock, ["剧透"])
 
@@ -334,21 +338,63 @@ final class ContractDecodingTests: XCTestCase {
         let plainSection = try decoder.decode(SearchSection.self, from: Data(#"{"source":"douyin"}"#.utf8))
         XCTAssertEqual(plainSection.kind, "")
         XCTAssertEqual(plainSection.id, "douyin")
+        XCTAssertEqual(plainSection.errorCode, "")
 
         let userSection = try decoder.decode(SearchSection.self, from: Data(#"{"source":"douyin","kind":"user","label":"创作者"}"#.utf8))
         XCTAssertEqual(userSection.kind, "user")
         XCTAssertEqual(userSection.id, "douyin:user")
+        XCTAssertEqual(userSection.errorCode, "")
 
-        // 0.3.2 PlaySession.authorId & authorAvatar default to empty strings when omitted.
+        // 0.3.10 SearchSection.errorCode decoding.
+        let blockedSection = try decoder.decode(
+            SearchSection.self,
+            from: Data(#"{"source":"douyin","kind":"video","label":"视频","error":"触发验证","errorCode":"need_companion","nextCursor":"c1"}"#.utf8)
+        )
+        XCTAssertEqual(blockedSection.error, "触发验证")
+        XCTAssertEqual(blockedSection.errorCode, "need_companion")
+        XCTAssertEqual(blockedSection.nextCursor, "c1")
+
+        // 0.3.2 PlaySession.authorId & authorAvatar default to empty strings when omitted;
+        // 0.3.10 volumeGain defaults to 1.0 when omitted or non-positive.
         let minimalSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1minimal"}"#.utf8))
         XCTAssertEqual(minimalSession.authorId, "")
         XCTAssertEqual(minimalSession.authorAvatar, "")
+        XCTAssertEqual(minimalSession.volumeGain, 1.0, accuracy: 0.0001)
 
-        // 0.3.4 CoreSettings.tvboxUseProxy & 0.3.7 hideDouyinPicks / shortVideoScale defaults when omitted.
+        let zeroGainSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1zero","volumeGain":0}"#.utf8))
+        XCTAssertEqual(zeroGainSession.volumeGain, 1.0, accuracy: 0.0001)
+        let negativeGainSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1neg","volumeGain":-0.5}"#.utf8))
+        XCTAssertEqual(negativeGainSession.volumeGain, 1.0, accuracy: 0.0001)
+        let positiveGainSession = try decoder.decode(PlaySession.self, from: Data(#"{"source":"bili","id":"BV1pos","volumeGain":0.62}"#.utf8))
+        XCTAssertEqual(positiveGainSession.volumeGain, 0.62, accuracy: 0.0001)
+
+        // 0.3.4 CoreSettings.tvboxUseProxy, 0.3.7 hideDouyinPicks/shortVideoScale, & 0.3.10 loudnessNorm/defaultSpeed defaults.
         let emptySettings = try decoder.decode(CoreSettings.self, from: emptyObj)
         XCTAssertFalse(emptySettings.tvboxUseProxy)
         XCTAssertFalse(emptySettings.hideDouyinPicks)
         XCTAssertEqual(emptySettings.shortVideoScale, .fitCenter)
+        XCTAssertTrue(emptySettings.loudnessNorm)
+        XCTAssertEqual(emptySettings.defaultSpeed, 1.0, accuracy: 0.0001)
+
+        // 0.3.10 loudnessNorm & defaultSpeed normalization on decode.
+        let customPlaybackSettings = try decoder.decode(
+            CoreSettings.self,
+            from: Data(#"{"loudnessNorm":false,"defaultSpeed":1.25}"#.utf8)
+        )
+        XCTAssertFalse(customPlaybackSettings.loudnessNorm)
+        XCTAssertEqual(customPlaybackSettings.defaultSpeed, 1.25, accuracy: 0.0001)
+
+        let invalidSpeedSettings = try decoder.decode(
+            CoreSettings.self,
+            from: Data(#"{"defaultSpeed":1.33}"#.utf8)
+        )
+        XCTAssertEqual(invalidSpeedSettings.defaultSpeed, 1.0, accuracy: 0.0001)
+        for validSpeed in DuoPlaybackLimits.playbackSpeeds {
+            XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(validSpeed), validSpeed, accuracy: 0.0001)
+        }
+        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(-1), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(3.0), 1.0, accuracy: 0.0001)
 
         // 0.3.7 unknown VideoScaleMode string falls back safely to .fitCenter.
         let unknownScaleSettings = try decoder.decode(
@@ -455,6 +501,8 @@ final class ContractDecodingTests: XCTestCase {
             subtitleBilingual: false,
             subtitleSize: 1.2,
             skipIntroOutro: false,
+            loudnessNorm: false,
+            defaultSpeed: 1.5,
             tiktokRegion: "JP",
             defaultMode: .bili,
             preferredQuality: "1080P",
@@ -467,11 +515,24 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(rawSettings["tvboxUseProxy"] as? Bool, true)
         XCTAssertEqual(rawSettings["hideDouyinPicks"] as? Bool, true)
         XCTAssertEqual(rawSettings["shortVideoScale"] as? String, "fit_top")
+        XCTAssertEqual(rawSettings["loudnessNorm"] as? Bool, false)
+        XCTAssertEqual(rawSettings["defaultSpeed"] as? Double, 1.5)
         let decodedSettings = try decoder.decode(CoreSettings.self, from: settingsData)
         XCTAssertEqual(decodedSettings, originalSettings)
         XCTAssertTrue(decodedSettings.tvboxUseProxy)
         XCTAssertTrue(decodedSettings.hideDouyinPicks)
         XCTAssertEqual(decodedSettings.shortVideoScale, .fitTop)
+        XCTAssertFalse(decodedSettings.loudnessNorm)
+        XCTAssertEqual(decodedSettings.defaultSpeed, 1.5, accuracy: 0.0001)
+
+        // 0.3.10 InteractAction.dislike round-trip.
+        let dislikeReq = InteractRequest(source: .douyin, id: "aweme-123", action: .dislike, on: true, authorId: "sec-1")
+        let dislikeData = try encoder.encode(dislikeReq)
+        let rawDislike = try XCTUnwrap(JSONSerialization.jsonObject(with: dislikeData) as? [String: Any])
+        XCTAssertEqual(rawDislike["action"] as? String, "dislike")
+        let decodedDislike = try decoder.decode(InteractRequest.self, from: dislikeData)
+        XCTAssertEqual(decodedDislike, dislikeReq)
+        XCTAssertEqual(decodedDislike.action, .dislike)
 
         let sourceInput = TVSourceInput(
             kind: "sub",
@@ -967,5 +1028,104 @@ final class ContractDecodingTests: XCTestCase {
             NativeReverseBridge.filterMatchingCookies([loginPathCookie], for: try XCTUnwrap(URL(string: "https://sso.douyin.com/other")), now: now),
             []
         )
+    }
+
+    // MARK: - Collection, Playback Speed & Dislike Helpers
+
+    func testCollectionPlaySessionAndCommentTargetHelpers() {
+        let douyinMix = MediaCard(source: .douyin, id: "mix:7301", title: "科普合集", isVertical: true)
+        let douyinClip = MediaCard(source: .douyin, id: "7302", title: "普通短视频", isVertical: true)
+        let biliSeason = MediaCard(source: .bili, id: "ugc_season:42", title: "系列合集")
+        let biliFolder = MediaCard(source: .bili, id: "fav_folder:99", title: "订阅收藏夹")
+        let biliVideo = MediaCard(source: .bili, id: "BV1xx411c7mD", title: "普通视频")
+        let crossPrefixBili = MediaCard(source: .bili, id: "mix:1", title: "非合集")
+        let crossPrefixDouyin = MediaCard(source: .douyin, id: "ugc_season:1", title: "非合集", isVertical: true)
+
+        XCTAssertTrue(douyinMix.isCollection)
+        XCTAssertFalse(douyinClip.isCollection)
+        XCTAssertTrue(biliSeason.isCollection)
+        XCTAssertTrue(biliFolder.isCollection)
+        XCTAssertFalse(biliVideo.isCollection)
+        XCTAssertFalse(crossPrefixBili.isCollection)
+        XCTAssertFalse(crossPrefixDouyin.isCollection)
+
+        XCTAssertFalse(CoreMode.douyin.supportsVerticalShortStage(card: douyinMix))
+        XCTAssertTrue(CoreMode.douyin.supportsVerticalShortStage(card: douyinClip))
+
+        let shortDouyinSession = PlaySession(
+            source: .douyin,
+            id: "aweme-1",
+            isLive: false,
+            routes: [RouteRef(id: "mix:900", name: "物理合集", active: false)]
+        )
+        XCTAssertTrue(shortDouyinSession.isDouyinShortVideo)
+        XCTAssertFalse(shortDouyinSession.isCollectionSession)
+        XCTAssertEqual(shortDouyinSession.douyinMixRoute?.id, "mix:900")
+        XCTAssertEqual(shortDouyinSession.commentTargetId, "aweme-1")
+
+        let liveDouyinSession = PlaySession(source: .douyin, id: "live-1", isLive: true)
+        XCTAssertFalse(liveDouyinSession.isDouyinShortVideo)
+
+        let douyinMixSession = PlaySession(
+            source: .douyin,
+            id: "mix:900",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "aweme-ep1", title: "第1集"),
+                Episode(index: 1, id: "aweme-ep2", title: "第2集"),
+            ],
+            currentEpisodeIndex: 1
+        )
+        XCTAssertFalse(douyinMixSession.isDouyinShortVideo)
+        XCTAssertTrue(douyinMixSession.isCollectionSession)
+        XCTAssertEqual(douyinMixSession.commentTargetId, "aweme-ep2")
+
+        let biliCollectionSession = PlaySession(
+            source: .bili,
+            id: "ugc_season:42",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [
+                Episode(index: 0, id: "BV1first", title: "P1"),
+                Episode(index: 1, id: "ep999", title: "P2"),
+                Episode(index: 2, id: "cid-plain", title: "P3"),
+            ],
+            currentEpisodeIndex: 1
+        )
+        XCTAssertFalse(biliCollectionSession.isDouyinShortVideo)
+        XCTAssertTrue(biliCollectionSession.isCollectionSession)
+        XCTAssertEqual(biliCollectionSession.commentTargetId, "ep999")
+
+        var biliPlainEp = biliCollectionSession
+        biliPlainEp.currentEpisodeIndex = 2
+        XCTAssertEqual(biliPlainEp.commentTargetId, "ugc_season:42")
+    }
+
+    func testPlaybackSpeedFormattingAndDouyinDislikeEligibility() {
+        let speedCases: [(Double, String)] = [
+            (0.5, "0.5×"),
+            (0.75, "0.75×"),
+            (1.0, "1×"),
+            (1.25, "1.25×"),
+            (1.5, "1.5×"),
+            (1.75, "1.75×"),
+            (2.0, "2×"),
+            (2.5, "2.5×"),
+            (3.0, "3×"),
+        ]
+        for (speed, expected) in speedCases {
+            XCTAssertEqual(DuoPlaybackLimits.formatSpeed(speed), expected)
+            XCTAssertEqual(DuoPlaybackLimits.formatSpeed(Float(speed)), expected)
+        }
+
+        XCTAssertTrue(MediaCard(source: .douyin, id: "dy-1", title: "短视频", isVertical: true).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "", title: "空ID", isVertical: true).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .bili, id: "BV1xx", title: "B站视频").isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "live-1", title: "直播", isLive: true).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "mix:1", title: "合集", isVertical: true).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "user:sec-1", title: "创作者").isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "dy-folder", extra: ["folder": .bool(true)]).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "dy-res", extra: ["reservationOnly": .bool(true)]).isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "dyn:1", title: "动态").isDouyinDislikeEligible)
+        XCTAssertFalse(MediaCard(source: .douyin, id: "dy-radio", extra: ["contentKind": .string("radio")]).isDouyinDislikeEligible)
     }
 }

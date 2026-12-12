@@ -88,6 +88,16 @@ class TvSingleModeSearchAndContextMenuTest {
                         val mode = url.queryParameter("mode").orEmpty()
                         val q = url.queryParameter("q").orEmpty()
                         searchRequests += "$mode:$q"
+                        if (q == "分页") {
+                            val page = searchRequests.count { it == "$mode:$q" }
+                            val section = when (page) {
+                                1 -> """{"source":"douyin","kind":"video","items":[{"source":"douyin","id":"one","title":"第一条"}],"nextCursor":"page2"}"""
+                                2 -> """{"source":"douyin","errorCode":"need_companion","error":"抖音要求先完成验证"}"""
+                                else -> """{"source":"douyin","kind":"video","items":[{"source":"douyin","id":"two","title":"第二条"}]}"""
+                            }
+                            if (page > 1 && url.queryParameter("cursor") != "page2") return MockResponse().setResponseCode(400)
+                            return MockResponse().setBody("""{"sections":[$section]}""")
+                        }
                         MockResponse().setResponseCode(200).setBody(
                             """{"sections":[{"source":"${if (mode == "all") "douyin" else mode}","kind":"video","label":"视频","items":[{"source":"${if (mode == "all") "douyin" else mode}","id":"sr-1","title":"搜索结果-$q","author":"作者甲","authorId":"sec-author-1"}]}]}""",
                         )
@@ -170,6 +180,49 @@ class TvSingleModeSearchAndContextMenuTest {
         repeat(5) {
             composeRule.waitForIdle()
             ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    @Config(sdk = [23, 26, 28, 35], qualifiers = "w360dp-h740dp-port-xhdpi")
+    fun touchSearchRetainsCursorAndCardsAcrossVerification() {
+        val vm = createReadyVm()
+        vm.openModeSearch(Mode.DOUYIN)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) {
+                Box(Modifier.size(760.dp, 540.dp)) { SearchPane(vm) }
+            }
+        }
+        composeRule.runOnIdle {
+            vm.setSearchText("分页")
+            vm.submitSearch("分页")
+            vm.submitSearch("分页")
+        }
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            searchRequests.size >= 2 && vm.search.submission?.loadingMoreKeys?.isEmpty() == true && vm.search.submission?.load is Load.Ready
+        }
+        pumpFrames()
+        val section = vm.search.submission?.load?.valueOrNull?.sections?.first()
+        assertEquals("page2", section?.nextCursor)
+        assertEquals("one", section?.items?.single()?.id)
+        composeRule.onNodeWithText("去抖音验证").performClick()
+        composeRule.runOnIdle {
+            assertEquals(Mode.DOUYIN, vm.webLogin?.site?.mode)
+            val target = android.net.Uri.parse(requireNotNull(vm.webLogin).startUrl)
+            assertEquals("www.douyin.com", target.host)
+            assertEquals(listOf("search", "分页"), target.pathSegments)
+            vm.closeWebLogin()
+        }
+        composeRule.onNodeWithText("重试加载").performClick()
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.search.submission?.load?.valueOrNull?.sections?.first()?.items?.size == 2
+        }
+        assertEquals(3, searchRequests.size)
+        composeRule.runOnIdle {
+            vm.clearInput()
+            assertNull(vm.search.submission)
         }
     }
 

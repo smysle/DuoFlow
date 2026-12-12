@@ -46,6 +46,7 @@ type slot struct {
 	v dy.Video
 	players
 	loading     bool
+	resolve     func(string) (dy.Video, error)
 	cached      bool // seeded from disk fast-start cache: refresh PlayURL before playing
 	cancel      context.CancelFunc
 	loadGen     int
@@ -411,6 +412,7 @@ type app struct {
 
 	// The dock's other roots, each a grid; nil where there is no client.
 	follow, friends, live, drama *page
+	liveNav                      dyLiveNav
 	mine                         map[string]*page // 我的's tabs, by name, once the account is known
 	mineTab                      string
 
@@ -719,6 +721,7 @@ type app struct {
 	// MyTikTok's state (platform.go, tt_web.go).
 	tt                   *tiktok.Client
 	ttWeb                ttWeb
+	overseas             overseasWeb
 	proxyURL             string
 	proxyDraft           string
 	ttRegion             string
@@ -742,7 +745,8 @@ type app struct {
 	hgSignerURL          string
 	hgSignerToken        string
 	hgFeedScope          string // what 红果刷剧 plays, one of hgFeedScopes' values (#62)
-	hgFeedEpisodes       bool   // 刷剧's wheel and ↑/↓ go to another episode before another drama (#62)
+	hgFeedEpisodes       bool   // 刷剧's navigation goes to another episode before another drama (#62)
+	hgWheelVolume        bool   // Alt reverses the picture's wheel action
 	hgNextSeasonOff      bool   // a season's last episode ends there, not on the next season's first (#189)
 	hgSourceReader       bool   // Media Engine here rejected 红果's HEVC: open episodes with Source Reader (#52)
 	hgDenseGrid          bool   // 红果's series grids show smaller cards, more to a screen (#199)
@@ -954,6 +958,11 @@ func (a *app) sendDirectMessage(d *dms) {
 					a.signedIn = false
 					a.openLogin()
 					showErr(err.Error())
+				case errors.Is(err, dy.ErrVerifyPassport):
+					showErr("需要完成身份验证，验证后请再点发送")
+					a.verifyPassport(err, func([]byte) {
+						showErr("验证已完成，请再点发送")
+					})
 				case errors.Is(err, dy.ErrVerify):
 					showErr("需要完成验证，验证后请再点发送")
 					if !a.verifyFor(d, "/aweme/v1/web/im/spotlight/relation/?device_platform=webapp&aid=6383&channel=channel_pc_web&count=1&source=coldup", func() {
@@ -1605,13 +1614,17 @@ while (document.readyState !== "complete") await new Promise(r => setTimeout(r, 
 return true;`); err != nil {
 		return nil, err
 	}
+	var resend func(context.Context, *dy.PassportError) ([]byte, error)
+	if pe.CanResend() {
+		resend = func(ctx context.Context, cur *dy.PassportError) ([]byte, error) {
+			return cur.Resend(ctx)
+		}
+	}
 	return runPassportVerifyLoop(
 		ctx,
 		pe,
 		a.web.runPassportVerify,
-		func(ctx context.Context, cur *dy.PassportError) ([]byte, error) {
-			return cur.Resend(ctx)
-		},
+		resend,
 		func(ctx context.Context) bool {
 			return a.web.waitCaptcha(ctx, true, 15*time.Second)
 		},
@@ -1639,6 +1652,9 @@ func runPassportVerifyLoop(
 			}
 			switch res.State {
 			case passportVerifyPassed:
+				if resend == nil {
+					return nil, nil
+				}
 				b, err := resend(ctx, cur)
 				var next *dy.PassportError
 				if !errors.As(err, &next) || round == 3 {
@@ -1653,6 +1669,9 @@ func runPassportVerifyLoop(
 			}
 		}
 
+		if resend == nil {
+			return nil, errors.New("抖音的身份验证没有出现，可在抖音 App 里完成验证后再试")
+		}
 		b, err := resend(ctx, cur)
 		var next *dy.PassportError
 		if !errors.As(err, &next) || round == 3 {
@@ -4120,6 +4139,24 @@ func (a *app) prepare(s *slot) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.loadGen++
+	if fetch := s.resolve; fetch != nil {
+		id, gen := s.v.ID, s.loadGen
+		go func() {
+			v, err := fetch(id)
+			a.post(func() {
+				cancel()
+				if gen != s.loadGen {
+					return
+				}
+				s.loading, s.cancel, s.err = false, nil, err
+				if err == nil {
+					s.v, s.resolve = v, nil
+					a.prepare(s)
+				}
+			})
+		}()
+		return
+	}
 	if s.v.IsAlbum() {
 		a.prepareAlbum(ctx, s)
 		return
@@ -5772,6 +5809,9 @@ func Run() error {
 			a.web.destroy()
 			a.ttWeb.closed = true
 			a.ttWeb.destroy()
+			if a.overseas.bridge != nil {
+				a.overseas.bridge.close()
+			}
 			a.ytWeb.closed = true
 			a.ytWeb.destroy()
 			a.guestSigner.closed = true

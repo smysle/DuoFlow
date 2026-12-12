@@ -1,6 +1,7 @@
 package dev.margbug.mydouyin.tv.player
 
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import androidx.annotation.OptIn
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.ContentScale
@@ -28,6 +29,20 @@ import org.junit.Test
 class TouchPlaybackTest {
     private fun session(actions: PlayActions = PlayActions(), qualities: List<QualityOption> = emptyList(), live: Boolean = false) =
         PlaySession(sessionId = "s", source = Mode.DOUYIN, id = "1", streamUrl = "", isLive = live, qualities = qualities, actions = actions)
+
+    @Test
+    fun automaticRotationRequiresAPhoneAndKnownAspectAndYieldsToManualRotation() {
+        val original = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val landscape = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val portrait = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        assertNull(touchPlayerOrientation(412, null, null, original))
+        assertEquals(landscape, touchPlayerOrientation(412, 16f / 9f, null, original))
+        assertEquals(original, touchPlayerOrientation(412, 9f / 16f, null, original))
+        assertEquals(original, touchPlayerOrientation(412, 1f, null, original))
+        assertEquals(portrait, touchPlayerOrientation(412, 16f / 9f, false, original))
+        assertEquals(original, touchPlayerOrientation(600, 16f / 9f, null, original))
+        assertEquals(landscape, touchPlayerOrientation(800, 9f / 16f, true, original))
+    }
 
     @Test
     fun videoFitsBothScreenOrientationsWithoutCropping() {
@@ -146,6 +161,14 @@ class TouchPlaybackTest {
         assertEquals(15_251L, touchSeekPosition(0.25f, 61_004L))
         assertEquals(0L, touchSeekPosition(-0.1f, 61_004L))
         assertEquals(61_004L, touchSeekPosition(1.1f, 61_004L))
+    }
+
+    @Test
+    fun stageSwipesSpanOneMinuteOrTheWholeClipAndClampAtEitherEnd() {
+        assertEquals(60_000L, stageSeekTarget(45_000L, 180_000L, 800, 200f))
+        assertEquals(5_000L, stageSeekTarget(10_000L, 20_000L, 800, -200f))
+        assertEquals(0L, stageSeekTarget(2_000L, 180_000L, 800, -200f))
+        assertEquals(180_000L, stageSeekTarget(175_000L, 180_000L, 800, 200f))
     }
 
     @Test

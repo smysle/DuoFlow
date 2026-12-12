@@ -60,6 +60,7 @@ class UpdatePaneRobolectricTest {
     private val updatePayload = AtomicReference<TvUpdate>()
     private val downloadPayload = AtomicReference(TvDownload())
     private val holdUpdateLatch = AtomicReference<CountDownLatch?>(null)
+    private val createdVms = mutableListOf<AppViewModel>()
 
     private val notes031 = """
 - 纯 Go `moejs` 插件运行时、「插件市场」按需扩展体系与「懂片帝」插件上线（感谢 @2269347446，#427；感谢 @123456816-spec，#403）：
@@ -115,6 +116,11 @@ class UpdatePaneRobolectricTest {
     @After
     fun tearDown() {
         holdUpdateLatch.get()?.countDown()
+        createdVms.forEach { vm ->
+            runCatching { vm.playback.close() }
+            runCatching { vm.client?.http?.connectionPool?.evictAll() }
+        }
+        createdVms.clear()
         server.shutdown()
     }
 
@@ -124,6 +130,7 @@ class UpdatePaneRobolectricTest {
             app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
         }
         val vm = AppViewModel(app)
+        createdVms.add(vm)
         val deadline = System.currentTimeMillis() + 5_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
@@ -231,7 +238,10 @@ class UpdatePaneRobolectricTest {
             }
             composeRule.waitForIdle()
             composeRule.onNodeWithText("取消下载").performScrollTo().performClick()
-            composeRule.waitForIdle()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                ShadowLooper.idleMainLooper()
+                vm.update is UpdateUi.Found
+            }
             assertTrue(vm.update is UpdateUi.Found)
         } finally {
             Locale.setDefault(prevLocale)

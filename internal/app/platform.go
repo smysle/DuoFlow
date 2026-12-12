@@ -73,7 +73,8 @@ func regionDefaultLang(region string) string {
 // "" auto-detects the system proxy (internal/netproxy).
 func (a *app) applyProxySetting(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if _, err := tiktok.ParseProxy(trimmed); err != nil {
+	upstream, err := tiktok.ParseProxy(trimmed)
+	if err != nil {
 		return err
 	}
 	if a.tt != nil {
@@ -103,6 +104,9 @@ func (a *app) applyProxySetting(raw string) error {
 			p.proxyURL = trimmed
 			p.initImages(a)
 		}
+	}
+	if a.proxyURL != trimmed {
+		a.changeWebProxy(upstream)
 	}
 	a.proxyURL = trimmed
 	a.proxyDraft = trimmed

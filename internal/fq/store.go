@@ -737,6 +737,9 @@ func (s *Store) MergeCloudProgress(entries []CloudProgress) (int, error) {
 		if !exists || normalizeSourceID(existing.SourceID) != BuiltinSourceID {
 			continue
 		}
+		if existing.CloudProgress != nil && existing.CloudProgress.UpdatedAt.After(cp.UpdatedAt) {
+			continue
+		}
 		if existing.CloudProgress != nil && existing.CloudProgress.ItemID != "" && existing.CloudProgress.ItemID == cp.ItemID {
 			if cp.ChapterOrder <= 0 && existing.CloudProgress.ChapterOrder > 0 {
 				cp.ChapterOrder = existing.CloudProgress.ChapterOrder

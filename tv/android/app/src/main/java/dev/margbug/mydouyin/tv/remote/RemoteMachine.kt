@@ -428,6 +428,7 @@ fun openActionFor(card: MediaCard): OpenAction = when {
     card.isDynamicPostCard -> OpenAction.DYNAMIC_POST
     card.isUserCard -> OpenAction.CREATOR
     card.isLive || card.source == Mode.LIVE -> OpenAction.LIVE_PLAYER
+    card.isCollection -> OpenAction.DETAIL
     card.source.vertical || card.isVertical -> OpenAction.SHORT_FEED
     card.source == Mode.BILI || card.source == Mode.YOUTUBE ->
         if (card.totalEpisodes > 1) OpenAction.DETAIL else OpenAction.LONG_PLAYER

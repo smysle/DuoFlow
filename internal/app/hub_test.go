@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -143,6 +144,45 @@ func TestHubHistoryClear(t *testing.T) {
 	clear("确认清空")
 	if tt.HasText("抖音看过的视频") || len(a.hub.Recent(0)) != 0 {
 		t.Fatalf("after clearing all: texts = %q", tt.Texts())
+	}
+}
+
+func TestHubDouyinHistoryAutoNext(t *testing.T) {
+	a := newHubApp(t)
+	a.autoNext = true
+	a.c, _ = fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("aweme_id")
+		fmt.Fprintf(w, `{"status_code":0,"aweme_detail":{"aweme_id":%q,"desc":%q,"video":{"play_addr":{"url_list":["https://127.0.0.1:1/aweme/v1/play/?id=%s"]}}}}`, id, "视频"+id, id)
+	})
+	a.hubUI = hubUIState{open: true, items: []hub.Item{
+		{Source: hub.Douyin, ID: "1", Title: "上一条"},
+		{Source: hub.Douyin, ID: "2", Title: "从这里开始"},
+		{Source: hub.Bili, ID: "bv"},
+		{Source: hub.Douyin, ID: "live:3", Live: true},
+		{Source: hub.Douyin, ID: "4", Title: "下一条"},
+	}}
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click("从这里开始"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	drain(t, a, func() bool {
+		return a.toast != "" || len(a.pages) > 1 && a.cur().list[a.cur().idx].v.Desc == "视频2"
+	})
+	if a.toast != "" {
+		t.Fatal(a.toast)
+	}
+	p := a.cur()
+	s := p.list[p.idx]
+	a.release(s)
+	ready(t, s)
+	defer a.back()
+	s.lastAt = 30 * time.Second
+	tt.Frame()
+	drain(t, a, func() bool { return p.list[p.idx].v.Desc == "视频4" })
+	if got := p.list[p.idx].v.ID; got != "4" {
+		t.Fatalf("after first loop playing %q, want next Douyin video 4", got)
 	}
 }
 

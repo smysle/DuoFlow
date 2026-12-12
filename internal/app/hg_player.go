@@ -658,6 +658,7 @@ func (a *app) hgOpenPlayer(series hg.Series, episodes []hg.Episode, epIndex int)
 	h := a.ensureHG()
 	a.hgCheckAuth()
 	a.hgReleasePlayer()
+	h.seenTrackUpdate(series.ID, series.EpisodeCount)
 
 	var seasons []hg.Season
 	var (
@@ -858,6 +859,7 @@ func (a *app) hgFetchPlayerEpisodes(hp *hgPlayer) {
 			hp.listLoaded = true
 			hp.listErr = hg.ErrorInfo{}
 			hp.episodes = eps
+			h.seenTrackUpdate(id, len(eps))
 			if len(eps) > 0 {
 				if hp.series.EpisodeCount == 0 {
 					hp.series.EpisodeCount = len(eps)
@@ -1063,6 +1065,7 @@ func (a *app) hgPlayerSwitchSeason(sn hg.Season, fromStart bool) {
 		a.hgCheckpoint(true)
 	}
 	hp.releasePlayer()
+	h.seenTrackUpdate(sn.SeriesID, sn.EpisodeCount)
 	hp.series = hg.Series{
 		ID:            sn.SeriesID,
 		Title:         hgFirstNonEmpty(sn.Title, hp.series.Title),
@@ -1134,6 +1137,7 @@ func (a *app) hgPlayerSwitchSeries(target hg.Series) {
 	}
 	hp.releasePlayer()
 	hp.series = target
+	h.seenTrackUpdate(target.ID, target.EpisodeCount)
 	if hp.feed && h.feedIdx >= 0 && h.feedIdx < len(h.feed) {
 		h.feed[h.feedIdx] = target
 		if h.feedSeen != nil {
@@ -2158,31 +2162,29 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 	if nativePlayer(hp.displayVP()) && !a.pipOn {
 		box.Background(ui.Color{})
 	}
-	box.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind != ui.InputScroll || ev.Momentum || ev.DY == 0 {
-			return false
-		}
-		if ev.Precise {
-			same := ev.Time.Sub(hp.swipeAt) < 200*time.Millisecond
-			hp.swipeAt = ev.Time
-			if same {
-				return true
-			}
-		}
-		if ev.DY > 0 {
-			a.hgSwipe(1)
-		} else {
-			a.hgSwipe(-1)
-		}
-		return true
-	})
 
 	box.Children(func() {
 		picture := ui.Box(c.Key("hg-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
 		if !a.pipOn {
 			input := a.videoInput(a.hgTogglePlay)
 			picture.HandleInput(func(ev ui.InputEvent) bool {
-				return ev.Kind != ui.InputScroll && input(ev)
+				// Only the picture owns wheel navigation. The drawer and the
+				// danmaku field have their own input targets outside it.
+				if ev.Kind != ui.InputScroll || a.hgWheelVolume != (ev.Mods&ui.Alt != 0) {
+					return input(ev)
+				}
+				if ev.Momentum || ev.DY == 0 {
+					return false
+				}
+				if ev.Precise {
+					same := ev.Time.Sub(hp.swipeAt) < 200*time.Millisecond
+					hp.swipeAt = ev.Time
+					if same {
+						return true
+					}
+				}
+				a.hgSwipe(onOff(ev.DY > 0, 1, -1))
+				return true
 			})
 		}
 
@@ -2594,6 +2596,9 @@ func (a *app) hgControls(c *ui.Context, hp *hgPlayer, at, dur time.Duration, w, 
 			if show[hgBarExt] {
 				a.extPlayerButton(c, "hg-ext", a.hgHandoff)
 			}
+			if show[hgBarShare] && iconButton(c.Key("hg-share"), iconShare, 16, white, "分享").Clicked() {
+				a.hgOpenShare(hp.series, hp.episodeNumber(hp.epIdx))
+			}
 			if show[hgBarDownload] {
 				a.hgDownloadButton(c, hp)
 			}
@@ -2644,7 +2649,8 @@ const (
 	hgBarDanmakuSet
 	hgBarClear
 	hgBarInput
-	hgBarDownload // 下载这一集 (#315), first to give way: 选集's 下载全部 and the V key also save
+	hgBarShare    // also in the drawer when space is tight
+	hgBarDownload // 下载这一集 (#315), also in 选集 and on V
 	hgBarStealth  // 隐身模式 (#370), gives way on narrow stages before 弹幕 input
 	hgBarRotate
 	hgBarItems
@@ -2653,7 +2659,7 @@ const (
 // hgBarWidth is how much of the bar each takes with the gap before it, as
 // laid out (measured 2026-11-29; the definition's as barWidth's, 1080P; the
 // 弹幕 input as Douyin's barInput).
-var hgBarWidth = [hgBarItems]float32{70, 49, 36, 36, 36, 49, 36, 49, 76, 49, 34, 73, 270, 36, 36, rotationButtonSize + 4}
+var hgBarWidth = [hgBarItems]float32{70, 49, 36, 36, 36, 49, 36, 49, 76, 49, 34, 73, 270, 36, 36, 36, rotationButtonSize + 4}
 
 // hgBarBase is what the bar always shows: padding, play, the time, the
 // volume, the two fills, gaps, the least room between.
@@ -2979,10 +2985,11 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					meta = fmt.Sprintf("全 %d 集", len(hp.episodes))
 				}
 				if meta != "" {
-					ui.Text(c, tl(meta)).FontSize(12).TextColor(pal.muted).SingleLine().Grow(1)
+					ui.Text(c, tl(meta)).FontSize(12).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				} else {
 					ui.Spacer(c)
 				}
+				a.hgShareButton(c, "hg-drawer-share", hp.series, hp.episodeNumber(hp.epIdx))
 				a.hgDownloadAllPill(c, hp)
 				if hp.series.ID != "" {
 					favLabel := onOff(fav, "已追剧", "追剧")

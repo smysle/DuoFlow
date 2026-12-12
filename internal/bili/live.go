@@ -407,16 +407,16 @@ type biliPlayInfoPayload struct {
 }
 
 type parsedBiliLivePlay struct {
-	roomID       int64
-	liveStatus   int
-	qnLabels     map[int]string
-	curQN        int
-	acceptQN     []int
-	allAcceptQNs []int
-	urls         []string
+	roomID     int64
+	liveStatus int
+	qnLabels   map[int]string
+	curQN      int
+	acceptQN   []int
+	formats    map[string]LiveFormat
+	urls       []string
 }
 
-func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (parsedBiliLivePlay, error) {
+func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload, requested int) (parsedBiliLivePlay, error) {
 	rid := payload.RoomID
 	if rid == 0 {
 		rid = roomID
@@ -443,21 +443,16 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 	}
 
 	type candidate struct {
-		score    int
-		curQN    int
-		acceptQN []int
-		urls     []string
+		score  int
+		curQN  int
+		format LiveFormat
+		urls   []string
 	}
 	var candidates []candidate
 	acceptSet := map[int]bool{}
 	for _, st := range payload.PlayURLInfo.PlayURL.Stream {
 		for _, fm := range st.Format {
 			for _, cd := range fm.Codec {
-				for _, aq := range cd.AcceptQN {
-					if aq > 0 {
-						acceptSet[aq] = true
-					}
-				}
 				if cd.BaseURL == "" || len(cd.URLInfo) == 0 {
 					continue
 				}
@@ -478,15 +473,31 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 				if goos == "windows" && fm.FormatName == "ts" && cd.CodecName == "hevc" {
 					continue // Media Foundation cannot demux HEVC in TS.
 				}
-				candidates = append(candidates, candidate{score, cd.CurrentQN, cd.AcceptQN, urls})
+				for _, aq := range cd.AcceptQN {
+					if aq > 0 {
+						acceptSet[aq] = true
+					}
+				}
+				if cd.CurrentQN > 0 {
+					acceptSet[cd.CurrentQN] = true
+				}
+				candidates = append(candidates, candidate{score, cd.CurrentQN, LiveFormat{fm.FormatName, cd.CodecName}, urls})
 			}
 		}
 	}
 	if len(candidates) == 0 {
 		return res, errors.New("未获取到兼容的直播流")
 	}
+	// A manual quality is a ceiling. If the server only offers higher
+	// streams, prefer the lowest of those instead of jumping to the top.
+	qualityRank := func(qn int) int {
+		if requested > 0 && qn > requested {
+			return -qn
+		}
+		return qn
+	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int {
-		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(b.curQN, a.curQN))
+		return cmp.Or(cmp.Compare(qualityRank(b.curQN), qualityRank(a.curQN)), cmp.Compare(b.score, a.score))
 	})
 	best := candidates[0]
 	allAccept := make([]int, 0, len(acceptSet))
@@ -496,11 +507,8 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 	slices.SortFunc(allAccept, func(a, b int) int { return cmp.Compare(b, a) })
 
 	res.curQN = best.curQN
-	res.acceptQN = best.acceptQN
-	if len(res.acceptQN) == 0 {
-		res.acceptQN = allAccept
-	}
-	res.allAcceptQNs = allAccept
+	res.acceptQN = allAccept
+	res.formats = make(map[string]LiveFormat)
 	// A whole format can be unreachable across CDNs. Try each format at
 	// the selected quality before retrying it on another host (#594).
 	maxCDNs := 0
@@ -509,8 +517,13 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 	}
 	for i := range maxCDNs {
 		for _, c := range candidates {
-			if c.curQN == best.curQN && i < len(c.urls) && !slices.Contains(res.urls, c.urls[i]) {
-				res.urls = append(res.urls, c.urls[i])
+			if c.curQN != best.curQN || i >= len(c.urls) {
+				continue
+			}
+			u := c.urls[i]
+			if _, seen := res.formats[u]; !seen {
+				res.urls = append(res.urls, u)
+				res.formats[u] = c.format
 			}
 		}
 	}
@@ -561,17 +574,17 @@ func (c *Client) LivePlayURL(ctx context.Context, roomID int64, qn int) (LivePla
 	if err != nil {
 		return LivePlayback{}, err
 	}
-	parsed, err := parseBiliLivePlay(roomID, runtime.GOOS, payload)
+	parsed, err := parseBiliLivePlay(roomID, runtime.GOOS, payload, qn)
 	if err != nil {
 		return LivePlayback{RoomID: parsed.roomID, LiveStatus: parsed.liveStatus}, err
 	}
 
 	// Silent-downgrade retry guard: requesting qn=30000 on a room whose accept_qn
 	// only reaches 10000/20000 (or <=400 when logged out) can silently drop to 150/250.
-	if autoHighest && len(parsed.allAcceptQNs) > 0 {
+	if autoHighest && len(parsed.acceptQN) > 0 {
 		hasSess := c.hasSessdata()
 		var candidates []int
-		for _, aq := range parsed.allAcceptQNs {
+		for _, aq := range parsed.acceptQN {
 			if aq > parsed.curQN && aq != targetQN && (hasSess || aq <= 400) {
 				candidates = append(candidates, aq)
 				if len(candidates) == 2 {
@@ -584,7 +597,7 @@ func (c *Client) LivePlayURL(ctx context.Context, roomID int64, qn int) (LivePla
 			if uerr != nil {
 				continue
 			}
-			upgraded, uerr := parseBiliLivePlay(roomID, runtime.GOOS, upPayload)
+			upgraded, uerr := parseBiliLivePlay(roomID, runtime.GOOS, upPayload, qn)
 			if uerr != nil {
 				continue
 			}
@@ -631,6 +644,7 @@ func (c *Client) LivePlayURL(ctx context.Context, roomID int64, qn int) (LivePla
 		QualityLabel:    labelFor(parsed.curQN),
 		AcceptQualities: opts,
 		URLs:            parsed.urls,
+		Formats:         parsed.formats,
 		MediaHeaders: map[string]string{
 			"User-Agent": DefaultUA,
 			"Referer":    ref,
@@ -648,7 +662,7 @@ func scoreLiveStream(goos, protocol, format, codec string) int {
 	}
 	switch format {
 	case "fmp4":
-		if goos == "darwin" || goos == "ios" {
+		if goos == "darwin" || goos == "ios" || goos == "windows" {
 			score += 600
 		} else {
 			score += 300
@@ -661,6 +675,9 @@ func scoreLiveStream(goos, protocol, format, codec string) int {
 			score += 500
 		}
 	case "flv":
+		if goos == "windows" && codec == "avc" {
+			return 1800 // short local segments, ahead of HLS-fMP4 (1700) at equal quality
+		}
 		score += 50
 	}
 	switch codec {

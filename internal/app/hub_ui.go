@@ -615,7 +615,7 @@ func (a *app) hubOpenItem(it hub.Item) {
 	case hub.TikTok:
 		a.switchMode(modeTikTok)
 		if tt := a.ensureTikTokClient(); tt != nil {
-			a.openVideoByID(it.ID, tt.Video)
+			a.hubOpenShort(it, tt.Video)
 		}
 	case hub.Hongguo:
 		a.switchMode(modeHongguo)
@@ -643,9 +643,30 @@ func (a *app) hubOpenItem(it hub.Item) {
 		if it.Live || a.c == nil {
 			return
 		}
-		a.openVideoByID(it.ID, a.c.Video)
+		a.hubOpenShort(it, a.c.Video)
 	}
 	a.hubResume(it)
+}
+
+func (a *app) hubOpenShort(it hub.Item, fetch func(string) (dy.Video, error)) {
+	if a.hubUI.mode == hubPanelHistory {
+		p := &page{title: "观看历史", idx: -1, done: true}
+		for _, row := range a.hubUI.items {
+			if row.Source != it.Source || row.Live || row.ID == "" || a.hubUI.unfinished && !row.Unfinished() {
+				continue
+			}
+			if row.ID == it.ID {
+				p.idx = len(p.list)
+			}
+			v := dy.Video{ID: row.ID, Desc: row.Title, Author: row.Author, Cover: row.Cover, Duration: row.Duration}
+			p.list = append(p.list, &slot{v: v, resolve: fetch})
+		}
+		if p.idx >= 0 {
+			a.open(p)
+			return
+		}
+	}
+	a.openVideoByID(it.ID, fetch)
 }
 
 // hubResume opens a long-video entry in its own mode's player, at the position

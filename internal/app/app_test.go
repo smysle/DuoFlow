@@ -1538,6 +1538,31 @@ func TestDMReplyErrorKeepsDraft(t *testing.T) {
 	}
 }
 
+func TestDMReplyPassportKeepsDraft(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	a.web.a = a
+	d := &dms{open: 0, chats: []dy.Chat{{ID: "single", ShortID: 1, Peer: dy.User{Name: "甲"}}}}
+	a.dms = d
+	var attempts atomic.Int32
+	a.sendDM = func(dy.Chat, string) (dy.Message, error) {
+		attempts.Add(1)
+		return dy.Message{}, &dy.PassportError{Decision: `{"account_flow":"verify"}`}
+	}
+	tt := newTester(a)
+	if err := tt.Click("私信回复内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("你好")
+	tt.Frame()
+	if err := tt.Click("发送私信"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return d.sendError != "" })
+	if !tt.HasText("验证页打不开：窗口还没打开") || d.draft != "你好" || attempts.Load() != 1 {
+		t.Fatalf("verification not opened or draft lost: error=%q attempts=%d", d.sendError, attempts.Load())
+	}
+}
+
 func TestDMReplyVerifyTriggersPromptAndRetryCallback(t *testing.T) {
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
 	d := &dms{open: 0, chats: []dy.Chat{{ID: "single", ShortID: 1, Peer: dy.User{Name: "甲"}}}}

@@ -21,6 +21,58 @@ import (
 	"time"
 )
 
+func TestStreamProxyNetdiskIgnoresZeroRange(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 64<<10)
+	for _, mode := range []string{"seekable", "ignored", "changed", "changed-after-probe"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				if mode == "ignored" || strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+					w.Write(payload)
+					return
+				}
+				data := payload
+				if mode == "changed" || mode == "changed-after-probe" && r.Header.Get("Range") == fmt.Sprintf("bytes=%d-%d", len(payload)-2, len(payload)-1) {
+					data = append(data, 'x')
+				}
+				http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+			}))
+			defer srv.Close()
+			pu, release, err := localProxy.register(t.Context(), srv.URL+"/proxy/play", nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			for _, start := range []int{0, len(payload) - 2} {
+				req, _ := http.NewRequest(http.MethodGet, pu, nil)
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+1))
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if mode == "changed-after-probe" && start != 0 {
+					if resp.StatusCode != http.StatusBadGateway {
+						t.Fatalf("combined bytes from files of different lengths: %d", resp.StatusCode)
+					}
+					return
+				}
+				if mode == "ignored" || mode == "changed" {
+					if resp.StatusCode != http.StatusOK {
+						t.Fatal("claimed byte ranges without a stable length and seekable source")
+					}
+					return
+				}
+				got, err := io.ReadAll(io.LimitReader(resp.Body, 3))
+				if err != nil || resp.StatusCode != 206 || !bytes.Equal(got, payload[start:start+2]) {
+					t.Fatalf("offset %d: HTTP %d, bytes %q, err %v", start, resp.StatusCode, got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamProxyHeadersRangeAndCancel(t *testing.T) {
 	t.Parallel()
 	payload := strings.Repeat("0123456789abcdef", 64)

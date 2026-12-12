@@ -440,7 +440,7 @@ func TestSendDirectMessage(t *testing.T) {
 	}
 	var raw []byte
 	var attempts int
-	var verify bool
+	var verify, passport bool
 	status, reply := 200, messageResponse(123, 0, "")
 	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
 		attempts++
@@ -449,6 +449,9 @@ func TestSendDirectMessage(t *testing.T) {
 		}
 		raw, _ = io.ReadAll(r.Body)
 		header := http.Header{}
+		if passport {
+			header.Set("X-Tt-Verify-Passport-Decision", `{"account_flow":"verify","event_params":{"verify_scene":"/v1/message/send"}}`)
+		}
 		if verify {
 			header.Set("X-Vc-Bdturing-Parameters", "required")
 		}
@@ -504,6 +507,7 @@ func TestSendDirectMessage(t *testing.T) {
 		response   pb
 		httpCode   int
 		verify     bool
+		passport   bool
 		wantErr    error
 	}{
 		{name: "extra refusal", response: messageResponse(123, 0, `{"status_code":9,"status_msg":"blocked"}`), want: "blocked"},
@@ -513,6 +517,7 @@ func TestSendDirectMessage(t *testing.T) {
 		{name: "outer login", response: pb(nil).uint(3, 8), wantErr: ErrNeedLogin},
 		{name: "extra login", response: messageResponse(0, 0, `{"status_code":8}`), wantErr: ErrNeedLogin},
 		{name: "verify", verify: true, wantErr: ErrVerify},
+		{name: "identity", httpCode: 403, passport: true, wantErr: ErrVerifyPassport},
 		{name: "empty response", want: "抖音返回空响应，请稍后刷新私信确认"},
 		{name: "HTTP error", httpCode: 503, want: "私信发送失败（HTTP 503）"},
 		{name: "outer refusal", response: pb(nil).uint(3, 9).str(4, "refused"), want: "refused"},
@@ -522,6 +527,7 @@ func TestSendDirectMessage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts, reply, verify, status = 0, tc.response, tc.verify, tc.httpCode
+			passport = tc.passport
 			if status == 0 {
 				status = 200
 			}

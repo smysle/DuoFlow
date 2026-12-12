@@ -3,11 +3,71 @@
 package media
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/audio"
 )
+
+type delayedPCM struct {
+	silentPCMDecoder
+	ready chan struct{}
+}
+
+func (d *delayedPCM) Read(buf []float32) (int, error) {
+	<-d.ready
+	return d.silentPCMDecoder.Read(buf)
+}
+
+func TestWindowsSplitWaitsForStarvedAudio(t *testing.T) {
+	l, _ := reenteringLive(t)
+	dec := &delayedPCM{silentPCMDecoder{frames: 10 * sampleRate}, make(chan struct{})}
+	release := sync.OnceFunc(func() { close(dec.ready) })
+	t.Cleanup(release)
+	ap := audio.NewPlayer(dec)
+	ap.SetVolume(0)
+	start := time.Now().Add(-300 * time.Millisecond)
+	l.split = &splitAudio{split: fakeSplitSource{dur: 10 * time.Second}, native: "fallback", p: ap, playAt: start, lastAAt: start}
+	l.Play()
+	vp := l.Player()
+	vp.Seek(300 * time.Millisecond)
+	ap.Play()
+	l.Sync()
+	if vp.Playing() || !ap.Playing() {
+		t.Fatal("starved audio must keep reading while the picture waits")
+	}
+	l.Sync()
+	if vp.Playing() || ap.Position() != 0 {
+		t.Fatal("waiting for data advanced the picture or skipped audio")
+	}
+	release()
+	for deadline := time.Now().Add(2 * time.Second); !vp.Playing() && time.Now().Before(deadline); {
+		l.Sync()
+		time.Sleep(time.Millisecond)
+	}
+	if !vp.Playing() || ap.Position() < vp.Position()-splitLeadResume {
+		t.Fatalf("playback did not resume in sync at video %v, sound %v", vp.Position(), ap.Position())
+	}
+}
+
+func TestWindowsSplitSeekWaitsForMovingPicture(t *testing.T) {
+	l, _ := reenteringLive(t)
+	ap := audio.NewPlayer(&silentPCMDecoder{frames: 10 * sampleRate})
+	ap.SetVolume(0)
+	l.split = &splitAudio{split: fakeSplitSource{dur: 10 * time.Second}, p: ap}
+	l.Play()
+	l.Seek(5 * time.Second)
+	l.Sync()
+	if ap.Playing() {
+		t.Fatal("audio started on the reported target before the picture moved")
+	}
+	l.Player().Seek(5*time.Second + time.Second/30)
+	l.Sync()
+	if !ap.Playing() || ap.Position() < 5*time.Second {
+		t.Fatalf("audio did not resume at the new picture, position %v", ap.Position())
+	}
+}
 
 // #507: Driving splitAudio.syncVideoLocked at l.speed=2.0 when video advances
 // monotonically at 0.85x must not backward-seek audio, and a subsequent genuine

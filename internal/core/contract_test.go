@@ -190,6 +190,7 @@ func contractFixtures() map[string]any {
 			StreamType:        "hls",
 			Headers:           map[string]string{},
 			AudioURL:          "",
+			VolumeGain:        0.75,
 			DurationSec:       620,
 			ResumePositionSec: 145,
 			SkipIntroSec:      0,

@@ -1,12 +1,15 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.content.res.Configuration
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.isTvPromotionKey
+import dev.margbug.mydouyin.tv.shouldRestoreTouchMode
 import dev.margbug.mydouyin.tv.ui.theme.DarkTvPalette
 import dev.margbug.mydouyin.tv.ui.theme.LightTvPalette
 import dev.margbug.mydouyin.tv.ui.theme.TvPalette
@@ -160,6 +163,15 @@ class FocusStyleTest {
                 versionName = "0.3.3-tv",
             ),
         )
+    }
+
+    @Test
+    fun onlyDirectTouchCanUndoRemoteNavigationOnTouchDevices() {
+        val down = MotionEvent.ACTION_DOWN
+        assertTrue(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
+        assertTrue(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertFalse(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE))
+        assertFalse(shouldRestoreTouchMode(true, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
     }
 
     @Test

@@ -514,34 +514,12 @@ func (l *liveApp) visibleRoomSlots() []int {
 	return out
 }
 
-// liveSwapCells puts cells i and j in each other's place, their streams
-// and danmaku playing on: 1+2's side cell to the main one with no reload.
-// The callbacks in flight find a cell by its place and a generation, so both
-// generations move past either cell's, and the danmaku reconnects.
-func (a *app) liveSwapCells(i, j int) {
-	l := a.ensureLive()
-	if i == j || i < 0 || j < 0 || i >= len(l.cells) || j >= len(l.cells) {
-		return
-	}
+// Callbacks keep the same cell and read its current slot on the UI thread.
+func (l *liveApp) swapCells(i, j int) {
 	l.cells[i], l.cells[j] = l.cells[j], l.cells[i]
-	load := max(l.cells[i].loadGen, l.cells[j].loadGen) + 1
-	ws := max(l.cells[i].wsGen, l.cells[j].wsGen) + 1
-	for _, k := range []int{i, j} {
-		cell := &l.cells[k]
-		cell.loadGen, cell.wsGen = load, ws
-		cell.menuOpen = ""
-		if !cell.hasRoom() {
-			continue
-		}
-		if cell.loading {
-			a.liveLoadCellStream(k, false)
-		}
-		cell.stopDanmaku()
-		if l.danmakuOn && cell.danmakuOn && !cell.paused {
-			a.liveConnectCellDanmaku(k)
-		}
-	}
-	follow := func(s *int) {
+	l.cells[i].idx, l.cells[j].idx = i, j
+	l.cells[i].menuOpen, l.cells[j].menuOpen = "", ""
+	for _, s := range []*int{&l.focusedSlot, &l.soloSlot, &l.pipSlot, &l.maximizedSlot} {
 		switch *s {
 		case i:
 			*s = j
@@ -549,9 +527,14 @@ func (a *app) liveSwapCells(i, j int) {
 			*s = i
 		}
 	}
-	follow(&l.soloSlot)
-	follow(&l.pipSlot)
-	follow(&l.maximizedSlot)
+}
+
+func (a *app) liveSwapCells(i, j int) {
+	l := a.ensureLive()
+	if i == j || i < 0 || j < 0 || i >= len(l.cells) || j >= len(l.cells) {
+		return
+	}
+	l.swapCells(i, j)
 	l.focusedSlot = i
 	a.liveApplyVolume()
 }
@@ -560,7 +543,7 @@ func (a *app) liveSwapCells(i, j int) {
 // on only with the switch for all on too, which turning one on sets.
 func (a *app) liveToggleCellDanmaku(slotIdx int) {
 	l := a.ensureLive()
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -661,7 +644,7 @@ func (a *app) livePipCell() (int, *liveCell) {
 	if l == nil || !a.pipOn || a.mode != modeLive || l.pipSlot < 0 || l.pipSlot >= len(l.cells) || !l.cells[l.pipSlot].hasRoom() {
 		return -1, nil
 	}
-	return l.pipSlot, &l.cells[l.pipSlot]
+	return l.pipSlot, l.cells[l.pipSlot]
 }
 
 // liveNudgeCellVolume turns a cell's sound up or down by d, as the wheel
@@ -676,7 +659,7 @@ func (a *app) liveNudgeCellVolume(slotIdx int, d float64) {
 }
 
 func (a *app) liveSetCellVolume(l *liveApp, slotIdx int, volume float64) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	cell.volume = min(liveMaxVolume, max(0, math.Round(volume*20)/20))
 	if cell.volume > 0 {
 		cell.muted, l.globalMuted = false, false
@@ -690,7 +673,7 @@ func (a *app) liveSetCellVolume(l *liveApp, slotIdx int, volume float64) {
 // liveAuthTarget is the platform 账号 opens on: the focused cell's, while it
 // is not signed in, else the first not signed in (liveOpenAuthDialog's "").
 func (a *app) liveAuthTarget(l *liveApp) livepkg.Platform {
-	if cell := &l.cells[l.focusedPlaySlot()]; cell.hasRoom() && !a.livePlatformLoggedIn(l, cell.platform) {
+	if cell := l.cells[l.focusedPlaySlot()]; cell.hasRoom() && !a.livePlatformLoggedIn(l, cell.platform) {
 		return cell.platform
 	}
 	return ""
@@ -712,7 +695,7 @@ func (a *app) liveToggleSolo(slotIdx int) {
 	}
 	a.liveApplyVolume()
 	// If the newly soloed cell was suspended while occluded+muted, wake it immediately for background audio!
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if cell.hasRoom() && cell.occludedSuspended && !a.liveEffectiveCellMuted(l, slotIdx) {
 		cell.occludedSuspended = false
 		cell.occludedSince = time.Time{}
@@ -728,7 +711,7 @@ func (a *app) liveToggleCellMute(slotIdx int) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	silent := a.liveEffectiveCellMuted(l, slotIdx) || cell.volume == 0
 	l.soloSlot = -1
 	cell.muted = !silent
@@ -759,7 +742,7 @@ func (a *app) liveToggleCellPlay(slotIdx int) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -815,7 +798,7 @@ func (a *app) liveReloadCell(slotIdx int) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -860,7 +843,7 @@ func (a *app) liveOpenRoomInSlot(slotIdx int, platform livepkg.Platform, roomID,
 	}
 	l.focusedSlot = slotIdx
 
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	sameRoom := cell.platform == platform && strings.EqualFold(cell.roomID, strings.TrimSpace(roomID))
 	cell.releaseStreamOnly()
 	cell.stopDanmaku()
@@ -903,6 +886,7 @@ func (a *app) liveOpenRoomInSlot(slotIdx int, platform livepkg.Platform, roomID,
 		cell.messages = nil
 		cell.chatList = ui.ListState{}
 		cell.chatDraft = ""
+		cell.chatSending = false
 	}
 	cell.errMsg = ""
 	cell.paused = false
@@ -1014,7 +998,7 @@ func (a *app) liveLoadCellStream(slotIdx int, resetFallback bool) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) || svc == nil {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -1185,7 +1169,7 @@ func (a *app) liveLoadCellStream(slotIdx int, resetFallback bool) {
 			}
 			volumeNow.Store(a.loudness())
 			cell.pl.vp.Play()
-			gain, muted := a.liveEffectiveCellGain(l, slotIdx)
+			gain, muted := a.liveEffectiveCellGain(l, cell.idx)
 			cell.applyVolume(gain, muted)
 			if cell.pl.live != nil {
 				cell.pl.live.Play()
@@ -1201,7 +1185,7 @@ func (a *app) liveOpenCellPlanStream(slotIdx int, minStage int) bool {
 	if l == nil || slotIdx < 0 || slotIdx >= len(l.cells) {
 		return false
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() || !cell.hasPlan {
 		return false
 	}
@@ -1292,7 +1276,7 @@ func (a *app) liveOpenCellPlanStream(slotIdx int, minStage int) bool {
 			}
 			volumeNow.Store(a.loudness())
 			cell.pl.vp.Play()
-			gain, muted := a.liveEffectiveCellGain(l, slotIdx)
+			gain, muted := a.liveEffectiveCellGain(l, cell.idx)
 			cell.applyVolume(gain, muted)
 			if cell.pl.live != nil {
 				cell.pl.live.Play()
@@ -1308,7 +1292,7 @@ func (a *app) liveConnectCellDanmaku(slotIdx int) {
 	if l == nil || svc == nil || slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	cell.stopDanmaku()
 	if !cell.hasRoom() || !cell.danmakuOn || !l.danmakuOn || cell.occludedSuspended {
 		return
@@ -1348,7 +1332,7 @@ func (a *app) liveConnectCellDanmaku(slotIdx int) {
 					cell.wsOnline = true
 					cell.wsStatusTxt = "弹幕已连接"
 				}
-				a.liveHandleCellDanmaku(slotIdx, msg)
+				a.liveHandleCellDanmaku(cell.idx, msg)
 			})
 		})
 		if err != nil && ctx.Err() == nil {
@@ -1376,7 +1360,7 @@ func (a *app) liveHandleCellDanmaku(slotIdx int, msg livepkg.DanmakuMsg) {
 	if txt == "" {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	cell.msgSeq++
 	if cell.startedAt.IsZero() {
 		cell.startedAt = a.clockNow()
@@ -1442,7 +1426,7 @@ func (a *app) liveSendCellDanmaku(slotIdx int) {
 	if l == nil || svc == nil || slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	txt := strings.TrimSpace(cell.chatDraft)
 	if txt == "" || cell.chatSending || !cell.hasRoom() || !svc.CanSendDanmaku(cell.platform) {
 		return
@@ -1455,7 +1439,7 @@ func (a *app) liveSendCellDanmaku(slotIdx int) {
 		err := svc.SendDanmaku(ctx, plat, rid, txt)
 		cancel()
 		a.post(func() {
-			if a.ml != l {
+			if a.ml != l || cell.platform != plat || cell.roomID != rid {
 				return
 			}
 			cell.chatSending = false
@@ -1464,7 +1448,7 @@ func (a *app) liveSendCellDanmaku(slotIdx int) {
 				return
 			}
 			cell.chatDraft = ""
-			a.liveHandleCellDanmaku(slotIdx, livepkg.DanmakuMsg{
+			a.liveHandleCellDanmaku(cell.idx, livepkg.DanmakuMsg{
 				Platform: plat,
 				User:     "我",
 				Text:     txt,
@@ -1498,8 +1482,7 @@ func (a *app) liveTick(c *ui.Context) {
 	}
 
 	// 2. Per-cell resilience and bandwidth-saving state machine.
-	for i := range l.cells {
-		cell := &l.cells[i]
+	for i, cell := range l.cells {
 		if !cell.hasRoom() {
 			continue
 		}
@@ -1603,8 +1586,7 @@ func (a *app) liveView(c *ui.Context) {
 	// cleanly over live video without blanking any playing cell.
 	modalBlock := a.settingsOpen || a.upd.dialogOpen || a.hubUI.open ||
 		a.picViewer.open || a.liveAuthShowsWebView() || (a.dragTrack.on && !a.split.on)
-	for i := range l.cells {
-		cell := &l.cells[i]
+	for i, cell := range l.cells {
 		cell.surface.begin(a.win)
 		cell.surface.off = modalBlock || a.liveCellIsOccluded(l, i) || cell.paused && cell.pauseSuspended
 	}
@@ -1772,7 +1754,7 @@ func (a *app) liveStageRow(c *ui.Context, l *liveApp) {
 
 		if l.chatOpen {
 			slotIdx := l.focusedPlaySlot()
-			cell := &l.cells[slotIdx]
+			cell := l.cells[slotIdx]
 			svc := l.service()
 			canSend := cell.hasRoom() && svc != nil && svc.CanSendDanmaku(cell.platform)
 			readOnly := "当前未打开直播间"
@@ -1897,7 +1879,7 @@ func (a *app) liveGridStage(c *ui.Context, l *liveApp) {
 }
 
 func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	vis := l.layout.visibleCount()
 	focused := l.focusedSlot == slotIdx
 	isMax := l.maximizedSlot == slotIdx
@@ -2032,7 +2014,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 			}
 
 			// Flying colored danmaku overlay
-			if l.danmakuOn && cell.danmakuOn && !a.clear && cell.state != livepkg.StateOffline && !cell.paused {
+			if l.danmakuOn && cell.danmakuOn && cell.state != livepkg.StateOffline && !cell.paused {
 				ui.Box(c.Key(paneKey + "-dm-wrap")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Children(func() {
 					a.danmakuLayer(c, fmt.Sprintf("mylive-dm-%d", slotIdx), true, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 						return a.liveCellFly(cell, w, h, late, pt)
@@ -2148,7 +2130,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 }
 
 func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, paneKey string, floating bool, w float32) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	vis := l.layout.visibleCount()
 	focused := l.focusedSlot == slotIdx
 	isSolo := l.soloSlot == slotIdx
@@ -2263,7 +2245,7 @@ const liveCellBarHeight = 44
 
 // Volume precedes fit and window controls on the right, as on the Bili player.
 func (a *app) liveCellBar(c *ui.Context, l *liveApp, slotIdx int, paneKey string, w, alpha float32, want bool) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	vis := l.layout.visibleCount()
 	isMax := l.maximizedSlot == slotIdx
 	live := cell.state != livepkg.StateOffline
@@ -2357,7 +2339,7 @@ func (a *app) liveCellBar(c *ui.Context, l *liveApp, slotIdx int, paneKey string
 // they have no room for (画质, 线路, 互换, 复制链接).
 func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 	l := a.ensureLive()
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	if !cell.hasRoom() {
 		return
 	}
@@ -2435,7 +2417,7 @@ func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 // opens that platform's 扫码 instead.
 func (a *app) livePickQuality(slotIdx int, q livepkg.Quality) {
 	l := a.ensureLive()
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	cell.menuOpen = ""
 	if q.Locked {
 		a.liveOpenAuthDialog(cell.platform)
@@ -2445,9 +2427,11 @@ func (a *app) livePickQuality(slotIdx int, q livepkg.Quality) {
 	a.liveLoadCellStream(slotIdx, false)
 }
 
-// liveCloseCell stops a cell and empties it, and what pointed at it.
 func (a *app) liveCloseCell(slotIdx int) {
 	l := a.ensureLive()
+	if !l.cells[slotIdx].hasRoom() {
+		return
+	}
 	if l.pipSlot == slotIdx {
 		a.liveClosePip()
 	}
@@ -2464,8 +2448,39 @@ func (a *app) liveCloseCell(slotIdx int) {
 	}
 	if l.soloSlot == slotIdx {
 		l.soloSlot = -1
-		a.liveApplyVolume()
 	}
+	if l.layout != liveLayout1x1 {
+		l.compactGrid()
+	}
+	a.liveApplyVolume()
+	a.redraw()
+}
+
+// Only an explicit close shrinks the grid. A manual layout change reserves
+// empty slots for the next rooms the user picks.
+func (l *liveApp) compactGrid() {
+	n := 0
+	for i, cell := range l.cells {
+		if !cell.hasRoom() {
+			continue
+		}
+		if i != n {
+			l.swapCells(n, i)
+		}
+		n++
+	}
+	switch n {
+	case 0, 1:
+		l.layout = liveLayout1x1
+		l.maximizedSlot, l.fullscreenRestoresGrid = -1, false
+	case 2:
+		if l.layout != liveLayout2x1 {
+			l.layout = liveLayout1x2
+		}
+	case 3:
+		l.layout = liveLayout1Plus2
+	}
+	l.focusedSlot = l.focusedPlaySlot()
 }
 
 func hasRenderedVideoSurface(p videoPlayer) bool {
@@ -2519,7 +2534,7 @@ func (a *app) liveEmptyCellStage(c *ui.Context, l *liveApp, slotIdx int) {
 }
 
 func (a *app) liveCellQualityMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey string) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	btn := ui.ButtonBase(c.Key(paneKey+"-qbtn")).Height(20).PaddingX(6).Radius(5).Center().
 		FocusRing(false).Background(pal.pillBg).Border(1, pal.pillBorder).Label(tl("切换画质"))
 	btn.Children(func() {
@@ -2566,7 +2581,7 @@ func (a *app) liveCellQualityMenu(c *ui.Context, l *liveApp, slotIdx int, paneKe
 }
 
 func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey string) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	btn := ui.ButtonBase(c.Key(paneKey+"-lbtn")).Height(20).PaddingX(6).Radius(5).Center().
 		FocusRing(false).Background(pal.pillBg).Border(1, pal.pillBorder).Label(tl("切换线路"))
 	btn.Children(func() {
@@ -2612,7 +2627,7 @@ func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey s
 }
 
 func (a *app) liveCellVolumeControl(c *ui.Context, l *liveApp, slotIdx int, paneKey string) {
-	cell := &l.cells[slotIdx]
+	cell := l.cells[slotIdx]
 	silent := a.liveEffectiveCellMuted(l, slotIdx) || cell.volume == 0
 	b := iconButton(c.Key(paneKey+"-mute"), onOff(silent, iconMuted, iconVolume), 17, white, onOff(silent, "取消静音", "静音"))
 	if b.Clicked() {
@@ -2655,7 +2670,7 @@ func (a *app) liveSidePlayback() (sidePlay, bool) {
 		return sidePlay{}, false
 	}
 	idx := l.focusedPlaySlot()
-	cell := &l.cells[idx]
+	cell := l.cells[idx]
 	if !cell.hasRoom() {
 		return sidePlay{}, false
 	}
@@ -2697,7 +2712,7 @@ func (a *app) liveSidePlayback() (sidePlay, bool) {
 		quality:   cell.qualityShown(),
 		qualities: qualities,
 		dmFly: func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
-			return a.liveCellFly(&l.cells[slotIdx], w, h, late, pt)
+			return a.liveCellFly(cell, w, h, late, pt)
 		},
 	}, true
 }
@@ -2769,7 +2784,7 @@ func (a *app) liveApplyDrop(kind liveDropKind, d liveChanDrag) {
 
 	case liveDropSplitLeft:
 		// Shift active #1 stream to right pane (#2), switch to 1x2, and open dragged stream on left (#1).
-		c0 := &l.cells[0]
+		c0 := l.cells[0]
 		oldHas := c0.hasRoom()
 		oldPlat, oldRoom, oldTitle, oldAnchor, oldCover, oldChanID := c0.platform, c0.roomID, c0.title, c0.anchor, c0.coverURL, c0.channelID
 		l.layout = liveLayout1x2

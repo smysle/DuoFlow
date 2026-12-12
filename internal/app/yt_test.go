@@ -662,7 +662,19 @@ func TestYTDirectVideoURLOpensSABRPlayerWithSubtitlesAndChapters(t *testing.T) {
 }
 
 func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
-	t.Parallel()
+	read, del := overseasCookies, deleteOverseasCookie
+	defer func() { overseasCookies, deleteOverseasCookie = read, del }()
+	overseasCookies = func(_ *mygo.Session, site string) ([]mygo.Cookie, error) {
+		if site != "youtube.com" {
+			t.Errorf("unexpected logout site %q", site)
+		}
+		return []mygo.Cookie{{Name: "SAPISID"}}, nil
+	}
+	cleared := map[mygo.CookiesModule]bool{}
+	deleteOverseasCookie = func(m mygo.CookiesModule, ck mygo.Cookie) error {
+		cleared[m] = ck.Name == "SAPISID"
+		return nil
+	}
 	var pollCount int
 	var openedMu sync.Mutex
 	var openedURL string
@@ -752,8 +764,12 @@ func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
 	a.ytToggleChannelSubscribe(a.yt.top().channel)
 	waitYTPost(t, a, tt, func() bool { return a.yt.top().channel.info.Subscribed })
 
+	a.overseas.session = mygo.NewEphemeralSession()
 	a.ytLogout()
 	waitYTPost(t, a, tt, func() bool { return !a.yt.signedIn })
+	if !cleared[mygo.Cookies] || !cleared[a.overseas.session.Cookies] {
+		t.Fatal("logout must clear both WebView sessions")
+	}
 }
 
 func TestYTPlayerSignerAndIIFEHelpers(t *testing.T) {

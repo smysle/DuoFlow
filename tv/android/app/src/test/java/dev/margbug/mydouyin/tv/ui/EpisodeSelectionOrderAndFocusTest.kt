@@ -22,6 +22,7 @@ import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.Route
+import dev.margbug.mydouyin.tv.core.RouteOption
 import dev.margbug.mydouyin.tv.player.currentEpisodeListIndex
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
@@ -55,6 +56,7 @@ class EpisodeSelectionOrderAndFocusTest {
 
     private lateinit var server: MockWebServer
     private val recordedPlayRequests = CopyOnWriteArrayList<PlayRequest>()
+    private val createdVms = mutableListOf<AppViewModel>()
     private lateinit var detailPayload: Detail
 
     @Before
@@ -75,19 +77,21 @@ class EpisodeSelectionOrderAndFocusTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 return when (request.requestUrl?.encodedPath) {
-                    "/api/v1/modes/tvbox/detail" -> MockResponse()
+                    "/api/v1/modes/${detailPayload.card!!.source.id}/detail" -> MockResponse()
                         .setResponseCode(200)
                         .setBody(CoreJson.encodeToString(detailPayload))
                     "/api/v1/play" -> {
                         val req = CoreJson.decodeFromString(PlayRequest.serializer(), request.body.readUtf8())
                         recordedPlayRequests.add(req)
+                        val single = req.source == Mode.DOUYIN && req.routeId.isEmpty()
                         val session = PlaySession(
                             sessionId = "s-${req.episodeIndex}",
                             source = req.source,
                             id = req.id,
                             title = detailPayload.card?.title.orEmpty(),
                             streamUrl = server.url("/video.mp4").toString(),
-                            episodes = detailPayload.routes.first().episodes,
+                            routes = if (single) listOf(RouteOption("mix:12", "短剧")) else listOf(RouteOption(id = req.routeId, active = true)),
+                            episodes = if (single) emptyList() else detailPayload.routes.first().episodes,
                             currentEpisodeIndex = req.episodeIndex,
                         )
                         MockResponse().setResponseCode(200).setBody(CoreJson.encodeToString(session))
@@ -101,6 +105,11 @@ class EpisodeSelectionOrderAndFocusTest {
 
     @After
     fun tearDown() {
+        createdVms.forEach { vm ->
+            runCatching { vm.playback.close() }
+            runCatching { vm.client?.http?.connectionPool?.evictAll() }
+        }
+        createdVms.clear()
         server.shutdown()
     }
 
@@ -110,6 +119,7 @@ class EpisodeSelectionOrderAndFocusTest {
             app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
         }
         val vm = AppViewModel(app)
+        createdVms.add(vm)
         val deadline = System.currentTimeMillis() + 5_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
@@ -160,6 +170,59 @@ class EpisodeSelectionOrderAndFocusTest {
 
         assertEquals(159, currentEpisodeListIndex(List(170) { Episode(index = it) }, 159))
         assertEquals(0, currentEpisodeListIndex(List(10) { Episode(index = it) }, 999))
+    }
+
+    @Test
+    fun douyinShortDrawerStartsCollectionFromPlayingVideo() {
+        val vm = createReadyVm()
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides true) { AppRoot(vm) } }
+        composeRule.runOnIdle { vm.openCard(MediaCard(Mode.DOUYIN, "501")) }
+        waitForCondition { vm.playback.session?.id == "501" }
+        composeRule.runOnIdle { vm.openShortDrawer(ShortDrawerTab.COMMENTS) }
+        pumpFrames()
+        composeRule.onNode(hasText("从本集连播 · 短剧") and hasClickAction()).assertIsDisplayed().performClick()
+        waitForCondition { recordedPlayRequests.size >= 2 }
+        assertEquals("501", recordedPlayRequests[1].id)
+        assertEquals("mix:12", recordedPlayRequests[1].routeId)
+    }
+
+    @Test
+    fun douyinCollectionPlaysAllAndAdvancesToTheSecondVideo() {
+        checkCollection(Mode.DOUYIN, "mix:12", resume = false, tv = true)
+    }
+
+    @Test
+    fun biliCollectionOffersResumeAndRestartOnPhone() {
+        checkCollection(Mode.BILI, "ugc_season:12", resume = true, tv = false)
+    }
+
+    private fun checkCollection(source: Mode, id: String, resume: Boolean, tv: Boolean) {
+        val vm = createReadyVm()
+        val card = MediaCard(source, id, title = "收藏的合集", totalEpisodes = 2)
+        val ids = if (source == Mode.BILI) listOf("BV1", "BV2") else listOf("501", "502")
+        val episodes = ids.mapIndexed { i, video -> Episode(index = i, id = video, title = "第${i + 1}集") }
+        detailPayload = Detail(
+            card = card,
+            routes = listOf(Route(id = "collection", episodes = episodes)),
+            resumeRouteId = "collection",
+            resumeEpisodeIndex = if (resume) 1 else 0,
+            resumePositionSec = if (resume) 125 else 0,
+        )
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides tv) { AppRoot(vm) } }
+        composeRule.runOnIdle { vm.openCard(card) }
+        waitForCondition { vm.detail?.load is Load.Ready }
+        pumpFrames()
+        composeRule.onNodeWithText("选集 · 共 2 集").assertIsDisplayed()
+        if (resume) composeRule.onNode(hasText("继续播放 第2集 02:05", substring = true)).assertIsDisplayed()
+        val playAll = if (resume) "从头全部播放" else "▶ 全部播放"
+        composeRule.onNode(hasText(playAll) and hasClickAction()).performClick()
+        waitForCondition { vm.playback.session?.id == id }
+        assertEquals(ids.first(), recordedPlayRequests.first().episodeId)
+        composeRule.runOnIdle { vm.onPlaybackEnded() }
+        waitForCondition { vm.playback.session?.currentEpisodeIndex == 1 }
+        assertEquals(ids.last(), recordedPlayRequests.last().episodeId)
+        assertEquals(ids.last(), commentTargetId(vm.playback.session!!))
+        assertEquals(id, recordedPlayRequests.last().id)
     }
 
     @Test

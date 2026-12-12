@@ -1,5 +1,7 @@
 package dev.margbug.mydouyin.tv.player
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -11,11 +13,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -179,6 +183,63 @@ class TouchShortVideoScaleUiTest {
     }
 
     @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun phoneRotatesOnlyForMeasuredVideoRespectsManualChoiceAndRestoresOnExit() {
+        val vm = createReadyVm()
+        val activity = composeRule.activity
+        val pb = vm.playback
+        val original = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+        activity.requestedOrientation = original
+        var orientation by mutableStateOf(Configuration.ORIENTATION_PORTRAIT)
+        composeRule.setContent {
+            val config = Configuration(LocalConfiguration.current).also { it.orientation = orientation }
+            CompositionLocalProvider(LocalIsTv provides false, LocalConfiguration provides config) { AppRoot(vm) }
+        }
+        fun expect(request: Int) = composeRule.runOnIdle { assertEquals(request, activity.requestedOrientation) }
+        val first = hongguoSession().copy(aspectRatio = 16f / 9f, isVertical = false)
+        val request = PlayRequest(first.source, first.id)
+        composeRule.runOnIdle {
+            vm.intent(UiIntent.PlayShort)
+            pb.applyOpenedState(first, request)
+            pb.onFirstFrameRendered()
+            pb.onVideoSize(VideoSize.UNKNOWN)
+        }
+        expect(original)
+        composeRule.runOnIdle { pb.onVideoSize(VideoSize(1920, 1080)) }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle { orientation = Configuration.ORIENTATION_LANDSCAPE }
+        composeRule.onNodeWithText("竖屏").performClick()
+        composeRule.runOnIdle {
+            orientation = Configuration.ORIENTATION_PORTRAIT
+            pb.applyOpenedState(first.copy(sessionId = "same-episode-hd"), request)
+            pb.onVideoSize(VideoSize(1440, 1080))
+        }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
+        composeRule.runOnIdle {
+            pb.prepareEpisodeSwitch()
+            pb.onVideoSize(VideoSize(1920, 1080))
+            pb.applyOpenedState(first.copy(sessionId = "next", currentEpisodeIndex = 1), request)
+        }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
+        composeRule.runOnIdle { pb.onVideoSize(VideoSize(1920, 1080)) }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle {
+            pb.applyOpenedState(first.copy(sessionId = "vertical"), request)
+            pb.onVideoSize(VideoSize(1080, 1920))
+        }
+        expect(original)
+        composeRule.runOnIdle {
+            vm.intent(UiIntent.PlayLong(live = false))
+            val bili = first.copy(sessionId = "long", source = Mode.BILI)
+            pb.applyOpenedState(bili, PlayRequest(bili.source, bili.id))
+            pb.onVideoSize(VideoSize(1920, 1080))
+        }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle { vm.intent(UiIntent.ClosePlayer) }
+        expect(original)
+    }
+
+    @Test
     fun touchShortFeedSwitchesAllFourScaleModesInPortraitAndLandscapeAndPersists() {
         val vm = createReadyVm()
         var viewport by mutableStateOf(DpSize(412.dp, 915.dp))
@@ -296,10 +357,10 @@ class TouchShortVideoScaleUiTest {
             composeRule.onNodeWithText(expected.label).assertExists()
         }
 
-        // Switch to TV: setting row must be hidden.
+        // Switch to TV: setting row remains available on TV too (#615).
         isTv = true
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("短视频画面缩放").assertDoesNotExist()
+        composeRule.onNodeWithText("短视频画面缩放").assertExists()
         assertNotNull(savedSettings.lastOrNull())
     }
 }

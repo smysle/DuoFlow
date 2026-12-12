@@ -22,6 +22,26 @@ import (
 	"github.com/coder/websocket"
 )
 
+func TestWindowsLiveQualityBeforeFormat(t *testing.T) {
+	var payload biliPlayInfoPayload
+	if err := json.Unmarshal([]byte(`{"live_status":1,"playurl_info":{"playurl":{"stream":[
+		{"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[{"codec_name":"avc","current_qn":400,"accept_qn":[400,250],"base_url":"/low.m3u8","url_info":[{"host":"https://a"}]},{"codec_name":"hevc","current_qn":20000,"accept_qn":[20000],"base_url":"/unsupported.m3u8","url_info":[{"host":"https://a"}]}]}]},
+		{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","current_qn":10000,"accept_qn":[10000,400],"base_url":"/high.flv","url_info":[{"host":"https://c"}]}]}]}
+	]}}}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	p, err := parseBiliLivePlay(1, "windows", payload, 0)
+	if err != nil || p.curQN != 10000 || strings.Join(p.urls, " ") != "https://c/high.flv" || fmt.Sprint(p.acceptQN) != "[10000 400 250]" {
+		t.Fatalf("auto selected qn=%d, lines=%v, menu=%v, err=%v", p.curQN, p.urls, p.acceptQN, err)
+	}
+	for _, requested := range []int{250, 400} {
+		p, err = parseBiliLivePlay(1, "windows", payload, requested)
+		if err != nil || p.curQN != 400 || strings.Join(p.urls, " ") != "https://a/low.m3u8" {
+			t.Fatalf("manual %d selected %v, %v", requested, p.urls, err)
+		}
+	}
+}
+
 func TestWindowsLiveKeepsAlternativeFormats(t *testing.T) {
 	var payload biliPlayInfoPayload
 	if err := json.Unmarshal([]byte(`{"live_status":1,"playurl_info":{"playurl":{"stream":[
@@ -30,8 +50,8 @@ func TestWindowsLiveKeepsAlternativeFormats(t *testing.T) {
 	]}}}`), &payload); err != nil {
 		t.Fatal(err)
 	}
-	p, err := parseBiliLivePlay(1, "windows", payload)
-	if err != nil || strings.Join(p.urls, " ") != "https://a/a.m3u8 https://c/a.flv https://b/a.m3u8" {
+	p, err := parseBiliLivePlay(1, "windows", payload, 0)
+	if err != nil || strings.Join(p.urls, " ") != "https://c/a.flv https://a/a.m3u8 https://b/a.m3u8" {
 		t.Fatalf("Windows live alternatives = %v, %v", p.urls, err)
 	}
 }

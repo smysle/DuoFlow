@@ -61,6 +61,7 @@ import dev.margbug.mydouyin.tv.core.creatorAuthorId
 import dev.margbug.mydouyin.tv.core.episodeIndex
 import dev.margbug.mydouyin.tv.core.hongguoReservationOnline
 import dev.margbug.mydouyin.tv.core.hongguoSubscribeItemId
+import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
@@ -83,8 +84,12 @@ import dev.margbug.mydouyin.tv.ui.theme.AppThemeMode
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -132,10 +137,11 @@ data class CommentsState(
     val loadMoreError: String? = null,
 )
 
-/** Picks the comment target ID for [session]: current Bili episode `ep...`/`BV...` when present, else [PlaySession.id]. */
+/** Collection history uses the series ID, but comments and actions target the playing video. */
 internal fun commentTargetId(session: PlaySession): String {
-    if (session.source == Mode.BILI) {
+    if (session.source == Mode.BILI || session.source == Mode.DOUYIN) {
         val epId = session.episodes.firstOrNull { it.index == session.currentEpisodeIndex }?.id.orEmpty()
+        if (session.source == Mode.DOUYIN && epId.isNotEmpty()) return epId
         if (epId.startsWith("ep") || epId.startsWith("BV", ignoreCase = true)) {
             return epId
         }
@@ -457,7 +463,7 @@ internal fun nextPlaybackAfterEnd(
         }
         return if (session.episodes.size > 1) EndOfPlaybackAction.ShowLastEpisodeToast else EndOfPlaybackAction.ShortQueueNext
     }
-    if (!autoplayNext) return EndOfPlaybackAction.None
+    if (!autoplayNext && session.routes.none { it.id == "collection" && it.active }) return EndOfPlaybackAction.None
     if (nextEp != null) return EndOfPlaybackAction.Episode(nextEp.index)
     if (playableNextCard != null) {
         return EndOfPlaybackAction.NextCard(
@@ -546,7 +552,12 @@ internal fun dedupCards(base: List<MediaCard>, extra: List<MediaCard>): List<Med
 }
 
 internal fun SearchSection.mergePage(next: SearchSection): SearchSection =
-    copy(items = dedupCards(items, next.items), nextCursor = next.nextCursor, error = "")
+    copy(
+        items = dedupCards(items, next.items),
+        nextCursor = if (next.error.isNotEmpty() && next.nextCursor.isEmpty()) nextCursor else next.nextCursor,
+        error = next.error,
+        errorCode = next.errorCode,
+    )
 
 internal fun SearchResponse.mergeSectionPage(sectionKey: String, next: SearchSection): SearchResponse =
     copy(
@@ -559,7 +570,17 @@ internal fun searchQueueFeedKey(query: String, sectionKey: String): String = "se
 
 data class LoginUi(val mode: Mode, val start: Load<QrStart> = Load.Loading, val message: String = "", val retry: Boolean = false)
 
-internal data class WebLoginUi(val site: WebLoginSite, val importing: Boolean = false, val error: String = "")
+internal data class WebLoginUi(
+    val site: WebLoginSite,
+    val importing: Boolean = false,
+    val error: String = "",
+    val searchQuery: String? = null,
+) {
+    val startUrl: String
+        get() = if (site == WebLoginSite.DOUYIN && !searchQuery.isNullOrBlank()) {
+            "https://www.douyin.com/search/" + android.net.Uri.encode(searchQuery)
+        } else site.loginUrl
+}
 
 data class PairUi(val peer: CompanionPeer, val code: String = "", val busy: Boolean = false, val error: String = "")
 
@@ -753,8 +774,10 @@ class AppViewModel internal constructor(
     private var liveAutoDowngradeCount = 0
     private var liveFreshReconnectAttempted = false
     private var resolveJob: Job? = null
+    private val douyinRecommendations = listOf("recommend", "picks").associateBy { feedKey(Mode.DOUYIN, it) }
+    private val pendingDislikes = mutableSetOf<String>()
     private val prefetched = LinkedHashMap<String, PlaySession>()
-    private val prefetchInFlight = HashSet<String>()
+    private val prefetchInFlight = mutableMapOf<String, Deferred<PlaySession>>()
     var comments by mutableStateOf<CommentsState?>(null)
         private set
     private var commentsJob: Job? = null
@@ -770,6 +793,12 @@ class AppViewModel internal constructor(
         private set
     private var searchReturnPage: Page? = null
     private var searchReturnFocusKey: String? = null
+    internal var diagnosticsOpen by mutableStateOf(false)
+        private set
+
+    fun openDiagnostics() { diagnosticsOpen = true }
+    fun closeDiagnostics() { diagnosticsOpen = false }
+
     internal var settingsCategory by mutableStateOf(SettingsCategory.GENERAL)
     internal var pendingSettingsCategoryFocus by mutableStateOf<SettingsCategory?>(null)
     internal var focusedTarget by mutableStateOf<FocusedTarget>(FocusedTarget.Rail())
@@ -886,6 +915,13 @@ class AppViewModel internal constructor(
         if (sleepTimer.state.isExpired) {
             if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN) {
                 dismissSleepExpired()
+                return true
+            }
+            return false
+        }
+        if (diagnosticsOpen) {
+            if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN) {
+                closeDiagnostics()
                 return true
             }
             return false
@@ -1295,14 +1331,23 @@ class AppViewModel internal constructor(
         feeds[key] = pending
         viewModelScope.launch {
             val next = runCatching { c.feed(m, channel, pageNow.nextCursor, st.filter) }.getOrNull()
-            if (feeds[key] !== pending) return@launch
-            val merged = if (next == null) pageNow else pageNow.copy(
-                items = dedupCards(pageNow.items, next.items),
+            val current = feeds[key] ?: return@launch
+            val base = current.load.valueOrNull ?: return@launch
+            // A dislike can remove cards while this one-use cursor is in flight.
+            val additions = if (current === pending) {
+                next?.items.orEmpty()
+            } else {
+                if (key !in douyinRecommendations || !current.loadingMore || base.nextCursor != pageNow.nextCursor) return@launch
+                // Exclude repeats of the removed cards even if this page predates the write.
+                dedupCards(pageNow.items, next?.items.orEmpty()).drop(pageNow.items.size)
+            }
+            val merged = if (next == null) base else base.copy(
+                items = dedupCards(base.items, additions),
                 nextCursor = next.nextCursor,
                 hasMore = next.hasMore,
             )
             feeds[key] = st.copy(load = Load.Ready(merged))
-            playbackQueue?.let { q -> if (q.feedKey == key && next != null) playbackQueue = q.append(next.items) }
+            playbackQueue?.let { q -> if (q.feedKey == key && additions.isNotEmpty()) playbackQueue = q.append(additions) }
         }
     }
 
@@ -1677,20 +1722,38 @@ class AppViewModel internal constructor(
         resolve(request, startAtSec)
     }
 
-    private fun resolve(request: PlayRequest, startAtSec: Int? = null) {
+    private fun resolve(request: PlayRequest, startAtSec: Int? = null, beforeOpen: (() -> Unit)? = null) {
         val c = client ?: return
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            val cached = prefetched.remove(prefetchKey(request))
-            val r = if (cached != null) Result.success(cached) else runCatching { c.play(request) }
-            ensureActive()
-            r.onSuccess { s ->
-                onSessionResolved(s, request, startAtSec)
-            }.onFailure { e ->
+            val key = prefetchKey(request)
+            var pending = prefetched.remove(key)
+            try {
+                if (pending == null) {
+                    // Removing a flight transfers its sole close/open responsibility to this job.
+                    val flight = prefetchInFlight.remove(key)
+                    if (flight != null) {
+                        pending = withContext(NonCancellable) { flight.await() }
+                    } else {
+                        // Capture the result before dispatching back to a possibly cancelled UI job.
+                        withContext(Dispatchers.IO) { pending = c.play(request) }
+                    }
+                }
+                ensureActive()
+            } catch (e: CancellationException) {
+                pending?.let { closeCorePlayAsync(it.sessionId) }
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                val code = if (e is CoreException) "HTTP_${e.status}" else e.javaClass.simpleName
+                playback.diagnostics.record("play_resolve $code")
                 showError(e)
                 playback.failSwitch(errorOf(e).message)
                 if (playback.session == null) intent(UiIntent.ClosePlayer)
+                return@launch
             }
+            if (remote is RemoteState.ShortFeed) beforeOpen?.invoke()
+            onSessionResolved(checkNotNull(pending), request, startAtSec)
         }
     }
 
@@ -1797,6 +1860,7 @@ class AppViewModel internal constructor(
     fun exitForSleep() {
         sleepTimer.clear()
         resolveJob?.cancel()
+        clearPrefetched()
         playback.close()
         _exit.tryEmit(Unit)
     }
@@ -1902,23 +1966,26 @@ class AppViewModel internal constructor(
         }
         // Near the end, and at it too: a page that brought nothing playable (图文 are left out) or had not come
         // yet left ↓ only saying 没有更多了, with the list stuck at a card or two (#267).
-        val at = q ?: now
-        val key = at.feedKey
-        if (key != null && (q != null || delta > 0) && at.index >= at.cards.size - 3) {
-            if (key.startsWith("search:")) {
-                loadMoreSearchByFeedKey(key)
-            } else {
-                val (m, ch) = key.split('/', limit = 2)
-                Mode.fromId(m)?.let { loadMore(it, ch) }
-            }
-        }
+        if (q != null || delta > 0) loadMoreNearEnd(q ?: now)
         if (q == null) {
+            val key = now.feedKey
             val more = delta > 0 && key != null && if (key.startsWith("search:")) {
                 hasMoreSearchForFeedKey(key)
             } else {
                 feeds[key]?.load?.valueOrNull?.hasMore == true
             }
             showToast(if (delta < 0) "已经是第一个" else if (more) "正在加载更多…" else "没有更多了")
+        }
+    }
+
+    private fun loadMoreNearEnd(queue: PlaybackQueue) {
+        val key = queue.feedKey ?: return
+        if (queue.index < queue.cards.size - 3) return
+        if (key.startsWith("search:")) {
+            loadMoreSearchByFeedKey(key)
+        } else {
+            val (m, ch) = key.split('/', limit = 2)
+            Mode.fromId(m)?.let { loadMore(it, ch) }
         }
     }
 
@@ -1929,24 +1996,24 @@ class AppViewModel internal constructor(
     private fun prefetchNext() {
         val req = nextPrefetchRequest() ?: return
         val key = prefetchKey(req)
-        if (prefetched.containsKey(key) || !prefetchInFlight.add(key)) return
-        val c = client ?: run {
-            prefetchInFlight.remove(key)
-            return
-        }
-        viewModelScope.launch {
-            try {
-                runCatching { c.play(req) }.onSuccess { s ->
+        if (key in prefetched || key in prefetchInFlight) return
+        val c = client ?: return
+        val flight = viewModelScope.async(start = CoroutineStart.LAZY) {
+            val result = runCatching { c.play(req) }
+            if (prefetchInFlight[key] === coroutineContext[Job]) {
+                prefetchInFlight.remove(key)
+                result.onSuccess { s ->
                     if (remote is RemoteState.ShortFeed && nextPrefetchRequest()?.let(::prefetchKey) == key) {
                         storePrefetched(key, s)
                     } else {
                         closeCorePlayAsync(s.sessionId)
                     }
                 }
-            } finally {
-                prefetchInFlight.remove(key)
             }
+            result.getOrThrow()
         }
+        prefetchInFlight[key] = flight
+        flight.start()
     }
 
     private fun storePrefetched(key: String, session: PlaySession) {
@@ -1970,6 +2037,11 @@ class AppViewModel internal constructor(
     }
 
     private fun clearPrefetched() {
+        val flights = prefetchInFlight.values.toList()
+        prefetchInFlight.clear()
+        flights.forEach { flight ->
+            viewModelScope.launch { runCatching { flight.await() }.onSuccess { closeCorePlayAsync(it.sessionId) } }
+        }
         val unused = prefetched.values.map { it.sessionId }
         prefetched.clear()
         unused.forEach(::closeCorePlayAsync)
@@ -2089,6 +2161,93 @@ class AppViewModel internal constructor(
         resolve(queuedRequestFor(card))
     }
 
+    fun refreshDouyinRecommend(showConfirmation: Boolean = true) {
+        val c = client ?: return
+        if (remote !is RemoteState.ShortFeed || playback.switching) return
+        val channel = douyinRecommendations[playbackQueue?.feedKey]
+            ?: if (playback.session?.source == Mode.DOUYIN) "recommend" else return
+        val key = feedKey(Mode.DOUYIN, channel)
+        val filter = feeds[key]?.filter.orEmpty()
+        clearPrefetched()
+        resolveJob?.cancel()
+        resolveJob = viewModelScope.launch {
+            val page = runCatching { c.feed(Mode.DOUYIN, channel, filter = filter) }.getOrElse {
+                ensureActive()
+                showError(it)
+                return@launch
+            }
+            ensureActive()
+            if (remote !is RemoteState.ShortFeed) return@launch
+            val visible = if (pendingDislikes.isEmpty()) page else page.copy(items = page.items.filterNot { it.id in pendingDislikes })
+            val cards = visible.items.filter { openActionFor(it) == OpenAction.SHORT_FEED }
+            val first = cards.firstOrNull() ?: return@launch showToast("暂无新推荐")
+            // Keep the current player and queue until both the page and its first stream are ready.
+            resolve(queuedRequestFor(first)) {
+                feeds[key] = FeedState(Load.Ready(visible), filter)
+                playbackQueue = PlaybackQueue(cards, 0, key)
+                playOrigin = first
+                playback.prepareSwitch(first)
+                if (showConfirmation) showToast("已刷新推荐")
+            }
+        }
+    }
+
+    fun dislikeDouyinVideo(target: MediaCard? = null) {
+        val c = client ?: return
+        val session = playback.session
+        val card = target ?: run {
+            if (remote !is RemoteState.ShortFeed || session?.isDouyinShortVideo != true || playback.switching) return
+            playbackQueue?.current?.takeIf { it.id == session.id }
+                ?: MediaCard(session.source, session.id, authorId = authorIdOf(session))
+        }
+        if (card.source != Mode.DOUYIN || openActionFor(card) != OpenAction.SHORT_FEED || !pendingDislikes.add(card.id)) return
+        if (remote is RemoteState.ShortFeed && session?.id == card.id && !playback.switching) resolveJob?.cancel()
+        val removed = mutableMapOf<String, Pair<FeedState, FeedState>>()
+        for (key in douyinRecommendations.keys) {
+            val state = feeds[key] ?: continue
+            val page = state.load.valueOrNull ?: continue
+            val items = page.items.filterNot { it.id == card.id }
+            if (items.size == page.items.size) continue
+            val updated = state.copy(load = Load.Ready(page.copy(items = items)))
+            removed[key] = state to updated
+            feeds[key] = updated
+        }
+        viewModelScope.launch {
+            val request = InteractRequest(Mode.DOUYIN, card.id, InteractAction.DISLIKE, true, card.authorId)
+            val result = runCatching { c.interact(request) }
+            pendingDislikes.remove(card.id)
+            val actions = result.getOrElse { error ->
+                removed.forEach { (key, states) ->
+                    val (original, updated) = states
+                    if (feeds[key] === updated) feeds[key] = original
+                }
+                showError(error)
+                return@launch
+            }
+            showToast(actionToast(card.source, request.action, actions))
+            if (remote !is RemoteState.ShortFeed || playback.session?.source != Mode.DOUYIN) return@launch
+            val queue = playbackQueue
+            val remaining = queue?.cards.orEmpty().filterNot { it.id == card.id }
+            if (queue != null && queue.current.id != card.id) {
+                // The viewer swiped to another video while the local write was pending.
+                if (queue.feedKey in douyinRecommendations && remaining.size != queue.cards.size) {
+                    playbackQueue = queue.copy(cards = remaining, index = remaining.indexOf(queue.current))
+                }
+                return@launch
+            }
+            if (playback.session?.id != card.id || playback.switching) return@launch
+            if (queue == null || remaining.isEmpty()) {
+                refreshDouyinRecommend(showConfirmation = false)
+                playbackQueue = null
+                return@launch
+            }
+            val next = queue.copy(cards = remaining, index = queue.index.coerceAtMost(remaining.lastIndex))
+            playbackQueue = next
+            playQueuedCard()
+            loadMoreNearEnd(next)
+        }
+    }
+
     fun interact(action: InteractAction) {
         val s = playback.session ?: return
         val c = client ?: return
@@ -2100,7 +2259,8 @@ class AppViewModel internal constructor(
             else -> true
         }
         viewModelScope.launch {
-            runCatching { c.interact(InteractRequest(s.source, s.id, action, target, authorIdOf(s))) }
+            val videoId = if (s.routes.any { it.id == "collection" && it.active }) commentTargetId(s) else s.id
+            runCatching { c.interact(InteractRequest(s.source, videoId, action, target, authorIdOf(s))) }
                 .onSuccess { a ->
                     if (playback.session?.sessionId == s.sessionId) playback.updateActions(a)
                     detail?.load?.valueOrNull?.let { det ->
@@ -2142,6 +2302,7 @@ class AppViewModel internal constructor(
         InteractAction.FOLLOW -> if (a.followed) "已关注" else "已取消关注"
         InteractAction.COIN -> "已投币"
         InteractAction.TRIPLE -> "三连成功"
+        InteractAction.DISLIKE -> "已标记不感兴趣"
     }
 
     // --- live ---
@@ -2317,8 +2478,13 @@ class AppViewModel internal constructor(
 
     private fun edit(next: SearchUi) {
         val typed = next.text != search.text
-        search = next
-        if (typed) loadSuggest()
+        if (!typed) {
+            search = next
+            return
+        }
+        searchJob?.cancel()
+        search = next.copy(submission = null)
+        loadSuggest()
     }
 
     private var suggestJob: Job? = null
@@ -2348,30 +2514,35 @@ class AppViewModel internal constructor(
     }
 
     fun retrySearch() {
-        search.submission?.let { runSearch(it.copy(load = Load.Loading)) }
+        search.submission?.let { runSearch(SearchSubmission(it.query, it.mode)) }
     }
 
     private fun runSearch(submission: SearchSubmission) {
         val c = client ?: return
+        val current = search.submission
+        if (current?.load == Load.Loading && current.query == submission.query && current.mode == submission.mode) return
+        suggestJob?.cancel()
         searchJob?.cancel()
         search = search.copy(submission = submission)
         searchJob = viewModelScope.launch {
             val result = runCatching { c.search(submission.query, submission.mode) }
             ensureActive()
             val load = result.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) })
-            search = search.copy(submission = submission.copy(load = load))
-            loadSuggest()
+            val recent = (listOf(submission.query) + search.suggest.recent).distinct().take(20)
+            search = search.copy(submission = submission.copy(load = load), suggest = search.suggest.copy(recent = recent))
         }
     }
 
     /** Appends the next page for a search section using its [SearchSection.nextCursor]. */
-    fun loadMoreSearch(section: SearchSection) {
+    fun loadMoreSearch(section: SearchSection, retry: Boolean = false) {
         val c = client ?: return
         val sub = search.submission ?: return
         val ready = sub.load.valueOrNull ?: return
         val key = section.sectionKey
         val latest = ready.sections.firstOrNull { it.sectionKey == key } ?: return
-        if (latest.nextCursor.isEmpty() || key in sub.loadingMoreKeys) return
+        if (latest.nextCursor.isEmpty() || latest.nextCursor != section.nextCursor || key in sub.loadingMoreKeys) return
+        if (latest.error.isNotEmpty() && !retry) return
+        val owner = searchJob
         search = search.copy(submission = sub.copy(loadingMoreKeys = sub.loadingMoreKeys + key))
         val query = sub.query
         val mode = sub.mode
@@ -2379,21 +2550,17 @@ class AppViewModel internal constructor(
         viewModelScope.launch {
             val result = runCatching { c.search(query, latest.source, cursor) }
             val curSub = search.submission ?: return@launch
-            if (curSub.query != query || curSub.mode != mode) return@launch
+            if (owner !== searchJob || curSub.query != query || curSub.mode != mode) return@launch
             val curReady = curSub.load.valueOrNull
             val nextKeys = curSub.loadingMoreKeys - key
             if (curReady == null) {
                 search = search.copy(submission = curSub.copy(loadingMoreKeys = nextKeys))
                 return@launch
             }
-            val nextSection = result.getOrNull()?.sections?.let { secs ->
-                secs.firstOrNull { it.sectionKey == key } ?: secs.firstOrNull()
-            }
-            if (nextSection == null) {
-                result.exceptionOrNull()?.let(::showError)
-                search = search.copy(submission = curSub.copy(loadingMoreKeys = nextKeys))
-                return@launch
-            }
+            val sections = result.getOrNull()?.sections.orEmpty()
+            val nextSection = sections.firstOrNull { it.sectionKey == key }
+                ?: sections.singleOrNull()?.takeIf { it.source == latest.source && (it.error.isNotEmpty() || latest.kind.isEmpty()) }
+                ?: latest.copy(items = emptyList(), error = result.exceptionOrNull()?.let { errorOf(it).message } ?: "未收到下一页，请重试", errorCode = "")
             val merged = curReady.mergeSectionPage(key, nextSection)
             search = search.copy(submission = curSub.copy(load = Load.Ready(merged), loadingMoreKeys = nextKeys))
             val qKey = searchQueueFeedKey(query, key)
@@ -2660,13 +2827,13 @@ class AppViewModel internal constructor(
 
     fun accountName(m: Mode = mode): String = auth.modes[m.id]?.account.orEmpty()
 
-    fun startLogin(m: Mode = mode, preferWeb: Boolean = false) {
+    fun startLogin(m: Mode = mode, preferWeb: Boolean = false, searchQuery: String? = null) {
         val c = client ?: return
         if (webLogin?.importing == true) return
         val site = if (preferWeb) WebLoginSite.forMode(m) else null
         if (site != null) {
             closeLogin()
-            webLogin = WebLoginUi(site)
+            webLogin = WebLoginUi(site, searchQuery = searchQuery)
             return
         }
         if (!modeSupportsQrLogin(m, modeInfo(m))) {

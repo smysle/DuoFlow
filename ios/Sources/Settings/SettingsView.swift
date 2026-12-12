@@ -641,6 +641,29 @@ public struct SettingsView: View {
                 )
             )
 
+            Toggle(
+                "音量均衡",
+                isOn: Binding(
+                    get: { settings.loudnessNorm },
+                    set: { value in mutateSettings { $0.loudnessNorm = value } }
+                )
+            )
+
+            Picker(
+                "默认播放倍速",
+                selection: Binding(
+                    get: { DuoPlaybackLimits.normalizeDefaultSpeed(settings.defaultSpeed) },
+                    set: { speed in
+                        let normalized = DuoPlaybackLimits.normalizeDefaultSpeed(speed)
+                        mutateSettings { $0.defaultSpeed = normalized }
+                    }
+                )
+            ) {
+                ForEach(DuoPlaybackLimits.playbackSpeeds, id: \.self) { speed in
+                    Text(DuoPlaybackLimits.formatSpeed(speed)).tag(speed)
+                }
+            }
+
             if showShortVideoSkipLive {
                 Toggle(
                     "刷短视频时跳过直播",

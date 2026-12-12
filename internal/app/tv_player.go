@@ -812,26 +812,82 @@ func (a *app) tvSwitchAltSource(tp *tvPlayer, idx int) {
 	}
 }
 
-// tvFallbackVOD tries another untried direct route on the same site, then
-// another untried 片源 from altSources (up to 4 auto-switches).
-func (a *app) tvFallbackVOD(tp *tvPlayer) bool {
-	if tp == nil || tp.remoteLib != nil {
-		return false
-	}
+func (a *app) tvSwitchFallback(tp *tvPlayer, route, ep int, resume time.Duration) {
 	if tp.triedRoutes == nil {
 		tp.triedRoutes = map[int]bool{}
 	}
 	tp.triedRoutes[tp.routeIdx] = true
-	for i, r := range tp.detail.Routes {
-		if tp.triedRoutes[i] || len(r.Episodes) == 0 || !tvbox.IsDirectMediaURL(r.Episodes[0].URL) {
+	builtIn := tp.ext == tvExtBuiltIn
+	a.tvPlayEpisodeCore(tp, route, ep, resume, false)
+	if builtIn {
+		tp.ext = tvExtBuiltIn
+	}
+	tp.status = fmt.Sprintf("当前线路不可用，正在切换 %s…", tvFirst(tp.detail.Routes[route].Flag, fmt.Sprintf("线路 %d", route+1)))
+}
+
+// Transcoded episodes can arrive in a different order, or omit a file.
+func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
+	current, ok := tp.episode()
+	if !ok {
+		return -1
+	}
+	name := tvCleanEpisodeRaw(current.Name)
+	match := -1
+	for i, ep := range eps {
+		if name == "" || !strings.EqualFold(tvCleanEpisodeRaw(ep.Name), name) {
 			continue
 		}
-		ep := tp.epIdx
-		if ep < 0 || ep >= len(r.Episodes) {
-			ep = 0
+		if match >= 0 {
+			return -1
 		}
-		a.tvPlayEpisode(i, ep, tp.resume)
-		tp.status = fmt.Sprintf("当前线路不可用，正在切换 %s…", tvFirst(r.Flag, fmt.Sprintf("线路 %d", i+1)))
+		match = i
+	}
+	if match < 0 && !tp.series() && len(eps) == 1 {
+		// A single movie may be labelled 正片 on one route and by title on the other.
+		for _, s := range []string{name, tvCleanEpisodeRaw(eps[0].Name)} {
+			if tvEpShortEpRe.MatchString(s) || tvEpSeasonEpRe.MatchString(s) || tvEpLeadNumRe.MatchString(s) {
+				return -1
+			}
+		}
+		return 0
+	}
+	return match
+}
+
+func (a *app) tvTryTranscode(tp *tvPlayer, resume time.Duration) bool {
+	if tp.live || tp.remoteLib != nil || tp.movy4K || tp.cast != nil {
+		return false
+	}
+	src, ok := tp.route()
+	original := strings.Contains(src.Flag, "原画") || strings.Contains(src.Flag, "直链") || strings.Contains(src.Flag, "直连")
+	if !ok || !original || strings.Contains(src.Flag, "转码") {
+		return false
+	}
+	for i, r := range tp.detail.Routes {
+		if tp.triedRoutes[i] || !strings.Contains(r.Flag, "转码") || !tvMatchesPanApp(r.Flag, src.Flag) {
+			continue
+		}
+		if match := tp.transcodeEpisode(r.Episodes); match >= 0 {
+			a.tvSwitchFallback(tp, i, match, resume)
+			return true
+		}
+	}
+	return false
+}
+
+// Try another direct route on the same site, then an untried 片源.
+func (a *app) tvFallbackVOD(tp *tvPlayer, resume time.Duration) bool {
+	if tp == nil || tp.remoteLib != nil {
+		return false
+	}
+	for i, r := range tp.detail.Routes {
+		if i == tp.routeIdx || tp.triedRoutes[i] || strings.Contains(r.Flag, "转码") {
+			continue
+		}
+		if tp.epIdx < 0 || tp.epIdx >= len(r.Episodes) || !tvbox.IsDirectMediaURL(r.Episodes[tp.epIdx].URL) {
+			continue
+		}
+		a.tvSwitchFallback(tp, i, tp.epIdx, resume)
 		return true
 	}
 	if len(tp.altSources) <= 1 {
@@ -1022,6 +1078,7 @@ func (a *app) tvPlayEpisode(routeIdx, epIdx int, resume time.Duration) {
 		return
 	}
 	tp := t.player
+	tp.triedRoutes = nil
 	a.tvPlayEpisodeCore(tp, routeIdx, epIdx, resume, tp.movy4K || tp.movyLoading)
 }
 
@@ -1136,15 +1193,8 @@ func (a *app) tvResolve(tp *tvPlayer) {
 				return
 			}
 			if res.Parse && !tvbox.IsDirectMediaURL(tp.streamURL()) {
-				for i, r := range tp.detail.Routes {
-					if i != tp.routeIdx && len(r.Episodes) > 0 && tvbox.IsDirectMediaURL(r.Episodes[0].URL) {
-						ep := tp.epIdx
-						if ep >= len(r.Episodes) {
-							ep = 0
-						}
-						a.tvPlayEpisode(i, ep, tp.resume)
-						return
-					}
+				if a.tvTryTranscode(tp, tp.resume) || a.tvFallbackVOD(tp, tp.resume) {
+					return
 				}
 				tp.errMsg = tvErrorText(tvbox.ErrNeedWebSniff)
 				return
@@ -1222,6 +1272,9 @@ func (a *app) tvFinishStream(tp *tvPlayer, gen int, ctx context.Context, cancel 
 			tp.status = fmt.Sprintf("线路 %d 不可用，正在切换线路 %d…", (tp.lineIdx+len(tp.channel.URLs)-1)%len(tp.channel.URLs)+1, tp.lineIdx+1)
 			return
 		}
+		if a.tvTryTranscode(tp, resume) {
+			return
+		}
 		if !tp.live && errors.Is(err, media.ErrNeedsExternalPlayer) {
 			if _, ok := a.extPlayer(); ok && tp.ext != tvExtBuiltIn {
 				tp.resume = max(0, resume)
@@ -1232,7 +1285,7 @@ func (a *app) tvFinishStream(tp *tvPlayer, gen int, ctx context.Context, cancel 
 			tp.errMsg = "内置播放器暂不支持此片源（" + reason + "），请点击「" + a.tvHandoffLabel() + "」使用外部播放器"
 			return
 		}
-		if !tp.live && a.tvFallbackVOD(tp) {
+		if !tp.live && a.tvFallbackVOD(tp, resume) {
 			return
 		}
 		tp.errMsg = "播放失败：" + tvErrorText(err)
@@ -2014,6 +2067,15 @@ func (a *app) tvWatchHeader(c *ui.Context, tp *tvPlayer) {
 }
 
 func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
+	if tp.pl.vp != nil && !tp.live && !tp.finished && !tp.loading && tp.errMsg == "" {
+		if err := tp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
+			pos := tp.currentPos()
+			if pos <= 0 {
+				pos = max(tp.lastAt, tp.startAt)
+			}
+			a.tvTryTranscode(tp, pos)
+		}
+	}
 	radius := onOff(a.theater && !tp.drawerOpen, float32(0), 10)
 	box := ui.Box(c.Key("tv-stage")).Grow(1).MinHeight(240).Clip().Radius(radius).Background(ui.RGB(0, 0, 0))
 	if nativePlayer(tp.pl.vp) {

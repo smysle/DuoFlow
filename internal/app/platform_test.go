@@ -651,22 +651,22 @@ func TestTikTokSaveFailureSurfacesErrorWithoutPlaintextFallback(t *testing.T) {
 	var mu sync.Mutex
 	webJar := []mygo.Cookie{{Name: "sessionid", Value: "wv_sess_fail", Domain: ".tiktok.com", Path: "/"}}
 	var webSetCalls int
-	oldRead, oldSet, oldDel := ttReadWebCookiesFn, ttSetWebCookieFn, ttDeleteWebCookieFn
-	ttReadWebCookiesFn = func() ([]mygo.Cookie, error) {
+	oldRead, oldSet, oldDel := overseasCookies, setOverseasCookie, deleteOverseasCookie
+	overseasCookies = func(*mygo.Session, string) ([]mygo.Cookie, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]mygo.Cookie(nil), webJar...), nil
 	}
-	ttSetWebCookieFn = func(ck mygo.Cookie) error {
+	setOverseasCookie = func(_ mygo.CookiesModule, ck mygo.Cookie) error {
 		mu.Lock()
 		defer mu.Unlock()
 		webSetCalls++
 		webJar = append(webJar, ck)
 		return nil
 	}
-	ttDeleteWebCookieFn = func(ck mygo.Cookie) error { return nil }
+	deleteOverseasCookie = func(_ mygo.CookiesModule, ck mygo.Cookie) error { return nil }
 	t.Cleanup(func() {
-		ttReadWebCookiesFn, ttSetWebCookieFn, ttDeleteWebCookieFn = oldRead, oldSet, oldDel
+		overseasCookies, setOverseasCookie, deleteOverseasCookie = oldRead, oldSet, oldDel
 	})
 
 	// 1. startTikTokLogin harvesting WebView cookies surfaces a toast on save failure.
@@ -677,6 +677,7 @@ func TestTikTokSaveFailureSurfacesErrorWithoutPlaintextFallback(t *testing.T) {
 	feed := &page{title: "For You", done: true}
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})
 	a.tt, a.mode = c, modeTikTok
+	a.ttWeb.a = a
 	a.startTikTokLogin()
 	drain(t, a, func() bool { return a.toast != "" })
 	if !strings.Contains(a.toast, "保存 Cookie 失败：") || a.signedIn || c.HasSession() {
@@ -718,13 +719,13 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 		{Name: "sessionid", Value: "logout_wv_sess", Domain: ".tiktok.com", Path: "/"},
 		{Name: "tt_chain_token", Value: "logout_chain", Domain: "www.tiktok.com", Path: "/"},
 	}
-	oldRead, oldDel := ttReadWebCookiesFn, ttDeleteWebCookieFn
-	ttReadWebCookiesFn = func() ([]mygo.Cookie, error) {
+	oldRead, oldDel := overseasCookies, deleteOverseasCookie
+	overseasCookies = func(*mygo.Session, string) ([]mygo.Cookie, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]mygo.Cookie(nil), webJar...), nil
 	}
-	ttDeleteWebCookieFn = func(target mygo.Cookie) error {
+	deleteOverseasCookie = func(_ mygo.CookiesModule, target mygo.Cookie) error {
 		mu.Lock()
 		defer mu.Unlock()
 		webJar = slices.DeleteFunc(webJar, func(ck mygo.Cookie) bool {
@@ -733,7 +734,7 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() {
-		ttReadWebCookiesFn, ttDeleteWebCookieFn = oldRead, oldDel
+		overseasCookies, deleteOverseasCookie = oldRead, oldDel
 	})
 
 	c, err := tiktok.New()
@@ -748,9 +749,7 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 	if err := c.Logout(); err != nil {
 		t.Fatalf("Logout: %v", err)
 	}
-	if err := clearTikTokWebCookiesSync(); err != nil {
-		t.Fatalf("clearTikTokWebCookiesSync: %v", err)
-	}
+	clearOverseasCookies(nil, "tiktok.com")
 	mu.Lock()
 	remaining := len(webJar)
 	mu.Unlock()
@@ -769,6 +768,7 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 	feed := &page{title: "For You", done: true}
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})
 	a.tt, a.mode = c2, modeTikTok
+	a.ttWeb.a = a
 	a.startTikTokLogin()
 	time.Sleep(50 * time.Millisecond)
 	for len(a.posted) > 0 {

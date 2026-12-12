@@ -79,6 +79,48 @@ func measureMainRoomSize(a *app, mainT *ui.Tester) (gotW, gotH float32) {
 	return gotW, gotH
 }
 
+func TestSplitCloseMainKeepsLivePlayer(t *testing.T) {
+	for _, detached := range []bool{false, true} {
+		t.Run(onOff(detached, "detached", "docked"), func(t *testing.T) {
+			env := newMyLiveTestEnv(t)
+			a, tt := env.a, env.tt
+			a.switchMode(modeLive)
+			a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "660000", "", "", "", "")
+			env.settle()
+			live := env.lastPlayer()
+			a.splitOpen()
+			a.setSideVolume(0.37, true)
+			var main *fakeLiveVideoPlayer
+			if detached {
+				main = &fakeLiveVideoPlayer{playing: true}
+				a.cur().list[0].vp = main
+				a.detachSplitWindow()
+				tt = ui.NewTester(a.splitWindowView, 1024, 640)
+			} else {
+				a.newHGService = func(hg.Config) (hg.Service, error) { return newCLIHongguoService(nil, nil), nil }
+				a.openHGStream = a.openLiveStream
+				a.hgDirect = true
+				a.switchMode(modeHongguo)
+				a.hgOpenPlayer(hg.Series{ID: "s", Title: "短剧"}, []hg.Episode{{ID: "ep", Index: 1}}, 0)
+				env.settle()
+				main = a.hg.player.pl.vp.(*fakeLiveVideoPlayer)
+			}
+			tt.Frame()
+			shot(t, tt, onOff(detached, "detached.png", "docked.png"))
+			if err := tt.Click("关闭主栏"); err != nil {
+				t.Fatal(err)
+			}
+			env.settle()
+			if a.split.on || a.split.detached || a.split.side != modeNone || a.mode != modeLive || !main.isClosed() {
+				t.Fatalf("mode=%v split=%v detached=%v side=%v main closed=%v", a.mode, a.split.on, a.split.detached, a.split.side, main.isClosed())
+			}
+			if a.ml.cells[0].pl.vp != live || !live.Playing() || !a.muted || a.volume != 0.37 || env.backend.resolveCount(livepkg.PlatformHuya, "660000") != 1 {
+				t.Fatal("promoting the side lost playback or changed its audio")
+			}
+		})
+	}
+}
+
 func TestSplitWindowPopOutMyLiveAndBrowseDouyinOrBiliFullWidth(t *testing.T) {
 	series := []hg.Series{{ID: "s-1", Title: "测试短剧", EpisodeCount: 2}}
 	episodes := []hg.Episode{{ID: "ep-1", Index: 1, Title: "第1集"}, {ID: "ep-2", Index: 2, Title: "第2集"}}

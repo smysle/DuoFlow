@@ -26,6 +26,9 @@ func validShortVideoScale(v string) bool {
 	}
 }
 
+// Keep in sync with PlaybackController.SPEEDS on Android.
+var playbackSpeeds = []float64{0.5, 0.75, 1, 1.25, 1.5, 2}
+
 // Settings are the TV's own (GET/PUT /api/v1/settings).
 type Settings struct {
 	Theme             string   `json:"theme"` // dark oled
@@ -46,6 +49,8 @@ type Settings struct {
 	OLEDBlack         bool     `json:"oledBlack"`       // pure black instead of the blurred ambience beside 9:16
 	ShortVideoScale   string   `json:"shortVideoScale"` // fit_center | fit_top | crop_zoom | stretch_fill
 	SkipIntroOutro    bool     `json:"skipIntroOutro"`
+	LoudnessNorm      bool     `json:"loudnessNorm"`
+	DefaultSpeed      float64  `json:"defaultSpeed"`
 	TikTokRegion      string   `json:"tiktokRegion"`
 	DefaultMode       Mode     `json:"defaultMode"`
 	// PreferredQuality is the definition (a qualityRank name) a Douyin or
@@ -65,8 +70,8 @@ type Settings struct {
 var defaultSettings = Settings{
 	Theme: "dark", AutoNext: true, Danmaku: true, DanmakuDensity: 1, DanmakuSize: 1,
 	DanmakuOpacity: 0.85, DanmakuArea: 0.35, Subtitles: true, SubtitleBilingual: true,
-	SubtitleSize: 1, ShortVideoScale: VideoScaleFitCenter, SkipIntroOutro: true,
-	DefaultMode: ModeTVBox, TikTokRegion: "US",
+	SubtitleSize: 1, ShortVideoScale: VideoScaleFitCenter, SkipIntroOutro: true, LoudnessNorm: true,
+	DefaultSpeed: 1, DefaultMode: ModeTVBox, TikTokRegion: "US",
 }
 
 // settingsStore keeps Settings in a file, written whole on each change.
@@ -87,6 +92,9 @@ func openSettings(path string) *settingsStore {
 	}
 	if !validShortVideoScale(st.s.ShortVideoScale) {
 		st.s.ShortVideoScale = defaultSettings.ShortVideoScale
+	}
+	if !slices.Contains(playbackSpeeds, st.s.DefaultSpeed) {
+		st.s.DefaultSpeed = defaultSettings.DefaultSpeed
 	}
 	reconcileModes(&st.s, st.all)
 	return st
@@ -194,6 +202,11 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	}
 	if _, ok := qualityRank[next.PreferredQuality]; next.PreferredQuality != "" && !ok {
 		return old, old, errBadRequest("未知分辨率：" + next.PreferredQuality)
+	}
+	if next.DefaultSpeed == 0 {
+		next.DefaultSpeed = defaultSettings.DefaultSpeed
+	} else if !slices.Contains(playbackSpeeds, next.DefaultSpeed) {
+		return old, old, errBadRequest("未知播放倍速")
 	}
 	if next.ShortVideoScale == "" {
 		next.ShortVideoScale = defaultSettings.ShortVideoScale

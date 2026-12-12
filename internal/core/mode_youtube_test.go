@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moejs"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
@@ -24,7 +26,8 @@ import (
 // the nil interface's and panic.
 type fakeYT struct {
 	yt.Service
-	ws *yt.WatchSession
+	ws      *yt.WatchSession
+	fetches atomic.Int32
 }
 
 func (f *fakeYT) HasSession() bool                                        { return false }
@@ -33,8 +36,18 @@ func (f *fakeYT) MediaClient() *http.Client                               { retu
 func (f *fakeYT) SetSigning(string, int)                                  {}
 func (f *fakeYT) Watch(context.Context, string) (*yt.WatchSession, error) { return f.ws, nil }
 func (f *fakeYT) FetchText(context.Context, string) (string, error) {
-	// A player in the shape ytFindPlayerSigner reads.
-	return "var _yt_player={};(function(g){var window=this;\nSg=function(a,b,c){a=new g.Q(a,!0);a.set(\"alr\",\"yes\");return a};})(_yt_player);", nil
+	f.fetches.Add(1)
+	// Like player_es6_tcl, this needs mutable intrinsics and ES2020 syntax.
+	return `var _yt_player={};(function(g){var window=this;
+Object.defineProperty(Symbol, "dispose", {value: Symbol.dispose ?? Symbol("dispose")});
+var slots = [];
+g.Q = function() {};
+g.Q.prototype.set = function(k,v) { this[k] = v; };
+g.Q.prototype.get = function(k) { return this[k]; };
+g.Q.prototype.sign = function() { this.n = this.n.split("").reverse().join("") + this.key; };
+Sg=function(a,b,c){c=c??document?.location.href;var key=slots[0]%10;a=new g.Q(a,!0);a.key=key;slots[0]=0;return a};
+function caller(){slots[0]=17;u=Sg("url");}
+})(_yt_player);`, nil
 }
 func (f *fakeYT) WaaGenerateIT(_ context.Context, bg, _ string) (string, int, error) {
 	if bg != "bg-snapshot" {
@@ -152,9 +165,20 @@ func TestYouTubePlayWithoutSignerAsksForCompanion(t *testing.T) {
 	}
 }
 
-// TestYouTubeSignsInTVWebView runs the signer against an app on the native
-// bridge that answers each script as the YouTube page would.
-func TestYouTubeSignsInTVWebView(t *testing.T) {
+func TestYTSolveNWithoutWebView(t *testing.T) {
+	e := &env{}
+	sign := newYTSigner(e, &fakeYT{})
+	jsURL := fakeWatch().PlayerJSURL
+	if n, err := sign.solveN(t.Context(), jsURL, "abc"); err != nil || n != "cba7" {
+		t.Fatalf("standalone solveN = %q, %v", n, err)
+	}
+	e.setOffload(&fakeCompanion{})
+	if n, err := sign.solveN(t.Context(), jsURL, "def"); err != nil || n != "fed7" {
+		t.Fatalf("after companion failure solveN = %q, %v", n, err)
+	}
+}
+
+func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 	c := startYTCore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -185,13 +209,17 @@ func TestYouTubeSignsInTVWebView(t *testing.T) {
 				mark  string
 				value any
 			}{
-				{"yt-sign:load", map[string]any{"ok": true}},
 				{"yt-sign:snap", map[string]any{"ok": true, "bgResp": "bg-snapshot", "ua": "TV"}},
 				{"yt-sign:minter", map[string]any{"ok": true}},
-				{"yt-sign:mint", map[string]any{"ok": true, "n": "SOLVED", "tok": "AQID"}},
+				{"yt-sign:mint", map[string]any{"ok": true, "tok": "AQID"}},
 			} {
 				if strings.Contains(req.Params.JS, "// "+s.mark+"\n") {
 					step, value = s.mark, s.value
+				}
+			}
+			for _, unsupported := range []string{"?.", "??", "catch {}", "__ytSolveN"} {
+				if strings.Contains(req.Params.JS, unsupported) {
+					value = map[string]any{"ok": false, "err": "unsupported in TV WebView: " + unsupported}
 				}
 			}
 			// blank: the WebView does not fetch the page, which it would without
@@ -222,12 +250,108 @@ func TestYouTubeSignsInTVWebView(t *testing.T) {
 		t.Fatal(err)
 	}
 	q, _ := url.Parse(solved)
-	if q.Query().Get("n") != "SOLVED" || q.Query().Get("x") != "1" || !bytes.Equal(po, []byte{1, 2, 3}) {
+	if q.Query().Get("n") != "GIRO7" || q.Query().Get("x") != "1" || !bytes.Equal(po, []byte{1, 2, 3}) {
 		t.Fatalf("signed %q, poToken %v", solved, po)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if got := strings.Join(steps, ","); got != "yt-sign:load,yt-sign:snap,yt-sign:minter,yt-sign:mint" {
+	if got := strings.Join(steps, ","); got != "yt-sign:snap,yt-sign:minter,yt-sign:mint" {
 		t.Fatalf("page ran %s", got)
+	}
+}
+
+func TestYTModeTrimReleasesSignerState(t *testing.T) {
+	var nilSigner *ytSigner
+	nilSigner.trim()
+	(&ytSigner{}).trim()
+
+	svc := &fakeYT{}
+	e := &env{cacheDir: t.TempDir()}
+	m := &ytMode{
+		e:        e,
+		svc:      svc,
+		sign:     newYTSigner(e, svc),
+		devCodes: map[string]string{},
+		comments: map[string]string{"vid": "tok"},
+	}
+	jsURL := fakeWatch().PlayerJSURL
+
+	if n, err := m.sign.solveN(t.Context(), jsURL, "abc"); err != nil || n != "cba7" {
+		t.Fatalf("initial solveN = %q, %v", n, err)
+	}
+	if got := svc.fetches.Load(); got != 1 {
+		t.Fatalf("initial fetch count = %d, want 1", got)
+	}
+
+	local := m.sign.local
+	local.mu.Lock()
+	local.bgCh = fakeWatch().BgChallenge
+	local.bgCfg = `{"INNERTUBE_API_KEY":"k"}`
+	local.minterExp = time.Now().Add(time.Hour)
+	if local.player.rt == nil || local.player.url != jsURL || !local.player.fn.IsObject() {
+		local.mu.Unlock()
+		t.Fatalf("unexpected player state before trim: url=%q rt=%v fn=%v", local.player.url, local.player.rt, local.player.fn)
+	}
+
+	// While local.mu is held (e.g. an active sign), Trim must not block or mutate signer state.
+	done := make(chan struct{})
+	go func() {
+		m.Trim()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		local.mu.Unlock()
+		t.Fatal("ytMode.Trim blocked while ytLocalSigner.mu was held")
+	}
+	if local.player.rt == nil || local.bgCh == nil || local.bgCfg == "" || local.minterExp.IsZero() {
+		local.mu.Unlock()
+		t.Fatalf("Trim cleared signer state while local.mu was held")
+	}
+	local.mu.Unlock()
+
+	m.mu.Lock()
+	m.comments["vid"] = "tok"
+	m.mu.Unlock()
+
+	m.Trim()
+
+	m.mu.Lock()
+	commentsLeft := len(m.comments)
+	m.mu.Unlock()
+	if commentsLeft != 0 {
+		t.Fatalf("comments not cleared: %d left", commentsLeft)
+	}
+
+	local.mu.Lock()
+	rt := local.player.rt
+	fn := local.player.fn
+	gotURL := local.player.url
+	bgCh := local.bgCh
+	bgCfg := local.bgCfg
+	minterExp := local.minterExp
+	local.mu.Unlock()
+
+	if rt != nil || fn != (moejs.Value{}) || bgCh != nil || bgCfg != "" || !minterExp.IsZero() {
+		t.Fatalf("Trim left signer state behind: rt=%v fn=%v bgCh=%v bgCfg=%q minterExp=%v", rt, fn, bgCh, bgCfg, minterExp)
+	}
+	if gotURL != jsURL {
+		t.Fatalf("Trim dropped player.url: got %q, want %q", gotURL, jsURL)
+	}
+
+	// Next solveN must cleanly recompile from the cacheDir/yt-js disk cache without re-fetching.
+	if n, err := m.sign.solveN(t.Context(), jsURL, "def"); err != nil || n != "fed7" {
+		t.Fatalf("post-Trim solveN = %q, %v", n, err)
+	}
+	if got := svc.fetches.Load(); got != 1 {
+		t.Fatalf("post-Trim fetch count = %d, want 1 (should reuse cached JS)", got)
+	}
+	local.mu.Lock()
+	reloadedRT := local.player.rt
+	reloadedURL := local.player.url
+	local.mu.Unlock()
+	if reloadedRT == nil || reloadedURL != jsURL {
+		t.Fatalf("post-Trim player not reloaded: url=%q rt=%v", reloadedURL, reloadedRT)
 	}
 }

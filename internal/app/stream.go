@@ -109,10 +109,17 @@ func (p *streamPlayer) Err() error {
 	if p.err != nil {
 		return p.err
 	}
-	if p.engine != nil {
+	if p.engine == nil {
+		return nil
+	}
+	if p.live == nil {
 		return p.engine.Err()
 	}
-	return nil
+	_, err := p.live.Frame()
+	if err == io.EOF {
+		return nil // engine playback handles the end separately
+	}
+	return err
 }
 func (p *streamPlayer) Size() (int, int) {
 	if p.engine != nil {
@@ -225,15 +232,23 @@ func (p *streamPlayer) audioOnlyAdvancing() bool {
 // picture for noPictureFor: none yet, a stream stuck buffering, or a video
 // with sound that stands still. MyGo
 // learns both only as it draws the player, so watch runs as video does.
-func (p *streamPlayer) watch(now time.Time) {
-	e := p.engine
+func (p *streamPlayer) watch(c *ui.Context) {
+	e, now := p.engine, c.Now()
 	// MyGo holds a muted video still while it is out of sight or the
 	// desktop asks for less motion, so only one with sound must move on.
-	ready, buffering, mustAdvance, pos := e.Ready(), e.Buffering(), e.Playing() && !e.Muted(), e.Position()
+	ready, buffering, playing, pos := e.Ready(), e.Buffering(), e.Playing(), e.Position()
+	mustAdvance := playing && !e.Muted()
 	if media.VideoDiag() {
 		p.diag(now, ready, buffering, mustAdvance, pos)
 	}
 	p.watchState(now, ready, buffering, mustAdvance, pos, e.PictureCount())
+	if !p.paused {
+		if ready && !playing && !e.Ended() && e.Err() == nil {
+			c.After(time.Second / 30) // No MF wakeups while the picture waits for sound.
+		} else {
+			c.After(500 * time.Millisecond)
+		}
+	}
 }
 
 // diag logs, for MYDOUYIN_VIDEO_DIAG, the picture becoming ready and each
@@ -364,10 +379,7 @@ func video(c *ui.Context, p videoPlayer) ui.Element {
 		if s.engine != nil {
 			s.syncEngine()
 			element := ui.Video(c, s.engine)
-			s.watch(c.Now())
-			if !s.paused {
-				c.After(500 * time.Millisecond) // MF can stop waking the window on a stall.
-			}
+			s.watch(c)
 			return element
 		}
 		s.update()

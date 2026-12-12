@@ -85,7 +85,7 @@ class DouyinSearchAndCreatorTest {
 
     @Test
     fun searchGridColumnsAndRowEndDetectionScaleForTabletAndTv() {
-        assertTrue(searchGridColumns(420.dp, isTv = false, aspect = Aspect.VERTICAL) >= 3)
+        assertEquals(2, searchGridColumns(420.dp, isTv = false, aspect = Aspect.VERTICAL))
         assertTrue(searchGridColumns(900.dp, isTv = false, aspect = Aspect.VERTICAL) >= 6)
         assertEquals(4, searchGridColumns(500.dp, isTv = true, aspect = Aspect.VERTICAL))
         assertFalse(nearRowEnd(4, 10))

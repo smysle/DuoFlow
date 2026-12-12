@@ -926,7 +926,7 @@ public struct LongPlayerStage: View {
             }
 
             if !isLive {
-                bottomHUDTextButton(String(format: "%.2g×", controller.playbackRate), monospaced: true) {
+                bottomHUDTextButton(DuoPlaybackLimits.formatSpeed(controller.playbackRate), monospaced: true) {
                     activeSheet = .speed
                 }
             }
@@ -1029,7 +1029,7 @@ public struct LongPlayerStage: View {
                                 Button {
                                     activeSheet = .speed
                                 } label: {
-                                    Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                                    Label(DuoPlaybackLimits.formatSpeed(controller.playbackRate), systemImage: "speedometer")
                                 }
                                 .buttonStyle(DuoPillButtonStyle(accent: accent))
                             }
@@ -1374,7 +1374,7 @@ public struct LongPlayerStage: View {
                             Button {
                                 activeSheet = .speed
                             } label: {
-                                Label(String(format: "%.2g×", controller.playbackRate), systemImage: "speedometer")
+                                Label(DuoPlaybackLimits.formatSpeed(controller.playbackRate), systemImage: "speedometer")
                             }
                             .buttonStyle(DuoPillButtonStyle(accent: accent))
                         }
@@ -1603,9 +1603,15 @@ public struct LongPlayerStage: View {
     }
 
     private var routesAndQualityPanel: some View {
-        ScrollView {
+        let routes = controller.session?.routes ?? []
+        let qualities = controller.session?.qualities ?? []
+        let subs = controller.session?.subtitles ?? []
+        let hasUpperSections = !routes.isEmpty || !qualities.isEmpty || !subs.isEmpty
+        let hasSectionsBeforeExternal = hasUpperSections || !isLive
+
+        return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let routes = controller.session?.routes, !routes.isEmpty {
+                if !routes.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("播放线路")
                             .font(.subheadline.weight(.semibold))
@@ -1623,7 +1629,7 @@ public struct LongPlayerStage: View {
                     }
                 }
 
-                if let qualities = controller.session?.qualities, !qualities.isEmpty {
+                if !qualities.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("清晰度")
                             .font(.subheadline.weight(.semibold))
@@ -1641,11 +1647,26 @@ public struct LongPlayerStage: View {
                     }
                 }
 
-                if let subs = controller.session?.subtitles, !subs.isEmpty {
+                if !subs.isEmpty {
                     subtitleSettingsContent(tracks: subs)
                 }
 
+                if !isLive {
+                    if hasUpperSections {
+                        Divider().overlay(DuoTheme.stroke)
+                    }
+                    PlayerLoudnessToggle(
+                        isOn: effectiveSettings.loudnessNorm,
+                        accent: accent
+                    ) { newVal in
+                        settingsActions.immediate { $0.loudnessNorm = newVal }
+                    }
+                }
+
                 if controller.needsExternalPlayer || !(controller.session?.streamUrl.isEmpty ?? true) {
+                    if hasSectionsBeforeExternal {
+                        Divider().overlay(DuoTheme.stroke)
+                    }
                     VStack(alignment: .leading, spacing: 8) {
                         Text("外部播放器")
                             .font(.subheadline.weight(.semibold))
@@ -1735,27 +1756,44 @@ public struct LongPlayerStage: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(DuoTheme.textSecondary)
 
-                Toggle("铺满画面（裁剪黑边）", isOn: $useAspectFill)
-                    .tint(accent)
+                Toggle(isOn: $useAspectFill) {
+                    Text("铺满画面（裁剪黑边）")
+                        .font(.subheadline)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                }
+                .tint(accent)
 
                 if !isLive {
                     Toggle(
-                        "自动跳过片头片尾",
                         isOn: Binding(
                             get: { effectiveSettings.skipIntroOutro },
                             set: { val in settingsActions.immediate { $0.skipIntroOutro = val } }
                         )
-                    )
+                    ) {
+                        Text("自动跳过片头片尾")
+                            .font(.subheadline)
+                            .foregroundStyle(DuoTheme.textPrimary)
+                    }
                     .tint(accent)
 
                     Toggle(
-                        "播完自动连播下一集",
                         isOn: Binding(
                             get: { effectiveSettings.autoNext },
                             set: { val in settingsActions.immediate { $0.autoNext = val } }
                         )
-                    )
+                    ) {
+                        Text("播完自动连播下一集")
+                            .font(.subheadline)
+                            .foregroundStyle(DuoTheme.textPrimary)
+                    }
                     .tint(accent)
+
+                    PlayerLoudnessToggle(
+                        isOn: effectiveSettings.loudnessNorm,
+                        accent: accent
+                    ) { newVal in
+                        settingsActions.immediate { $0.loudnessNorm = newVal }
+                    }
                 }
             }
 
@@ -1798,6 +1836,15 @@ public struct LongPlayerStage: View {
                     ) { rate in
                         controller.setRate(rate)
                         activeSheet = nil
+                    }
+                    if !isLive {
+                        Divider().overlay(DuoTheme.stroke)
+                        PlayerLoudnessToggle(
+                            isOn: effectiveSettings.loudnessNorm,
+                            accent: accent
+                        ) { newVal in
+                            settingsActions.immediate { $0.loudnessNorm = newVal }
+                        }
                     }
                 }
             case .quality:

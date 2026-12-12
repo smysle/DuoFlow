@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -531,6 +532,62 @@ func TestFQProgressSyncIncrementalUploadDedupCooldownAndClose(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if countUploads() != beforeCustom {
 		t.Fatalf("custom source fired cloud progress upload: %d -> %d", beforeCustom, countUploads())
+	}
+}
+
+func TestFQProgressSyncMobileBook(t *testing.T) {
+	const book = "7300000000000000584"
+	const old = "7300000000000003352"
+	const mobile = "7300000000000003439"
+	now := time.Now().Truncate(time.Second)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reader/" + old, "/reader/" + mobile:
+			id := strings.TrimPrefix(r.URL.Path, "/reader/")
+			order, _ := strconv.Atoi(id[len(id)-4:])
+			fmt.Fprint(w, fqReaderHTMLChapter(book, id, "跨端阅读", "作者", fmt.Sprintf("第%d章", order), "", "", makeFQParagraphs(20, "正文"), map[string]any{"order": order}))
+		case "/reading/bookapi/read_history/list/v:version/":
+			fmt.Fprintf(w, `{"code":0,"data":{"data_list":[{"book_id":"%s","item_id":"%s","read_timestamp_ms":%d}]}}`, book, old, now.Add(-16*time.Hour).UnixMilli())
+		case "/api/reader/book/progress":
+			if r.URL.Query().Get("book_id") != book || r.Header.Get("Cookie") == "" {
+				t.Error("missing book or session")
+			}
+			calls.Add(1)
+			fmt.Fprintf(w, `{"code":0,"data":{"item_id":%s,"read_timestamp":%d}}`, mobile, now.Add(-time.Minute).Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a, tt := newFQTestApp(t, srv)
+	tt.SetSize(960, 640)
+	f := a.ensureFQ()
+	if _, err := f.svc.SetAuthCookieString("sessionid=test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.SetProgress(fq.ShelfItem{SourceID: fq.BuiltinSourceID, BookID: book, LastItemID: old, LastOrder: 3352, LocalReadAt: now.Add(-16 * time.Hour), LastReadAt: now.Add(-16 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	f.reloadLocal()
+	f.shelfSync.lastAuthKey = fqAuthSessionKey(f.authStatus)
+	f.shelfSync.lastSyncAt, f.shelfSync.lastAttemptAt = now, now
+	a.switchMode(modeFanqie)
+	a.fqOpenChapter(fq.BuiltinSourceID, book, old, 3352)
+	waitFQ(t, a, tt, func() bool { return f.reader.chapter != nil && !f.progressSync.fetching }, "open after shelf sync")
+	if calls.Load() != 1 || f.reader.itemID != mobile {
+		t.Fatalf("book requests=%d chapter=%s, want one request and mobile chapter", calls.Load(), f.reader.itemID)
+	}
+	if err := tt.Click("排版"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("同步进度"); err != nil {
+		t.Fatal(err)
+	}
+	waitFQ(t, a, tt, func() bool { return !f.progressSync.fetching }, "manual sync")
+	if calls.Load() != 2 || f.reader.itemID != mobile {
+		t.Fatalf("manual requests=%d chapter=%s", calls.Load(), f.reader.itemID)
 	}
 }
 

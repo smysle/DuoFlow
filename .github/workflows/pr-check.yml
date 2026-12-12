@@ -73,12 +73,21 @@ jobs:
 
           sections = {}
           current = None
+          fence = None
           for line in body.splitlines():
-              m = re.match(r"^##\s+(.+?)\s*$", line)
-              if m:
-                  current = m.group(1)
-                  sections.setdefault(current, [])
-              elif current is not None:
+              fm = re.match(r"^\s*(`{3,}|~{3,})", line)
+              if fm:
+                  if fence is None:
+                      fence = fm.group(1)
+                  elif fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence):
+                      fence = None
+              if fence is None:
+                  m = re.match(r"^##\s+(.+?)\s*$", line)
+                  if m:
+                      current = m.group(1)
+                      sections.setdefault(current, [])
+                      continue
+              if current is not None:
                   sections[current].append(line)
 
           required = [

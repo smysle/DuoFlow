@@ -10,13 +10,15 @@ public enum AppBootState: Equatable {
 }
 
 public enum LoginSheetRequest: Identifiable, Equatable {
-    case web(WebLoginSite)
+    case web(WebLoginSite, searchQuery: String? = nil)
     case qr(mode: CoreMode, label: String)
     case cookie(mode: CoreMode, label: String)
 
     public var id: String {
         switch self {
-        case .web(let site): return "web-\(site.mode.id)"
+        case .web(let site, let searchQuery):
+            let trimmed = searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "web-\(site.mode.id)" : "web-\(site.mode.id)-\(trimmed)"
         case .qr(let mode, _): return "qr-\(mode.id)"
         case .cookie(let mode, _): return "cookie-\(mode.id)"
         }
@@ -119,10 +121,12 @@ public final class AppStore: ObservableObject {
     private var hasBootstrapped = false
     private let hasSavedLastMode: Bool
     private var userSelectedModeSinceLaunch = false
+    private var pendingDouyinDislikeIDs: Set<String> = []
 
     private static let lastModeKey = "duoflow.ios.lastMode"
     private static let groupMemoryKey = "duoflow.ios.groupMemory"
     private static let hongguoCloudSyncCooldownSec: TimeInterval = 45
+    private static let douyinRecommendChannels: [String] = ["recommend", "picks"]
 
     public init() {
         let defaults = UserDefaults.standard
@@ -133,6 +137,15 @@ public final class AppStore: ObservableObject {
             hasSavedLastMode = false
         }
         groupMemory = ModeGroupMemory.decode(defaults.string(forKey: Self.groupMemoryKey))
+        feedCache.shouldExcludeCard = { [weak self] mode, channelId, card in
+            guard let self,
+                  mode == .douyin,
+                  Self.douyinRecommendChannels.contains(channelId),
+                  card.source == .douyin else {
+                return false
+            }
+            return self.pendingDouyinDislikeIDs.contains(card.id)
+        }
     }
 
     public var effectiveWebViewProxy: String {
@@ -674,10 +687,7 @@ public final class AppStore: ObservableObject {
         }
 
         let startSec: Double? = card.progressSec > 0 ? Double(card.progressSec) : nil
-        let normalizedPaginationChannelId: String? = paginationChannelId.flatMap {
-            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
+        let normalizedPaginationChannelId = Self.normalizedNonEmpty(paginationChannelId)
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
 
         // Reader (Fanqie novels): always open Detail unless jumping directly to chapter.
@@ -710,11 +720,18 @@ public final class AppStore: ObservableObject {
             return .longPlayer(card: card, initialRequest: req, queue: liveQueue, startAtSec: nil)
         }
 
+        // Douyin collected mixes (`mix:...`) and Bilibili collections/subscribed folders (`ugc_season:...` / `fav_folder:...`)
+        // always open Detail so users can browse episodes and launch continuous collection playback.
+        if card.isCollection {
+            return .detail(card)
+        }
+
         // Douyin & TikTok non-live videos (including landscape Douyin clips): stay in ShortFeedStage.
         if card.source == .douyin || card.source == .tiktok {
             let filtered = queue.filter {
                 $0.source == card.source
                     && !$0.isLive
+                    && !$0.isCollection
                     && !$0.isReservationOnly
                     && !$0.isFolder
                     && !$0.isUserCard
@@ -790,6 +807,7 @@ public final class AppStore: ObservableObject {
                 $0.source == card.source
                     && $0.isVertical
                     && !$0.isLive
+                    && !$0.isCollection
                     && !$0.isReservationOnly
                     && !$0.isFolder
                     && !$0.isUserCard
@@ -853,10 +871,7 @@ public final class AppStore: ObservableObject {
         } else {
             resolvedIdx = min(max(0, startIndex), filtered.count - 1)
         }
-        let normalizedChannelId: String? = paginationChannelId.flatMap {
-            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
+        let normalizedChannelId = Self.normalizedNonEmpty(paginationChannelId)
         pushDestination(
             .shortFeed(
                 cards: filtered,
@@ -969,16 +984,19 @@ public final class AppStore: ObservableObject {
             resolvedIdx = savedCards.isEmpty ? 0 : min(max(0, savedStartIndex), savedCards.count - 1)
         }
 
-        // Preserve `initialRequest == nil` and scoped `paginationChannelId` on multi-card feeds so
-        // `onLoadMoreCards` and `ShortFeedStage.shouldAllowFeedPagination` remain enabled after PiP restore.
-        let restoredReq: PlayRequest? = (savedRequest == nil && restoredCards.count > 1)
+        // Preserve `initialRequest == nil` and scoped `paginationChannelId` on multi-card feeds
+        // (and single-card Douyin recommend/picks feeds) so `onLoadMoreCards` remains enabled after PiP restore.
+        let trimmedChannel = normalizedNonEmpty(paginationChannelId)
+        let isSingleCardDouyinRecommend = restoredCards.count == 1
+            && restoredCards.first?.source == .douyin
+            && (restoredCards.first?.totalEpisodes ?? 0) <= 1
+            && (trimmedChannel == "recommend" || trimmedChannel == "picks")
+        let canPreservePagination = savedRequest == nil && (restoredCards.count > 1 || isSingleCardDouyinRecommend)
+        let restoredReq: PlayRequest? = canPreservePagination
             ? nil
             : (lastRequest ?? savedRequest)
-        let restoredPaginationChannelId: String? = (restoredReq == nil && restoredCards.count > 1)
-            ? paginationChannelId.flatMap {
-                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : trimmed
-            }
+        let restoredPaginationChannelId: String? = canPreservePagination
+            ? trimmedChannel
             : nil
 
         return .shortFeed(
@@ -1058,12 +1076,273 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - Douyin Dislike & Short-Feed Recommendation Refresh
+
+    public func canShowDouyinDislike(channelId: String?) -> Bool {
+        let normalized = (channelId ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if normalized == "recommend"
+            || normalized == "douyin/recommend"
+            || normalized == "picks"
+            || normalized == "douyin/picks" {
+            return true
+        }
+        if activeTab == .history {
+            return false
+        }
+        if normalized == "mine"
+            || normalized == "douyin/mine"
+            || normalized == "history"
+            || normalized == "douyin/history" {
+            return false
+        }
+        return true
+    }
+
+    public func dislikeDouyinCard(_ card: MediaCard) async -> Bool {
+        guard let client else { return false }
+        return await dislikeDouyinCard(card, client: client)
+    }
+
+    internal func dislikeDouyinCard(_ card: MediaCard, client: any CoreClientProtocol) async -> Bool {
+        guard card.isDouyinDislikeEligible else {
+            return false
+        }
+        guard pendingDouyinDislikeIDs.insert(card.id).inserted else {
+            return false
+        }
+        defer {
+            pendingDouyinDislikeIDs.remove(card.id)
+        }
+
+        var snapshots: [(channelId: String, original: CachedFeedState, updated: CachedFeedState)] = []
+        for channelId in Self.douyinRecommendChannels {
+            if let snap = feedCache.removeItemsWithSnapshot(
+                mode: .douyin,
+                channelId: channelId,
+                where: { $0.id == card.id }
+            ) {
+                snapshots.append((channelId: channelId, original: snap.original, updated: snap.updated))
+            }
+        }
+
+        do {
+            let request = InteractRequest(
+                source: .douyin,
+                id: card.id,
+                action: .dislike,
+                on: true,
+                authorId: card.authorId
+            )
+            _ = try await client.interact(request)
+            pruneDislikedDouyinCardFromDestinations(id: card.id)
+            showToast("已标记不感兴趣")
+            return true
+        } catch {
+            for snap in snapshots {
+                feedCache.restoreFeedStateIfUnchanged(
+                    mode: .douyin,
+                    channelId: snap.channelId,
+                    expectedCurrent: snap.updated,
+                    restore: snap.original
+                )
+            }
+            if !isCancellationError(error) {
+                showToast(browseErrorDetail(from: error).message)
+            }
+            return false
+        }
+    }
+
+    private static func pruningDouyinCard(
+        id cardId: String,
+        from destination: AppDestination
+    ) -> (destination: AppDestination, isEmptyShortFeed: Bool)? {
+        guard case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId) = destination else {
+            return nil
+        }
+        let matchesInitial = initialRequest?.source == .douyin && initialRequest?.id == cardId
+        let matchesCard = cards.contains { $0.source == .douyin && $0.id == cardId }
+        guard matchesCard || matchesInitial else {
+            return nil
+        }
+
+        let remaining = cards.filter { !($0.source == .douyin && $0.id == cardId) }
+        let nextInitialRequest: PlayRequest? = matchesInitial ? nil : initialRequest
+        let nextStartAtSec: Double? = matchesInitial ? nil : startAtSec
+        let nextStartIndex: Int
+        if remaining.isEmpty {
+            nextStartIndex = 0
+        } else {
+            let clampedOld = min(max(0, startIndex), cards.count)
+            let removedBefore = cards.prefix(clampedOld).filter { $0.source == .douyin && $0.id == cardId }.count
+            nextStartIndex = min(max(0, clampedOld - removedBefore), remaining.count - 1)
+        }
+        return (
+            .shortFeed(
+                cards: remaining,
+                startIndex: nextStartIndex,
+                initialRequest: nextInitialRequest,
+                startAtSec: nextStartAtSec,
+                paginationChannelId: paginationChannelId
+            ),
+            remaining.isEmpty
+        )
+    }
+
+    private func pruneDislikedDouyinCardFromDestinations(id cardId: String) {
+        if let pruned = Self.pruningDouyinCard(id: cardId, from: destination) {
+            destination = pruned.destination
+        }
+        if let saved = suspendedPiPDestination,
+           let pruned = Self.pruningDouyinCard(id: cardId, from: saved) {
+            suspendedPiPDestination = pruned.isEmptyShortFeed ? nil : pruned.destination
+        }
+        if !destinationStack.isEmpty {
+            var nextStack: [AppDestination] = []
+            nextStack.reserveCapacity(destinationStack.count)
+            for entry in destinationStack {
+                if let pruned = Self.pruningDouyinCard(id: cardId, from: entry) {
+                    if !pruned.isEmptyShortFeed {
+                        nextStack.append(pruned.destination)
+                    }
+                } else {
+                    nextStack.append(entry)
+                }
+            }
+            destinationStack = nextStack
+        }
+    }
+
+    public func loadMoreForShortFeed(mode: CoreMode, channelId: String) async -> [MediaCard] {
+        guard let client else { return [] }
+        return await loadMoreForShortFeed(mode: mode, channelId: channelId, client: client)
+    }
+
+    internal func loadMoreForShortFeed(
+        mode: CoreMode,
+        channelId: String,
+        client: any CoreClientProtocol
+    ) async -> [MediaCard] {
+        let startTransitionID = destinationTransitionID
+        let fetched = await feedCache.loadMoreForShortFeed(mode: mode, channelId: channelId, client: client)
+        guard !Task.isCancelled,
+              !fetched.isEmpty,
+              destinationTransitionID == startTransitionID,
+              case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId) = destination,
+              paginationChannelId == channelId
+        else {
+            return fetched
+        }
+        var existingKeys = Set(cards.map { "\($0.source.id)::\($0.id)" })
+        var merged = cards
+        for card in fetched {
+            if card.source == .douyin && pendingDouyinDislikeIDs.contains(card.id) {
+                continue
+            }
+            let key = "\(card.source.id)::\(card.id)"
+            if existingKeys.insert(key).inserted {
+                merged.append(card)
+            }
+        }
+        if merged.count != cards.count {
+            destination = .shortFeed(
+                cards: merged,
+                startIndex: startIndex,
+                initialRequest: initialRequest,
+                startAtSec: startAtSec,
+                paginationChannelId: paginationChannelId
+            )
+        }
+        return fetched
+    }
+
+    public func refreshDouyinRecommendForShortFeed(channelId: String?) async -> [MediaCard]? {
+        guard let client else { return nil }
+        return await refreshDouyinRecommendForShortFeed(channelId: channelId, client: client)
+    }
+
+    internal func refreshDouyinRecommendForShortFeed(
+        channelId: String?,
+        client: any CoreClientProtocol
+    ) async -> [MediaCard]? {
+        let resolvedChannel = Self.resolveDouyinRecommendChannel(channelId)
+        let filter = feedCache.feedState(mode: .douyin, channelId: resolvedChannel).filter
+        let startTransitionID = destinationTransitionID
+        let startFeedToken = feedCache.feedInvalidationToken(for: .douyin, channelId: resolvedChannel)
+        do {
+            var page = try await client.feed(mode: .douyin, channel: resolvedChannel, cursor: "", filter: filter)
+            guard !Task.isCancelled,
+                  destinationTransitionID == startTransitionID,
+                  case .shortFeed = destination,
+                  feedCache.feedInvalidationToken(for: .douyin, channelId: resolvedChannel) == startFeedToken,
+                  feedCache.feedState(mode: .douyin, channelId: resolvedChannel).filter == filter else {
+                return nil
+            }
+            if !pendingDouyinDislikeIDs.isEmpty {
+                let pending = pendingDouyinDislikeIDs
+                page.items.removeAll { pending.contains($0.id) }
+                for idx in page.shelves.indices {
+                    page.shelves[idx].items.removeAll { pending.contains($0.id) }
+                }
+            }
+            let rawItems = page.items.isEmpty ? page.shelves.flatMap(\.items) : page.items
+            let playableCards = FeedCacheStore.filterShortFeedCards(rawItems).filter {
+                $0.source == .douyin && $0.totalEpisodes <= 1
+            }
+            if !playableCards.isEmpty {
+                feedCache.replaceFeedPage(
+                    mode: .douyin,
+                    channelId: resolvedChannel,
+                    page: page,
+                    filter: filter
+                )
+                // Update destination in place without bumping `destinationTransitionID` so
+                // the mounted `ShortFeedStage` keeps its live `@State` while receiving fresh
+                // pagination channel, dislike eligibility, and PiP restore metadata.
+                destination = .shortFeed(
+                    cards: playableCards,
+                    startIndex: 0,
+                    initialRequest: nil,
+                    startAtSec: nil,
+                    paginationChannelId: resolvedChannel
+                )
+            }
+            return playableCards
+        } catch {
+            if !isCancellationError(error),
+               destinationTransitionID == startTransitionID,
+               case .shortFeed = destination,
+               feedCache.feedInvalidationToken(for: .douyin, channelId: resolvedChannel) == startFeedToken,
+               feedCache.feedState(mode: .douyin, channelId: resolvedChannel).filter == filter {
+                showToast(browseErrorDetail(from: error).message)
+            }
+            return nil
+        }
+    }
+
+    internal static func resolveDouyinRecommendChannel(_ channelId: String?) -> String {
+        let normalized = (channelId ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if normalized == "picks" || normalized == "douyin/picks" {
+            return "picks"
+        }
+        return "recommend"
+    }
+
     // MARK: - Login Sheets
 
-    public func openPreferredLogin(for mode: CoreMode) {
-        if activeDynamicPost != nil {
-            activeDynamicPost = nil
+    private static func normalizedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
         }
+        return trimmed
+    }
+
+    public func openPreferredLogin(for mode: CoreMode, searchQuery: String? = nil) {
+        let effectiveQuery = Self.normalizedNonEmpty(searchQuery)
         let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
         let status = authStatus.modes[mode.id]
 
@@ -1075,7 +1354,7 @@ public final class AppStore: ObservableObject {
             return
         }
         if let webSite = WebLoginSite.site(for: mode) {
-            loginSheet = .web(webSite)
+            loginSheet = .web(webSite, searchQuery: effectiveQuery)
             return
         }
         if status?.canQr == true {
@@ -1085,21 +1364,16 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    public func openWebLogin(for mode: CoreMode) {
-        if activeDynamicPost != nil {
-            activeDynamicPost = nil
-        }
+    public func openWebLogin(for mode: CoreMode, searchQuery: String? = nil) {
+        let effectiveQuery = Self.normalizedNonEmpty(searchQuery)
         if let webSite = WebLoginSite.site(for: mode) {
-            loginSheet = .web(webSite)
+            loginSheet = .web(webSite, searchQuery: effectiveQuery)
         } else {
-            openPreferredLogin(for: mode)
+            openPreferredLogin(for: mode, searchQuery: effectiveQuery)
         }
     }
 
     public func openQRLogin(for mode: CoreMode) {
-        if activeDynamicPost != nil {
-            activeDynamicPost = nil
-        }
         let label = modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
         loginSheet = .qr(mode: mode, label: label)
     }

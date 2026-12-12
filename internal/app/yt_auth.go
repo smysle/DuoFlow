@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log"
 	"net/url"
 	"os/exec"
 	"runtime"
@@ -399,8 +400,12 @@ func (a *app) ytAccountDialog(c *ui.Context) {
 // ytWebSignIn is the Cookie header of the YouTube sign-in made in the verify
 // page, "" without one. The TV login cannot pass YouTube's bot check of a
 // flagged proxy exit: its token is refused by the web player (2026-11-30).
-func ytWebSignIn() string {
-	cs, err := siteCookies("youtube.com")
+func (a *app) ytWebSignIn() string {
+	s, err := a.overseasCookieSession()
+	if err != nil {
+		return ""
+	}
+	cs, err := overseasCookies(s, "youtube.com")
 	if err != nil || !slices.ContainsFunc(cs, func(k mygo.Cookie) bool {
 		return k.Name == "SAPISID" || k.Name == "__Secure-3PSID"
 	}) {
@@ -421,9 +426,10 @@ func (a *app) ytOpenVerify(yp *ytPlayer) {
 		return
 	}
 	watch := "https://www.youtube.com/watch?v=" + yp.video.ID
-	pageOpts := mygo.PageOptions{}
-	if runtime.GOOS == "darwin" {
-		pageOpts.UserAgentSuffix = safariUA
+	pageOpts, err := a.overseas.pageOptions()
+	if err != nil {
+		a.toast = "验证页打不开：" + err.Error()
+		return
 	}
 	v, err := a.win.NewWebView(mygo.WebViewOptions{
 		URL:  "https://accounts.google.com/ServiceLogin?service=youtube&hl=zh-CN&continue=" + url.QueryEscape(watch),
@@ -449,12 +455,17 @@ func (a *app) ytOpenVerify(yp *ytPlayer) {
 			if !open {
 				return
 			}
-			if !strings.HasPrefix(at, "https://www.youtube.com/") || ytWebSignIn() == "" {
+			if !strings.HasPrefix(at, "https://www.youtube.com/") || a.ytWebSignIn() == "" {
 				continue
 			}
 			a.post(func() {
 				if a.yt != y || y.verify != v {
 					return
+				}
+				if s := pageOpts.Session; s != nil {
+					if err := copyWebCookies(s, mygo.DefaultSession(), "youtube.com"); err != nil {
+						log.Printf("youtube: persist verification cookies: %v", err)
+					}
 				}
 				a.ytCloseVerify()
 				a.toast = "已登录 YouTube，正在重新载入"

@@ -904,11 +904,7 @@ func (c *Client) Related(ctx context.Context, bvid string) ([]Video, error) {
 }
 
 // PlayURL resolves a playable stream for (bvid, cid).
-//   - Logged-in sessions (or explicit qn >= 80 / DASH probe): requests DASH
-//     (fnval=4048, fourk=1) unlocking 1080P / 1080P+ / 1080P60 / 4K / HDR.
-//   - Guest sessions at default/720P quality: requests single-stream durl
-//     (fnval=1) so guests receive 720P instead of DASH's 480P guest cap, while
-//     advertising 1080P as a login-gated option in AcceptQualities.
+// Guests try unsigned DASH for HD and fall back to WBI's 720P MP4.
 func (c *Client) PlayURL(ctx context.Context, bvid string, cid int64, qn int) (Playback, error) {
 	return c.playURL(ctx, bvid, cid, qn, c.cfg.SDROnly)
 }
@@ -965,36 +961,54 @@ func (c *Client) playURL(ctx context.Context, bvid string, cid int64, qn int, sd
 }
 
 func (c *Client) playURLWithSession(ctx context.Context, bvid string, cid int64, qn int, sdrOnly bool, sess Session, loggedIn, isVIP bool) (Playback, error) {
-	wantDASH := loggedIn || qn == -1 // -1 lets tests/callers explicitly request DASH even as guest
 	reqQN := qn
 	if reqQN <= 0 {
-		if wantDASH {
-			reqQN = 120 // request highest up to 4K; server returns max authorized tier
-		} else {
-			reqQN = 64
-		}
-	}
-	fnval := "1"
-	if wantDASH {
-		fnval = "4048"
+		reqQN = 120
 	}
 	ref := "https://www.bilibili.com/video/" + bvid + "/"
 	params := map[string]string{
 		"bvid":  bvid,
 		"cid":   strconv.FormatInt(cid, 10),
 		"qn":    itoa(reqQN),
-		"fnval": fnval,
+		"fnval": "4048",
 		"fnver": "0",
 		"fourk": "1",
 		// asks for volume (measured_i, measured_tp), which is null without it
 		"voice_balance": "1",
 	}
-	cookie := c.cookieHeaderForSession(ctx, sess)
-	data, _, err := c.getAPIAtWithCookie(ctx, c.baseURL, "/x/player/wbi/playurl", params, true, ref, cookie)
-	if err != nil {
-		return Playback{}, err
+	fetch := func(path string, sign bool, cookie string) (Playback, error) {
+		data, _, err := c.getAPIAtWithCookie(ctx, c.baseURL, path, params, sign, ref, cookie)
+		if err != nil {
+			return Playback{}, err
+		}
+		return c.parsePlayURLPayload(data, bvid, cid, qn, ref, loggedIn, isVIP, sdrOnly)
 	}
-	return c.parsePlayURLPayload(data, bvid, cid, qn, ref, loggedIn, isVIP, sdrOnly)
+	var guest Playback
+	if !loggedIn && reqQN >= 64 {
+		params["try_look"] = "1"
+		params["qn"] = itoa(max(80, reqQN))
+		pb, err := fetch("/x/player/playurl", false, "")
+		if err == nil {
+			// -1 explicitly probes DASH, even on low-resolution uploads.
+			if pb.DASH != nil && (pb.Quality >= 64 || qn == -1) {
+				return pb, nil
+			}
+			guest = pb
+		}
+		delete(params, "try_look")
+	}
+	if !loggedIn {
+		if qn <= 0 {
+			reqQN = 64
+		}
+		params["qn"] = itoa(reqQN)
+		params["fnval"] = "1"
+	}
+	pb, err := fetch("/x/player/wbi/playurl", true, c.cookieHeaderForSession(ctx, sess))
+	if guest.URL != "" && ctx.Err() == nil && (err != nil || guest.Quality > pb.Quality) {
+		return guest, nil
+	}
+	return pb, err
 }
 
 // parsePlayURLPayload reads a playurl answer; sdrOnly leaves 125 HDR and 126
@@ -1119,6 +1133,35 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 		pb.Loudness = media.NewLoudnessMeta(*v.MeasuredI, peak)
 	}
 
+	usable := func(items []rawDashItem) []DASHMedia {
+		var out []DASHMedia
+		for _, it := range items {
+			if m := toDashMedia(it); len(m.URLs) > 0 && m.InitRange != "" && m.IndexRange != "" {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	var vTracks []DASHMedia
+	if payload.Dash != nil {
+		vTracks = usable(payload.Dash.Video)
+		if sdrOnly {
+			vTracks = dropHDRTracks(vTracks)
+		}
+	}
+	// accept_quality can list tiers without a stream, or omit a delivered 1080P track.
+	available := map[int]bool{}
+	for _, track := range vTracks {
+		available[track.ID] = true
+	}
+	if len(payload.Durl) > 0 && strings.TrimSpace(payload.Durl[0].URL) != "" {
+		available[payload.Quality] = true
+	}
+	for _, group := range payload.Durls {
+		if len(group.Durl) > 0 && strings.TrimSpace(group.Durl[0].URL) != "" {
+			available[group.Quality] = true
+		}
+	}
 	seenQN := map[int]bool{}
 	for i, aq := range payload.AcceptQuality {
 		if seenQN[aq] {
@@ -1135,16 +1178,19 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 		pb.AcceptQualities = append(pb.AcceptQualities, QualityOption{
 			QN:        aq,
 			Label:     label,
-			NeedLogin: !loggedIn && aq >= 80,
-			NeedVIP:   aq >= 112 && !isVIP,
+			NeedLogin: !loggedIn && aq >= 80 && !available[aq],
+			NeedVIP:   aq >= 112 && !isVIP && !available[aq],
 		})
 	}
-	// Advertise 1080P as a login-gated option for guests on 720P durl.
 	if !loggedIn && !seenQN[80] {
+		label := "高清 1080P"
+		if !available[80] {
+			label += "（登录解锁）"
+		}
 		pb.AcceptQualities = append([]QualityOption{{
 			QN:        80,
-			Label:     "高清 1080P（登录解锁）",
-			NeedLogin: true,
+			Label:     label,
+			NeedLogin: !available[80],
 		}}, pb.AcceptQualities...)
 	}
 
@@ -1178,22 +1224,9 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 	}
 
 	// Prefer DASH when present and containing valid video byte ranges.
-	if payload.Dash != nil && len(payload.Dash.Video) > 0 {
+	if len(vTracks) > 0 {
 		preferH264 := c.cfg.PreferH264 || !media.SupportsHEVCHardware()
 		allowAV1 := !c.cfg.PreferH264 && media.SupportsAV1Hardware()
-		usable := func(items []rawDashItem) []DASHMedia {
-			var out []DASHMedia
-			for _, it := range items {
-				if m := toDashMedia(it); len(m.URLs) > 0 && m.InitRange != "" && m.IndexRange != "" {
-					out = append(out, m)
-				}
-			}
-			return out
-		}
-		vTracks := usable(payload.Dash.Video)
-		if sdrOnly {
-			vTracks = dropHDRTracks(vTracks)
-		}
 		aTracks := usable(payload.Dash.Audio)
 		// Windows' muxed fMP4 bridge carries only AAC; AVPlayer plays Dolby and
 		// FLAC in the fMP4 HLS the proxy serves.

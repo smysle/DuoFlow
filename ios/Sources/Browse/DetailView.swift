@@ -205,17 +205,31 @@ public struct DetailView: View {
         ).showsSecondary
     }
 
+    private static func resolveResumeState(
+        detail: Detail,
+        episodes: [Episode],
+        isBook: Bool
+    ) -> (episode: Episode?, canResume: Bool) {
+        guard let resumeEp = episodes.first(where: { $0.index == detail.resumeEpisodeIndex }) else {
+            return (nil, false)
+        }
+        let canResume = isBook
+            ? (!detail.resumeRouteId.isEmpty || detail.resumeEpisodeIndex > 0)
+            : (detail.resumeEpisodeIndex > 0 || detail.resumePositionSec > 0)
+        return (resumeEp, canResume)
+    }
+
+    private var resumeState: (episode: Episode?, canResume: Bool) {
+        guard let detail else { return (nil, false) }
+        return Self.resolveResumeState(detail: detail, episodes: episodes, isBook: isBook)
+    }
+
     private var resumeEpisode: Episode? {
-        guard let detail else { return nil }
-        return episodes.first(where: { $0.index == detail.resumeEpisodeIndex })
+        resumeState.episode
     }
 
     private var canResume: Bool {
-        guard let detail, resumeEpisode != nil else { return false }
-        if isBook {
-            return !detail.resumeRouteId.isEmpty || detail.resumeEpisodeIndex > 0
-        }
-        return detail.resumeEpisodeIndex > 0 || detail.resumePositionSec > 0
+        resumeState.canResume
     }
 
     public var body: some View {
@@ -525,18 +539,41 @@ public struct DetailView: View {
         return parts
     }
 
-    // MARK: - Actions (Play / Resume / Collect / Follow)
+    /// Computes the primary play button and optional restart button labels for `DetailView`,
+    /// including collection binge-playback labels for Douyin mixes (`mix:...`) and Bilibili
+    /// collections / subscribed folders (`ugc_season:...` / `fav_folder:...`).
+    public static func playActionLabels(
+        detail: Detail,
+        fallbackCard: MediaCard,
+        episodes: [Episode],
+        isBook: Bool
+    ) -> (primaryTitle: String, secondaryRestartTitle: String?) {
+        let targetCard = detail.card.id.isEmpty ? fallbackCard : detail.card
+        let isCollection = (targetCard.isCollection || fallbackCard.isCollection) && episodes.count > 1
+        let resume = resolveResumeState(detail: detail, episodes: episodes, isBook: isBook)
+        let resumeEp = resume.episode
+        let canResume = resume.canResume
+        let hasResumePosition = canResume && detail.resumePositionSec > 0
+        let hasResumeEpisode = resumeEp != nil && detail.resumeEpisodeIndex > 0
 
-    private func actionButtons(detail: Detail) -> some View {
         let primaryTitle: String = {
-            if isBook && canResume, let ep = resumeEpisode {
+            if isBook && canResume, let ep = resumeEp {
                 let name = ep.title.isEmpty ? "第\(ep.index + 1)章" : ep.title
                 return "继续阅读 \(name)"
             }
             if isBook {
                 return "开始阅读"
             }
-            if canResume, let ep = resumeEpisode {
+            if isCollection {
+                if hasResumePosition, let ep = resumeEp {
+                    return "继续播放 第\(ep.index + 1)集 \(DuoFormatters.duration(detail.resumePositionSec))"
+                }
+                if hasResumeEpisode, let ep = resumeEp {
+                    return "从第\(ep.index + 1)集连播"
+                }
+                return "全部播放"
+            }
+            if canResume, let ep = resumeEp {
                 let name = ep.title.isEmpty ? "第\(ep.index + 1)集" : ep.title
                 if detail.resumePositionSec > 0 {
                     return "继续播放 \(name) \(DuoFormatters.duration(detail.resumePositionSec))"
@@ -546,6 +583,24 @@ public struct DetailView: View {
             return "立即播放"
         }()
 
+        let secondaryRestartTitle: String? = {
+            guard canResume else { return nil }
+            return isCollection ? "从头全部播放" : (isBook ? "从第一章读" : "从头播放")
+        }()
+
+        return (primaryTitle, secondaryRestartTitle)
+    }
+
+    // MARK: - Actions (Play / Resume / Collect / Follow)
+
+    private func actionButtons(detail: Detail) -> some View {
+        let labels = Self.playActionLabels(
+            detail: detail,
+            fallbackCard: card,
+            episodes: episodes,
+            isBook: isBook
+        )
+        let primaryTitle = labels.primaryTitle
         let primarySymbol = isBook ? "book.pages.fill" : "play.fill"
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -592,11 +647,11 @@ public struct DetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    if canResume && !isReservationOnly {
+                    if let restartTitle = labels.secondaryRestartTitle, !isReservationOnly {
                         Button {
                             launchEpisode(index: episodes.first?.index ?? 0, resume: false)
                         } label: {
-                            Label(isBook ? "从第一章读" : "从头播放", systemImage: "gobackward")
+                            Label(restartTitle, systemImage: "gobackward")
                         }
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
                     }

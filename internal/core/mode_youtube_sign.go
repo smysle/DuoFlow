@@ -17,20 +17,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moejs"
+
 	"douyin/internal/yt"
 )
 
-// ytSigner is how YouTube playback gets signed on the TV: its n parameter
-// solved from the player's base.js and a BotGuard WebPO token minted. The
-// paired desktop does it first (its yt_web.go), else the TV's own WebView
-// over the native bridge runs the same two scripts, else there is no way.
+// ytSigner prefers a paired desktop. On the TV, moejs runs the player and
+// the WebView supplies only the browser environment BotGuard needs.
 type ytSigner struct {
-	e   *env
-	web *ytWebSigner
+	e     *env
+	local *ytLocalSigner
 }
 
 func newYTSigner(e *env, svc yt.Service) *ytSigner {
-	return &ytSigner{e: e, web: &ytWebSigner{e: e, svc: svc}}
+	return &ytSigner{e: e, local: &ytLocalSigner{e: e, svc: svc}}
 }
 
 func errNoYTSigner() *Error {
@@ -53,7 +53,7 @@ func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []
 		}
 	}
 	if s.e.bridge.Connected() {
-		return s.web.prepare(ctx, ws)
+		return s.local.prepare(ctx, ws)
 	}
 	return "", nil, errNoYTSigner()
 }
@@ -73,7 +73,7 @@ func (s *ytSigner) mintPo(ctx context.Context, videoID string) ([]byte, error) {
 		}
 	}
 	if s.e.bridge.Connected() {
-		return s.web.mintPo(ctx, videoID)
+		return s.local.mintPo(ctx, videoID)
 	}
 	return nil, errNoYTSigner()
 }
@@ -88,34 +88,39 @@ func (s *ytSigner) solveN(ctx context.Context, jsURL, origN string) (string, err
 		if err == nil && r.SolvedN != "" {
 			return r.SolvedN, nil
 		}
-		if err == nil {
-			err = errors.New("伴侣没有解出 n 参数")
-		}
-		if !s.e.bridge.Connected() {
-			return "", err
-		}
 	}
-	if s.e.bridge.Connected() {
-		return s.web.solveN(ctx, jsURL, origN)
+	ctx, cancel := context.WithTimeout(ctx, ytSignTimeout)
+	defer cancel()
+	s.local.mu.Lock()
+	defer s.local.mu.Unlock()
+	return s.local.solveNLocked(ctx, jsURL, origN)
+}
+
+func (s *ytSigner) trim() {
+	if s == nil || s.local == nil {
+		return
 	}
-	return "", errNoYTSigner()
+	s.local.trim()
 }
 
 // ytSignPage is the origin the TV's WebView signs in, as a blank page: the
 // scripts it runs come from the core, which fetches them through its proxy.
 const ytSignPage = "https://www.youtube.com/robots.txt"
 
-// ytWebSigner runs yt_web.go's two workloads in the TV's WebView through
-// bridgeEval: base.js compiled into window.__ytSolveN, and the BotGuard
-// minter as window.__ytMintPo. The WebView keeps the page, and with it those
-// functions, between evals at the same URL; a script that finds them gone
-// says so (missing), and the signer loads them again. One sign at a time.
-type ytWebSigner struct {
+// A function belongs to the runtime that compiled it. Swap them together
+// when YouTube changes the player, independent of WebView page reloads.
+type ytNPlayer struct {
+	url string
+	rt  *moejs.Runtime
+	fn  moejs.Value
+}
+
+type ytLocalSigner struct {
 	e   *env
 	svc yt.Service
 
-	mu        sync.Mutex
-	loadedJS  string    // the base.js __ytSolveN was compiled from
+	mu        sync.Mutex // serializes runtime calls and BotGuard page updates
+	player    ytNPlayer
 	minterExp time.Time // when __ytMintPo's integrity token runs out
 	bgCh      *yt.BotGuardChallenge
 	bgCfg     string
@@ -124,13 +129,13 @@ type ytWebSigner struct {
 // errYTPageLost is a script finding the page's functions gone: reloaded.
 var errYTPageLost = errors.New("签名页面已重新载入")
 
-const ytWebSignTimeout = 45 * time.Second
+const ytSignTimeout = 45 * time.Second
 
-func (w *ytWebSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []byte, error) {
+func (w *ytLocalSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []byte, error) {
 	if ws.ServerABRURL == "" {
 		return "", nil, errors.New("缺少 SABR 流地址")
 	}
-	ctx, cancel := context.WithTimeout(ctx, ytWebSignTimeout)
+	ctx, cancel := context.WithTimeout(ctx, ytSignTimeout)
 	defer cancel()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -141,99 +146,98 @@ func (w *ytWebSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string,
 	if err != nil {
 		return "", nil, err
 	}
-	origN := u.Query().Get("n")
+	q := u.Query()
 	jsURL := ws.PlayerJSURL
 	if jsURL == "" {
-		jsURL = w.loadedJS
+		jsURL = w.player.url
 	}
-	needN := origN != "" && jsURL != ""
-	var lastErr error
-	for try := range 2 {
-		if try > 0 { // the page lost its functions or solved nothing: build them again
-			w.loadedJS, w.minterExp = "", time.Time{}
+	if origN := q.Get("n"); origN != "" && jsURL != "" {
+		n, err := w.solveNLocked(ctx, jsURL, origN)
+		if err != nil {
+			return "", nil, fmt.Errorf("解析播放参数失败：%w", err)
 		}
-		if needN {
-			if err := w.loadSignerLocked(ctx, jsURL); err != nil {
-				return "", nil, fmt.Errorf("解析播放参数失败：%w", err)
-			}
-		}
-		if err := w.attestLocked(ctx); err != nil {
-			return "", nil, fmt.Errorf("生成播放凭据失败：%w", err)
-		}
-		n, tok, err := w.solveAndMintLocked(ctx, origN, needN, ws.VideoID)
-		switch {
-		case err != nil:
-			lastErr = err
-		case needN && (n == "" || n == origN):
-			lastErr = errors.New("求解 n 参数失败")
-		default:
-			if needN {
-				q := u.Query()
-				q.Set("n", n)
-				u.RawQuery = q.Encode()
-			}
-			return u.String(), tok, nil
-		}
+		q.Set("n", n)
+		u.RawQuery = q.Encode()
 	}
-	return "", nil, lastErr
+	tok, err := w.mintPoLocked(ctx, ws.VideoID)
+	if err != nil {
+		return "", nil, fmt.Errorf("生成播放凭据失败：%w", err)
+	}
+	return u.String(), tok, nil
 }
 
-func (w *ytWebSigner) mintPo(ctx context.Context, videoID string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, ytWebSignTimeout)
+func (w *ytLocalSigner) mintPo(ctx context.Context, videoID string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, ytSignTimeout)
 	defer cancel()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.mintPoLocked(ctx, videoID)
+}
+
+// trim releases the compiled player runtime and cached BotGuard state without
+// blocking an active sign, keeping player.url for prepare's fallback.
+func (w *ytLocalSigner) trim() {
+	if w == nil || !w.mu.TryLock() {
+		return
+	}
+	defer w.mu.Unlock()
+	w.player.rt = nil
+	w.player.fn = moejs.Value{}
+	w.bgCh = nil
+	w.bgCfg = ""
+	w.minterExp = time.Time{}
+}
+
+func (w *ytLocalSigner) mintPoLocked(ctx context.Context, videoID string) ([]byte, error) {
 	var err error
-	for try := range 2 {
-		if try > 0 {
-			w.minterExp = time.Time{}
-		}
+	for range 2 {
 		if err = w.attestLocked(ctx); err != nil {
 			return nil, err
 		}
 		var tok []byte
-		if _, tok, err = w.solveAndMintLocked(ctx, "", false, videoID); err == nil {
+		if tok, err = w.mintLocked(ctx, videoID); err == nil {
 			return tok, nil
 		}
+		w.minterExp = time.Time{}
 	}
 	return nil, err
 }
 
-func (w *ytWebSigner) solveN(ctx context.Context, jsURL, origN string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, ytWebSignTimeout)
-	defer cancel()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var err error
-	for try := range 2 {
-		if try > 0 {
-			w.loadedJS = ""
-		}
-		if err = w.loadSignerLocked(ctx, jsURL); err != nil {
+func (w *ytLocalSigner) solveNLocked(ctx context.Context, jsURL, origN string) (string, error) {
+	if w.player.rt == nil || w.player.url != jsURL {
+		if err := w.loadSignerLocked(ctx, jsURL); err != nil {
 			return "", err
 		}
-		var out struct {
-			N string `json:"n"`
-		}
-		args, _ := json.Marshal(origN)
-		err = w.eval(ctx, `// yt-sign:n
-if (typeof window.__ytSolveN !== "function") return { ok: false, missing: true };
-try { return { ok: true, n: String(window.__ytSolveN(`+string(args)+`) || "") }; }
-catch (e) { return { ok: false, err: String(e && e.message || e) }; }`, &out)
-		if err == nil && out.N != "" {
-			return out.N, nil
-		}
-		if err == nil {
-			err = errors.New("求解 n 参数失败")
-		}
 	}
-	return "", err
+	var solved string
+	err := w.player.rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+		n, err := rt.CallFunction(w.player.fn, moejs.Undefined(), moejs.String(origN))
+		if err != nil {
+			return err
+		}
+		if n.IsString() {
+			solved = n.AsString().GoString()
+		}
+		return nil
+	})
+	if err != nil {
+		w.player = ytNPlayer{} // an interrupted runtime cannot safely be reused
+		return "", fmt.Errorf("求解 n 参数失败：%w", err)
+	}
+	if solved == "" || solved == origN {
+		return "", errors.New("求解 n 参数失败")
+	}
+	return solved, nil
 }
 
-// eval runs js (an async function's body that returns {ok, err?, missing?,
-// ...}) in the sign page and decodes its answer into out.
-func (w *ytWebSigner) eval(ctx context.Context, js string, out any) error {
-	r, err := bridgeEval(ctx, w.e.bridge, ytSignPage, js, true)
+// eval reports synchronous errors and rejected BotGuard promises alike.
+func (w *ytLocalSigner) eval(ctx context.Context, js string, out any) error {
+	script := `return Promise.resolve().then(function() {
+` + js + `
+}).catch(function(e) {
+	return { ok: false, err: String(e && e.message || e) };
+});`
+	r, err := bridgeEval(ctx, w.e.bridge, ytSignPage, script, true)
 	if err != nil {
 		return err
 	}
@@ -257,12 +261,8 @@ func (w *ytWebSigner) eval(ctx context.Context, js string, out any) error {
 	return nil
 }
 
-// loadSignerLocked compiles jsURL's base.js into window.__ytSolveN unless
-// it is the one loaded.
-func (w *ytWebSigner) loadSignerLocked(ctx context.Context, jsURL string) error {
-	if w.loadedJS == jsURL {
-		return nil
-	}
+func (w *ytLocalSigner) loadSignerLocked(ctx context.Context, jsURL string) error {
+	w.player.rt, w.player.fn = nil, moejs.Value{}
 	code, err := w.fetchJS(ctx, jsURL)
 	if err != nil {
 		return fmt.Errorf("下载播放器脚本失败：%w", err)
@@ -275,39 +275,46 @@ func (w *ytWebSigner) loadSignerLocked(ctx context.Context, jsURL string) error 
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(map[string]string{"body": body, "signer": signer.name, "setup": signer.setup})
-	err = w.eval(ctx, `// yt-sign:load
-const args = `+string(args)+`;
-try {
-	const sandboxFn = new Function(
-		"var g = {}; var _yt_player = g;" +
-		"var XMLHttpRequest = { prototype: {} };" +
-		"var location = { hash:'', host:'www.youtube.com', hostname:'www.youtube.com', href:'https://www.youtube.com/watch?v=dQw4w9WgXcQ', origin:'https://www.youtube.com', pathname:'/watch', protocol:'https:', search:'?v=dQw4w9WgXcQ' };" +
-		"var document = Object.create(null); var navigator = Object.create(null);" +
-		"var window = globalThis; var self = globalThis;" +
-		"try { " + args.body + " } catch (e) {}" +
-		"var fn = " + args.signer + ";" +
-		"return function(nVal) {" +
-		"  " + args.setup + " var u = fn('https://youtube.com/watch?v=dQw4w9WgXcQ', 's', undefined);" +
-		"  u.set('n', nVal);" +
-		"  var proto = Object.getPrototypeOf(u);" +
-		"  var keys = Object.keys(proto).concat(Object.getOwnPropertyNames(proto));" +
-		"  for (var i = 0; i < keys.length; i++) {" +
-		"    var k = keys[i];" +
-		"    if (['constructor','set','get','clone'].indexOf(k) === -1) { u[k](); break; }" +
-		"  }" +
-		"  return u.get('n');" +
-		"};"
-	);
-	window.__ytSolveN = sandboxFn();
-	return { ok: typeof window.__ytSolveN === "function", err: "签名函数没有生成" };
-} catch (e) {
-	return { ok: false, err: String(e && e.message || e) };
-}`, nil)
+	source := `(function(){
+var loc = { hash:"", host:"www.youtube.com", hostname:"www.youtube.com", href:"https://www.youtube.com/watch?v=dQw4w9WgXcQ", origin:"https://www.youtube.com", pathname:"/watch", protocol:"https:", search:"?v=dQw4w9WgXcQ" };
+globalThis.location = loc;
+globalThis.window = globalThis.self = globalThis;
+globalThis.document = { location: loc };
+globalThis.navigator = { userAgent: "Mozilla/5.0" };
+globalThis.XMLHttpRequest = function(){};
+var g = {}, _yt_player = g;
+try { ` + body + ` } catch (e) {}
+var fn = ` + signer.name + `;
+if (typeof fn !== "function") throw new Error("签名函数没有生成");
+return function(nVal) {
+	` + signer.setup + `
+	var u = fn('https://youtube.com/watch?v=dQw4w9WgXcQ', 's', undefined);
+	u.set('n', nVal);
+	var proto = Object.getPrototypeOf(u);
+	var keys = Object.keys(proto).concat(Object.getOwnPropertyNames(proto));
+	for (var i = 0; i < keys.length; i++) {
+		var k = keys[i];
+		if (['constructor','set','get','clone'].indexOf(k) === -1) { u[k](); break; }
+	}
+	return u.get('n');
+};
+})()`
+	script, err := moejs.CompileScriptWith("base.js", source, moejs.CompileOptions{Context: ctx})
 	if err != nil {
 		return fmt.Errorf("编译 base.js 签名器失败：%w", err)
 	}
-	w.loadedJS = jsURL
+	// Closure Library installs Symbol.dispose on the player's own builtins.
+	rt := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	var fn moejs.Value
+	err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+		var err error
+		fn, err = rt.RunScript(script)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("初始化 base.js 签名器失败：%w", err)
+	}
+	w.player = ytNPlayer{url: jsURL, rt: rt, fn: fn}
 	if sts := yt.ExtractSTS(code); sts > 0 {
 		w.svc.SetSigning(jsURL, sts)
 	}
@@ -316,7 +323,7 @@ try {
 
 // attestLocked readies window.__ytMintPo unless its token is still good:
 // BotGuard's snapshot in the page, its integrity token from YouTube in Go.
-func (w *ytWebSigner) attestLocked(ctx context.Context) error {
+func (w *ytLocalSigner) attestLocked(ctx context.Context) error {
 	if time.Now().Before(w.minterExp) {
 		return nil
 	}
@@ -347,28 +354,25 @@ func (w *ytWebSigner) attestLocked(ctx context.Context) error {
 		UA     string `json:"ua"`
 	}
 	err := w.eval(ctx, `// yt-sign:snap
-try {
-	const args = `+string(args)+`;
-	try { window.yt = { config_: JSON.parse(args.ytCfg) }; } catch {}
-	if (!window[args.globalName]) (0, eval)(args.interpJS);
-	const vm = window[args.globalName];
-	if (!vm || typeof vm.a !== "function") throw new Error("BotGuard VM unavailable");
-	let asyncSnap;
-	const ready = new Promise((resolve) => {
-		vm.a(args.program, (aSnap) => { asyncSnap = aSnap; resolve(); }, true, undefined, () => {}, [[], []], undefined, false, undefined);
+var args = `+string(args)+`;
+try { window.yt = { config_: JSON.parse(args.ytCfg) }; } catch (e) {}
+if (!window[args.globalName]) (0, eval)(args.interpJS);
+var vm = window[args.globalName];
+if (!vm || typeof vm.a !== "function") throw new Error("BotGuard VM unavailable");
+var signalOut = [];
+return new Promise(function(resolve, reject) {
+	var tm = setTimeout(function() { reject(new Error("BotGuard init timeout")); }, 6000);
+	vm.a(args.program, function(snap) { clearTimeout(tm); resolve(snap); }, true, undefined, function() {}, [[], []], undefined, false, undefined);
+}).then(function(snap) {
+	if (!snap) throw new Error("asyncSnapshotFunction missing");
+	return new Promise(function(resolve, reject) {
+		var tm = setTimeout(function() { reject(new Error("BotGuard snapshot timeout")); }, 6000);
+		snap(function(r) { clearTimeout(tm); resolve(r); }, [undefined, undefined, signalOut, undefined]);
 	});
-	await Promise.race([ready, new Promise((_, rej) => setTimeout(() => rej(new Error("BotGuard init timeout")), 6000))]);
-	if (!asyncSnap) throw new Error("asyncSnapshotFunction missing");
-	const signalOut = [];
-	const bgResp = await new Promise((resolve, reject) => {
-		const tm = setTimeout(() => reject(new Error("BotGuard snapshot timeout")), 6000);
-		asyncSnap((r) => { clearTimeout(tm); resolve(r); }, [undefined, undefined, signalOut, undefined]);
-	});
+}).then(function(bgResp) {
 	window.__ytBgSignalOut = signalOut;
-	return { ok: true, bgResp, ua: navigator.userAgent };
-} catch (e) {
-	return { ok: false, err: String(e && e.message || e) };
-}`, &snap)
+	return { ok: true, bgResp: bgResp, ua: navigator.userAgent };
+});`, &snap)
 	if err != nil {
 		return fmt.Errorf("BotGuard 快照失败：%w", err)
 	}
@@ -378,27 +382,28 @@ try {
 	}
 	itArg, _ := json.Marshal(it)
 	err = w.eval(ctx, `// yt-sign:minter
-try {
-	const it = `+string(itArg)+`;
-	const getMinter = window.__ytBgSignalOut && window.__ytBgSignalOut[0];
-	if (typeof getMinter !== "function") return { ok: false, missing: true };
-	let b64 = it.replace(/-/g, "+").replace(/_/g, "/");
-	while (b64.length % 4) b64 += "=";
-	const bin = atob(b64);
-	const bytes = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-	const mintCb = await getMinter(bytes);
+var getMinter = window.__ytBgSignalOut && window.__ytBgSignalOut[0];
+if (typeof getMinter !== "function") return { ok: false, missing: true };
+function bytesOf(bin) {
+	var bytes = new Uint8Array(bin.length);
+	for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+	return bytes;
+}
+var b64 = `+string(itArg)+`.replace(/-/g, "+").replace(/_/g, "/");
+while (b64.length % 4) b64 += "=";
+return Promise.resolve(getMinter(bytesOf(atob(b64)))).then(function(mintCb) {
 	if (typeof mintCb !== "function") throw new Error("mintCallback failed");
-	window.__ytMintPo = async (binding) => {
-		const out = await mintCb(new TextEncoder().encode(binding));
-		let s = "";
-		for (let i = 0; i < out.length; i++) s += String.fromCharCode(out[i]);
-		return btoa(s).replace(/\+/g, "-").replace(/\//g, "_");
+	window.__ytMintPo = function(binding) {
+		var encoded = typeof TextEncoder === "function" ? new TextEncoder().encode(binding) :
+			bytesOf(unescape(encodeURIComponent(binding)));
+		return Promise.resolve(mintCb(encoded)).then(function(out) {
+			var s = "";
+			for (var i = 0; i < out.length; i++) s += String.fromCharCode(out[i]);
+			return btoa(s).replace(/\+/g, "-").replace(/\//g, "_");
+		});
 	};
 	return { ok: true };
-} catch (e) {
-	return { ok: false, err: String(e && e.message || e) };
-}`, nil)
+});`, nil)
 	if err != nil {
 		return fmt.Errorf("WebPO Minter 初始化失败：%w", err)
 	}
@@ -410,40 +415,30 @@ try {
 	return nil
 }
 
-// solveAndMintLocked solves origN (when wantN) and mints a poToken for
-// videoID with the functions the page holds.
-func (w *ytWebSigner) solveAndMintLocked(ctx context.Context, origN string, wantN bool, videoID string) (string, []byte, error) {
-	args, _ := json.Marshal(map[string]any{"origN": origN, "wantN": wantN, "videoID": videoID})
+func (w *ytLocalSigner) mintLocked(ctx context.Context, videoID string) ([]byte, error) {
+	id, _ := json.Marshal(videoID)
 	var out struct {
-		N   string `json:"n"`
 		Tok string `json:"tok"`
 	}
 	err := w.eval(ctx, `// yt-sign:mint
-try {
-	const a = `+string(args)+`;
-	if (typeof window.__ytMintPo !== "function" || (a.wantN && typeof window.__ytSolveN !== "function")) return { ok: false, missing: true };
-	const n = a.wantN ? String(window.__ytSolveN(a.origN) || "") : "";
-	const tok = await window.__ytMintPo(a.videoID);
-	return { ok: true, n, tok };
-} catch (e) {
-	return { ok: false, err: String(e && e.message || e) };
-}`, &out)
+if (typeof window.__ytMintPo !== "function") return { ok: false, missing: true };
+return window.__ytMintPo(`+string(id)+`).then(function(tok) { return { ok: true, tok: tok }; });`, &out)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	if out.Tok == "" {
-		return "", nil, errors.New("生成播放凭据失败：空的 poToken")
+		return nil, errors.New("空的 poToken")
 	}
 	tok, err := ytDecodeWebSafeB64(out.Tok)
 	if err != nil {
-		return "", nil, fmt.Errorf("解码播放凭据失败：%w", err)
+		return nil, fmt.Errorf("解码播放凭据失败：%w", err)
 	}
-	return out.N, tok, nil
+	return tok, nil
 }
 
 // fetchJS reads a player or BotGuard script, from the cache when its URL is
 // one YouTube never changes the content of.
-func (w *ytWebSigner) fetchJS(ctx context.Context, rawURL string) (string, error) {
+func (w *ytLocalSigner) fetchJS(ctx context.Context, rawURL string) (string, error) {
 	immutable := strings.Contains(rawURL, "/s/player/") || strings.Contains(rawURL, "/js/th/")
 	dir := filepath.Join(w.e.cacheDir, "yt-js")
 	sum := sha256.Sum256([]byte(rawURL))
@@ -498,7 +493,7 @@ func ytDecodeWebSafeB64(s string) ([]byte, error) {
 // a table keyed by a slot each caller seeds right before the call.
 var (
 	ytReSigner     = regexp.MustCompile(`(?:^|[;,\n])([A-Za-z0-9_$]+)=function\(a,b(?:=[^,(){}]*)?,c(?:=[^,(){}]*)?\)\{([^{}]{0,200}?)\ba=new g\.[A-Za-z0-9_$]+\(a,!0\);`)
-	ytReSignerSlot = regexp.MustCompile(`^var [A-Za-z0-9_$]+=([A-Za-z0-9_$.]+\[\d+\])%\d+;`)
+	ytReSignerSlot = regexp.MustCompile(`var [A-Za-z0-9_$]+=([A-Za-z0-9_$.]+\[\d+\])%\d+;`)
 )
 
 type ytPlayerSigner struct {

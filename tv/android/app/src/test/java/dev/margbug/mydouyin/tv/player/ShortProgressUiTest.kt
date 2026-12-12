@@ -2,6 +2,7 @@ package dev.margbug.mydouyin.tv.player
 
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -11,11 +12,13 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
@@ -59,6 +62,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -248,6 +252,94 @@ class ShortProgressUiTest {
                 ?: return@SemanticsMatcher false
             kotlin.math.abs(info.current - expected) <= tolerance
         }
+
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun shortStagePreviewsUntilReleaseAndCancelsWithoutSeeking() = exerciseStageSeek(short = true)
+
+    @Test
+    fun longStagePreviewsUntilReleaseAndCancelsWithoutSeeking() = exerciseStageSeek(short = false)
+
+    private fun exerciseStageSeek(short: Boolean) {
+        val vm = createReadyVm()
+        val player = FakePlayerState(45_000L, 180_000L)
+        val session = if (short) douyinSession() else douyinSession().copy(source = Mode.BILI, isVertical = false)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) { AppRoot(vm) }
+        }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.intent(if (short) UiIntent.PlayShort else UiIntent.PlayLong(live = false))
+            vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
+        }
+        val stage = composeRule.onRoot()
+        stage.performTouchInput {
+            down(center)
+            moveBy(Offset(width / 4f, 0f))
+        }
+        val preview = composeRule.onNodeWithText("01:00 / 03:00 (+15s)")
+        preview.assertExists()
+        assertTrue(player.seeks.isEmpty())
+        stage.performTouchInput { cancel() }
+        preview.assertDoesNotExist()
+        assertTrue(player.seeks.isEmpty())
+        stage.performTouchInput {
+            down(center)
+            moveBy(Offset(-width / 8f, 0f))
+            moveBy(Offset(-width / 8f, -height / 3f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(listOf(30_000L), player.seeks)
+        composeRule.onNodeWithContentDescription("播放进度").assertExists()
+        if (short) {
+            stage.performTouchInput { down(center) }
+            composeRule.mainClock.advanceTimeBy(800L)
+            composeRule.runOnIdle { assertTrue(vm.playback.boosted) }
+            stage.performTouchInput { up() }
+            composeRule.runOnIdle { assertFalse(vm.playback.boosted) }
+        } else {
+            stage.performTouchInput { doubleClick(center) }
+            composeRule.runOnIdle { assertTrue(player.playing) }
+        }
+    }
+
+    @Test
+    fun firstAxisWinsEvenWhenTheFingerTurnsAndLiveCannotSeek() {
+        val vm = createReadyVm()
+        val steps = mutableListOf<Int>()
+        val seeks = mutableListOf<Long>()
+        val pb = vm.playback
+        composeRule.runOnIdle { pb.applyOpenedState(douyinSession(), PlayRequest(Mode.DOUYIN, "dy-1")) }
+        composeRule.setContent {
+            Box(Modifier.fillMaxSize()) {
+                TouchStageGestures(pb, shortFeed = true, live = pb.session!!.isLive,
+                    onTap = { error("drag must not tap") }, onStep = steps::add, onSeek = seeks::add)
+            }
+        }
+        val stage = composeRule.onRoot()
+        stage.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, -height / 5f))
+            moveBy(Offset(width / 3f, 0f))
+            up()
+            down(center)
+            moveBy(Offset(width / 8f, 0f))
+            moveBy(Offset(0f, height / 3f))
+            up()
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(1), steps)
+            assertEquals(listOf(52_500L), seeks)
+            pb.applyOpenedState(douyinSession(live = true), PlayRequest(Mode.DOUYIN, "dy-1"))
+        }
+        stage.performTouchInput {
+            down(center)
+            moveBy(Offset(width / 4f, 0f))
+            up()
+        }
+        composeRule.runOnIdle { assertEquals(listOf(52_500L), seeks) }
+    }
 
     @Test
     fun touchShortFeedShowsSeekBarForDouyinAndHongguoHidesForLiveAndSeeksOnDrag() {

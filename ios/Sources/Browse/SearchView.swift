@@ -14,7 +14,7 @@ private struct SearchAspectRun: Identifiable {
 }
 
 public struct SearchView: View {
-    private static let maxItemsPerSection = 200
+    public static let maxItemsPerSection = 200
 
     private let client: any CoreClientProtocol
     private let imageLoader: any CoverImageLoaderProtocol
@@ -26,6 +26,7 @@ public struct SearchView: View {
     private let isActive: Bool
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
     private let onOpenLogin: ((CoreMode) -> Void)?
+    private let onOpenWebLogin: ((CoreMode, String?) -> Void)?
     private let onOpenSettings: (() -> Void)?
     private let onToast: ((String) -> Void)?
 
@@ -39,7 +40,6 @@ public struct SearchView: View {
     @State private var isSearching: Bool = false
     @State private var searchError: ErrorDetail?
     @State private var loadingMoreSections: Set<String> = []
-    @State private var sectionLoadMoreErrors: [String: String] = [:]
     @State private var inlineErrorBanner: String?
     @State private var suggestTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
@@ -62,6 +62,7 @@ public struct SearchView: View {
         isActive: Bool = true,
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
+        onOpenWebLogin: ((CoreMode, String?) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onToast: ((String) -> Void)? = nil
     ) {
@@ -75,6 +76,7 @@ public struct SearchView: View {
         self.isActive = isActive
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
+        self.onOpenWebLogin = onOpenWebLogin
         self.onOpenSettings = onOpenSettings
         self.onToast = onToast
     }
@@ -303,16 +305,32 @@ public struct SearchView: View {
                     .padding(.vertical, 44)
                 } else if let searchError {
                     VStack {
-                        DuoErrorBanner(
-                            message: searchError.message,
-                            action: searchError.action,
-                            accent: accent,
-                            onRetry: {
-                                submitSearch(submittedQuery.isEmpty ? query : submittedQuery, allModes: searchAllModes)
-                            },
-                            onOpenLogin: onOpenLogin.map { cb in { cb(currentMode) } },
-                            onOpenSettings: onOpenSettings
-                        )
+                        if !submittedAllModes && currentMode == .douyin && searchError.code == "need_companion" {
+                            sectionErrorBlock(
+                                section: SearchSection(
+                                    source: .douyin,
+                                    label: currentModeLabel,
+                                    items: [],
+                                    error: searchError.message,
+                                    errorCode: searchError.code,
+                                    nextCursor: ""
+                                ),
+                                sectionAccent: accent,
+                                isLoadingMore: false
+                            )
+                            .frame(maxWidth: 380)
+                        } else {
+                            DuoErrorBanner(
+                                message: searchError.message,
+                                action: searchError.action,
+                                accent: accent,
+                                onRetry: {
+                                    submitSearch(activeSearchQuery, allModes: searchAllModes)
+                                },
+                                onOpenLogin: onOpenLogin.map { cb in { cb(currentMode) } },
+                                onOpenSettings: onOpenSettings
+                            )
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 32)
@@ -545,14 +563,19 @@ public struct SearchView: View {
         }
     }
 
+    private var activeSearchQuery: String {
+        let submitted = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return submitted.isEmpty ? query.trimmingCharacters(in: .whitespacesAndNewlines) : submitted
+    }
+
     private func searchSectionBlock(section: SearchSection) -> some View {
         let sectionAccent = DuoTheme.accentColor(for: section.source, modeInfos: modeInfos)
         let entries = stableCardEntries(section.items)
         let isUserSection = section.kind == "user" || (!section.items.isEmpty && section.items.allSatisfy(\.isUserCard))
         let useHorizontalRow = submittedAllModes || section.kind == "live"
         let isLoadingMore = loadingMoreSections.contains(section.id)
-        let loadMoreErr = sectionLoadMoreErrors[section.id]
         let canLoadMore = !isUserSection
+            && section.error.isEmpty
             && !section.nextCursor.isEmpty
             && section.items.count < Self.maxItemsPerSection
 
@@ -573,29 +596,13 @@ public struct SearchView: View {
                 Spacer()
             }
 
-            if !section.error.isEmpty && section.items.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(DuoTheme.warning)
-                    Text(section.error)
+            if section.items.isEmpty {
+                if section.error.isEmpty {
+                    Text("该平台无匹配内容")
                         .font(.caption)
-                        .foregroundStyle(DuoTheme.textSecondary)
+                        .foregroundStyle(DuoTheme.textTertiary)
+                        .padding(.vertical, 4)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(DuoTheme.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(DuoTheme.stroke, lineWidth: 1)
-                        )
-                )
-            } else if section.items.isEmpty {
-                Text("该平台无匹配内容")
-                    .font(.caption)
-                    .foregroundStyle(DuoTheme.textTertiary)
-                    .padding(.vertical, 4)
             } else if isUserSection {
                 userCreatorStrip(entries: entries, sectionAccent: sectionAccent)
             } else {
@@ -654,9 +661,9 @@ public struct SearchView: View {
                                         if !submittedAllModes,
                                            section.kind != "user",
                                            section.kind != "live",
+                                           section.error.isEmpty,
                                            !section.nextCursor.isEmpty,
                                            !isLoadingMore,
-                                           loadMoreErr == nil,
                                            section.items.count < Self.maxItemsPerSection,
                                            entry.index >= max(0, section.items.count - 4) {
                                             loadMoreSection(section)
@@ -667,54 +674,139 @@ public struct SearchView: View {
                         }
                     }
 
-                    if isLoadingMore {
-                        HStack(spacing: 8) {
-                            ProgressView().tint(sectionAccent)
-                            Text("正在加载更多 \(section.label) 结果…")
-                                .font(.caption)
-                                .foregroundStyle(DuoTheme.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                    } else if let loadMoreErr {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(DuoTheme.warning)
-                            Text(loadMoreErr)
-                                .font(.caption)
-                                .foregroundStyle(DuoTheme.textSecondary)
-                                .lineLimit(2)
-                            Spacer(minLength: 4)
-                            Button("重试") {
-                                loadMoreSection(section)
+                    if section.error.isEmpty {
+                        if isLoadingMore {
+                            HStack(spacing: 8) {
+                                ProgressView().tint(sectionAccent)
+                                Text("正在加载更多 \(section.label) 结果…")
+                                    .font(.caption)
+                                    .foregroundStyle(DuoTheme.textSecondary)
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: true, accent: sectionAccent))
-                        }
-                        .padding(10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(DuoTheme.surface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(DuoTheme.stroke, lineWidth: 1)
-                                )
-                        )
-                    } else if canLoadMore {
-                        HStack {
-                            Spacer()
-                            Button {
-                                loadMoreSection(section)
-                            } label: {
-                                Label("加载更多", systemImage: "arrow.down.circle")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        } else if canLoadMore {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    loadMoreSection(section)
+                                } label: {
+                                    Label("加载更多", systemImage: "arrow.down.circle")
+                                }
+                                .buttonStyle(DuoPillButtonStyle(active: false, accent: sectionAccent))
+                                Spacer()
                             }
-                            .buttonStyle(DuoPillButtonStyle(active: false, accent: sectionAccent))
-                            Spacer()
+                            .padding(.top, 2)
                         }
-                        .padding(.top, 2)
                     }
                 }
             }
+
+            if !section.error.isEmpty {
+                sectionErrorBlock(
+                    section: section,
+                    sectionAccent: sectionAccent,
+                    isLoadingMore: isLoadingMore
+                )
+            }
+        }
+    }
+
+    private func sectionErrorBlock(
+        section: SearchSection,
+        sectionAccent: Color,
+        isLoadingMore: Bool
+    ) -> some View {
+        let isDouyinVerify = section.source == .douyin && section.errorCode == "need_companion"
+        let showsDouyinVerifyAction = isDouyinVerify && (onOpenWebLogin != nil || onOpenLogin != nil)
+        let showsLoginAction = !isDouyinVerify && section.errorCode == "need_login" && onOpenLogin != nil
+        let showsSettingsAction = !isDouyinVerify
+            && (section.errorCode == "need_proxy" || section.errorCode == "need_companion")
+            && onOpenSettings != nil
+        let hasPrimaryAction = showsDouyinVerifyAction || showsLoginAction || showsSettingsAction
+        let displayMessage = isDouyinVerify
+            ? "请在抖音网页完成登录或验证，点「完成并导入」后重试。"
+            : section.error
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(DuoTheme.warning)
+                Text(displayMessage)
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 8) {
+                if showsDouyinVerifyAction {
+                    Button("去抖音验证") {
+                        openDouyinVerification(query: activeSearchQuery)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: sectionAccent, compact: true))
+                } else if showsLoginAction, let onOpenLogin {
+                    Button("前往登录") {
+                        onOpenLogin(section.source)
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: sectionAccent, compact: true))
+                } else if showsSettingsAction, let onOpenSettings {
+                    Button("前往设置") {
+                        onOpenSettings()
+                    }
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: sectionAccent, compact: true))
+                }
+
+                if isLoadingMore {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(sectionAccent)
+                        Text("正在加载更多…")
+                            .font(.caption)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    }
+                } else {
+                    Button("重试加载") {
+                        retrySection(section)
+                    }
+                    .buttonStyle(
+                        DuoPillButtonStyle(
+                            active: !hasPrimaryAction,
+                            accent: sectionAccent,
+                            compact: true
+                        )
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(DuoTheme.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(DuoTheme.warning.opacity(0.35), lineWidth: 1)
+                )
+        )
+    }
+
+    private func openDouyinVerification(query rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryParam = trimmed.isEmpty ? nil : trimmed
+        if let onOpenWebLogin {
+            onOpenWebLogin(.douyin, queryParam)
+        } else {
+            onOpenLogin?(.douyin)
+        }
+    }
+
+    private func retrySection(_ section: SearchSection) {
+        if section.nextCursor.isEmpty || section.errorCode == "cursor_expired" {
+            submitSearch(activeSearchQuery, allModes: submittedAllModes)
+        } else {
+            loadMoreSection(section)
         }
     }
 
@@ -861,13 +953,59 @@ public struct SearchView: View {
         return rawSections.filter { !hiddenModes.contains($0.source.id) }
     }
 
+    /// Merges a paginated `SearchSection` page into `base`, deduplicating intra-page duplicates,
+    /// clearing `nextCursor`/`error`/`errorCode` at `maxItems`, and preserving the retry cursor
+    /// (`next.nextCursor.isEmpty ? base.nextCursor : next.nextCursor`) whenever `next.error` is non-empty.
+    public static func mergeSectionPage(
+        _ base: SearchSection,
+        next: SearchSection,
+        maxItems: Int = maxItemsPerSection
+    ) -> SearchSection {
+        var merged = base
+        let clampedMax = max(0, maxItems)
+        let canMergeItems = base.kind.isEmpty || next.kind == base.kind
+        let remainingCapacity = max(0, clampedMax - merged.items.count)
+        if canMergeItems && remainingCapacity > 0 && !next.items.isEmpty {
+            var existingKeys = Set(merged.items.map(\.uniqueKey))
+            var added = 0
+            for item in next.items {
+                if added >= remainingCapacity { break }
+                if existingKeys.insert(item.uniqueKey).inserted {
+                    merged.items.append(item)
+                    added += 1
+                }
+            }
+        }
+
+        if merged.items.count >= clampedMax {
+            merged.items = Array(merged.items.prefix(clampedMax))
+            merged.nextCursor = ""
+            merged.error = ""
+            merged.errorCode = ""
+        } else if !next.error.isEmpty {
+            merged.error = next.error
+            merged.errorCode = next.errorCode
+            merged.nextCursor = next.nextCursor.isEmpty ? base.nextCursor : next.nextCursor
+        } else {
+            merged.error = ""
+            merged.errorCode = ""
+            let cursorAdvanced = !next.nextCursor.isEmpty && next.nextCursor != base.nextCursor
+            merged.nextCursor = cursorAdvanced ? next.nextCursor : ""
+        }
+        return merged
+    }
+
     private func clampSection(_ section: SearchSection) -> SearchSection {
         var clamped = section
         if clamped.items.count > Self.maxItemsPerSection {
             clamped.items = Array(clamped.items.prefix(Self.maxItemsPerSection))
             clamped.nextCursor = ""
+            clamped.error = ""
+            clamped.errorCode = ""
         } else if clamped.items.count >= Self.maxItemsPerSection {
             clamped.nextCursor = ""
+            clamped.error = ""
+            clamped.errorCode = ""
         }
         return clamped
     }
@@ -934,7 +1072,6 @@ public struct SearchView: View {
         sectionPaginationTasks.removeAll()
         sectionPaginationTokens.removeAll()
         loadingMoreSections.removeAll()
-        sectionLoadMoreErrors.removeAll()
     }
 
     private func resetToLanding() {
@@ -1011,10 +1148,8 @@ public struct SearchView: View {
                 sections = filterVisibleSections(response.sections, allModes: allModes).map(clampSection)
                 isSearching = false
                 await fetchSuggestions(for: "")
-            } catch is CancellationError {
-                return
             } catch {
-                guard !Task.isCancelled, isActive else { return }
+                guard !isCancellationError(error), isActive else { return }
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 searchError = browseErrorDetail(from: error)
                 isSearching = false
@@ -1040,7 +1175,6 @@ public struct SearchView: View {
         sectionPaginationTasks[sectionId]?.cancel()
         sectionPaginationTokens[sectionId] = token
         loadingMoreSections.insert(sectionId)
-        sectionLoadMoreErrors.removeValue(forKey: sectionId)
 
         sectionPaginationTasks[sectionId] = Task {
             do {
@@ -1076,44 +1210,49 @@ public struct SearchView: View {
                         ?? response.sections.first
                 }()
 
-                if let nextSection = matchedSection {
-                    let canMergeItems = sectionKind.isEmpty || nextSection.kind == sectionKind
-                    let remainingCapacity = max(0, Self.maxItemsPerSection - currentSections[idx].items.count)
-                    if canMergeItems && remainingCapacity > 0 {
-                        let existingKeys = Set(currentSections[idx].items.map(\.uniqueKey))
-                        let freshItems = nextSection.items.filter { !existingKeys.contains($0.uniqueKey) }
-                        currentSections[idx].items.append(contentsOf: freshItems.prefix(remainingCapacity))
-                    }
-                    if currentSections[idx].items.count >= Self.maxItemsPerSection {
-                        currentSections[idx].items = Array(currentSections[idx].items.prefix(Self.maxItemsPerSection))
-                        currentSections[idx].nextCursor = ""
-                    } else if !nextSection.error.isEmpty && nextSection.items.isEmpty {
-                        sectionLoadMoreErrors[sectionId] = nextSection.error
-                    } else {
-                        let cursorAdvanced = !nextSection.nextCursor.isEmpty && nextSection.nextCursor != cursor
-                        currentSections[idx].nextCursor = cursorAdvanced ? nextSection.nextCursor : ""
-                        if !nextSection.error.isEmpty {
-                            sectionLoadMoreErrors[sectionId] = nextSection.error
-                        }
-                    }
-                    sections = currentSections
-                } else {
-                    currentSections[idx].nextCursor = ""
-                    sections = currentSections
-                }
-            } catch is CancellationError {
-                if sectionPaginationTokens[sectionId] == token {
-                    sectionPaginationTokens.removeValue(forKey: sectionId)
-                    loadingMoreSections.remove(sectionId)
-                    sectionPaginationTasks.removeValue(forKey: sectionId)
-                }
+                let nextSection = matchedSection ?? SearchSection(
+                    source: sourceMode,
+                    kind: sectionKind,
+                    label: currentSections[idx].label,
+                    items: [],
+                    error: "未收到下一页，请重试",
+                    errorCode: "",
+                    nextCursor: ""
+                )
+                currentSections[idx] = Self.mergeSectionPage(
+                    currentSections[idx],
+                    next: nextSection,
+                    maxItems: Self.maxItemsPerSection
+                )
+                sections = currentSections
             } catch {
                 guard sectionPaginationTokens[sectionId] == token else { return }
                 sectionPaginationTokens.removeValue(forKey: sectionId)
                 loadingMoreSections.remove(sectionId)
                 sectionPaginationTasks.removeValue(forKey: sectionId)
-                guard isActive, submittedQuery == querySnapshot else { return }
-                sectionLoadMoreErrors[sectionId] = browseErrorDetail(from: error).message
+                guard !isCancellationError(error), isActive, submittedQuery == querySnapshot else {
+                    return
+                }
+                guard var currentSections = sections,
+                      let idx = currentSections.firstIndex(where: { $0.id == sectionId }) else {
+                    return
+                }
+                let errDetail = browseErrorDetail(from: error)
+                let failedSection = SearchSection(
+                    source: sourceMode,
+                    kind: sectionKind,
+                    label: currentSections[idx].label,
+                    items: [],
+                    error: errDetail.message,
+                    errorCode: errDetail.code,
+                    nextCursor: ""
+                )
+                currentSections[idx] = Self.mergeSectionPage(
+                    currentSections[idx],
+                    next: failedSection,
+                    maxItems: Self.maxItemsPerSection
+                )
+                sections = currentSections
             }
         }
     }

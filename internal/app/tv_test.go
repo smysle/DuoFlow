@@ -659,6 +659,65 @@ func TestTVRightClickInSearchResultsSearchesAgain(t *testing.T) {
 	}
 }
 
+func TestTVNetdiskTranscodeAfterPlayerError(t *testing.T) {
+	svc := newFakeTVService()
+	svc.detail.Routes = append(svc.detail.Routes,
+		tvbox.PlayRoute{Flag: "夸克转码", Episodes: []tvbox.Episode{{Name: "第1集", URL: "wrong"}}},
+		tvbox.PlayRoute{Flag: "夸父智能转码", Episodes: []tvbox.Episode{{Name: "第2集", URL: "t2"}}},
+	)
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	a.tvOpenVodAt("alist", svc.detail.Vod, 1, "夸克原画", 0)
+	waitTV(t, a, tt, "original", func() bool { return a.tv.player.pl.vp != nil })
+	_, _, _, fp := opened.last()
+	fp.Seek(6 * time.Minute)
+	fp.setErr(errors.New("stream failed"))
+	waitTV(t, a, tt, "transcoded", func() bool { return a.tv.player.pl.vp != nil && a.tv.player.pl.vp != fp })
+	_, _, plays, _ := svc.snapshot()
+	_, _, _, next := opened.last()
+	if strings.Join(plays, ",") != "夸克原画|q2,夸父智能转码|t2" || next.Position() != 6*time.Minute {
+		t.Fatalf("unexpected routes %v or position %v", plays, next.Position())
+	}
+}
+
+func TestTVNetdiskTranscodeFallback(t *testing.T) {
+	svc := newFakeTVService()
+	svc.detail.Routes = append(svc.detail.Routes,
+		tvbox.PlayRoute{Flag: "115智能转码", Episodes: []tvbox.Episode{{Name: "第2集", URL: "other"}}},
+		tvbox.PlayRoute{Flag: "夸克智能转码", Episodes: []tvbox.Episode{{Name: "第2集.mp4", URL: "t2"}, {Name: "第1集", URL: "t1"}}},
+	)
+	a, tt, opened := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	open := a.openTVStream
+	attempts := 0
+	a.openTVStream = func(ctx context.Context, url string, opts media.StreamOptions, muted, vod bool) (players, error) {
+		attempts++
+		if attempts != 2 {
+			return players{}, errors.New("Cannot Open (-12847)")
+		}
+		return open(ctx, url, opts, muted, vod)
+	}
+	a.tvOpenVodAt("alist", svc.detail.Vod, 1, "夸克原画", 8*time.Minute)
+	waitTV(t, a, tt, "fallback", func() bool { return a.tv.player.pl.vp != nil || a.tv.player.errMsg != "" })
+	_, _, plays, _ := svc.snapshot()
+	if got := strings.Join(plays, ","); got != "夸克原画|q2,夸克智能转码|t2" {
+		t.Fatalf("wrong fallback: %s", got)
+	}
+	if _, _, _, fp := opened.last(); fp == nil || fp.Position() != 8*time.Minute {
+		t.Fatal("lost resume position")
+	}
+	a.tvPlayEpisode(0, 0, 0)
+	waitTV(t, a, tt, "both routes failed", func() bool { return a.tv.player.errMsg != "" })
+	_, _, plays, _ = svc.snapshot()
+	if got := strings.Join(plays[2:], ","); got != "夸克原画|q1,夸克智能转码|t1" {
+		t.Fatalf("expected one new attempt per route after switching episodes, got %s", got)
+	}
+}
+
 // Opening a VOD resolves the first route's episode with its headers, loads
 // the Chinese subtitle, saves progress, and moves to the next episode at the end.
 func TestTVPlayEpisodeSubtitleCheckpointAutoNext(t *testing.T) {

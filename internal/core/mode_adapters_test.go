@@ -79,10 +79,10 @@ type searchPage struct {
 // --- MyBili ---
 
 type fakeBili struct {
-	bili.Service // what the test does not reach panics
-	cdn          string
-	commentAIDs  []int64
-	commentModes []int
+	bili.CollectionService // what the test does not reach panics
+	cdn                    string
+	commentAIDs            []int64
+	commentModes           []int
 }
 
 var fakeBV = "BV1xx411c7mD"

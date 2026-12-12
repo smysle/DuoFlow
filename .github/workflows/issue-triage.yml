@@ -31,11 +31,14 @@ jobs:
             const existingLabels = new Set((issue.labels || []).map(l => l.name));
 
             const labelDefs = {
+              "bug": { color: "d73a4a", description: "Something isn't working" },
+              "enhancement": { color: "a2eeef", description: "New feature or request" },
               "needs-info": { color: "d93f0b", description: "缺少版本号、复现步骤或关键诊断信息" },
               "platform:windows": { color: "0078d4", description: "Windows 桌面端" },
               "platform:macos": { color: "1d1d1f", description: "macOS 桌面端" },
               "platform:linux": { color: "fcc624", description: "Linux 桌面端" },
-              "platform:android-tv": { color: "3ddc84", description: "Android TV / 平板端" },
+              "platform:android": { color: "2da44e", description: "Android 手机 / 平板触屏端" },
+              "platform:android-tv": { color: "3ddc84", description: "Android TV 电视 / 投影端" },
               "mode:douyin": { color: "fe2c55", description: "抖音模式" },
               "mode:hongguo": { color: "ff5722", description: "红果短剧模式" },
               "mode:tiktok": { color: "25f4ee", description: "TikTok 模式" },
@@ -44,17 +47,75 @@ jobs:
               "mode:renren": { color: "1e88e5", description: "人人视频模式" },
               "mode:mytv": { color: "7c4dff", description: "影视 / TVBox 模式" },
               "mode:fanqie": { color: "ff6b35", description: "番茄小说模式" },
+              "mode:live": { color: "ff8c00", description: "聚合直播（MyLive）模式" },
+              "mode:ximalaya": { color: "f86442", description: "喜马拉雅听书 / 播客模式" },
+              "mode:plugin": { color: "8b5cf6", description: "插件市场与扩展插件" },
+              "area:window": { color: "5319e7", description: "小窗 / 分屏 / 多窗口" },
             };
 
-            function parseSections(md) {
+            const BUG_SECTIONS = new Set([
+              "提交前确认",
+              "应用版本",
+              "系统",
+              "系统版本和硬件",
+              "出问题的模式",
+              "复现步骤",
+              "实际发生了什么",
+              "你期望的结果",
+              "出现频率",
+              "诊断信息",
+              "源码分析（选填）",
+              "源码分析",
+            ]);
+
+            const FEATURE_SECTIONS = new Set([
+              "提交前确认",
+              "系统",
+              "涉及的模式",
+              "什么场景下需要它",
+              "希望它怎么工作",
+              "源码分析（选填）",
+              "源码分析",
+              "技术定位（供参考）",
+              "截图",
+              "补充",
+            ]);
+
+            function detectAllowedSections(md, labels) {
+              if (labels.has("bug")) return BUG_SECTIONS;
+              if (labels.has("enhancement")) return FEATURE_SECTIONS;
+              if (/^###\s+(应用版本|出问题的模式|复现步骤|实际发生了什么)\s*$/m.test(md)) {
+                return BUG_SECTIONS;
+              }
+              if (/^###\s+(涉及的模式|什么场景下需要它|希望它怎么工作)\s*$/m.test(md)) {
+                return FEATURE_SECTIONS;
+              }
+              return new Set([...BUG_SECTIONS, ...FEATURE_SECTIONS]);
+            }
+
+            function parseSections(md, allowedSections) {
               const out = {};
               let cur = null;
+              let fence = null;
               for (const line of md.split(/\r?\n/)) {
-                const m = line.match(/^###\s+(.+?)\s*$/);
-                if (m) {
-                  cur = m[1];
-                  out[cur] = [];
-                } else if (cur !== null) {
+                const fm = line.match(/^\s*(`{3,}|~{3,})/);
+                if (fm) {
+                  const ch = fm[1][0];
+                  if (!fence) {
+                    fence = fm[1];
+                  } else if (fence[0] === ch && fm[1].length >= fence.length) {
+                    fence = null;
+                  }
+                }
+                if (!fence) {
+                  const m = line.match(/^###\s+(.+?)\s*$/);
+                  if (m && allowedSections.has(m[1]) && out[m[1]] === undefined) {
+                    cur = m[1];
+                    out[cur] = [];
+                    continue;
+                  }
+                }
+                if (cur !== null) {
                   out[cur].push(line);
                 }
               }
@@ -70,18 +131,40 @@ jobs:
               return cleaned.length >= minLen;
             }
 
-            const sections = parseSections(body);
-            const combined = `${title}\n${sections["系统"] || ""}\n${sections["出问题的模式"] || ""}\n${sections["涉及的模式"] || ""}`;
+            function normText(s) {
+              return (s || "").replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
+            }
+
+            const allowedSections = detectAllowedSections(body, existingLabels);
+            const sections = parseSections(body, allowedSections);
             const toAdd = new Set();
 
-            const sysField = `${sections["系统"] || ""} ${title}`;
-            if (/Windows/i.test(sysField)) toAdd.add("platform:windows");
-            if (/macOS/i.test(sysField)) toAdd.add("platform:macos");
-            if (/Linux/i.test(sysField)) toAdd.add("platform:linux");
-            if (/Android\s*TV|电视版|安卓\s*TV|平板/i.test(sysField)) toAdd.add("platform:android-tv");
+            const hasBugForm = Boolean(sections["复现步骤"] !== undefined || sections["实际发生了什么"] !== undefined || sections["出问题的模式"] !== undefined);
+            const hasFeatForm = Boolean(sections["什么场景下需要它"] !== undefined || sections["希望它怎么工作"] !== undefined || sections["涉及的模式"] !== undefined);
+            if (!existingLabels.has("bug") && !existingLabels.has("enhancement")) {
+              if (hasBugForm || /^(\[bug\]|【bug】|bug[:：\s])/i.test(title)) {
+                toAdd.add("bug");
+              } else if (hasFeatForm || /^(\[功能建议\]|【功能建议】|功能建议[:：\s]|\[feat)/i.test(title)) {
+                toAdd.add("enhancement");
+              }
+            }
+            const isBug = existingLabels.has("bug") || toAdd.has("bug");
+            const isEnhancement = !isBug && (existingLabels.has("enhancement") || toAdd.has("enhancement"));
 
-            const modeField = `${sections["出问题的模式"] || ""} ${sections["涉及的模式"] || ""} ${title}`;
-            if (/抖音|MyDouyin/i.test(modeField)) toAdd.add("mode:douyin");
+            const sysField = `${sections["系统"] || ""} ${title}`;
+            if (/Windows|\bwin\s*端|\bwin1[01]\b/i.test(sysField)) toAdd.add("platform:windows");
+            if (/macOS|\bMac\s*(端|版|触屏|触控)/i.test(sysField)) toAdd.add("platform:macos");
+            if (/Linux/i.test(sysField)) toAdd.add("platform:linux");
+            if (/Android\s*TV|电视版|电视端|安卓\s*TV|机顶盒|投影仪|\bTV\s*(版|端|版本)/i.test(sysField)) {
+              toAdd.add("platform:android-tv");
+            }
+            const nonTvSysField = sysField.replace(/Android\s*TV|安卓\s*TV/gi, " ");
+            if (/Android|安卓|平板|手机(端|版|使用时)/i.test(nonTvSysField)) {
+              toAdd.add("platform:android");
+            }
+
+            const modeOnly = `${sections["出问题的模式"] || ""} ${sections["涉及的模式"] || ""}`.trim();
+            const modeField = `${modeOnly} ${title}`;
             if (/红果|MyHongguo/i.test(modeField)) toAdd.add("mode:hongguo");
             if (/TikTok/i.test(modeField)) toAdd.add("mode:tiktok");
             if (/哔哩|B站|Bili/i.test(modeField)) toAdd.add("mode:bili");
@@ -89,6 +172,16 @@ jobs:
             if (/人人|MyRenren/i.test(modeField)) toAdd.add("mode:renren");
             if (/MyTV|TVBox|影视/i.test(modeField)) toAdd.add("mode:mytv");
             if (/番茄|MyFanqie/i.test(modeField)) toAdd.add("mode:fanqie");
+            if (/MyLive|聚合直播|虎牙|斗鱼/i.test(modeField)) toAdd.add("mode:live");
+            if (/喜马拉雅|MyXimalaya|Ximalaya/i.test(modeField)) toAdd.add("mode:ximalaya");
+            if (/插件市场|扩展插件|MyRadio|网络电台|懂片帝/i.test(modeField)) toAdd.add("mode:plugin");
+            const hasOtherMode = [...toAdd].some(l => l.startsWith("mode:"));
+            if (/抖音/i.test(modeField) || (!hasOtherMode && /MyDouyin/i.test(modeOnly))) {
+              toAdd.add("mode:douyin");
+            }
+            if (/小窗|画中画|\bPiP\b|分屏|副窗口|副屏|多窗口/i.test(modeField)) {
+              toAdd.add("area:window");
+            }
 
             const missing = [];
             const compactTitle = title.replace(/\s+/g, "");
@@ -98,11 +191,19 @@ jobs:
 
             const isCollaborator = ["OWNER", "MEMBER", "COLLABORATOR"].includes(issue.author_association);
             if (!isCollaborator) {
-              if (existingLabels.has("bug")) {
+              if (isBug) {
                 if (!isFilled(sections["应用版本"], 3)) missing.push("`应用版本`（在「设置 → 更新」页最上方查看）");
                 if (!isFilled(sections["复现步骤"], 6)) missing.push("`复现步骤`（从打开应用开始一步步写明如何触发）");
                 if (!isFilled(sections["实际发生了什么"], 4)) missing.push("`实际发生了什么`（报错原文请直接粘贴文字）");
-              } else if (existingLabels.has("enhancement")) {
+                const normTitle = normText(title);
+                if (
+                  normTitle.length > 0 &&
+                  normText(sections["复现步骤"]) === normTitle &&
+                  normText(sections["实际发生了什么"]) === normTitle
+                ) {
+                  missing.push("`复现步骤` 与 `实际发生了什么` 不能仅重复标题，请补充具体操作步骤与实际现象");
+                }
+              } else if (isEnhancement) {
                 if (!isFilled(sections["什么场景下需要它"], 4)) missing.push("`什么场景下需要它`");
                 if (!isFilled(sections["希望它怎么工作"], 4)) missing.push("`希望它怎么工作`");
               } else if (body.trim().length < 20) {

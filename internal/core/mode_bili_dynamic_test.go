@@ -14,14 +14,16 @@ import (
 )
 
 type fakeBiliDynamic struct {
-	bili.Service
+	bili.CollectionService
 	mu      sync.Mutex
 	queries []bili.DynamicQuery
 }
 
-func (f *fakeBiliDynamic) LoggedIn() bool               { return true }
-func (f *fakeBiliDynamic) CurrentAccount() bili.Account { return bili.Account{MID: 77, Name: "测试号"} }
-func (f *fakeBiliDynamic) MediaClient() *http.Client    { return nil }
+func (f *fakeBiliDynamic) LoggedIn() bool { return true }
+func (f *fakeBiliDynamic) CurrentAccount() bili.Account {
+	return bili.Account{MID: 77, Name: "测试号"}
+}
+func (f *fakeBiliDynamic) MediaClient() *http.Client { return nil }
 func (f *fakeBiliDynamic) DanmakuSegment(context.Context, int64, int) ([]bili.Danmaku, error) {
 	return nil, nil
 }

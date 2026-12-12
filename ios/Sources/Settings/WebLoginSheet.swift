@@ -10,7 +10,9 @@ import WebKit
 ///
 /// Uses a Desktop Chrome 131 User-Agent aligned with `NativeReverseBridge`, an isolated
 /// non-persistent `WKWebsiteDataStore` (optionally configured with `ProxyConfiguration` when
-/// `proxyURL` is set) so prior logged-out sessions never leak stale cookies into a fresh login,
+/// `proxyURL` is set) so prior logged-out sessions never leak stale cookies into a fresh login
+/// (while Douyin search verification with a non-nil `initialURL` pre-seeds existing non-expired
+/// `.douyin.com` cookies from the default store so signed-in users don't lose their session),
 /// restricts top-level navigation strictly to HTTPS URLs within `site.allowedHostSuffixes`,
 /// and extracts only non-expired primary-domain cookies (including `HttpOnly`) after verifying
 /// `site.requiredCookieNames`.
@@ -22,6 +24,7 @@ public struct WebLoginSheet: View {
         "这里打不开 Google、Facebook、Apple 等第三方账号登录，请改用手机号、邮箱、用户名或扫码登录。"
 
     public let site: WebLoginSite
+    public let initialURL: URL?
     public let client: any CoreClientProtocol
     public let modeInfos: [ModeInfo]
     public let oledBlack: Bool
@@ -49,6 +52,7 @@ public struct WebLoginSheet: View {
 
     public init(
         site: WebLoginSite,
+        initialURL: URL? = nil,
         client: any CoreClientProtocol,
         modeInfos: [ModeInfo] = [],
         oledBlack: Bool = false,
@@ -58,6 +62,7 @@ public struct WebLoginSheet: View {
         onDismiss: @escaping () -> Void = {}
     ) {
         self.site = site
+        self.initialURL = initialURL
         self.client = client
         self.modeInfos = modeInfos
         self.oledBlack = oledBlack
@@ -66,6 +71,35 @@ public struct WebLoginSheet: View {
         self.onSuccess = onSuccess
         self.onDismiss = onDismiss
         self.activeProxyConfigured = DuoNetworkProxyHelper.makeProxyConfiguration(from: proxyURL) != nil
+    }
+
+    public var startURL: URL {
+        if let initialURL, Self.allowsNavigation(url: initialURL, site: site) {
+            return initialURL
+        }
+        return site.loginURL
+    }
+
+    private var shouldPreseedExistingCookies: Bool {
+        guard site.mode == .douyin, let initialURL else { return false }
+        return Self.allowsNavigation(url: initialURL, site: site)
+    }
+
+    private static let rfc3986Unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    /// Builds an optional site-specific initial URL (currently Douyin search verification URL
+    /// `https://www.douyin.com/search/<encoded>` when `searchQuery` is non-blank).
+    public static func initialURL(for site: WebLoginSite, searchQuery: String?) -> URL? {
+        guard site.mode == .douyin, let raw = searchQuery else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.rfc3986Unreserved),
+              !encoded.isEmpty else {
+            return nil
+        }
+        return URL(string: "https://www.douyin.com/search/\(encoded)")
     }
 
     private var accentColor: Color {
@@ -85,8 +119,7 @@ public struct WebLoginSheet: View {
     }
 
     private var importButtonTitle: String {
-        if isImporting { return "导入中…" }
-        return horizontalSizeClass == .compact ? "完成并导入" : "完成登录并导入"
+        isImporting ? "导入中…" : "完成并导入"
     }
 
     public var body: some View {
@@ -124,6 +157,8 @@ public struct WebLoginSheet: View {
 
                 LoginWebViewRepresentable(
                     site: site,
+                    startURL: startURL,
+                    preseedExistingCookies: shouldPreseedExistingCookies,
                     proxyURL: proxyURL,
                     sessionBox: sessionBox,
                     oledBlack: oledBlack,
@@ -192,7 +227,7 @@ public struct WebLoginSheet: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(currentHost.isEmpty ? (site.loginURL.host ?? site.title) : currentHost)
+                        Text(currentHost.isEmpty ? (startURL.host ?? site.loginURL.host ?? site.title) : currentHost)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(DuoTheme.textSecondary)
                             .lineLimit(1)
@@ -266,6 +301,7 @@ public struct WebLoginSheet: View {
 
     @MainActor
     private func refreshCookieReadiness() async {
+        await sessionBox.waitForCookieSeedIfNeeded()
         let cookieStore = (sessionBox.webView?.configuration.websiteDataStore ?? sessionBox.dataStore).httpCookieStore
         let allCookies = await cookieStore.allCookies()
         let filtered = Self.filterCookies(allCookies, for: site)
@@ -279,6 +315,7 @@ public struct WebLoginSheet: View {
         importError = ""
         defer { isImporting = false }
 
+        await sessionBox.waitForCookieSeedIfNeeded()
         let cookieStore = (sessionBox.webView?.configuration.websiteDataStore ?? sessionBox.dataStore).httpCookieStore
         let allCookies = await cookieStore.allCookies()
         let filtered = Self.filterCookies(allCookies, for: site)
@@ -334,6 +371,24 @@ public struct WebLoginSheet: View {
         return "登录步骤尚未完成（尚未获取到 \(requiredHint)，当前仅检测到访客 Cookie），请先在网页中完成验证登录并进入主站后再导入。"
     }
 
+    /// Selects non-expired `HTTPCookie` entries scoped strictly to `site.primaryCookieDomain`
+    /// (`site.matchesPrimaryCookieDomain`), shared by cookie export and verification pre-seeding.
+    public static func matchingExistingCookies(
+        _ cookies: [HTTPCookie],
+        for site: WebLoginSite,
+        now: Date = Date()
+    ) -> [HTTPCookie] {
+        var result: [HTTPCookie] = []
+        result.reserveCapacity(cookies.count)
+        for cookie in cookies {
+            guard !cookie.name.isEmpty else { continue }
+            if let exp = cookie.expiresDate, exp < now { continue }
+            guard site.matchesPrimaryCookieDomain(cookie.domain) else { continue }
+            result.append(cookie)
+        }
+        return result
+    }
+
     /// Filters WebKit cookies (including HttpOnly cookies) to non-expired cookies scoped strictly
     /// to `site.primaryCookieDomain` (`site.matchesPrimaryCookieDomain`), preventing cross-domain
     /// SSO cookies (such as `.douyin.com` during Fanqie SSO) from contaminating the export.
@@ -342,22 +397,14 @@ public struct WebLoginSheet: View {
         for site: WebLoginSite,
         now: Date = Date()
     ) -> [WebAuthCookie] {
-        var result: [WebAuthCookie] = []
-        result.reserveCapacity(cookies.count)
-        for cookie in cookies {
-            guard !cookie.name.isEmpty else { continue }
-            if let exp = cookie.expiresDate, exp < now { continue }
-            guard site.matchesPrimaryCookieDomain(cookie.domain) else { continue }
-            result.append(
-                WebAuthCookie(
-                    name: cookie.name,
-                    value: cookie.value,
-                    domain: cookie.domain,
-                    path: cookie.path
-                )
+        matchingExistingCookies(cookies, for: site, now: now).map { cookie in
+            WebAuthCookie(
+                name: cookie.name,
+                value: cookie.value,
+                domain: cookie.domain,
+                path: cookie.path
             )
         }
-        return result
     }
 
     /// Returns `true` when `cookies` satisfy `site.requiredCookieNames` with non-empty values.
@@ -401,6 +448,9 @@ private final class WebLoginSessionBox: ObservableObject {
     let dataStore: WKWebsiteDataStore = .nonPersistent()
     weak var webView: WKWebView?
     private var configuredProxyURL: String?
+    private var hasSeededCookies = false
+    private var cookieSeedGeneration: UInt64 = 0
+    private var cookieSeedTask: Task<Void, Never>?
 
     func configureProxyIfNeeded(_ rawProxyURL: String) {
         let trimmed = rawProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -412,12 +462,58 @@ private final class WebLoginSessionBox: ObservableObject {
             dataStore.proxyConfigurations = []
         }
     }
+
+    func preseedExistingCookiesIfNeeded(for site: WebLoginSite) async {
+        if hasSeededCookies { return }
+        if let existingTask = cookieSeedTask {
+            await existingTask.value
+            return
+        }
+        cookieSeedGeneration &+= 1
+        let gen = cookieSeedGeneration
+        let targetStore = dataStore.httpCookieStore
+        let task = Task { @MainActor [weak self] in
+            let defaultCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            guard !Task.isCancelled else { return }
+            let seedCookies = WebLoginSheet.matchingExistingCookies(defaultCookies, for: site)
+            for cookie in seedCookies {
+                guard !Task.isCancelled else { return }
+                await targetStore.setCookie(cookie)
+            }
+            if !Task.isCancelled, let self, self.cookieSeedGeneration == gen {
+                self.hasSeededCookies = true
+            }
+        }
+        cookieSeedTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if cookieSeedGeneration == gen {
+            cookieSeedTask = nil
+        }
+    }
+
+    func waitForCookieSeedIfNeeded() async {
+        if let task = cookieSeedTask {
+            await task.value
+        }
+    }
+
+    func cancelCookieSeed() {
+        cookieSeedGeneration &+= 1
+        cookieSeedTask?.cancel()
+        cookieSeedTask = nil
+    }
 }
 
 // MARK: - WKWebView UIViewRepresentable
 
 private struct LoginWebViewRepresentable: UIViewRepresentable {
     let site: WebLoginSite
+    let startURL: URL
+    let preseedExistingCookies: Bool
     let proxyURL: String
     let sessionBox: WebLoginSessionBox
     let oledBlack: Bool
@@ -456,7 +552,7 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
 
         sessionBox.webView = webView
         context.coordinator.attachObservers(to: webView)
-        webView.load(URLRequest(url: site.loginURL))
+        context.coordinator.startInitialLoadIfNeeded(on: webView)
         return webView
     }
 
@@ -470,11 +566,7 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
         }
         if context.coordinator.lastReloadTrigger != reloadTrigger {
             context.coordinator.lastReloadTrigger = reloadTrigger
-            if webView.url == nil {
-                webView.load(URLRequest(url: site.loginURL))
-            } else {
-                webView.reload()
-            }
+            context.coordinator.handleReload(on: webView)
         }
         if context.coordinator.lastBackTrigger != backTrigger {
             context.coordinator.lastBackTrigger = backTrigger
@@ -485,7 +577,9 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelInitialLoad()
         coordinator.detachObservers()
+        coordinator.parent.sessionBox.cancelCookieSeed()
         coordinator.parent.sessionBox.webView = nil
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -497,6 +591,9 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
         var lastReloadTrigger: Int
         var lastBackTrigger: Int
 
+        private var initialLoadTask: Task<Void, Never>?
+        private var hasStartedInitialLoad: Bool = false
+        private var isInitialLoadReady: Bool = false
         private var progressObservation: NSKeyValueObservation?
         private var loadingObservation: NSKeyValueObservation?
         private var canGoBackObservation: NSKeyValueObservation?
@@ -509,7 +606,48 @@ private struct LoginWebViewRepresentable: UIViewRepresentable {
         }
 
         deinit {
+            initialLoadTask?.cancel()
             detachObservers()
+        }
+
+        @MainActor
+        func startInitialLoadIfNeeded(on webView: WKWebView) {
+            guard !hasStartedInitialLoad else { return }
+            hasStartedInitialLoad = true
+            let startURL = parent.startURL
+            guard parent.preseedExistingCookies else {
+                isInitialLoadReady = true
+                webView.load(URLRequest(url: startURL))
+                return
+            }
+            isInitialLoadReady = false
+            let site = parent.site
+            let sessionBox = parent.sessionBox
+            initialLoadTask = Task { @MainActor [weak self, weak webView] in
+                await sessionBox.preseedExistingCookiesIfNeeded(for: site)
+                guard !Task.isCancelled, let self, let webView, sessionBox.webView === webView else {
+                    return
+                }
+                self.initialLoadTask = nil
+                self.isInitialLoadReady = true
+                webView.load(URLRequest(url: startURL))
+            }
+        }
+
+        @MainActor
+        func handleReload(on webView: WKWebView) {
+            guard isInitialLoadReady else { return }
+            if webView.url == nil {
+                webView.load(URLRequest(url: parent.startURL))
+            } else {
+                webView.reload()
+            }
+        }
+
+        @MainActor
+        func cancelInitialLoad() {
+            initialLoadTask?.cancel()
+            initialLoadTask = nil
         }
 
         func attachObservers(to webView: WKWebView) {

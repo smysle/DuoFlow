@@ -28,6 +28,7 @@ import (
 type fakeFQKeychainBackend struct {
 	mu     sync.Mutex
 	items  map[string][]byte
+	gets   int
 	getErr error
 	setErr error
 	delErr error
@@ -36,6 +37,7 @@ type fakeFQKeychainBackend struct {
 func (b *fakeFQKeychainBackend) Get(key string) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.gets++
 	if b.getErr != nil {
 		return nil, b.getErr
 	}
@@ -67,6 +69,37 @@ func (b *fakeFQKeychainBackend) Delete(key string) error {
 	}
 	delete(b.items, key)
 	return nil
+}
+
+func TestFQKeychainReadsOnce(t *testing.T) {
+	b := &fakeFQKeychainBackend{items: map[string][]byte{"session": []byte("a")}}
+	s := newFQKeychainSecretStore(b)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, err := s.Get("session"); err != nil || v != "a" {
+				t.Error("missing session")
+			}
+		}()
+	}
+	wg.Wait()
+	if b.gets != 1 {
+		t.Fatalf("backend reads = %d, want 1", b.gets)
+	}
+	if err := s.Set("session", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.Get("session"); err != nil || v != "b" || b.gets != 1 {
+		t.Fatal("updated session was not cached")
+	}
+	if err := s.Delete("session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get("session"); !errors.Is(err, fq.ErrSecretNotFound) {
+		t.Fatal("deleted session remained cached")
+	}
 }
 
 func TestFQAuthSecretStoreIsolationAndKeychainAdapter(t *testing.T) {

@@ -107,6 +107,10 @@ public final class FeedCacheStore: ObservableObject {
     @Published public private(set) var loadingShelfKeys: Set<String> = []
     @Published public private(set) var shelfErrors: [String: ErrorDetail] = [:]
 
+    /// Optional exclusion predicate (e.g. pending Douyin dislike IDs) applied to incoming pages
+    /// so in-flight refreshes or pagination never resurrect cards being removed.
+    public var shouldExcludeCard: ((CoreMode, String, MediaCard) -> Bool)?
+
     private weak var lastClient: (any CoreClientProtocol)?
     private var globalInvalidationEpoch: Int = 0
     private var allFeedsInvalidationEpoch: Int = 0
@@ -127,7 +131,14 @@ public final class FeedCacheStore: ObservableObject {
     }
 
     public static func filterShortFeedCards(_ cards: [MediaCard]) -> [MediaCard] {
-        cards.filter { !$0.isLive && !$0.isReservationOnly && !$0.isFolder && !$0.isUserCard && !$0.isDynamicPostCard }
+        cards.filter {
+            !$0.isLive
+                && !$0.isCollection
+                && !$0.isReservationOnly
+                && !$0.isFolder
+                && !$0.isUserCard
+                && !$0.isDynamicPostCard
+        }
     }
 
     public func feedKey(mode: CoreMode, channelId: String) -> String {
@@ -180,17 +191,78 @@ public final class FeedCacheStore: ObservableObject {
         requiredFilter: (key: String, value: String)? = nil,
         where predicate: (MediaCard) -> Bool
     ) {
+        _ = removeItemsWithSnapshot(
+            mode: mode,
+            channelId: channelId,
+            requiredFilter: requiredFilter,
+            where: predicate
+        )
+    }
+
+    /// Optimistically removes matching items from a cached feed page and returns the `(original, updated)`
+    /// snapshot pair so callers can safely roll back only if the feed entry has not changed in the meantime.
+    @discardableResult
+    public func removeItemsWithSnapshot(
+        mode: CoreMode,
+        channelId: String,
+        requiredFilter: (key: String, value: String)? = nil,
+        where predicate: (MediaCard) -> Bool
+    ) -> (original: CachedFeedState, updated: CachedFeedState)? {
         let key = feedKey(mode: mode, channelId: channelId)
-        guard var state = feeds[key], var page = state.page else { return }
-        if let requiredFilter, state.filter[requiredFilter.key] != requiredFilter.value {
-            return
+        guard let original = feeds[key], var page = original.page else { return nil }
+        if let requiredFilter, original.filter[requiredFilter.key] != requiredFilter.value {
+            return nil
         }
         let beforeCount = page.items.count
         page.items.removeAll(where: predicate)
-        if page.items.count != beforeCount {
-            state.page = page
-            feeds[key] = state
+        guard page.items.count != beforeCount else { return nil }
+        var updated = original
+        updated.page = page
+        feeds[key] = updated
+        return (original, updated)
+    }
+
+    /// Restores a previously snapshotted feed page only if the cached page & filter still match
+    /// `expectedCurrent`, preserving live loading flags (`isLoadingMore` / `isLoading` / errors)
+    /// when a concurrent `loadMore` started without mutating `page`.
+    public func restoreFeedStateIfUnchanged(
+        mode: CoreMode,
+        channelId: String,
+        expectedCurrent: CachedFeedState,
+        restore original: CachedFeedState
+    ) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        guard var current = feeds[key],
+              current.page == expectedCurrent.page,
+              current.filter == expectedCurrent.filter else {
+            return
         }
+        current.page = original.page
+        feeds[key] = current
+    }
+
+    /// Replaces a cached feed's page with a freshly fetched page while preserving its active filter.
+    public func replaceFeedPage(
+        mode: CoreMode,
+        channelId: String,
+        page: FeedPage,
+        filter: [String: String]
+    ) {
+        let key = feedKey(mode: mode, channelId: channelId)
+        let token = UUID()
+        requestTokens[key] = token
+        resetTokens[key] = token
+        activeLoadMoreCursorByKey.removeValue(forKey: key)
+        clearShelfTransientState(forFeedKey: key)
+        feeds[key] = CachedFeedState(
+            page: clampPage(page),
+            filter: filter,
+            isLoading: false,
+            isLoadingMore: false,
+            error: nil,
+            loadMoreError: nil
+        )
+        touchFeedKey(key)
     }
 
     /// Updates a single `hero.extra` entry on a cached feed page in place without discarding
@@ -347,6 +419,14 @@ public final class FeedCacheStore: ObservableObject {
         )
     }
 
+    private func shouldExcludeItem(
+        _ item: MediaCard,
+        mode: CoreMode,
+        channelId: String
+    ) -> Bool {
+        shouldExcludeCard?(mode, channelId, item) == true
+    }
+
     public func loadFeed(
         mode: CoreMode,
         channelId: String,
@@ -378,8 +458,15 @@ public final class FeedCacheStore: ObservableObject {
         touchFeedKey(key)
 
         do {
-            let page = clampPage(try await client.feed(mode: mode, channel: channelId, cursor: "", filter: filter))
+            var fetched = try await client.feed(mode: mode, channel: channelId, cursor: "", filter: filter)
             guard requestTokens[key] == token else { return }
+            if shouldExcludeCard != nil {
+                fetched.items.removeAll { shouldExcludeItem($0, mode: mode, channelId: channelId) }
+                for idx in fetched.shelves.indices {
+                    fetched.shelves[idx].items.removeAll { shouldExcludeItem($0, mode: mode, channelId: channelId) }
+                }
+            }
+            let page = clampPage(fetched)
             feeds[key] = CachedFeedState(
                 page: page,
                 filter: filter,
@@ -400,7 +487,11 @@ public final class FeedCacheStore: ObservableObject {
         }
     }
 
-    public func loadMore(mode: CoreMode, channelId: String, client: any CoreClientProtocol) async {
+    public func loadMore(
+        mode: CoreMode,
+        channelId: String,
+        client: any CoreClientProtocol
+    ) async {
         lastClient = client
         let key = feedKey(mode: mode, channelId: channelId)
         guard var state = feeds[key],
@@ -415,6 +506,7 @@ public final class FeedCacheStore: ObservableObject {
         }
 
         let currentCursor = currentPage.nextCursor
+        let initialKeys = Set(currentPage.items.map(\.uniqueKey))
         guard activeLoadMoreCursorByKey[key] != currentCursor else {
             return
         }
@@ -440,12 +532,22 @@ public final class FeedCacheStore: ObservableObject {
             guard let latestState = feeds[key], var merged = latestState.page else {
                 return
             }
-            let existingKeys = Set(merged.items.map { $0.uniqueKey })
-            let freshItems = nextPage.items.filter { !existingKeys.contains($0.uniqueKey) }
-            merged.items.append(contentsOf: freshItems)
+            var existingKeys = initialKeys.union(merged.items.map(\.uniqueKey))
+            for item in nextPage.items {
+                if shouldExcludeItem(item, mode: mode, channelId: channelId) {
+                    continue
+                }
+                if existingKeys.insert(item.uniqueKey).inserted {
+                    merged.items.append(item)
+                }
+            }
             if !nextPage.shelves.isEmpty {
-                let existingShelfIds = Set(merged.shelves.map { $0.id })
-                merged.shelves.append(contentsOf: nextPage.shelves.filter { !existingShelfIds.contains($0.id) })
+                var existingShelfIds = Set(merged.shelves.map { $0.id })
+                for var shelf in nextPage.shelves {
+                    guard existingShelfIds.insert(shelf.id).inserted else { continue }
+                    shelf.items.removeAll { shouldExcludeItem($0, mode: mode, channelId: channelId) }
+                    merged.shelves.append(shelf)
+                }
             }
 
             let cursorAdvanced = !nextPage.nextCursor.isEmpty && nextPage.nextCursor != currentCursor
@@ -534,8 +636,15 @@ public final class FeedCacheStore: ObservableObject {
             let matchedShelf = nextPage.shelves.first(where: { $0.id == shelfId })
             let usedMatchedShelf = nextPage.items.isEmpty && matchedShelf != nil
             let incoming = usedMatchedShelf ? (matchedShelf?.items ?? []) : nextPage.items
-            let existingKeys = Set(updatedShelf.items.map { $0.uniqueKey })
-            updatedShelf.items.append(contentsOf: incoming.filter { !existingKeys.contains($0.uniqueKey) })
+            var existingKeys = Set(updatedShelf.items.map { $0.uniqueKey })
+            for item in incoming {
+                if shouldExcludeItem(item, mode: mode, channelId: channelId) {
+                    continue
+                }
+                if existingKeys.insert(item.uniqueKey).inserted {
+                    updatedShelf.items.append(item)
+                }
+            }
             if updatedShelf.items.count >= Self.maxItemsPerShelf {
                 updatedShelf.items = Array(updatedShelf.items.prefix(Self.maxItemsPerShelf))
                 updatedShelf.hasMore = false
@@ -1231,6 +1340,7 @@ public struct FeedGridView: View {
     private let onOpenSources: (() -> Void)?
     private let onHistoryChanged: (() -> Void)?
     private let onToast: ((String) -> Void)?
+    private let onDislikeDouyinCard: ((MediaCard) async -> Bool)?
 
     @State private var deletingKeys: Set<String> = []
 
@@ -1250,7 +1360,8 @@ public struct FeedGridView: View {
         onOpenSettings: @escaping () -> Void,
         onOpenSources: (() -> Void)? = nil,
         onHistoryChanged: (() -> Void)? = nil,
-        onToast: ((String) -> Void)? = nil
+        onToast: ((String) -> Void)? = nil,
+        onDislikeDouyinCard: ((MediaCard) async -> Bool)? = nil
     ) {
         self.client = client
         self.imageLoader = imageLoader
@@ -1268,6 +1379,13 @@ public struct FeedGridView: View {
         self.onOpenSources = onOpenSources
         self.onHistoryChanged = onHistoryChanged
         self.onToast = onToast
+        self.onDislikeDouyinCard = onDislikeDouyinCard
+    }
+
+    public static func canDislikeCard(_ card: MediaCard, mode: CoreMode, channelId: String) -> Bool {
+        mode == .douyin
+            && (channelId == "recommend" || channelId == "picks")
+            && card.isDouyinDislikeEligible
     }
 
     private var accent: Color {
@@ -1896,6 +2014,16 @@ public struct FeedGridView: View {
         }
     }
 
+    @MainActor
+    private func dislikeDouyinCard(_ card: MediaCard, handler: @escaping (MediaCard) async -> Bool) async {
+        guard Self.canDislikeCard(card, mode: mode, channelId: channel.id) else { return }
+        let key = card.uniqueKey
+        guard !deletingKeys.contains(key) else { return }
+        deletingKeys.insert(key)
+        defer { deletingKeys.remove(key) }
+        _ = await handler(card)
+    }
+
     private func adaptiveItemsGrid(
         items: [MediaCard],
         channel: ChannelTab,
@@ -1942,6 +2070,8 @@ public struct FeedGridView: View {
                     let tileAspect = isDouyinPicks ? "16:9" : browseCardAspect(for: entry.card)
                     let showReservationMenu = entry.card.isHongguoReservation
                     let showRecentDeleteMenu = isHongguoRecent && entry.card.source == .hongguo
+                    let showDouyinDislikeMenu = onDislikeDouyinCard != nil
+                        && Self.canDislikeCard(entry.card, mode: mode, channelId: channel.id)
                     let isDeleting = deletingKeys.contains(entry.card.uniqueKey)
                     let tile = MediaCardTile(
                         card: entry.card,
@@ -1953,7 +2083,7 @@ public struct FeedGridView: View {
                         handleCardTap(entry.card, context: items)
                     }
                     Group {
-                        if showReservationMenu || showRecentDeleteMenu {
+                        if showReservationMenu || showRecentDeleteMenu || showDouyinDislikeMenu {
                             tile.contextMenu {
                                 if showReservationMenu {
                                     if !entry.card.isReservationOnly {
@@ -1982,6 +2112,13 @@ public struct FeedGridView: View {
                                         Task { await deleteHongguoRecentHistory(entry.card) }
                                     } label: {
                                         Label("删除观看记录", systemImage: "trash")
+                                    }
+                                    .disabled(isDeleting)
+                                } else if showDouyinDislikeMenu, let onDislikeDouyinCard {
+                                    Button(role: .destructive) {
+                                        Task { await dislikeDouyinCard(entry.card, handler: onDislikeDouyinCard) }
+                                    } label: {
+                                        Label("不感兴趣", systemImage: "hand.thumbsdown")
                                     }
                                     .disabled(isDeleting)
                                 }
@@ -2114,7 +2251,9 @@ public struct FeedGridView: View {
             case "", "following": msg = "还没有关注的创作者"
             case "likes": msg = "还没有喜欢的视频"
             case "collect": msg = "还没有收藏的视频"
+            case "mix": msg = "还没有收藏的合集"
             case "watch_later": msg = "稍后再看还是空的"
+            case "public_posts": msg = "没有标记为公开的作品"
             case "posts": msg = "还没有发布作品"
             default: msg = "这里还没有内容"
             }

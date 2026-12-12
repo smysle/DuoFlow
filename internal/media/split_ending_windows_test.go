@@ -41,7 +41,7 @@ func (d *finiteVideoDecoder) Duration() time.Duration                     { retu
 // splitStall (200ms), Live.Ended/Frame/UntilEnd must wait for s.p to finish,
 // and once s.p triggers OnEnd the stream reports ended without restarting s.p.
 func TestSplitAudioDrainsTailAfterVideoLastFrame(t *testing.T) {
-	vdec := &finiteVideoDecoder{left: 2, dur: 1 * time.Second, frameDt: 20 * time.Millisecond}
+	vdec := &finiteVideoDecoder{left: 2, dur: 1 * time.Second, frameDt: 500 * time.Millisecond}
 	vp, err := ui.NewVideoPlayer(vdec)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +58,6 @@ func TestSplitAudioDrainsTailAfterVideoLastFrame(t *testing.T) {
 	ap.SetVolume(0)
 	ap.SetSpeed(1.5)
 	ap.Seek(1 * time.Second)
-	ap.Play()
 
 	l.split = &splitAudio{
 		split: fakeSplitSource{dur: 1400 * time.Millisecond},
@@ -67,17 +66,20 @@ func TestSplitAudioDrainsTailAfterVideoLastFrame(t *testing.T) {
 	}
 	l.split.attachEnd(l)
 
-	// Drive vp to Ended() == true.
 	vp.Play()
+	view := ui.NewTester(func(c *ui.Context) { ui.Video(c, vp).Fill() }, 4, 4)
 	vpDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(vpDeadline) && !vp.Ended() {
-		time.Sleep(10 * time.Millisecond)
+		view.Advance(500 * time.Millisecond)
+		view.Frame()
+		time.Sleep(time.Millisecond)
 	}
 	if !vp.Ended() {
 		t.Fatal("video player did not reach Ended()")
 	}
 
 	// Simulate video sitting motionless at its last frame well past splitStall (200ms).
+	ap.Play()
 	baseNow := time.Now()
 	l.mu.Lock()
 	l.split.lastV, l.split.lastVAt = 1*time.Second, baseNow

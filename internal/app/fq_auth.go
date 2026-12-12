@@ -146,13 +146,15 @@ type fqKeychainBackend interface {
 // silently dropping credentials.
 type fqKeychainSecretStore struct {
 	backend fqKeychainBackend
+	opMu    sync.Mutex
+	values  map[string]string
 
 	mu      sync.RWMutex
 	lastErr error
 }
 
 func newFQKeychainSecretStore(backend fqKeychainBackend) *fqKeychainSecretStore {
-	return &fqKeychainSecretStore{backend: backend}
+	return &fqKeychainSecretStore{backend: backend, values: make(map[string]string)}
 }
 
 func (s *fqKeychainSecretStore) recordErr(err error) {
@@ -177,6 +179,11 @@ func (s *fqKeychainSecretStore) unavailableErr() error {
 }
 
 func (s *fqKeychainSecretStore) Get(key string) (string, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if value, ok := s.values[key]; ok {
+		return value, nil
+	}
 	b, err := s.backend.Get(key)
 	if err != nil {
 		if errors.Is(err, mygo.ErrSecretNotFound) {
@@ -186,10 +193,13 @@ func (s *fqKeychainSecretStore) Get(key string) (string, error) {
 		return "", fq.ErrSecretNotFound
 	}
 	s.clearErr()
-	return string(b), nil
+	s.values[key] = string(b)
+	return s.values[key], nil
 }
 
 func (s *fqKeychainSecretStore) Set(key, val string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.backend.Set(key, []byte(val)); err != nil {
 		s.recordErr(err)
 		if errors.Is(err, errors.ErrUnsupported) {
@@ -197,15 +207,16 @@ func (s *fqKeychainSecretStore) Set(key, val string) error {
 		}
 		return fmt.Errorf("写入系统钥匙串失败：%w", err)
 	}
+	s.values[key] = val
 	s.clearErr()
 	return nil
 }
 
 func (s *fqKeychainSecretStore) Delete(key string) error {
-	if err := s.backend.Delete(key); err != nil {
-		if errors.Is(err, mygo.ErrSecretNotFound) {
-			return nil
-		}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	delete(s.values, key)
+	if err := s.backend.Delete(key); err != nil && !errors.Is(err, mygo.ErrSecretNotFound) {
 		s.recordErr(err)
 		if errors.Is(err, errors.ErrUnsupported) {
 			return fmt.Errorf("系统钥匙串不可用，无法清除凭证：%w", err)
@@ -216,13 +227,15 @@ func (s *fqKeychainSecretStore) Delete(key string) error {
 	return nil
 }
 
+var fqSystemSecrets = newFQKeychainSecretStore(mygo.Secrets)
+
 // fqNewSecretStore returns an in-memory store for memory-only runs and unit
 // tests so tests never touch the OS Keychain / Credential Manager.
 func (a *app) fqNewSecretStore() fq.SecretStore {
 	if a.settingsFile == "" || testing.Testing() {
 		return fq.NewMemorySecretStore()
 	}
-	return newFQKeychainSecretStore(mygo.Secrets)
+	return fqSystemSecrets
 }
 
 func (f *fqApp) secretStore() fq.SecretStore {

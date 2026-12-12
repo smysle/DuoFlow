@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"runtime"
 	"strings"
 	"time"
 
@@ -60,9 +59,9 @@ func (w *ttWeb) open(u string) error {
 	if w.a == nil || w.a.win == nil {
 		return errors.New("窗口还没打开")
 	}
-	pageOpts := mygo.PageOptions{}
-	if runtime.GOOS == "darwin" {
-		pageOpts.UserAgentSuffix = safariUA
+	pageOpts, err := w.a.overseas.pageOptions()
+	if err != nil {
+		return err
 	}
 	v, err := w.a.win.NewWebView(mygo.WebViewOptions{
 		URL:  u,
@@ -197,31 +196,43 @@ func (w *ttWeb) signHomeURL() string {
 }
 
 func (w *ttWeb) page(ctx context.Context) (*mygo.Page, error) {
-	var p *mygo.Page
+	var view *mygo.WebView
 	var err error
-	homeURL := w.signHomeURL()
+	var homeURL string
 	w.a.call(func() {
+		homeURL = w.signHomeURL()
 		if w.v == nil {
 			err = w.open(homeURL)
 		}
 		if err == nil {
 			w.touch()
-			p = w.v.Page()
+			view = w.v
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
+	if view == nil {
+		return nil, context.Canceled
+	}
+	p := view.Page()
 	startAt := time.Now()
 	sdkSince := time.Time{}
 	ssrSince := time.Time{}
 	reloaded := false
 	for {
+		if view.IsDestroyed() {
+			return nil, context.Canceled
+		}
 		state, evalErr := p.EvalContext(ctx, ttPageReadyJS)
 		if evalErr == nil {
 			if state == "reload" && !reloaded {
 				reloaded = true
-				w.a.call(func() { _ = w.open(homeURL) })
+				w.a.call(func() {
+					if w.v == view {
+						_ = w.open(homeURL)
+					}
+				})
 			}
 			if state == "ready" {
 				return p, nil
@@ -282,33 +293,27 @@ func (w *ttWeb) Load(ctx context.Context, u string, layout bool) error {
 	return err
 }
 
-var (
-	ttReadWebCookiesFn  = func() ([]mygo.Cookie, error) { return siteCookies("tiktok.com") }
-	ttSetWebCookieFn    = mygo.Cookies.Set
-	ttDeleteWebCookieFn = mygo.Cookies.Delete
-)
-
 func (w *ttWeb) Cookies() ([]dy.Cookie, error) {
-	list, err := ttReadWebCookiesFn()
+	s, err := w.a.overseasCookieSession()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]dy.Cookie, len(list))
-	for i, k := range list {
-		out[i] = dy.Cookie{
-			Name:     k.Name,
-			Value:    k.Value,
-			Domain:   k.Domain,
-			Path:     k.Path,
-			Expires:  k.Expires.Unix(),
-			Secure:   k.Secure,
-			HTTPOnly: k.HTTPOnly,
+	list, err := overseasCookies(s, "tiktok.com")
+	return dyCookies(list), err
+}
+
+// A proxy change can replace the dialog while a login or captcha probe is in flight.
+func (w *ttWeb) finishDialog(view *mygo.WebView, done func()) {
+	w.a.post(func() {
+		if w.v != view || !w.layout {
+			return
 		}
-		if k.Expires.IsZero() {
-			out[i].Expires = 0
+		w.layout, w.login, w.importOpen = false, false, false
+		w.title = ""
+		if done != nil {
+			done()
 		}
-	}
-	return out, nil
+	})
 }
 
 // openTikTokLogin opens the TikTok login page inside the WebView and saves
@@ -328,12 +333,13 @@ func (a *app) openTikTokLogin() {
 	a.ttWeb.importErr = ""
 	a.ttWeb.layout = true
 	a.toast = "请在 TikTok 登录页完成登录"
+	view := a.ttWeb.v
 	go func() {
 		deadline := time.Now().Add(3 * time.Minute)
 		for time.Now().Before(deadline) {
 			time.Sleep(800 * time.Millisecond)
 			var open bool
-			a.call(func() { open = a.ttWeb.layout })
+			a.call(func() { open = a.ttWeb.layout && a.ttWeb.v == view })
 			if !open {
 				return
 			}
@@ -344,18 +350,12 @@ func (a *app) openTikTokLogin() {
 			if tiktok.LoggedIn(cs) {
 				if err := tt.SaveCookies(cs); err != nil {
 					log.Printf("tiktok: save login cookies: %v", err)
-					a.post(func() {
-						a.ttWeb.layout = false
-						a.ttWeb.login = false
-						a.ttWeb.title = ""
+					a.ttWeb.finishDialog(view, func() {
 						a.toast = "保存 Cookie 失败：" + err.Error()
 					})
 					return
 				}
-				a.post(func() {
-					a.ttWeb.layout = false
-					a.ttWeb.login = false
-					a.ttWeb.title = ""
+				a.ttWeb.finishDialog(view, func() {
 					if a.isTikTok() {
 						a.signedIn = true
 						if a.ttFeed != nil {
@@ -368,18 +368,13 @@ func (a *app) openTikTokLogin() {
 				return
 			}
 		}
-		a.post(func() {
-			a.ttWeb.layout = false
-			a.ttWeb.login = false
-			a.ttWeb.importOpen = false
-			a.ttWeb.title = ""
-		})
+		a.ttWeb.finishDialog(view, nil)
 	}()
 }
 
 // importTikTokCookies parses browser-exported cookies (JSON, cURL, Cookie header,
 // or Netscape format), persists them via the TikTok cookie store (DPAPI-protected
-// on Windows), injects them into the shared WebView2/WebKit cookie store
+// on Windows), injects them into the active WebView2/WebKit cookie store
 // (including HttpOnly cookies), and loads the account.
 func (a *app) importTikTokCookies(raw string) {
 	if a.ttWeb.importing {
@@ -407,23 +402,9 @@ func (a *app) importTikTokCookies(raw string) {
 			})
 			return
 		}
-		var firstErr error
-		for _, ck := range cs {
-			var exp time.Time
-			if ck.Expires > 0 {
-				exp = time.Unix(ck.Expires, 0)
-			}
-			if err := ttSetWebCookieFn(mygo.Cookie{
-				Name:     ck.Name,
-				Value:    ck.Value,
-				Domain:   ck.Domain,
-				Path:     ck.Path,
-				Expires:  exp,
-				Secure:   ck.Secure,
-				HTTPOnly: ck.HTTPOnly,
-			}); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		s, firstErr := a.overseasCookieSession()
+		if firstErr == nil {
+			firstErr = writeWebCookies(s, tikTokWebCookies(cs))
 		}
 		a.post(func() {
 			a.ttWeb.importing = false
@@ -450,29 +431,6 @@ func (a *app) importTikTokCookies(raw string) {
 	}()
 }
 
-// clearTikTokWebCookies removes TikTok cookies from the embedded WebView store on logout.
-func clearTikTokWebCookies() {
-	go func() {
-		if err := clearTikTokWebCookiesSync(); err != nil {
-			log.Printf("tiktok: clear web cookies: %v", err)
-		}
-	}()
-}
-
-func clearTikTokWebCookiesSync() error {
-	list, err := ttReadWebCookiesFn()
-	if err != nil {
-		return err
-	}
-	var firstErr error
-	for _, ck := range list {
-		if err := ttDeleteWebCookieFn(ck); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
 // verifyTikTok surfaces the TikTok WebView on the video page so the user can
 // complete TikTok's captcha or login challenge, then retries the pending action.
 func (a *app) verifyTikTok(videoID string, retry func()) {
@@ -492,13 +450,14 @@ func (a *app) verifyTikTok(videoID string, retry func()) {
 	a.ttWeb.login = false
 	a.ttWeb.layout = true
 	a.toast = "请在页面中完成 TikTok 验证（按 Esc 可关闭）"
+	view := a.ttWeb.v
 	go func() {
 		deadline := time.Now().Add(3 * time.Minute)
 		// Wait briefly for the page and captcha widget to mount before probing.
 		time.Sleep(2 * time.Second)
 		for time.Now().Before(deadline) {
 			var open bool
-			a.call(func() { open = a.ttWeb.layout })
+			a.call(func() { open = a.ttWeb.layout && a.ttWeb.v == view })
 			if !open {
 				return
 			}
@@ -506,9 +465,7 @@ func (a *app) verifyTikTok(videoID string, retry func()) {
 				probe := a.tt.Comments(videoID)
 				if _, err := probe(); err == nil {
 					a.tt.SyncCookies()
-					a.post(func() {
-						a.ttWeb.layout = false
-						a.ttWeb.title = ""
+					a.ttWeb.finishDialog(view, func() {
 						a.toast = "TikTok 验证已通过"
 						if retry != nil {
 							retry()
@@ -519,10 +476,7 @@ func (a *app) verifyTikTok(videoID string, retry func()) {
 			}
 			time.Sleep(1500 * time.Millisecond)
 		}
-		a.post(func() {
-			a.ttWeb.layout = false
-			a.ttWeb.title = ""
-		})
+		a.ttWeb.finishDialog(view, nil)
 	}()
 }
 

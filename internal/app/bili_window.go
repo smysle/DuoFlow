@@ -644,6 +644,9 @@ func (bw *biliWindow) title() string {
 func (bw *biliWindow) syncTitle() {
 	if bw != nil && bw.win != nil {
 		bw.win.SetTitle(tl(bw.title()))
+		if bw.app.win != nil {
+			bw.app.win.Invalidate() // Update the browse window's list on part and episode changes.
+		}
 	}
 }
 

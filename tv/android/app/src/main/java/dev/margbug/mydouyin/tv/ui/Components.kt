@@ -251,19 +251,6 @@ internal fun Modifier.tvPointerClick(onClick: () -> Unit, onLongClick: (() -> Un
     }
 }
 
-/** One-line title that starts a marquee after 600 ms of focus when it does not fit. */
-@Composable
-fun MarqueeText(text: String, focused: Boolean, modifier: Modifier = Modifier, style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.titleSmall, color: Color = TvColors.text) {
-    Text(
-        text = text,
-        style = style,
-        color = color,
-        maxLines = 1,
-        overflow = if (focused) TextOverflow.Clip else TextOverflow.Ellipsis,
-        modifier = if (focused) modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = TvDims.MARQUEE_DELAY_MS) else modifier,
-    )
-}
-
 @Composable
 fun Cover(url: String, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop, alpha: Float = 1f) {
     val loader = LocalImageLoader.current
@@ -424,12 +411,17 @@ fun MediaCardView(
             }
         }
         val titleStyle = MaterialTheme.typography.titleSmall
-        MarqueeText(
+        val marquee = isTv && focused
+        val titleLines = if (isTv) 1 else 2
+        Text(
             card.title,
-            focused,
-            Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp),
+            modifier = Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp)
+                .then(if (marquee) Modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = TvDims.MARQUEE_DELAY_MS) else Modifier),
             style = if (focused) titleStyle.copy(fontWeight = FontWeight.Bold) else titleStyle,
             color = if (focused) TvColors.focusText else TvColors.text,
+            minLines = titleLines,
+            maxLines = titleLines,
+            overflow = if (marquee) TextOverflow.Clip else TextOverflow.Ellipsis,
         )
         val meta = card.subtitle.ifEmpty { card.author }
         if (meta.isNotEmpty()) {

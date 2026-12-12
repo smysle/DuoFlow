@@ -387,6 +387,78 @@ func TestBiliMultiWindowSideBySideOpenCloseAndIsolation(t *testing.T) {
 	}
 }
 
+func TestBiliWindowManagerCloseLastInEnglish(t *testing.T) {
+	defer setUILang(uiLang())
+	a, tt, _ := newBiliTestApp(t, &stubBiliService{})
+	a.switchMode(modeBili)
+	a.setBiliWindowMode(biliWindowModeMulti)
+	setUILang(langEnglish)
+	a.biliOpenVideo(bili.Video{BVID: "BV1mgr000001", CID: 11, Title: "Sunrise"})
+	tt.Frame()
+	click(t, tt, "Players · 1")
+	click(t, tt, "Close window Sunrise")
+	if tt.HasText("Players ·") || tt.HasText("Close all") {
+		t.Fatal(tt.Texts())
+	}
+	a.biliOpenVideo(bili.Video{BVID: "BV1mgr000002", CID: 22, Title: "Sunset"})
+	tt.Frame()
+	if !tt.HasText("Players · 1") || tt.HasText("Close all") {
+		t.Fatal(tt.Texts())
+	}
+}
+
+func TestBiliWindowManager(t *testing.T) {
+	t.Parallel()
+	a, tt, opened := newBiliTestApp(t, &stubBiliService{})
+	a.switchMode(modeBili)
+	a.setBiliWindowMode(biliWindowModeMulti)
+	tt.Frame()
+	if tt.HasText("播放窗口 ·") {
+		t.Fatal("window manager shown with no players")
+	}
+	for _, v := range []bili.Video{
+		{BVID: "BV1mgr000001", CID: 11, Title: "山间日出"},
+		{BVID: "BV1mgr000002", CID: 22, Title: "海边日落"},
+		{BVID: "BV1mgr000003", CID: 33, Title: "城市夜景"},
+	} {
+		a.biliOpenVideo(v)
+	}
+	waitMultiWin(t, a, []*ui.Tester{tt}, "three video streams", func() bool {
+		return len(a.bili.windows) == 3 && a.bili.windows[0].player.pl.vp != nil &&
+			a.bili.windows[1].player.pl.vp != nil && a.bili.windows[2].player.pl.vp != nil
+	})
+	middle := a.bili.windows[1].player.pl.vp.(*fakeHGVideoPlayer)
+	a.setBiliWindowMode(biliWindowModeSingle)
+	tt.Frame()
+	if tt.HasText("播放窗口 ·") {
+		t.Fatal("window manager shown in single-window mode")
+	}
+	a.setBiliWindowMode(biliWindowModeMulti)
+	tt.Frame()
+	click(t, tt, "播放窗口 · 3")
+	if !tt.HasText("山间日出") || !tt.HasText("海边日落") || !tt.HasText("城市夜景") {
+		t.Fatalf("missing player titles: %q", tt.Texts())
+	}
+	click(t, tt, "海边日落")
+	if tt.HasText("全部关闭") || !tt.HasText("播放窗口 · 3") || middle.closed {
+		t.Fatal("focusing a headless player should dismiss the list and keep all windows open")
+	}
+	click(t, tt, "播放窗口 · 3")
+	click(t, tt, "关闭窗口 海边日落")
+	if !middle.closed || !tt.HasText("播放窗口 · 2") || tt.HasText("海边日落") || !tt.HasText("山间日出") || !tt.HasText("城市夜景") {
+		t.Fatalf("closing the middle player did not leave both siblings: %q", tt.Texts())
+	}
+	click(t, tt, "全部关闭")
+	if a.biliHasWindows() || tt.HasText("播放窗口 ·") || tt.HasText("全部关闭") {
+		t.Fatalf("window manager still visible after closing all: %q", tt.Texts())
+	}
+	for i := range opened.len() {
+		if !opened.at(i).closed {
+			t.Fatalf("stream %d not released", i)
+		}
+	}
+}
+
 func TestBiliMultiWindowPGCEpisodesPartsAndRelatedInsideChildWindow(t *testing.T) {
 	t.Parallel()
 	svc := &stubBiliService{
@@ -479,6 +551,13 @@ func TestBiliMultiWindowPGCEpisodesPartsAndRelatedInsideChildWindow(t *testing.T
 	if wVid.player.partIdx != 1 {
 		t.Fatalf("switching episode in wPGC mutated wVid partIdx to %d", wVid.player.partIdx)
 	}
+
+	mainT.Frame()
+	click(t, mainT, "播放窗口 · 2")
+	if !mainT.HasText("双P教程视频 · P2") || !mainT.HasText("多窗测试番剧 · 第2话  启程") {
+		t.Fatalf("window list missing current part or episode: %q", mainT.Texts())
+	}
+	click(t, mainT, "播放窗口 · 2")
 
 	// Click a Related video inside wVid -> plays in-place in wVid (no 3rd window spawned, wPGC untouched).
 	oldVidStream := wVid.player.pl.vp.(*fakeHGVideoPlayer)

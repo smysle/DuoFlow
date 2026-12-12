@@ -217,6 +217,9 @@ func (a *app) biliView(c *ui.Context) {
 			})
 			a.biliDock(c, b, winH)
 			a.renderDockBackToTop(c)
+			if a.biliMultiWindow() && a.biliHasWindows() && !a.biliPlaying() && !a.biliLivePlaying() {
+				a.biliWindowManager(c, b.windows)
+			}
 		}
 		a.biliFilterDialog(c)
 		a.biliDownloadPickerDialog(c)
@@ -370,6 +373,71 @@ func (a *app) biliTopBar(c *ui.Context, b *biliApp) {
 				a.biliSearch(a.query)
 			}
 		})
+	})
+}
+
+func (a *app) biliWindowManager(c *ui.Context, windows []*biliWindow) {
+	label := fmt.Sprintf("播放窗口 · %d", len(windows))
+	badge := ui.ButtonBase(c.Key("bili-windows")).Absolute().Right(20).Bottom(20).ZIndex(35).
+		Row().Height(36).PaddingX(14).Gap(7).Radius(18).AlignItems(ui.Center).Label(tl(label)).
+		Border(1, pal.popoverBd).Shadow(0, 6, 18, -4, pal.cardShadow)
+	open := ui.Local(badge, "open", func() bool { return false })
+	if badge.Clicked() {
+		*open = !*open
+	}
+	badge.Background(onOff(*open || badge.Hovered(), pal.popoverHover.Over(pal.popover), pal.popover)).Children(func() {
+		ui.Icon(c, iconExternalWindow).Size(15, 15).TextColor(pal.accent)
+		ui.Text(c, tl(label)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+	})
+	ui.PopoverBase(c.Key("bili-window-list"), badge, open, func(panel ui.Element) {
+		w, h := a.roomSize(c)
+		panel.AttachTo(badge, ui.AnchorTopRight, ui.AnchorBottomRight).MarginBottom(8).
+			Width(min(360, max(200, w-40))).Padding(8).Gap(6).Radius(12).Background(pal.popover).
+			Border(1, pal.popoverBd).Shadow(0, 12, 28, -6, pal.cardShadow)
+		ui.Row(c.Key("header")).PaddingStart(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl("已打开的窗口")).FontSize(13).FontWeight(600).TextColor(pal.text).Grow(1)
+			if a.biliPill(c, "close-all", "全部关闭", false) {
+				*open = false
+				a.biliCloseAllWindows()
+			}
+		})
+		if !*open {
+			return
+		}
+		var closing *biliWindow
+		const rowH = 38
+		listH := min(float32(min(8, len(windows))*rowH), max(rowH, h-140))
+		ui.Scroll(c.Key("windows")).Height(listH).Children(func() {
+			for _, bw := range windows {
+				title := bw.title()
+				ui.Row(c.Key(fmt.Sprintf("bili-window:%d", bw.id))).Height(rowH).AlignItems(ui.Center).Children(func() {
+					focus := ui.ButtonBase(c.Key("focus")).Grow(1).MinWidth(0).Height(36).PaddingX(10).Radius(7).
+						Row().Gap(8).AlignItems(ui.Center).Label(tl(title)).Tooltip(tl(title))
+					if focus.Hovered() || focus.FocusVisible() {
+						focus.Background(pal.popoverHover)
+					}
+					focus.Children(func() {
+						icon := iconExternalWindow
+						if bp := bw.player; bp != nil && bp.pl.vp != nil && !bp.finished {
+							icon = onOff(bp.paused, iconPause, iconPlay)
+						}
+						ui.Icon(c, icon).Size(13, 13).TextColor(pal.accent)
+						ui.Text(c, tl(title)).FontSize(13).TextColor(pal.text).SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
+					})
+					if focus.Clicked() {
+						*open = false
+						bw.focus()
+					}
+					closeLabel := fmt.Sprintf("关闭窗口 %s", title)
+					if iconButton(c.Key("close"), iconClose, 13, pal.muted, closeLabel).Tooltip(tl("关闭窗口")).Clicked() {
+						closing = bw
+					}
+				})
+			}
+		})
+		if closing != nil {
+			closing.close()
+		}
 	})
 }
 

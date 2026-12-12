@@ -537,6 +537,10 @@ func (a *app) detachedSideHeader(c *ui.Context, sp sidePlay, book bool, sideW fl
 		if actionBtn("split-win-swap", iconSwap, "与主屏互换", "交换主窗口与副屏窗口的内容和音量", false) {
 			a.splitSwap()
 		}
+		if actionBtn("split-win-close-main", iconCloseMain, "关闭主栏", "关闭主栏，将副屏内容移回主窗口", false) {
+			a.splitCloseMain()
+			return
+		}
 	}
 	if actionBtn("split-win-dock", iconPipBack, "收回分屏", "收回主窗口并排分屏（播放不中断）", false) {
 		a.dockSplitWindow()

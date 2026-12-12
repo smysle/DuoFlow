@@ -73,8 +73,12 @@ func TestHubBiliBatchStatusesStreamAndSend(t *testing.T) {
 				{QN: 400, Label: "蓝光"},
 			},
 			URLs: []string{
-				"https://d1--cn-gotcha04.bilivideo.com/live-bvc/stream.flv",
-				"https://d1--cn-gotcha04.bilivideo.com/live-bvc/stream.m3u8",
+				"https://example.org/play",
+				"https://example.org/stream.m3u8",
+			},
+			Formats: map[string]bili.LiveFormat{
+				"https://example.org/play":        {Format: "flv", Codec: "avc"},
+				"https://example.org/stream.m3u8": {Format: "fmp4", Codec: "hevc"},
 			},
 		},
 	}
@@ -105,6 +109,7 @@ func TestHubBiliBatchStatusesStreamAndSend(t *testing.T) {
 	plan, err := h.ResolveStream(context.Background(), live.StreamRequest{
 		Platform:    live.PlatformBili,
 		RoomID:      "6",
+		LineID:      "line-2",
 		AutoHighest: true,
 	})
 	if err != nil {
@@ -112,6 +117,10 @@ func TestHubBiliBatchStatusesStreamAndSend(t *testing.T) {
 	}
 	if plan.FlvURL == "" || plan.HlsURL == "" || len(plan.Lines) != 2 || len(plan.Qualities) != 2 {
 		t.Fatalf("unexpected plan: %+v", plan)
+	}
+
+	if plan.Lines[0].Label != "1 · FLV AVC" || plan.Lines[0].Active || plan.Lines[1].Label != "2 · HLS-fMP4 HEVC" || !plan.Lines[1].Active {
+		t.Fatalf("unexpected line menu: %+v", plan.Lines)
 	}
 
 	if !h.CanSendDanmaku(live.PlatformBili) || h.CanSendDanmaku(live.PlatformHuya) {

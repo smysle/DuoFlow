@@ -184,7 +184,7 @@ func TestSplitSideBarClearsWindowButtons(t *testing.T) {
 	const winW = 1100
 	tt.Frame()
 	a.splitOpen()
-	labels := []string{"MyHongguo", "副栏搜索", "副栏静音", "交换主副栏", "副栏全屏", "退出副栏全屏", "改为上下分屏", "关闭分屏", "切换浅色主题", "切换深色主题", "窗口置顶", "设置"}
+	labels := []string{"MyHongguo", "副栏搜索", "副栏静音", "交换主副栏", "副栏全屏", "退出副栏全屏", "改为上下分屏", "关闭主栏", "关闭分屏", "切换浅色主题", "切换深色主题", "窗口置顶", "设置"}
 	clearOf := func(name string, bar ui.TitleBar) {
 		t.Helper()
 		tt.SetTitleBar(bar)
@@ -207,6 +207,12 @@ func TestSplitSideBarClearsWindowButtons(t *testing.T) {
 	clearOf("左右, Windows", windows)
 	a.split.percent = float32(100*(winW-280)) / winW // the side as narrow as the divider goes
 	clearOf("左右 at its narrowest, Windows", windows)
+	shot(t, tt, "split-narrow.png")
+	for _, label := range []string{"关闭主栏", "关闭分屏"} {
+		if r, ok := tt.Find(label); !ok || r.X < winW-280 || r.X+r.W > winW || r.W < 20 {
+			t.Errorf("%s out of reach on narrow side pane: %+v", label, r)
+		}
+	}
 	a.split.percent = 50
 	clearOf("左右, macOS", macOS)
 	a.split.zoomed = true

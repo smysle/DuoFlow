@@ -683,6 +683,38 @@ func TestSettingsSmartContextEntryAndQuickJump(t *testing.T) {
 	}
 }
 
+func TestSettingsHGWheelAction(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(file, []byte(`{"volume":0.5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	if a.hgWheelVolume || a.current().HGWheelAction != "episode" {
+		t.Fatal("legacy settings should keep episode navigation")
+	}
+	tt := newTester(a)
+	a.openModeSettings(modeHongguo)
+	tt.Frame()
+	for _, step := range []struct{ label, action string }{{"音量调节", "volume"}, {"上下集切换", "episode"}} {
+		if err := tt.Click(step.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		flushTestSettings(t, a)
+		raw, err := os.ReadFile(file)
+		var saved settings
+		if err != nil || json.Unmarshal(raw, &saved) != nil || saved.HGWheelAction != step.action {
+			t.Fatalf("%s saved as %q, read error %v", step.label, saved.HGWheelAction, err)
+		}
+		next := &app{}
+		next.loadSettings(file)
+		if next.hgWheelVolume != (step.action == "volume") {
+			t.Fatalf("lost %s on restart", step.label)
+		}
+	}
+}
+
 // The 6 mode-group capsules inside 各模式专属 stay on a strict single row
 // (identical Y coordinates, zero line wrap) and switch cleanly across all 6 groups.
 func TestSettingsSingleRowModeGroupCapsules(t *testing.T) {

@@ -456,44 +456,44 @@ func (p *biliProvider) ResolveStream(ctx context.Context, req live.StreamRequest
 
 	lines := make([]live.Line, 0, len(pb.URLs))
 	activeIdx := 0
-	for i := range pb.URLs {
-		id := fmt.Sprintf("line-%d", i+1)
-		if req.LineID != "" && req.LineID == id {
-			activeIdx = i
-		}
-	}
 	for i, u := range pb.URLs {
 		id := fmt.Sprintf("line-%d", i+1)
-		proto := "hls"
-		if strings.Contains(strings.ToLower(u), ".flv") {
-			proto = "flv"
+		if req.LineID == id {
+			activeIdx = i
+		}
+		f := pb.Formats[u]
+		proto, name := "hls", "HLS"
+		switch f.Format {
+		case "flv":
+			proto, name = "flv", "FLV"
+		case "fmp4":
+			name = "HLS-fMP4"
+		case "ts":
+			name = "HLS-TS"
+		case "":
+			if path, _, _ := strings.Cut(u, "?"); strings.HasSuffix(strings.ToLower(path), ".flv") {
+				proto, name = "flv", "FLV"
+			}
+		}
+		if f.Codec != "" {
+			name += " " + strings.ToUpper(f.Codec)
 		}
 		lines = append(lines, live.Line{
 			ID:       id,
-			Label:    fmt.Sprintf("线路 %d", i+1),
+			Label:    fmt.Sprintf("%d · %s", i+1, name),
 			URL:      u,
 			Protocol: proto,
 			Headers:  headers,
-			Active:   i == activeIdx,
 		})
 	}
-	chosen := pb.URLs[activeIdx]
+	lines[activeIdx].Active = true
 	var flvURL, hlsURL string
-	if strings.Contains(strings.ToLower(chosen), ".flv") {
-		flvURL = chosen
-		for _, u := range pb.URLs {
-			if strings.Contains(strings.ToLower(u), ".m3u8") {
-				hlsURL = u
-				break
-			}
+	for _, line := range lines {
+		if line.Protocol == "flv" && (flvURL == "" || line.Active) {
+			flvURL = line.URL
 		}
-	} else {
-		hlsURL = chosen
-		for _, u := range pb.URLs {
-			if strings.Contains(strings.ToLower(u), ".flv") {
-				flvURL = u
-				break
-			}
+		if line.Protocol == "hls" && (hlsURL == "" || line.Active) {
+			hlsURL = line.URL
 		}
 	}
 	return live.StreamPlan{

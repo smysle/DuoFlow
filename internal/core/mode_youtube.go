@@ -404,6 +404,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		},
 		Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{}, Subtitles: []Subtitle{},
 	}
+	s.setVolumeGain(ws.Loudness)
 	opts := media.StreamOptions{Headers: m.svc.MediaHeaders(), Client: m.svc.MediaClient(), Loudness: ws.Loudness}
 	if ws.IsLive && ws.HLSManifestURL != "" {
 		u, err := scope.Stream(ctx, ws.HLSManifestURL, opts, false)
@@ -724,4 +725,7 @@ func (m *ytMode) Trim() {
 	m.mu.Lock()
 	clear(m.comments)
 	m.mu.Unlock()
+	if m.sign != nil {
+		m.sign.trim()
+	}
 }

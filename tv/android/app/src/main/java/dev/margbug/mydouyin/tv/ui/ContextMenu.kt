@@ -37,6 +37,7 @@ import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.creatorAuthorId
 import dev.margbug.mydouyin.tv.core.hongguoReservationOnline
+import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
@@ -101,7 +102,29 @@ internal fun cardSupportsCreatorMenu(card: MediaCard): Boolean =
             card.source == Mode.YOUTUBE
         )
 
+internal fun AppViewModel.canShowDouyinDislike(feedKey: String?): Boolean =
+    page != Page.HISTORY && feedKey != this.feedKey(Mode.DOUYIN, "mine") && feedKey != this.feedKey(Mode.DOUYIN, "history")
+
+private fun dislikeAction(vm: AppViewModel, card: MediaCard? = null) =
+    ContextMenuAction(id = "dislike", label = "不感兴趣", leading = "✕") {
+        vm.closeModal()
+        vm.dislikeDouyinVideo(card)
+    }
+
 internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextMenuUi {
+    if (returnTo is RemoteState.ShortFeed && vm.playback.session?.isDouyinShortVideo == true) {
+        return ContextMenuUi(
+            title = vm.playback.session?.title.orEmpty().ifBlank { "抖音 · 快捷菜单" },
+            actions = buildList {
+                add(ContextMenuAction("refresh", "刷新推荐", "↻", primary = true) {
+                    vm.closeModal()
+                    vm.refreshDouyinRecommend()
+                })
+                if (vm.canShowDouyinDislike(vm.playbackQueue?.feedKey)) add(dislikeAction(vm))
+            },
+        )
+    }
+
     val modeInfo = vm.modeInfo()
     val searchable = modeSupportsSearch(vm.mode, modeInfo)
     val siblings = ModeGroup.of(vm.mode, vm.modes).siblingsOf(vm.mode, vm.hiddenModes, vm.modes)
@@ -306,6 +329,11 @@ internal fun buildContextMenu(vm: AppViewModel, returnTo: RemoteState): ContextM
                         vm.openCreator(card)
                     },
                 )
+            }
+            if (card.source == Mode.DOUYIN && openActionFor(card) == OpenAction.SHORT_FEED &&
+                vm.canShowDouyinDislike(focusedCard.feedKey)
+            ) {
+                add(dislikeAction(vm, card))
             }
             if (card.isHongguoReservation && returnTo == RemoteState.BrowseContent) {
                 add(

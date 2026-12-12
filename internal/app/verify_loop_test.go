@@ -323,6 +323,20 @@ func TestRunPassportVerifyLoopTriggersSDKBeforeResend(t *testing.T) {
 	decision1 := `{"account_flow":"verify","url":"https://cdn.example/verify.js","event_params":{"verify_scene":"/aweme/v1/web/comment/publish"}}`
 	decision2 := `{"account_flow":"verify","url":"https://cdn.example/verify2.js","event_params":{"verify_scene":"/aweme/v1/web/comment/publish"}}`
 
+	t.Run("private messages stay unsent after verification", func(t *testing.T) {
+		calls := 0
+		_, err := runPassportVerifyLoop(context.Background(), &dy.PassportError{Decision: decision1}, func(_ context.Context, d string) (passportVerifyResult, error) {
+			calls++
+			return passportVerifyResult{State: passportVerifyPassed}, nil
+		}, nil, nil, nil)
+		if err != nil || calls != 1 {
+			t.Fatalf("verification calls=%d err=%v", calls, err)
+		}
+		if _, err := runPassportVerifyLoop(context.Background(), &dy.PassportError{}, nil, nil, nil, nil); err == nil {
+			t.Fatal("missing SDK reported success")
+		}
+	})
+
 	t.Run("verifies decision via SDK then resends once and succeeds", func(t *testing.T) {
 		var order []string
 		var gotDecision string

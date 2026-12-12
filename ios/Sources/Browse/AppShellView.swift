@@ -47,8 +47,10 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     private let onSelectMode: (CoreMode) -> Void
     private let onOpenCard: (MediaCard, [MediaCard]) -> Void
     private let onOpenLogin: (CoreMode) -> Void
+    private let onOpenWebLoginWithQuery: ((CoreMode, String?) -> Void)?
     private let onOpenSettingsTab: () -> Void
     private let onLaunchShortFeed: (([MediaCard], Int) -> Void)?
+    private let onDislikeDouyinCard: ((MediaCard) async -> Bool)?
     private let settingsContent: () -> SettingsContent
     private let sourcesContent: () -> SourcesContent
     private let diskContent: () -> DiskContent
@@ -79,8 +81,10 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         onSelectMode: @escaping (CoreMode) -> Void,
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: @escaping (CoreMode) -> Void,
+        onOpenWebLoginWithQuery: ((CoreMode, String?) -> Void)? = nil,
         onOpenSettingsTab: @escaping () -> Void = {},
         onLaunchShortFeed: (([MediaCard], Int) -> Void)? = nil,
+        onDislikeDouyinCard: ((MediaCard) async -> Bool)? = nil,
         @ViewBuilder settingsContent: @escaping () -> SettingsContent,
         @ViewBuilder sourcesContent: @escaping () -> SourcesContent,
         @ViewBuilder diskContent: @escaping () -> DiskContent,
@@ -105,8 +109,10 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         self.onSelectMode = onSelectMode
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
+        self.onOpenWebLoginWithQuery = onOpenWebLoginWithQuery
         self.onOpenSettingsTab = onOpenSettingsTab
         self.onLaunchShortFeed = onLaunchShortFeed
+        self.onDislikeDouyinCard = onDislikeDouyinCard
         self.settingsContent = settingsContent
         self.sourcesContent = sourcesContent
         self.diskContent = diskContent
@@ -251,6 +257,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         onOpenSettings: openSettings,
                         onHistoryChanged: onHistoryChanged,
                         onToast: onToast,
+                        onDislikeDouyinCard: onDislikeDouyinCard,
                         sourcesContent: sourcesContent,
                         diskContent: diskContent,
                         liveContent: liveContent
@@ -275,6 +282,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     isActive: activeTab == .search,
                     onOpenCard: onOpenCard,
                     onOpenLogin: onOpenLogin,
+                    onOpenWebLogin: onOpenWebLoginWithQuery,
                     onOpenSettings: openSettings,
                     onToast: onToast
                 )
@@ -663,6 +671,7 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
     let onOpenSettings: () -> Void
     let onHistoryChanged: (() -> Void)?
     let onToast: ((String) -> Void)?
+    let onDislikeDouyinCard: ((MediaCard) async -> Bool)?
     let sourcesContent: () -> SourcesContent
     let diskContent: () -> DiskContent
     let liveContent: () -> LiveContent
@@ -775,7 +784,8 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                 onOpenSettings: onOpenSettings,
                 onOpenSources: openSourcesChannelIfAvailable,
                 onHistoryChanged: onHistoryChanged,
-                onToast: onToast
+                onToast: onToast,
+                onDislikeDouyinCard: onDislikeDouyinCard
             )
         }
     }

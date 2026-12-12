@@ -229,6 +229,48 @@ func TestCookieRefreshRSAOAEP(t *testing.T) {
 	}
 }
 
+func TestGuestPlayURLDASH(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/x/player/playurl" || q.Has("w_rid") || r.Header.Get("Cookie") != "" {
+			t.Errorf("expected unsigned guest playurl, got %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		wantQN := map[string]string{"1001": "120", "1002": "80"}[q.Get("cid")]
+		if q.Get("bvid") != "BV1test000001" || wantQN == "" || q.Get("qn") != wantQN ||
+			q.Get("try_look") != "1" || q.Get("fnval") != "4048" || q.Get("fnver") != "0" ||
+			q.Get("fourk") != "1" || q.Get("voice_balance") != "1" {
+			t.Error("incorrect guest DASH parameters")
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"quality":32,"accept_quality":[112,80,64],"accept_description":["1080P+","高清 1080P","720P"],"dash":{
+			"video":[{"id":112,"baseUrl":"https://cdn/incomplete"},
+				{"id":80,"baseUrl":"https://cdn/1080","codecid":7,"segment_base":{"initialization":"0-9","index_range":"10-99"}},
+				{"id":64,"baseUrl":"https://cdn/720","codecid":7,"segment_base":{"initialization":"0-9","index_range":"10-99"}}],
+			"audio":[{"id":30280,"baseUrl":"https://cdn/audio","segment_base":{"initialization":"0-9","index_range":"10-99"}}]}}}`))
+	}))
+	defer srv.Close()
+	c := New(Config{HTTPClient: srv.Client(), BaseURL: srv.URL})
+	for _, qn := range []int{0, -1, 80, 64} {
+		cid := int64(1001)
+		if qn > 0 {
+			cid = 1002
+		}
+		pb, err := c.PlayURL(t.Context(), "BV1test000001", cid, qn)
+		want := 80
+		if qn == 64 {
+			want = 64
+		}
+		if err != nil || pb.DASH == nil || pb.DASH.Video.ID != want || pb.DASH.Audio == nil || pb.Quality != want {
+			t.Fatalf("PlayURL(%d) got quality %d, DASH %v, error %v", qn, pb.Quality, pb.DASH, err)
+		}
+		qs := pb.AcceptQualities
+		if len(qs) != 3 || qs[1].QN != 80 || qs[1].NeedLogin || qs[1].Label != "高清 1080P" || !qs[0].NeedVIP || !qs[0].NeedLogin {
+			t.Fatalf("PlayURL(%d) qualities = %+v", qn, qs)
+		}
+	}
+}
+
 func TestPlayURLDASHCodecAndGuestFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -236,6 +278,12 @@ func TestPlayURLDASHCodecAndGuestFallback(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
 		case "/x/web-interface/nav":
 			_, _ = w.Write([]byte(`{"code":-101,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}`))
+		case "/x/player/playurl":
+			if r.URL.Query().Get("cid") == "1001" {
+				http.Error(w, "unavailable", http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"quality":80,"accept_quality":[80,32],"dash":{"video":[{"id":32,"baseUrl":"https://cdn/480","segment_base":{"initialization":"0-9","index_range":"10-99"}}]}}}`))
 		case "/x/player/wbi/playurl":
 			if r.URL.Query().Get("fnval") == "4048" {
 				_, _ = w.Write([]byte(`{
@@ -260,6 +308,14 @@ func TestPlayURLDASHCodecAndGuestFallback(t *testing.T) {
 					}
 				}`))
 			} else {
+				q := r.URL.Query()
+				if q.Get("fnval") != "1" || !q.Has("w_rid") || q.Has("try_look") {
+					t.Error("expected signed WBI durl fallback")
+				}
+				if q.Get("qn") == "80" {
+					_, _ = w.Write([]byte(`{"code":0,"data":{"quality":80,"durl":[{"url":"https://cdn/1080.mp4"}]}}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{
 					"code":0,
 					"data":{
@@ -277,14 +333,17 @@ func TestPlayURLDASHCodecAndGuestFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Guest mode gets 720P durl + advertises login-gated 1080P.
 	guest := New(Config{HTTPClient: srv.Client(), BaseURL: srv.URL})
-	gpb, err := guest.PlayURL(context.Background(), "BV1test000001", 1001, 0)
-	if err != nil {
-		t.Fatalf("guest PlayURL: %v", err)
+	for _, cid := range []int64{1001, 1002} {
+		gpb, err := guest.PlayURL(t.Context(), "BV1test000001", cid, 0)
+		if err != nil || gpb.DASH != nil || gpb.Quality != 64 || !strings.HasSuffix(gpb.URL, "/720.mp4") || len(gpb.AcceptQualities) < 3 || !gpb.AcceptQualities[0].NeedLogin {
+			t.Fatalf("guest fallback cid=%d: %+v, %v", cid, gpb, err)
+		}
 	}
-	if gpb.DASH != nil || gpb.Quality != 64 || len(gpb.AcceptQualities) < 3 || !gpb.AcceptQualities[0].NeedLogin {
-		t.Fatalf("unexpected guest playback: %+v", gpb)
+
+	durl, err := guest.PlayURL(t.Context(), "BV1test000001", 1001, 80)
+	if err != nil || durl.Quality != 80 || len(durl.AcceptQualities) != 1 || durl.AcceptQualities[0].NeedLogin || durl.AcceptQualities[0].Label != "高清 1080P" {
+		t.Fatalf("guest 1080P durl: %+v, %v", durl.AcceptQualities, err)
 	}
 
 	// Logged-in mode gets DASH, prefers AVC over AV1 at 1080P, orders official CDN before mcdn, and picks 30280 audio.

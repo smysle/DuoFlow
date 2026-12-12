@@ -25,9 +25,9 @@ func runSplitSim(t *testing.T, targetSpeed float64, startV time.Duration, videoP
 
 	var s splitSync
 	st := splitSimStats{
-		audioPos:   startV,
+		audioPos:    startV,
 		maxAudioPos: startV,
-		audioSpeed: targetSpeed,
+		audioSpeed:  targetSpeed,
 	}
 	var lastA time.Duration
 	var lastAAt time.Time
@@ -47,7 +47,7 @@ func runSplitSim(t *testing.T, targetSpeed float64, startV time.Duration, videoP
 		v := videoPosAt(elapsed)
 		s.observe(v, targetSpeed, now)
 		if now.Sub(s.lastVAt) > splitStall {
-			s.onStall()
+			s.resetPace()
 			st.playing = false
 			continue
 		}
@@ -284,6 +284,22 @@ func TestSplitSyncRecoversWhenSlowVideoSpeedsBackUp(t *testing.T) {
 	finalV := videoAt(10 * time.Second)
 	if drift := finalV - st.audioPos; drift < -100*time.Millisecond || drift > 100*time.Millisecond {
 		t.Fatalf("recovered lip-sync drift = %v, want within ±100ms", drift)
+	}
+}
+
+func TestSplitSyncResumeAfterSlowVideo(t *testing.T) {
+	var s splitSync
+	now := time.Now()
+	s.observe(0, 1, now)
+	s.observe(150*time.Millisecond, 1, now.Add(300*time.Millisecond))
+	if _, slow := s.effectiveRate(1); !slow {
+		t.Fatal("expected slow video before interruption")
+	}
+	s.resetPace()
+	at := 180 * time.Millisecond
+	s.observe(at, 1, now.Add(time.Minute))
+	if got := s.decide(at, at, 1, false, false, false); got.action != splitActionPlay || got.speed != 1 {
+		t.Fatalf("resumed synchronized tracks at %+v, want play at 1x", got)
 	}
 }
 

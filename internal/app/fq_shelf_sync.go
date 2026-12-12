@@ -181,7 +181,6 @@ func (a *app) fqSyncCloudShelf(manual bool) {
 			st.lastSyncAt = fqShelfNow(f)
 			if manual {
 				f.progressSync.dismissed = nil
-				f.progressSync.lastFetchAt = st.lastSyncAt
 			}
 			if len(res.Warnings) > 0 {
 				st.warning = strings.Join(res.Warnings, "；")

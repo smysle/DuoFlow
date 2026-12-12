@@ -28,6 +28,9 @@ body:
         - 人人视频（MyRenren）
         - 影视（MyTV / TVBox）
         - 番茄小说（MyFanqie）
+        - 聚合直播（MyLive）
+        - 喜马拉雅（MyXimalaya）
+        - 插件市场 / 扩展插件
         - 不分模式（窗口、设置、更新、快捷键等）
     validations:
       required: true

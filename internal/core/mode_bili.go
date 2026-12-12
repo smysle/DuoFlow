@@ -25,7 +25,7 @@ func init() { constructors[ModeBili] = newBiliMode }
 var newBiliService = func(c bili.Config) tvBiliService { return bili.New(c) }
 
 type tvBiliService interface {
-	bili.Service
+	bili.CollectionService
 	DanmakuSegment(context.Context, int64, int) ([]bili.Danmaku, error)
 }
 
@@ -40,11 +40,12 @@ type biliMode struct {
 	svc tvBiliService
 	// refs maps an episode's Ref (a part's cid, a Bangumi episode's ep id)
 	// to the aid and cid the progress report and danmaku need.
-	refs       map[int64]biliRef
-	details    *adaptCache[bili.VideoDetail]
-	seasons    *adaptCache[bili.PGCSeason]
-	danmaku    *adaptCache[[]bili.Danmaku]
-	lastReport map[int64]time.Time
+	refs        map[int64]biliRef
+	details     *adaptCache[bili.VideoDetail]
+	seasons     *adaptCache[bili.PGCSeason]
+	collections *adaptCache[Detail]
+	danmaku     *adaptCache[[]bili.Danmaku]
+	lastReport  map[int64]time.Time
 }
 
 // biliRef is what a report needs of a part: its aid and cid, and for a
@@ -64,11 +65,12 @@ func newBiliMode(e *env) (adapter, error) {
 	cfg := bili.Config{ProfileDir: e.profileDir, Direct: true}
 	return &biliMode{
 		e: e, cfg: cfg, svc: newBiliService(cfg),
-		refs:       map[int64]biliRef{},
-		details:    newAdaptCache[bili.VideoDetail](32),
-		seasons:    newAdaptCache[bili.PGCSeason](16),
-		danmaku:    newAdaptCache[[]bili.Danmaku](20),
-		lastReport: map[int64]time.Time{},
+		refs:        map[int64]biliRef{},
+		details:     newAdaptCache[bili.VideoDetail](32),
+		seasons:     newAdaptCache[bili.PGCSeason](16),
+		collections: newAdaptCache[Detail](8),
+		danmaku:     newAdaptCache[[]bili.Danmaku](20),
+		lastReport:  map[int64]time.Time{},
 	}, nil
 }
 
@@ -209,20 +211,21 @@ func (b *biliMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	return out, nil
 }
 
-// mine is 我的: history, watch later and the first favorites folder.
-func (b *biliMode) mine(ctx context.Context, svc bili.Service) (FeedPage, error) {
+func (b *biliMode) mine(ctx context.Context, svc bili.CollectionService) (FeedPage, error) {
 	if !svc.LoggedIn() {
 		return FeedPage{}, ErrNeedLogin("登录哔哩哔哩后查看我的")
 	}
 	var (
-		wg      sync.WaitGroup
-		hist    bili.HistoryPage
-		later   []bili.Video
-		favs    []bili.Video
-		favName = "收藏"
-		herr    error
+		wg          sync.WaitGroup
+		hist        bili.HistoryPage
+		later       []bili.Video
+		favs        []bili.Video
+		collections []bili.Collection
+		favName     = "收藏"
+		herr        error
 	)
-	wg.Add(3)
+	wg.Add(4)
+	go func() { defer wg.Done(); collections, _ = svc.CollectedFolders(ctx) }()
 	go func() { defer wg.Done(); hist, herr = svc.History(ctx, bili.HistoryCursor{}) }()
 	go func() { defer wg.Done(); later, _ = svc.WatchLater(ctx) }()
 	go func() {
@@ -235,7 +238,7 @@ func (b *biliMode) mine(ctx context.Context, svc bili.Service) (FeedPage, error)
 		favs, _, _ = svc.FavResources(ctx, fs[0].ID, 1)
 	}()
 	wg.Wait()
-	if herr != nil {
+	if herr != nil && len(collections) == 0 {
 		return FeedPage{}, herr
 	}
 	var hcards []MediaCard
@@ -266,7 +269,63 @@ func (b *biliMode) mine(ctx context.Context, svc bili.Service) (FeedPage, error)
 	if len(favs) > 0 {
 		shelves = append(shelves, Shelf{ID: "fav", Title: favName, Aspect: Aspect16x9, Items: b.videoCards(favs)})
 	}
+	if len(collections) > 0 {
+		shelf := Shelf{ID: "collections", Title: "收藏的合集与订阅", Aspect: Aspect16x9}
+		for _, f := range collections {
+			shelf.Items = append(shelf.Items, b.collectionCard(f))
+		}
+		shelves = append(shelves, shelf)
+	}
 	return FeedPage{Shelves: shelves}, nil
+}
+
+func (b *biliMode) collectionCard(f bili.Collection) MediaCard {
+	prefix, badge := "fav_folder:", "订阅夹"
+	if f.Season {
+		prefix, badge = "ugc_season:", "合集"
+	}
+	if f.Count > 0 {
+		badge += fmt.Sprintf(" · 共%d集", f.Count)
+	}
+	return MediaCard{Source: ModeBili, ID: prefix + adaptID(f.ID), Title: f.Title, Author: f.Owner.Name,
+		AuthorID: adaptID(f.Owner.MID), Cover: b.e.ImageURL(ModeBili, f.Cover), Aspect: Aspect16x9, CoverFormat: "auto",
+		Badge: badge, TotalEpisodes: f.Count, Extra: map[string]any{}}
+}
+
+func (b *biliMode) collectionDetail(ctx context.Context, id string, f bili.Collection) (Detail, error) {
+	svc := b.service()
+	if !svc.LoggedIn() {
+		return Detail{}, ErrNeedLogin("登录哔哩哔哩后查看合集")
+	}
+	if d, ok := b.collections.get(id); ok {
+		return d, nil
+	}
+	info, vs, err := svc.CollectionVideos(ctx, f)
+	if err != nil {
+		return Detail{}, err
+	}
+	if len(vs) == 0 {
+		return Detail{}, errNotFound("合集内没有可播放的视频")
+	}
+	info.Title = adaptFirst(info.Title, vs[0].Title)
+	info.Cover = adaptFirst(info.Cover, vs[0].Cover)
+	info.Count = len(vs)
+	eps := make([]Episode, 0, len(vs))
+	for i, v := range vs {
+		// Folder entries often omit cid. A negative aid is stable across
+		// reordering and cannot collide with a part cid or a PGC episode id.
+		ref := v.CID
+		if ref == 0 {
+			ref = -v.AID
+		}
+		eps = append(eps, Episode{
+			Index: i, ID: v.BVID, Ref: ref, Title: adaptFirst(v.Title, fmt.Sprintf("第%d集", i+1)),
+			DurationSec: int(v.Duration.Seconds()), Extra: map[string]any{},
+		})
+	}
+	d := collectionDetail(b.collectionCard(info), eps)
+	b.collections.put(id, d)
+	return d, nil
 }
 
 func (b *biliMode) dynamicCards(vs []bili.Video) []MediaCard {
@@ -537,18 +596,22 @@ func (b *biliMode) liveCard(r bili.LiveRoom) MediaCard {
 	}
 }
 
-// biliTarget is what an id names: a video, a Bangumi season or episode, or a
-// live room.
 type biliTarget struct {
-	bvid   string
-	season int64
-	ep     int64
-	room   int64
+	collection bili.Collection
+	bvid       string
+	season     int64
+	ep         int64
+	room       int64
 }
 
 func parseBiliID(id string) (biliTarget, error) {
 	id = strings.TrimSpace(id)
 	switch {
+	case strings.HasPrefix(id, "ugc_season:"), strings.HasPrefix(id, "fav_folder:"):
+		prefix, raw, _ := strings.Cut(id, ":")
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return biliTarget{collection: bili.Collection{ID: n, Season: prefix == "ugc_season"}}, nil
+		}
 	case strings.HasPrefix(id, "live:"):
 		n, _ := strconv.ParseInt(id[5:], 10, 64)
 		if n > 0 {
@@ -657,6 +720,8 @@ func (b *biliMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	}
 	svc := b.service()
 	switch {
+	case t.collection.ID > 0:
+		return b.collectionDetail(ctx, q.ID, t.collection)
 	case t.room > 0:
 		r, err := svc.LiveRoomInfo(ctx, t.room)
 		if err != nil {
@@ -832,10 +897,22 @@ func (b *biliMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) 
 	if t.season > 0 || t.ep > 0 {
 		return b.playPGC(ctx, scope, t, req)
 	}
-	return b.playVideo(ctx, scope, t.bvid, req)
+	return b.playVideo(ctx, scope, t, req)
 }
 
-func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, bvid string, req PlayRequest) (PlaySession, error) {
+func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, t biliTarget, req PlayRequest) (PlaySession, error) {
+	var collection Detail
+	var ep Episode
+	if t.collection.ID > 0 {
+		var err error
+		collection, err = b.collectionDetail(ctx, req.ID, t.collection)
+		if err != nil {
+			return PlaySession{}, err
+		}
+		ep = collectionEpisode(collection, req)
+		t.bvid = ep.ID
+	}
+	bvid := t.bvid
 	svc := b.service()
 	d, err := b.detail(ctx, bvid)
 	if err != nil {
@@ -849,14 +926,17 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, bvid string,
 	episodes := biliPartEpisodes(d)
 	part := min(max(req.EpisodeIndex, 0), max(len(d.Pages)-1, 0))
 	cur := part
-	if req.RouteID == biliRouteSeason && hasSeason {
+	if t.collection.ID > 0 {
+		part = 0
+	} else if req.RouteID == biliRouteSeason && hasSeason {
+		episodes = biliSeasonEpisodes(d.Season)
 		idx := min(max(req.EpisodeIndex, 0), len(d.Season.Episodes)-1)
 		if se := d.Season.Episodes[idx]; se.BVID != "" && se.BVID != bvid {
 			if d, err = b.detail(ctx, se.BVID); err != nil {
 				return PlaySession{}, err
 			}
 		}
-		episodes, part, cur = biliSeasonEpisodes(d.Season), 0, idx
+		part, cur = 0, idx
 		routes[0].Active, routes[1].Active = false, true
 	} else if req.EpisodeID != "" {
 		for i, p := range d.Pages {
@@ -917,8 +997,15 @@ func (b *biliMode) playVideo(ctx context.Context, scope *PlayScope, bvid string,
 		s.ResumePositionSec = int(info.LastPlayTime.Seconds())
 		s.Subtitles = b.subtitles(scope, svc, info.Subtitles)
 	}
-	s.Episodes, s.CurrentEpisodeIndex = episodes, cur
-	s.Routes = routes
+	if t.collection.ID > 0 {
+		setCollection(&s, collection, ep)
+		s.AuthorID = adaptID(d.Owner.MID)
+		if ep.Ref != 0 {
+			b.rememberRef(ep.Ref, d.AID, pg.CID)
+		}
+	} else {
+		s.Episodes, s.CurrentEpisodeIndex, s.Routes = episodes, cur, routes
+	}
 	s.Danmaku = DanmakuInfo{Supported: true, Mode: "vod", Endpoint: biliDanmakuEndpoint(d.BVID, part)}
 	s.Actions = PlayActions{
 		CanLike: true, Liked: rel.Liked, CanCollect: true, Collected: rel.Favorited,
@@ -984,6 +1071,7 @@ func (b *biliMode) playPGC(ctx context.Context, scope *PlayScope, t biliTarget, 
 // then the plain URL and its backups.
 func (b *biliMode) openPlayback(ctx context.Context, scope *PlayScope, svc bili.Service, pb bili.Playback) (PlaySession, error) {
 	s := PlaySession{AspectRatio: 16.0 / 9, DurationSec: int(pb.Duration.Seconds())}
+	s.setVolumeGain(pb.Loudness)
 	active := pb.Quality
 	var (
 		streamURL string
@@ -1476,6 +1564,7 @@ func (b *biliMode) QRPoll(ctx context.Context, id string) (QRPoll, error) {
 		return QRPoll{Status: QRExpired, Message: adaptFirst(r.Message, "二维码已过期")}, nil
 	case bili.QRSuccess:
 		b.details.clear()
+		b.collections.clear()
 		return QRPoll{Status: QRConfirmed, Account: r.Account.Name}, nil
 	}
 	return QRPoll{Status: QRWaiting, Message: r.Message}, nil
@@ -1483,6 +1572,7 @@ func (b *biliMode) QRPoll(ctx context.Context, id string) (QRPoll, error) {
 
 func (b *biliMode) Logout(ctx context.Context) error {
 	b.details.clear()
+	b.collections.clear()
 	return b.service().Logout(ctx)
 }
 
@@ -1516,6 +1606,7 @@ func (b *biliMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error
 	b.svc = svc
 	b.mu.Unlock()
 	b.details.clear()
+	b.collections.clear()
 	return b.Auth(ctx), nil
 }
 
@@ -1632,6 +1723,7 @@ func (b *biliMode) Recent(ctx context.Context) ([]hub.Item, error) {
 
 func (b *biliMode) Trim() {
 	b.details.clear()
+	b.collections.clear()
 	b.seasons.clear()
 	b.danmaku.clear()
 }

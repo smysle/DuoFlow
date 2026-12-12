@@ -16,7 +16,7 @@ import (
 )
 
 type fakeBiliLiveSvc struct {
-	bili.Service
+	bili.CollectionService
 	pb bili.LivePlayback
 }
 

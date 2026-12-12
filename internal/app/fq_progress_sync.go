@@ -53,7 +53,8 @@ type fqProgressSyncState struct {
 	suppressOutgoingCheckpoint bool
 	fetching                   bool
 	fetchGen                   uint64
-	lastFetchAt                time.Time
+	fetchBook                  string
+	lastFetchAt                map[string]time.Time
 	lastAuthKey                string
 	idleDirty                  bool
 	idleMoveAt                 time.Time
@@ -118,7 +119,7 @@ func (a *app) fqProgressSyncAuth(f *fqApp) {
 	st.pendingAutoJump = false
 	st.fetching = false
 	st.fetchGen++
-	st.lastFetchAt = time.Time{}
+	st.lastFetchAt = nil
 	st.idleDirty = false
 }
 
@@ -251,50 +252,57 @@ func (a *app) fqProgressOnOpenBook(f *fqApp, srcID, bookID, itemID string, order
 		}
 	}
 
-	a.fqMaybeRefreshCloudProgressOnOpen(f, bookID)
+	a.fqRefreshBookProgress(f, bookID, false)
 	return redirectItemID, redirectOrder, redirected
 }
 
-func (a *app) fqMaybeRefreshCloudProgressOnOpen(f *fqApp, bookID string) {
+func (a *app) fqRefreshBookProgress(f *fqApp, bookID string, manual bool) {
 	if !a.fqCanSyncCloudProgress(f, fq.BuiltinSourceID) || bookID == "" {
 		return
 	}
 	st := &f.progressSync
-	if st.fetching || f.shelfSync.syncing {
+	if st.fetching && st.fetchBook == bookID {
 		return
 	}
 	now := fqProgressNow(f)
-	lastSync := f.shelfSync.lastSyncAt
-	if st.lastFetchAt.After(lastSync) {
-		lastSync = st.lastFetchAt
-	}
-	if !lastSync.IsZero() && now.Sub(lastSync) < fqCloudProgressOpenSyncCooldown {
+	if last := st.lastFetchAt[bookID]; !manual && !last.IsZero() && now.Sub(last) < fqCloudProgressOpenSyncCooldown {
 		return
 	}
-
-	st.fetching = true
+	if st.lastFetchAt == nil {
+		st.lastFetchAt = make(map[string]time.Time)
+	}
+	refreshHistory := manual || (!f.shelfSync.syncing && now.Sub(f.shelfSync.lastSyncAt) >= fqCloudProgressOpenSyncCooldown)
+	st.fetching, st.fetchBook = true, bookID
 	st.fetchGen++
 	gen := st.fetchGen
-	st.lastFetchAt = now
+	st.lastFetchAt[bookID] = now
 	svc := f.svc
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), fqRequestTimeout)
 		defer cancel()
-		_, err := svc.SyncCloudProgress(ctx)
+		err := svc.SyncBookProgress(ctx, bookID, refreshHistory)
 		a.post(func() {
 			if a.fq != f || st.fetchGen != gen {
 				return
 			}
 			st.fetching = false
+			top := f.top()
+			active := top != nil && top.kind == fqPageReader && f.reader.bookID == bookID && fqNormSource(f.reader.sourceID) == fq.BuiltinSourceID
 			if errors.Is(err, fq.ErrSessionExpired) {
 				f.authStatus = svc.AuthStatus()
-				return
 			}
 			if err != nil {
+				if manual && active {
+					a.toast = "同步进度失败，请稍后重试"
+				}
 				return
 			}
 			f.reloadLocal()
-			if top := f.top(); top != nil && top.kind == fqPageReader && f.reader.bookID == bookID {
+			if active {
+				if manual {
+					delete(st.dismissed, bookID)
+					a.toast = "已刷新阅读进度"
+				}
 				a.fqProgressEvaluateActive(f)
 			}
 		})
@@ -658,6 +666,13 @@ func (a *app) fqReaderCloudAutoSyncRow(c *ui.Context, f *fqApp, rp fqReaderPalet
 	ui.Row(c).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("自动对齐云端进度")).FontSize(12.5).TextColor(rp.text)
 		ui.Spacer(c)
+		if a.fqCanSyncCloudProgress(f, f.reader.sourceID) {
+			busy := f.progressSync.fetching && f.progressSync.fetchBook == f.reader.bookID
+			if fqReaderSmallBtn(c.Key("fq-rd-sync-now"), rp, onOff(busy, "同步中…", "同步进度"), false).Clicked() && !busy {
+				a.fqRefreshBookProgress(f, f.reader.bookID, true)
+			}
+			ui.Box(c).Width(6)
+		}
 		autoOn := f.svc.AutoSyncCloudProgress()
 		btn := ui.ButtonBase(c.Key("fq-rd-cloud-auto-toggle")).Row().Height(28).PaddingX(11).Gap(6).Radius(8).
 			AlignItems(ui.Center).FocusRing(false).AccessSelected(autoOn).

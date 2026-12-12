@@ -2,8 +2,6 @@ package dev.margbug.mydouyin.tv.player
 
 import android.content.res.Configuration
 import android.os.SystemClock
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -17,7 +15,10 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -96,10 +98,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -120,7 +122,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Comment
@@ -133,9 +134,11 @@ import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.core.authorAvatarUrl
 import dev.margbug.mydouyin.tv.core.creatorAuthorId
+import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.LongPhase
+import dev.margbug.mydouyin.tv.remote.ModalKind
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.ShortPhase
@@ -182,6 +185,8 @@ internal fun shortOverscanV(maxHeight: Dp): Dp = minOf(TvDims.overscanV, maxHeig
 
 internal data class ShortStageLayout(
     val stageSize: DpSize,
+    val surfaceSize: DpSize,
+    val alignment: Alignment,
     val edgeH: Dp,
     val edgeV: Dp,
     val dockMaxWidth: Dp,
@@ -193,14 +198,19 @@ internal data class ShortStageLayout(
 /**
  * Unified stage & side-panel geometry for [ShortFeedScreen] across all TV/projector resolutions
  * (including 640x360dp, 853x480dp, 960x540dp) and video aspects (9:16, 3:4, 1:1, 16:9) (#267, #265).
- * The video always fits naturally in one centered slot, while the left dock and right panel sit in the
- * margins on wide portrait screens and float with a dark scrim when margins are narrow.
+ * The panels use the visible stage bounds, even when the video extends beyond them for center crop.
  */
-internal fun shortStageLayout(maxWidth: Dp, maxHeight: Dp, videoAspect: Float): ShortStageLayout {
+internal fun shortStageLayout(
+    maxWidth: Dp,
+    maxHeight: Dp,
+    videoAspect: Float,
+    mode: VideoScaleMode = VideoScaleMode.FIT_CENTER,
+): ShortStageLayout {
     val safeW = maxWidth.coerceAtLeast(1.dp)
     val safeH = maxHeight.coerceAtLeast(1.dp)
-    val aspect = videoAspect.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.4f, 2.4f) ?: (16f / 9f)
-    val stageSize = fittedVideoSize(safeW, safeH, aspect)
+    val aspect = videoAspect.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f)
+    val surfaceSize = tvVideoSurfaceSize(safeW, safeH, aspect, mode)
+    val stageSize = DpSize(minOf(safeW, surfaceSize.width), minOf(safeH, surfaceSize.height))
     val edgeH = shortOverscanH(safeW)
     val edgeV = shortOverscanV(safeH)
     val sideWidth = ((safeW - stageSize.width) / 2f).coerceAtLeast(0.dp)
@@ -219,6 +229,8 @@ internal fun shortStageLayout(maxWidth: Dp, maxHeight: Dp, videoAspect: Float): 
 
     return ShortStageLayout(
         stageSize = stageSize,
+        surfaceSize = surfaceSize,
+        alignment = if (mode == VideoScaleMode.FIT_TOP) Alignment.TopCenter else Alignment.Center,
         edgeH = edgeH,
         edgeV = edgeV,
         dockMaxWidth = dockMaxWidth,
@@ -263,48 +275,6 @@ internal fun shortStageOverlay(
         seamless -> ShortStageOverlay.SEAMLESS_LOADING
         else -> ShortStageOverlay.LOADING
     }
-}
-
-/** Hardware-decoded video on a SurfaceView; Compose overlays draw above its hole. */
-@Composable
-fun PlayerSurface(pb: PlaybackController, modifier: Modifier = Modifier) {
-    val player = pb.player
-    val frameReady = pb.renderedFirstFrame
-    val sessionId = pb.session?.sessionId
-    AndroidView(
-        factory = { context ->
-            SurfaceView(context).apply {
-                holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) {
-                        parent?.requestTransparentRegion(this@apply)
-                        invalidate()
-                    }
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        parent?.requestTransparentRegion(this@apply)
-                        invalidate()
-                    }
-                    override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
-                })
-            }
-        },
-        modifier = modifier,
-        // Clear only this view's surface so an older view releasing never strips a newer one (#265).
-        onRelease = { view ->
-            runCatching { pb.player?.clearVideoSurfaceView(view) }
-            view.tag = null
-        },
-        update = { view ->
-            if (view.tag !== player) {
-                player?.setVideoSurfaceView(view)
-                view.tag = player
-            }
-            // Refresh the punch-through hole once the new session's first frame arrives, even in clean-screen (#265).
-            if (frameReady && sessionId != null) {
-                view.parent?.requestTransparentRegion(view)
-                view.invalidate()
-            }
-        },
-    )
 }
 
 /** Canvas danmaku in the top [TvSettings.danmakuArea] of the video; only draw invalidates per frame. */
@@ -406,7 +376,13 @@ private fun Modifier.playerPointerInput(vm: AppViewModel): Modifier = pointerInp
         vm.showPlayerChrome()
         vm.intent(UiIntent.PlayerSurfaceClick)
     },
-    onLongClick = { vm.onKey(KeyInput(RemoteKey.MENU)) },
+    onLongClick = {
+        if ((vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.FEED_PLAYING && vm.playback.session?.isDouyinShortVideo == true) {
+            vm.intent(UiIntent.OpenModal(ModalKind.CONTEXT_MENU))
+        } else {
+            vm.onKey(KeyInput(RemoteKey.MENU))
+        }
+    },
 )
 
 // ------------------------------------------------------------------ long video
@@ -542,13 +518,11 @@ private fun TouchLongPlayer(vm: AppViewModel, state: RemoteState.LongPlayer) {
                 .padding(bottom = if (showPanel) 180.dp else if (chrome) 132.dp else 16.dp, start = 16.dp, end = 16.dp),
         )
         if (!showPanel && vm.remote is RemoteState.LongPlayer && !lock.locked) {
-            // On live, a swipe up or down changes channel as ↑↓ do (#352).
-            val swipe = if (state.live) Modifier.verticalSwipeSteps(session?.sessionId) { step ->
-                vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP))
-            } else Modifier
-            Box(Modifier.matchParentSize().then(swipe).pointerInput(pb) {
-                detectTapGestures(onTap = { chrome = !chrome }, onDoubleTap = { pb.togglePlayPause() })
-            })
+            TouchStageGestures(
+                pb, shortFeed = false, live = state.live,
+                onTap = { chrome = !chrome },
+                onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
+            )
         }
         if (session == null) {
             if (audio == null) StatusMessage("正在解析播放地址…", Modifier.align(Alignment.Center))
@@ -590,7 +564,7 @@ private fun TouchLongPlayer(vm: AppViewModel, state: RemoteState.LongPlayer) {
                 }
             }
         }
-        TouchPlayerHeader((session?.title ?: audio?.albumTitle).orEmpty(), (chrome || showPanel || session == null) && !lock.locked,
+        TouchPlayerHeader(pb, (session?.title ?: audio?.albumTitle).orEmpty(), (chrome || showPanel || session == null) && !lock.locked,
             Modifier.align(Alignment.TopCenter)) { vm.onKey(KeyInput(RemoteKey.BACK)) }
         TouchLockLayer(lock, controlsShown = chrome && !showPanel && session != null) { next ->
             if (next.locked != lock.locked) chrome = !next.locked
@@ -1354,13 +1328,16 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
             // Keep ShortVideoStage in one fixed Box slot for the whole feed session so portrait/landscape
             // switches never tear down and recreate SurfaceView (#265), and ActionDock / PlaybackOptionsPanel
             // always composite above the video with guaranteed width on every TV/projector resolution (#267).
-            val layout = shortStageLayout(maxWidth, maxHeight, pb.videoAspect)
+            val scale = vm.settings.shortVideoScale
+            val layout = shortStageLayout(maxWidth, maxHeight, pb.videoAspect, scale)
             val relatedCount = vm.relatedWorks?.valueOrNull?.size ?: 0
             val sleepState = vm.sleepTimer.state
             val canOpenCreator = canOpenCreatorPage(session, card)
             val canOpenDetail = canOpenPlayerDetail(session, card)
             val danmakuEnabled = vm.settings.danmakuEnabled
-            val buttons = remember(session, cleanScreen, pb.speed, relatedCount, sleepState, canOpenCreator, canOpenDetail, danmakuEnabled) {
+            val buttons = remember(
+                session, cleanScreen, pb.speed, relatedCount, sleepState, canOpenCreator, canOpenDetail, danmakuEnabled, scale,
+            ) {
                 shortFeedButtons(
                     session = session,
                     clean = cleanScreen,
@@ -1371,6 +1348,7 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
                     canOpenDetail = canOpenDetail,
                     danmakuEnabled = danmakuEnabled,
                     includeSwitchMode = true,
+                    videoScale = scale,
                 )
             }
             // The info panel shows on a key, an episode change or a pause, and leaves after 4s of play.
@@ -1391,7 +1369,9 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
             ShortVideoStage(
                 vm = vm,
                 coverUrl = coverUrl,
-                modifier = Modifier.align(Alignment.Center).size(layout.stageSize),
+                modifier = Modifier.align(layout.alignment).size(layout.stageSize).clipToBounds(),
+                // requiredSize centers an oversized video inside the clipped stage without moving the controls.
+                tvSurfaceModifier = Modifier.requiredSize(layout.surfaceSize),
                 tvProgress = if (hasProgress && !cleanScreen) {
                     TvStageProgress(
                         positionMs = displayPositionMs,
@@ -1489,11 +1469,25 @@ private fun TouchShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
         }
         ShortVideoStage(vm, coverUrl, Modifier.matchParentSize(), raisedSubtitles = showControls, touchLayout = touchLayout)
         if (state.phase == ShortPhase.FEED_PLAYING && vm.remote is RemoteState.ShortFeed && !lock.locked) {
-            Box(Modifier.matchParentSize().shortFeedTouchGestures(
-                pb, session?.sessionId,
-                onTap = { chrome = !chrome },
-                onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
-            ))
+            // Keep hold-to-boost. Releasing a hold in the middle opens the menu, the edges only boost.
+            val menu = if (session?.isDouyinShortVideo == true) Modifier.pointerInput(session.sessionId) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                    if (down.position.x !in size.width / 3f..size.width * 2f / 3f) return@awaitEachGesture
+                    val up = waitForUpOrCancellation(PointerEventPass.Initial) ?: return@awaitEachGesture
+                    if (pb.boosted && (up.position - down.position).getDistance() <= viewConfiguration.touchSlop) {
+                        vm.intent(UiIntent.OpenModal(ModalKind.CONTEXT_MENU))
+                    }
+                }
+            } else Modifier
+            Box(Modifier.matchParentSize().then(menu)) {
+                TouchStageGestures(
+                    pb, shortFeed = true, live = session?.isLive == true,
+                    onTap = { chrome = !chrome },
+                    onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
+                    onSeek = ::seekToPosition,
+                )
+            }
         }
         if (drawer) {
             Box(Modifier.align(Alignment.CenterEnd).safeDrawingPadding().padding(start = 12.dp, end = 12.dp, top = 64.dp, bottom = 12.dp).widthIn(max = 360.dp)) {
@@ -1532,6 +1526,7 @@ private fun TouchShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
                         item {
                             val label = when {
                                 session.episodes.size > 1 -> "选集"
+                                session.douyinMix() != null -> "合集 / 评论"
                                 session.source == Mode.TIKTOK && pb.cues != null -> "双语文案"
                                 else -> "评论"
                             }
@@ -1576,7 +1571,7 @@ private fun TouchShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
             )
         }
-        TouchPlayerHeader("", (showControls || drawer || options || session == null) && !lock.locked,
+        TouchPlayerHeader(pb, "", (showControls || drawer || options || session == null) && !lock.locked,
             Modifier.align(Alignment.TopCenter)) { vm.onKey(KeyInput(RemoteKey.BACK)) }
         TouchLockLayer(lock, controlsShown = showControls && session != null) { next ->
             if (next.locked != lock.locked) chrome = !next.locked
@@ -1661,6 +1656,7 @@ private fun ShortVideoStage(
     modifier: Modifier,
     raisedSubtitles: Boolean = false,
     touchLayout: TouchStageLayout? = null,
+    tvSurfaceModifier: Modifier = Modifier.fillMaxSize(),
     tvProgress: TvStageProgress? = null,
 ) {
     val isTv = LocalIsTv.current
@@ -1681,7 +1677,7 @@ private fun ShortVideoStage(
             if (l.stageSize != null) Modifier.align(l.alignment).padding(top = l.topPadding).size(l.stageSize)
             else Modifier.matchParentSize()
         if (layout == null) {
-            PlayerSurface(pb, Modifier.fillMaxSize())
+            PlayerSurface(pb, tvSurfaceModifier)
         } else {
             TouchPlayerSurface(pb, mediaModifier(layout), layout.mode, keepContentOnReset = true)
         }
@@ -1729,7 +1725,7 @@ private fun ShortVideoStage(
                 // video renders its first frame; removing it forces a redraw even in clean-screen mode (#265).
                 Box(Modifier.fillMaxSize().testTag(SHORT_STAGE_COVER_TAG).background(Color.Black)) {
                     val coverModifier = if (layout == null) Modifier.fillMaxSize() else mediaModifier(layout)
-                    val coverScale = layout?.coverScale ?: ContentScale.Crop
+                    val coverScale = layout?.coverScale ?: vm.settings.shortVideoScale.coverContentScale()
                     if (coverUrl.isNotEmpty()) Cover(coverUrl, coverModifier, contentScale = coverScale, alpha = 1f)
                     if (overlay == ShortStageOverlay.ERROR) {
                         Box(Modifier.fillMaxSize().background(Color(0x88000000)))
@@ -1826,12 +1822,19 @@ private fun InfoPanel(
                 s?.source == Mode.HONGGUO && s.episodes.size > 1 -> "选集 / 相关作品"
                 s?.source == Mode.HONGGUO -> "相关作品 / 评论"
                 s != null && s.episodes.size > 1 -> "选集"
+                s?.douyinMix() != null -> "合集 / 评论"
                 s?.source == Mode.TIKTOK -> "双语文案"
                 else -> "评论"
             }) { vm.onKey(KeyInput(RemoteKey.RIGHT, KeyPhase.UP)) }
+            val (shortcuts, otherButtons) = buttons.partition {
+                it.action == DockAction.RefreshDouyin || it.action == DockAction.DislikeDouyin
+            }
+            shortcuts.forEach { button ->
+                KeyHint(button.icon.orEmpty(), button.label) { vm.pressDock(button.action) {} }
+            }
             val dockLabels = buildList {
                 if (hasProgress) add("进度")
-                addAll(buttons.map { it.label })
+                addAll(otherButtons.map { it.label })
             }.joinToString(" ")
             KeyHint("← / 菜单", dockLabels) { vm.onKey(KeyInput(RemoteKey.MENU)) }
         }
@@ -1897,7 +1900,10 @@ private fun ShortInfo(
     }
 }
 
+private fun PlaySession.douyinMix() = routes.firstOrNull { source == Mode.DOUYIN && it.id.startsWith("mix:") }
+
 internal fun shortDrawerTabs(session: PlaySession, hasCues: Boolean, hasRelated: Boolean): List<ShortDrawerTab> = when {
+    session.source == Mode.DOUYIN && session.episodes.size > 1 -> listOf(ShortDrawerTab.EPISODES, ShortDrawerTab.COMMENTS)
     session.source == Mode.HONGGUO -> buildList {
         if (session.episodes.size > 1) add(ShortDrawerTab.EPISODES)
         add(ShortDrawerTab.RELATED)
@@ -1945,6 +1951,13 @@ private fun SideDrawer(vm: AppViewModel, s: PlaySession) {
         Modifier
     }
     Column(Modifier.fillMaxSize().background(Color(0xE6101014), RoundedCornerShape(16.dp)).padding(16.dp).then(leftEdgeCloses)) {
+        val mix = s.douyinMix()
+        if (mix != null) {
+            PillButton("从本集连播 · ${mix.name}", {
+                vm.switchRoute(mix.id)
+                vm.intent(UiIntent.PickedFromList)
+            }, if (isTv) Modifier.focusRequester(first) else Modifier)
+        }
         if (tabs.size > 1) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2024,7 +2037,7 @@ private fun SideDrawer(vm: AppViewModel, s: PlaySession) {
                     session = s,
                     isTv = isTv,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    firstFocus = if (isTv) first else null,
+                    firstFocus = if (isTv && mix == null) first else null,
                 )
             }
         }
@@ -2222,6 +2235,8 @@ private fun CommentRow(c: Comment, modifier: Modifier, onFocus: ((Boolean) -> Un
 
 internal sealed interface DockAction {
     data class Interact(val action: InteractAction) : DockAction
+    data object RefreshDouyin : DockAction
+    data object DislikeDouyin : DockAction
     data object OpenCreator : DockAction
     data object OpenDetail : DockAction
     data object RelatedWorks : DockAction
@@ -2242,7 +2257,7 @@ internal data class DockButton(
 
 private fun speedText(speed: Float) = "${speed}×"
 
-/** The picker button's text: active quality, picked speed, and (on touch) video scale, or null when nothing to pick. */
+/** The picker button's text: active quality, picked speed, and video scale, or null when nothing to pick. */
 internal fun playbackOptionsText(s: PlaySession, speed: Float, videoScale: VideoScaleMode? = null): String? {
     val base = listOfNotNull(
         if (s.qualities.isEmpty()) null else s.qualities.firstOrNull { it.active }?.let { "画质 ${it.label}" } ?: "画质",
@@ -2287,6 +2302,10 @@ internal fun shortFeedButtons(
         }
         add(DockButton("关注", DockAction.Interact(InteractAction.FOLLOW), "+", actions.followed, text))
     }
+    if (session?.isDouyinShortVideo == true) {
+        add(DockButton("刷新推荐", DockAction.RefreshDouyin, "↻"))
+        add(DockButton("不感兴趣", DockAction.DislikeDouyin, "✕"))
+    }
     if (canOpenCreator) add(DockButton("主页", DockAction.OpenCreator, "👤", text = "作者主页"))
     if (canOpenDetail) add(DockButton("剧集详情", DockAction.OpenDetail, text = "查看剧集详情"))
     if (session?.source == Mode.HONGGUO || relatedCount > 0) {
@@ -2311,6 +2330,10 @@ internal fun shortFeedButtons(
 
 private fun AppViewModel.pressDock(action: DockAction, toggleClean: () -> Unit) = when (action) {
     is DockAction.Interact -> interact(action.action)
+    DockAction.RefreshDouyin, DockAction.DislikeDouyin -> {
+        if ((remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) intent(UiIntent.PickedFromList)
+        if (action == DockAction.RefreshDouyin) refreshDouyinRecommend() else dislikeDouyinVideo()
+    }
     DockAction.OpenCreator -> openCurrentPlayerCreator()
     DockAction.OpenDetail -> openCurrentPlayerDetail()
     DockAction.RelatedWorks -> openRelatedWorksDrawer()
@@ -2321,15 +2344,13 @@ private fun AppViewModel.pressDock(action: DockAction, toggleClean: () -> Unit) 
     DockAction.SwitchMode -> openModePickerFromContextMenu()
 }
 
-/** The vertical feed's quality, speed, and (on touch) video scale picker: a pick applies at once and closes it. */
+/** The vertical feed's quality, speed, and video scale picker: a pick applies at once and closes it. */
 @Composable
 private fun PlaybackOptionsPanel(vm: AppViewModel, s: PlaySession, modifier: Modifier) {
     val isTv = LocalIsTv.current
     val pb = vm.playback
     val first = remember { FocusRequester() }
-    val panel = remember { FocusRequester() }
     fun picked() = vm.intent(UiIntent.PickedFromList)
-    val hasOptions = s.qualities.isNotEmpty() || !s.isLive || !isTv
     val qualityFocused = s.qualities.indexOfFirst { it.active }.coerceAtLeast(0)
     val speedFocused = PlaybackController.SPEEDS.indexOfFirst { it == pb.speed }.coerceAtLeast(0)
     fun focusFirst(on: Boolean) = if (isTv && on) Modifier.focusRequester(first) else Modifier
@@ -2337,8 +2358,7 @@ private fun PlaybackOptionsPanel(vm: AppViewModel, s: PlaySession, modifier: Mod
         modifier
             .background(Color(0xE6101014), RoundedCornerShape(16.dp))
             .padding(16.dp)
-            .verticalScroll(rememberScrollState())
-            .then(if (isTv && !hasOptions) Modifier.focusRequester(panel).focusable() else Modifier),
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (s.qualities.isNotEmpty()) {
@@ -2357,28 +2377,27 @@ private fun PlaybackOptionsPanel(vm: AppViewModel, s: PlaySession, modifier: Mod
                 }
             }
         }
-        if (!isTv) {
-            Text("画面缩放", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                VideoScaleMode.entries.forEach { mode ->
-                    PillButton(
-                        mode.label,
-                        {
-                            vm.updateSettings { it.copy(shortVideoScale = mode) }
-                            picked()
-                        },
-                        selected = vm.settings.shortVideoScale == mode,
-                    )
-                }
+        Text("画面缩放", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            VideoScaleMode.entries.forEach { mode ->
+                val selected = vm.settings.shortVideoScale == mode
+                PillButton(
+                    mode.label,
+                    {
+                        vm.updateSettings { it.copy(shortVideoScale = mode) }
+                        picked()
+                    },
+                    focusFirst(s.qualities.isEmpty() && s.isLive && selected),
+                    selected = selected,
+                )
             }
         }
     }
-    if (isTv) LaunchedEffect(s.sessionId, hasOptions) {
+    if (isTv) LaunchedEffect(s.sessionId) {
         repeat(3) {
             withFrameNanos { }
             if (runCatching { first.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
         }
-        if (!hasOptions) runCatching { panel.requestFocus() }
     }
 }
 

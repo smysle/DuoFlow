@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/companion"
@@ -271,7 +270,7 @@ func readDesktopFanqieSession() (string, error) {
 	if testing.Testing() {
 		return "", fq.ErrSecretNotFound
 	}
-	return newFQKeychainSecretStore(mygo.Secrets).Get(fq.AuthSecretKey)
+	return fqSystemSecrets.Get(fq.AuthSecretKey)
 }
 
 func companionExport(ctx context.Context, parts []string) (companion.Export, error) {
