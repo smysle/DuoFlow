@@ -939,7 +939,7 @@ public struct LongPlayerStage: View {
 
             if isFullscreenActive {
                 if let routes = controller.session?.routes, routes.count > 1 {
-                    bottomHUDTextButton("线路") {
+                    bottomHUDTextButton(activeRouteLabel) {
                         activeSheet = .route
                     }
                 }
@@ -1047,7 +1047,8 @@ public struct LongPlayerStage: View {
                                 Button {
                                     activeSheet = .route
                                 } label: {
-                                    Label("线路", systemImage: "point.3.connected.trianglepath.dotted")
+                                    Label(activeRouteLabel, systemImage: "point.3.connected.trianglepath.dotted")
+                                        .lineLimit(1)
                                 }
                                 .buttonStyle(DuoPillButtonStyle(accent: accent))
                             }
@@ -1391,7 +1392,8 @@ public struct LongPlayerStage: View {
                             Button {
                                 activeSheet = .route
                             } label: {
-                                Label("线路", systemImage: "point.3.connected.trianglepath.dotted")
+                                Label(activeRouteLabel, systemImage: "point.3.connected.trianglepath.dotted")
+                                    .lineLimit(1)
                             }
                             .buttonStyle(DuoPillButtonStyle(accent: accent))
                         }
@@ -1892,6 +1894,12 @@ public struct LongPlayerStage: View {
 
     private var activeQualityLabel: String {
         controller.session?.qualities.first(where: \.active)?.label ?? "画质"
+    }
+
+    private var activeRouteLabel: String {
+        let name = controller.session?.routes.first(where: \.active)?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "线路" : name
     }
 
     private var hasEpisodesOrQueue: Bool {

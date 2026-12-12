@@ -216,7 +216,7 @@ func (b *blurResumeClick) consumeClick(now time.Time) bool {
 // there is one. 小窗 open already, 老板键 and a quit are left alone.
 func (a *app) leftApp() {
 	// The tray has its own say on what plays (缩到托盘时继续播放).
-	if a.pipOn || a.bossHidden || a.inTray || a.quitting {
+	if a.pipOn || a.stealth.hidMain || a.bossHidden || a.inTray || a.quitting {
 		return
 	}
 	a.blurClick.reset()

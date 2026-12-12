@@ -230,6 +230,7 @@ func (a *app) pluginView(c *ui.Context) {
 				}
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
 }
 
@@ -736,6 +737,7 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.homeScroll)
 	ui.Scroll(c.Key(prefix+"-home-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(22).
 		TrackScroll(&p.homeScroll).Children(func() {
 		ui.Row(c.Key(prefix + "-home-head")).AlignItems(ui.Center).Children(func() {
@@ -843,6 +845,7 @@ func (a *app) pluginCatalogView(c *ui.Context, p *pluginApp) {
 	prefix := "pl-" + p.id
 	fgs := p.catalogFilterGroups()
 
+	a.registerBackToTopScroll(&p.catalog.scroll)
 	ui.Scroll(c.Key(prefix+"-catalog-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(16).
 		TrackScroll(&p.catalog.scroll).Children(func() {
 		ui.Column(c.Key(prefix+"-cat-filters")).Padding(14, 16).Gap(10).Radius(12).
@@ -893,6 +896,7 @@ func (a *app) pluginShortDramaView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.shortScroll)
 	ui.Scroll(c.Key(prefix+"-short-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.shortScroll).Children(func() {
 		ui.Row(c.Key(prefix + "-short-head")).AlignItems(ui.Center).Gap(8).Children(func() {
@@ -946,6 +950,7 @@ func (a *app) pluginCalendarView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.calScroll)
 	ui.Scroll(c.Key(prefix+"-cal-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.calScroll).Children(func() {
 		ui.Column(c.Key(prefix+"-cal-filters")).Padding(14, 16).Gap(10).Radius(12).
@@ -1022,6 +1027,7 @@ func (a *app) pluginAISearchView(c *ui.Context, p *pluginApp) {
 	cardW := pluginPosterCardWidth(winW, inset, cols)
 	prefix := "pl-" + p.id
 
+	a.registerBackToTopScroll(&p.ai.scroll)
 	ui.Scroll(c.Key(prefix+"-ai-scroll")).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(18).
 		TrackScroll(&p.ai.scroll).Children(func() {
 		ui.Column(c.Key(prefix+"-ai-composer")).Padding(18, 20).Gap(12).Radius(14).
@@ -1121,6 +1127,7 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 	prefix := "pl-" + p.id
 	hasAI := p.hasCap(plugin.CapAISearch)
 
+	a.registerBackToTopScroll(&l.scroll)
 	ui.Scroll(c.Key(prefix+"-search-scroll:"+pg.query)).Grow(1).Padding(8, inset+barGutter, 28, inset).Gap(16).
 		TrackScroll(&l.scroll).Children(func() {
 		ui.Row(c.Key(prefix + "-search-head")).AlignItems(ui.Center).Gap(10).Children(func() {

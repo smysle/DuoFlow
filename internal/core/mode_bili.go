@@ -272,8 +272,11 @@ func (b *biliMode) mine(ctx context.Context, svc bili.Service) (FeedPage, error)
 func (b *biliMode) dynamicCards(vs []bili.Video) []MediaCard {
 	out := make([]MediaCard, 0, len(vs))
 	for _, v := range vs {
-		if v.BVID != "" {
+		if v.BVID != "" || v.EPID > 0 {
 			c := b.videoCard(v)
+			if v.EPID > 0 {
+				c.ID, c.Ref, c.Badge = "ep"+strconv.FormatInt(v.EPID, 10), v.EPID, v.TName
+			}
 			if c.Badge == "" && v.TName == "转发" {
 				c.Badge = "转发"
 			}
@@ -1144,15 +1147,59 @@ func (b *biliMode) playLive(ctx context.Context, scope *PlayScope, room int64, r
 	if len(pb.URLs) == 0 {
 		return PlaySession{}, ErrUpstream(errors.New("未获取到直播流地址"))
 	}
-	u, err := scope.Stream(ctx, pb.URLs[0], media.StreamOptions{Headers: pb.MediaHeaders, Client: svc.MediaClient()}, false)
+	// parseBiliLivePlay interleaves up to 6 format×codec combos per CDN host,
+	// so keep up to 12 candidates to expose backup CDN hosts.
+	limit := min(len(pb.URLs), 12)
+	lineIdx := 0
+	if raw, ok := strings.CutPrefix(strings.TrimSpace(req.RouteID), "live-"); ok {
+		if idx, err := strconv.Atoi(raw); err == nil && idx > 0 && idx < limit {
+			lineIdx = idx
+		}
+	}
+	streamOpts := media.StreamOptions{Headers: pb.MediaHeaders, Client: svc.MediaClient()}
+	var u string
+	for off := range limit {
+		if err := ctx.Err(); err != nil {
+			return PlaySession{}, err
+		}
+		cand := (lineIdx + off) % limit
+		actx, cancel := ctx, context.CancelFunc(func() {})
+		if off < limit-1 {
+			actx, cancel = context.WithTimeout(ctx, biliAttemptTimeout)
+		}
+		candU, candErr := scope.Stream(actx, pb.URLs[cand], streamOpts, false)
+		cancel()
+		if candErr == nil {
+			u, err, lineIdx = candU, nil, cand
+			break
+		}
+		err = candErr
+	}
 	if err != nil {
 		return PlaySession{}, err
+	}
+	var routes []RouteRef
+	if limit > 1 {
+		routes = make([]RouteRef, 0, limit)
+		for i := range limit {
+			id := biliRouteParts
+			if i > 0 {
+				id = "live-" + strconv.Itoa(i)
+			}
+			routes = append(routes, RouteRef{
+				ID:     id,
+				Name:   fmt.Sprintf("线路 %d", i+1),
+				Active: i == lineIdx,
+			})
+		}
+	} else {
+		routes = []RouteRef{{ID: biliRouteParts, Name: "直播", Active: true}}
 	}
 	s := PlaySession{
 		ID: biliLiveKey(room), Title: pb.Title, Author: pb.UName, Subtitle: pb.AreaName,
 		Cover: b.e.ImageURL(ModeBili, pb.Face), IsLive: true, AspectRatio: 16.0 / 9,
 		StreamURL: u, StreamType: adaptStreamType(u),
-		Routes: []RouteRef{{ID: biliRouteParts, Name: "直播", Active: true}},
+		Routes: routes,
 		Danmaku: DanmakuInfo{Supported: true, Mode: "live",
 			WSEndpoint: "/api/v1/danmaku/ws?" + url.Values{"source": {string(ModeBili)}, "roomId": {strconv.FormatInt(room, 10)}}.Encode()},
 		Actions: PlayActions{LikeCount: pb.Online},

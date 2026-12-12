@@ -448,7 +448,7 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 		acceptQN []int
 		urls     []string
 	}
-	var best *candidate
+	var candidates []candidate
 	acceptSet := map[int]bool{}
 	for _, st := range payload.PlayURLInfo.PlayURL.Stream {
 		for _, fm := range st.Format {
@@ -475,20 +475,20 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 					continue
 				}
 				score := scoreLiveStream(goos, st.ProtocolName, fm.FormatName, cd.CodecName)
-				if best == nil || score > best.score || (score == best.score && cd.CurrentQN > best.curQN) {
-					best = &candidate{
-						score:    score,
-						curQN:    cd.CurrentQN,
-						acceptQN: cd.AcceptQN,
-						urls:     urls,
-					}
+				if goos == "windows" && fm.FormatName == "ts" && cd.CodecName == "hevc" {
+					continue // Media Foundation cannot demux HEVC in TS.
 				}
+				candidates = append(candidates, candidate{score, cd.CurrentQN, cd.AcceptQN, urls})
 			}
 		}
 	}
-	if best == nil || len(best.urls) == 0 {
-		return res, errors.New("未获取到兼容的 HLS 直播流")
+	if len(candidates) == 0 {
+		return res, errors.New("未获取到兼容的直播流")
 	}
+	slices.SortStableFunc(candidates, func(a, b candidate) int {
+		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(b.curQN, a.curQN))
+	})
+	best := candidates[0]
 	allAccept := make([]int, 0, len(acceptSet))
 	for aq := range acceptSet {
 		allAccept = append(allAccept, aq)
@@ -501,12 +501,23 @@ func parseBiliLivePlay(roomID int64, goos string, payload biliPlayInfoPayload) (
 		res.acceptQN = allAccept
 	}
 	res.allAcceptQNs = allAccept
-	res.urls = best.urls
+	// A whole format can be unreachable across CDNs. Try each format at
+	// the selected quality before retrying it on another host (#594).
+	maxCDNs := 0
+	for _, c := range candidates {
+		maxCDNs = max(maxCDNs, len(c.urls))
+	}
+	for i := range maxCDNs {
+		for _, c := range candidates {
+			if c.curQN == best.curQN && i < len(c.urls) && !slices.Contains(res.urls, c.urls[i]) {
+				res.urls = append(res.urls, c.urls[i])
+			}
+		}
+	}
 	return res, nil
 }
 
-// LivePlayURL resolves native HLS-TS (preferred for both macOS AVFoundation
-// and Windows Media Foundation) or fallback stream URLs for a Bilibili live room.
+// LivePlayURL resolves the preferred live stream and its fallback URLs.
 func (c *Client) LivePlayURL(ctx context.Context, roomID int64, qn int) (LivePlayback, error) {
 	if roomID <= 0 {
 		return LivePlayback{}, errors.New("bili: invalid live room id")

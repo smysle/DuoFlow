@@ -1114,6 +1114,7 @@ func (a *app) hgTrackWaterfallView(c *ui.Context, h *hgApp, tab int, groups []hg
 	now := time.Now()
 	h.trackWaterfallList.KeepOffset = true
 	h.trackWaterfallList.Key = func(row int) any { return row }
+	a.registerBackToTopList(&h.trackWaterfallList)
 	ui.List(c.Key(fmt.Sprintf("hg-track-wf:%d:%d:%d:%t", tab, h.trackSourceFilter, h.trackFilter, dense)), &h.trackWaterfallList, len(slabs), func(row int) {
 		slab := slabs[row]
 		ui.Row(c.Key(fmt.Sprintf("hg-track-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {
@@ -1373,6 +1374,7 @@ func (a *app) hgResWaterfallView(c *ui.Context, h *hgApp, groups []hgSeasonGroup
 	slabs := cache.resWFSlabs
 	h.resWaterfallList.KeepOffset = true
 	h.resWaterfallList.Key = func(row int) any { return row }
+	a.registerBackToTopList(&h.resWaterfallList)
 	ui.List(c.Key(fmt.Sprintf("hg-res-wf:%d:%t", h.resFilter, dense)), &h.resWaterfallList, len(slabs), func(row int) {
 		slab := slabs[row]
 		ui.Row(c.Key(fmt.Sprintf("hg-res-wf-slab:%d", row))).FillWidth().Padding(0, 24+barGutter, gap, 24).Gap(gap).AlignItems(ui.Start).Children(func() {

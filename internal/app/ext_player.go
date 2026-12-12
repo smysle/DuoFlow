@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -260,7 +261,14 @@ type extStream struct {
 	at     time.Duration
 	// upgrade, when set, is a better stream for the player than url and
 	// opts, fetched off the UI thread first: false hands over url and opts.
-	upgrade func(context.Context) (string, media.StreamOptions, bool)
+	upgrade  func(context.Context) (string, media.StreamOptions, bool)
+	playlist *extPlaylist
+}
+
+type extPlaylist struct {
+	titles  []string
+	start   int
+	resolve func(context.Context, int) (extStream, error)
 }
 
 // extHandoffTimeout bounds getting the stream ready for the player: YouTube
@@ -282,7 +290,7 @@ func (a *app) extHandoff(s extStream, pause func()) {
 		a.toast = "没找到 mpv、PotPlayer、IINA 或 VLC：在 设置 → 通用 里点「选择程序」指定"
 		return
 	}
-	if !s.live {
+	if !s.live && (s.playlist == nil || player.Kind() == "potplayer") {
 		player.Args = append(extStartAt(player.Kind(), s.at), player.Args...)
 	}
 	pause()
@@ -302,7 +310,24 @@ func (a *app) extHandoff(s extStream, pause func()) {
 			release func()
 			err     error
 		)
-		if s.direct {
+		if list := s.playlist; list != nil {
+			var urls media.PlaylistURLs
+			urls, release, err = media.ExposePlaylist(list.titles, list.start, s.at, func(ctx context.Context, i int) (string, func(), error) {
+				ctx, cancel := context.WithTimeout(ctx, extHandoffTimeout)
+				defer cancel()
+				ep, err := list.resolve(ctx, i)
+				if err != nil {
+					return "", nil, err
+				}
+				return expose(ctx, ep.url, ep.opts, true)
+			})
+			if player.Kind() == "mpv" {
+				u = urls.Current
+				player.MPVPlaylist = &tvbox.MPVPlaylist{Before: urls.Before, After: urls.After, Index: list.start, StartSec: int(s.at / time.Second)}
+			} else {
+				u, s.title = urls.FromCurrent, ""
+			}
+		} else if s.direct {
 			u = s.url
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), extHandoffTimeout)
@@ -420,33 +445,59 @@ func (a *app) dyHandoff() {
 	})
 }
 
-// hgHandoff hands 红果's episode over, decrypted as the built-in player gets it.
+func hgExternalStream(pb hg.Playback, quality string, client *http.Client) (extStream, error) {
+	var key []byte
+	if pb.Protected {
+		var err error
+		if key, err = hg.DecodeKeyHex(pb.KeyHex); err != nil {
+			return extStream{}, fmt.Errorf("这一集的密钥读不出来：%s", err)
+		}
+	}
+	cands := hgCandidates(pb, quality, key)
+	if len(cands) == 0 {
+		return extStream{}, fmt.Errorf("这一集还没有播放地址，等它开始播放后再试")
+	}
+	cand := cands[0]
+	s := extStream{url: cand.url, opts: media.StreamOptions{Client: client, DASH: cand.dash}}
+	if cand.dash == nil {
+		s.opts.DecryptKey = key
+	}
+	return s, nil
+}
+
 func (a *app) hgHandoff() {
 	h := a.hg
 	if h == nil || h.svc == nil || h.player == nil {
 		return
 	}
-	hp := h.player
-	var key []byte
-	if hp.pb.Protected {
-		var err error
-		if key, err = hg.DecodeKeyHex(hp.pb.KeyHex); err != nil {
-			a.toast = "这一集的密钥读不出来：" + err.Error()
-			return
-		}
-	}
-	cands := hgCandidates(hp.pb, hp.quality, key)
-	if len(cands) == 0 {
-		a.toast = "这一集还没有播放地址，等它开始播放后再试"
+	hp, svc := h.player, h.svc
+	pb, quality, start := hp.pb, hp.quality, hp.epIdx
+	s, err := hgExternalStream(pb, quality, svc.MediaClient())
+	if err != nil {
+		a.toast = err.Error()
 		return
 	}
-	cand := cands[0]
-	s := extStream{url: cand.url, opts: media.StreamOptions{Client: h.svc.MediaClient(), DASH: cand.dash}, title: hp.series.Title, at: hp.at()}
-	if cand.dash == nil {
-		s.opts.DecryptKey = key
-	}
+	s.title, s.at = hp.series.Title, hp.at()
 	if _, ok := hp.currentEpisode(); ok {
-		s.title += fmt.Sprintf(" 第%d集", hp.episodeNumber(hp.epIdx))
+		s.title += fmt.Sprintf(" 第%d集", hp.episodeNumber(start))
+		if len(hp.episodes) > 1 {
+			// The external player can keep running after the built-in one changes series.
+			eps := slices.Clone(hp.episodes)
+			titles := make([]string, len(eps))
+			for i := range eps {
+				titles[i] = fmt.Sprintf("%s 第%d集", hp.series.Title, hp.episodeNumber(i))
+			}
+			s.playlist = &extPlaylist{titles: titles, start: start, resolve: func(ctx context.Context, i int) (extStream, error) {
+				if i == start && !hg.IsExpired(pb, time.Now()) {
+					return hgExternalStream(pb, quality, svc.MediaClient())
+				}
+				ep, err := svc.ResolvePlayback(ctx, eps[i].ID)
+				if err != nil {
+					return extStream{}, err
+				}
+				return hgExternalStream(ep, quality, svc.MediaClient())
+			}}
+		}
 	}
 	a.extHandoff(s, func() {
 		if !hp.paused {

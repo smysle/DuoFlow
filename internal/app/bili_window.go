@@ -858,6 +858,45 @@ func (bw *biliWindow) close() {
 	bw.app.redraw()
 }
 
+const biliMinWidth, biliMinHeight = 520, 320
+
+// Share only the normal size. A shared StateKey would also reopen every
+// sibling at the same position and in the same full-screen state.
+func (a *app) biliWindowBounds(work mygo.Rectangle) mygo.Rectangle {
+	size := a.settingsSave.biliWindowSize
+	if size[0] < biliMinWidth || size[1] < biliMinHeight {
+		size = [2]int{1180, 720}
+	}
+	w := max(biliMinWidth, min(size[0], work.Width))
+	h := max(biliMinHeight, min(size[1], work.Height))
+	x, y := max(0, work.Width-w)/2, max(0, work.Height-h)/2
+	r := mygo.Rectangle{X: work.X + x, Y: work.Y + y, Width: w, Height: h}
+	if a.bili == nil {
+		return r
+	}
+	var taken []mygo.Rectangle
+	for _, sibling := range a.bili.windows {
+		if sibling.win != nil && !sibling.win.IsMinimized() {
+			taken = append(taken, sibling.win.Bounds())
+		}
+	}
+	// Alternate down-right and up-left so closing a middle window frees its slot.
+	for i := 0; i <= len(taken); i++ {
+		d := ((i + 1) / 2) * 28
+		if i%2 == 0 {
+			d = -d
+		}
+		r.X = work.X + x + min(x, max(-x, d))
+		r.Y = work.Y + y + min(y, max(-y, d))
+		if !slices.ContainsFunc(taken, func(b mygo.Rectangle) bool {
+			return math.Abs(float64(b.X-r.X)) < 2 && math.Abs(float64(b.Y-r.Y)) < 2
+		}) {
+			break
+		}
+	}
+	return r
+}
+
 func (bw *biliWindow) ensureOSWindow() {
 	a := bw.app
 	if a.win == nil || bw.win != nil {
@@ -865,16 +904,31 @@ func (bw *biliWindow) ensureOSWindow() {
 	}
 	p := a.paletteFor(a.orbitIsDark(), modeBili)
 	bw.winBg = p.bgHex
+	r := a.biliWindowBounds(mygo.Screen.DisplayMatching(a.win.Bounds()).WorkArea)
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title:           tl(bw.title()),
-		Width:           1180,
-		Height:          720,
-		MinWidth:        520,
-		MinHeight:       320,
+		Position:        &mygo.Point{X: r.X, Y: r.Y},
+		Width:           r.Width,
+		Height:          r.Height,
+		MinWidth:        biliMinWidth,
+		MinHeight:       biliMinHeight,
 		BackgroundColor: p.bgHex,
 		Content:         ui.View(bw.view),
 	})
 	bw.win = w
+	last := [2]int{r.Width, r.Height}
+	w.OnResize(func() {
+		if bw.win != w || w.IsFullScreen() || w.IsMaximized() || w.IsMinimized() {
+			return
+		}
+		width, height := w.Size()
+		size := [2]int{width, height}
+		if width >= biliMinWidth && height >= biliMinHeight && size != last {
+			last = size
+			a.settingsSave.biliWindowSize = size
+			a.saveSettings()
+		}
+	})
 	w.SetAlwaysOnTop(bw.pinned)
 	w.OnMinimize(func() {
 		bw.awayMin = true
@@ -1152,6 +1206,11 @@ func (bw *biliWindow) registerShortcuts(c *ui.Context, root ui.Element, blocked 
 		}
 		forward := func() {
 			if !c.ShortcutRepeated() && !bw.fwd.held {
+				if bp.paused {
+					a.biliSeek(bp, bp.currentPos()+5*time.Second)
+					bw.indicate("快进", "+5秒")
+					return
+				}
 				bw.fwd.held = true
 				bw.fwd.downAt = c.Now()
 				c.After(boostHoldDelay)

@@ -894,7 +894,8 @@ func (a *app) fqReaderRenderParaBubble(c *ui.Context, rd *fqReaderState, rp fqRe
 	pill := ui.ButtonBase(c.Key("fq-para-bubble")).
 		Row().Height(18).MinWidth(24).PaddingX(6).Gap(3).Radius(9).Center().
 		FocusRing(false).AccessSelected(isSelected).
-		Label(rawStr(bt.label)).Tooltip(rawStr(bt.tip))
+		Label(rawStr(bt.label)).Tooltip(rawStr(bt.tip)).
+		HandleInput(fqShieldPointer)
 	place(pill)
 
 	fg := rp.muted

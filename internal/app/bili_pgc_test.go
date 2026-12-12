@@ -150,6 +150,28 @@ func TestBiliPGCOpensWhereLeft(t *testing.T) {
 	}
 }
 
+func TestBiliDynamicOpensUpdatedEpisode(t *testing.T) {
+	svc := &stubBiliService{loggedIn: true, dynamicFn: func(context.Context, bili.DynamicQuery) (bili.DynamicPage, error) {
+		ep := bili.Video{EPID: 1002, Title: "测试番剧 第2话", TName: "番剧"}
+		return bili.DynamicPage{Items: []bili.Video{ep, ep}}, nil
+	}}
+	a, tt, _ := newPGCResumeApp(t, svc)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "episode visible", func() bool { return tt.HasText("测试番剧 第2话") })
+	if len(a.bili.dynamic.items) != 1 {
+		t.Fatal("duplicate episode in feed")
+	}
+	if err := tt.Click("测试番剧 第2话"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "episode playing", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil
+	})
+	if ep, ok := a.bili.player.currentPGCEpisode(); !ok || ep.EPID != 1002 {
+		t.Fatalf("opened episode %d, want 1002", ep.EPID)
+	}
+}
+
 // An episode named, as from 选集, a history entry or 分屏, plays as asked,
 // whatever was last watched, and says nothing.
 func TestBiliPGCNamedEpisodeIsNotResumed(t *testing.T) {

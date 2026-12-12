@@ -74,6 +74,7 @@ func (a *app) hgView(c *ui.Context) {
 				})
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
 }
 
@@ -468,6 +469,7 @@ func (a *app) hgRankView(c *ui.Context, h *hgApp) {
 		}
 		return row
 	}
+	a.registerBackToTopList(&h.rankList)
 	ui.List(c.Key("hg-rank-list:"+h.rankContent+":"+h.rankBoard), &h.rankList, totalRows, func(row int) {
 		if row >= nItems-3 && h.rankHasMore && !h.rankLoading && h.rankErr.Kind == hg.ErrKindNone {
 			a.hgLoadRank(false)
@@ -933,6 +935,7 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		}
 		return row
 	}
+	a.registerBackToTopList(&h.trackList)
 	ui.List(c.Key(fmt.Sprintf("hg-track-list:%d:%d:%d", tab, h.trackSourceFilter, h.trackFilter)), &h.trackList, len(groups), func(row int) {
 		g := groups[row]
 		if g.MultiSeason() {
@@ -1476,6 +1479,7 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 		}
 		return row
 	}
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("hg-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
 			onMore()

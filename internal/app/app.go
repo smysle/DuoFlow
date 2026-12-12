@@ -500,6 +500,7 @@ type app struct {
 	volumeHeld     bool         // the volume slider pressed: it stays open while the drag strays
 	pip            *mygo.Window // 小窗, which shows the current video over other windows
 	pipOn          bool
+	pipPress       pipPress
 	pipUnpinned    bool      // false keeps 小窗 pinned over other windows by default (#531)
 	pipRatio       float64   // the width/height 小窗 was last shaped to (fitPip), 0 for none yet
 	pipShape       string    // 小窗方向, a pipShapes value: "" follows the picture (#371)
@@ -567,6 +568,10 @@ type app struct {
 	// 播放时隐藏侧栏: while a video plays the dock waits past the window's
 	// left edge, and the page takes its room (dockAway, #331).
 	dockAwayWhilePlaying bool
+	dockFrameRect        dockFrameMetrics
+	backToTop            backToTopTarget
+	dockBackToTopKey     string
+	dockBackToTopVisible bool
 	// softwareRender opts Windows into MYGO_GPU=0 (CPU + GDI) on launch when
 	// D3D11 flip-model swapchains clash with HDR/OSD hooks (#457).
 	softwareRender bool
@@ -632,14 +637,15 @@ type app struct {
 	upd      updates // checking for new versions and installing them (update.go)
 
 	// sendWatched tells Douyin a video was watched; a test puts its own (watched.go).
-	sendWatched   func(id, authorUID string, awemeType int) error
-	sendDM        func(ch dy.Chat, text string) (dy.Message, error)
-	watched       []dy.Video // watched, not yet told
-	telling       []dy.Video // the batch being told, nil when none
-	watchTimer    *time.Timer
-	historyWait   int    // 观看历史's gen while it waits for them to be told to load (freshHistory), 0 none
-	historyFind   string // what is typed in 观看历史's search field (#61)
-	historyFilter string // 观看历史 filter: "" (全部), "live" (直播), "video" (视频)
+	sendWatched    func(id, authorUID string, awemeType int) error
+	sendDM         func(ch dy.Chat, text string) (dy.Message, error)
+	sendAttachment func(dy.Chat, *dy.DMAttachment, func(int)) (dy.Message, error)
+	watched        []dy.Video // watched, not yet told
+	telling        []dy.Video // the batch being told, nil when none
+	watchTimer     *time.Timer
+	historyWait    int    // 观看历史's gen while it waits for them to be told to load (freshHistory), 0 none
+	historyFind    string // what is typed in 观看历史's search field (#61)
+	historyFilter  string // 观看历史 filter: "" (全部), "live" (直播), "video" (视频)
 
 	settingsOpen             bool            // the settings dialog (settings.go)
 	settingsPage             settingsPage    // the page of it shown
@@ -778,9 +784,10 @@ type app struct {
 	fqPaperTheme         string // "", "follow", "paper", "sepia", "green", "night"
 	fqPageMode           string // "", "scroll", "paged"
 	fqSpineStyle         string
-	fqCacheLimitMB       int  // default 100 (0..2048); paired with fqCacheLimitSet
-	fqCacheLimitSet      bool // true once explicitly configured (keeps 0 distinct from default)
-	fqRecordHistoryOff   bool // inverted so zero-value app records reading history
+	fqTapTurn            string // "", "off", "lr", "lcr"
+	fqCacheLimitMB       int    // default 100 (0..2048); paired with fqCacheLimitSet
+	fqCacheLimitSet      bool   // true once explicitly configured (keeps 0 distinct from default)
+	fqRecordHistoryOff   bool   // inverted so zero-value app records reading history
 	fqSidecarURL         string
 	fqSidecarAllowRemote bool
 	fqSidecarChapterPath string
@@ -830,6 +837,13 @@ type dms struct {
 	drafts    map[string]string
 	draft     string
 	input     ui.Handle
+	emojiOpen bool
+	caret     int // one-based pending caret after inserting an emoji
+	tab       dy.StickerTab
+	stickers  [4]dmStickerPage
+	pending   map[string][]dmItem
+	preparing bool
+	progress  int
 	sending   bool
 	sendChat  string
 	sendError string
@@ -853,12 +867,14 @@ func (a *app) saveDMDraft(d *dms) {
 func (a *app) closeChat(d *dms) {
 	a.saveDMDraft(d)
 	d.open, d.draft, d.sendError = -1, "", ""
+	d.emojiOpen, d.caret, d.tab = false, 0, 0
 }
 
 // openChat shows chat i of the inbox and reads the works it shares, the
 // latest first, as the latest are what shows.
 func (a *app) openChat(d *dms, i int) {
 	a.saveDMDraft(d)
+	d.emojiOpen, d.caret, d.tab = false, 0, 0
 	d.open = i
 	d.draft, d.sendError = d.drafts[d.chats[i].ID], ""
 	if d.works == nil {
@@ -887,30 +903,38 @@ func (a *app) openChat(d *dms, i int) {
 }
 
 func (a *app) sendDirectMessage(d *dms) {
-	if d == nil || d.sending || d.open < 0 || d.open >= len(d.chats) {
+	if d == nil || d.sending || d.preparing || d.open < 0 || d.open >= len(d.chats) {
 		return
 	}
 	send := a.sendDM
 	if send == nil && a.c != nil {
 		send = a.c.SendDirectMessage
 	}
-	if send == nil {
+	ch := d.chats[d.open]
+	queue := d.pending[ch.ID]
+	draft := d.draft
+	text := strings.TrimSpace(draft)
+	if len(queue) == 0 && text == "" {
+		return
+	}
+	attach := a.sendAttachment
+	if len(queue) > 0 && attach == nil || len(queue) == 0 && send == nil {
 		d.sendError = "要先扫码登录抖音"
 		return
 	}
-	draft := d.draft
-	text := strings.TrimSpace(draft)
-	if text == "" {
-		return
-	}
-	ch := d.chats[d.open]
 	if ch.ID == "" || ch.ShortID == 0 {
 		d.sendError = "当前会话暂不支持回复"
 		return
 	}
-	d.sending, d.sendChat, d.sendError = true, ch.ID, ""
+	d.sending, d.sendChat, d.sendError, d.progress = true, ch.ID, "", 0
 	go func() {
-		msg, err := send(ch, text)
+		var msg dy.Message
+		var err error
+		if len(queue) > 0 {
+			msg, err = attach(ch, queue[0].file, func(percent int) { a.post(func() { d.progress = percent }) })
+		} else {
+			msg, err = send(ch, text)
+		}
 		a.post(func() {
 			if a.dms != d {
 				return
@@ -943,7 +967,7 @@ func (a *app) sendDirectMessage(d *dms) {
 				return
 			}
 			msg.Mine = true
-			if msg.Text == "" {
+			if msg.Text == "" && len(queue) == 0 {
 				msg.Text = text
 			}
 			if msg.Time.IsZero() {
@@ -963,6 +987,18 @@ func (a *app) sendDirectMessage(d *dms) {
 					d.open++
 				}
 				break
+			}
+			if len(queue) > 0 {
+				queue[0] = dmItem{}
+				if len(queue) == 1 {
+					delete(d.pending, ch.ID)
+				} else {
+					d.pending[ch.ID] = queue[1:]
+				}
+				if viewingSentChat && d.draft == draft {
+					a.sendDirectMessage(d)
+				}
+				return
 			}
 			delete(d.drafts, ch.ID)
 			if viewingSentChat && d.draft == draft {
@@ -1946,6 +1982,7 @@ func (a *app) setPip(on bool) {
 		return
 	}
 	a.pipOn = on
+	a.pipPress = pipPress{}
 	if !on {
 		a.pipVideo.hide()
 		if a.pip != nil {
@@ -1967,6 +2004,7 @@ func (a *app) setPip(on bool) {
 		MinWidth:        240,
 		MinHeight:       135,
 		StateKey:        "pip",
+		Panel:           runtime.GOOS == "windows", // only the main window belongs in Alt+Tab
 		Frameless:       true,
 		BackgroundColor: "#000000",
 		Content:         ui.View(a.pipView),
@@ -1978,6 +2016,7 @@ func (a *app) setPip(on bool) {
 		if a.pip == w { // closed from its own window
 			a.pipVideo.hide()
 			a.pip, a.pipOn = nil, false
+			a.pipPress = pipPress{}
 			a.showMain()
 			a.redraw()
 		}
@@ -2594,9 +2633,6 @@ func (a *app) showSheetTab(sh *sheet, t sheetTab) {
 		if len(sh.items) == 0 && sh.next != nil {
 			a.moreComments(sh)
 		}
-		if a.signedIn && !a.isTikTok() {
-			a.web.warm()
-		}
 	} else if f := sh.feed(t); len(f.items) == 0 && f.page == nil {
 		a.moreFeed(sh, t)
 	}
@@ -2699,6 +2735,7 @@ func (a *app) moreReplies(th *thread) {
 	if th.fetching || th.verifying || th.done {
 		return
 	}
+	sh := a.sheet
 	th.fetching = true
 	go func() {
 		cs, err := th.next()
@@ -2716,6 +2753,8 @@ func (a *app) moreReplies(th *thread) {
 						a.verifyTikTok(th.video, func() { th.verified = true; a.moreReplies(th) })
 					}
 				case !errors.Is(err, dy.ErrVerify):
+				case sh == nil || a.sheet != sh || sh.tab != sheetTabComments || !th.open:
+					th.verified = false
 				case th.verified: // passed, and held back still: asking again would only flash the verification
 					th.msg = "验证过了，抖音仍没给回复，稍后点「展开」再试"
 					th.verified = false
@@ -3080,7 +3119,7 @@ func (a *app) moreComments(sh *sheet) {
 					sh.msg = "验证过了，抖音仍没给评论，稍后点「重试」再试"
 					sh.verified = false
 				default:
-					if a.sheet == sh {
+					if a.sheet == sh && sh.tab == sheetTabComments {
 						sh.msg += "，完成后会自动载入"
 						sh.verifying = true
 						path := "/aweme/v1/web/comment/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=" + sh.v.ID +
@@ -3293,7 +3332,12 @@ func (a *app) escape() {
 		return
 	}
 	if a.dms != nil && a.dms.open >= 0 {
-		a.closeChat(a.dms)
+		if a.dms.emojiOpen {
+			a.dms.emojiOpen = false
+
+		} else {
+			a.closeChat(a.dms)
+		}
 		return
 	}
 	if a.sheet != nil || a.notes != nil || a.dms != nil {
@@ -5586,6 +5630,7 @@ func Run() error {
 	a.setLater = c.SetWatchLater
 	a.sendWatched = c.Watched
 	a.sendDM = c.SendDirectMessage
+	a.sendAttachment = c.SendAttachment
 	a.sendDanmaku = func(id string, at time.Duration, text string) error {
 		if a.me.UID == "" {
 			return errors.New("账号还没载入")

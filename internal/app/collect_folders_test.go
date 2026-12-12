@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -70,9 +72,8 @@ func TestCollectIntoFolder(t *testing.T) {
 			p := stub("推荐", 1)
 			s := p.list[0]
 			s.v = dy.Video{ID: "71", AwemeType: 68, Saved: tc.alreadySaved, Collects: 5}
-			client := &dy.Client{}
 			web := &collectFolderWeb{moveReply: tc.moveReply}
-			client.SetWeb(web)
+			client := web.client(t)
 			a := withRoots(&app{pages: []*page{p}, c: client, signedIn: true, paused: true, posted: make(chan func(), 8)})
 			tt := newTester(a)
 			tt.Frame()
@@ -132,9 +133,8 @@ func TestNewCollectFolder(t *testing.T) {
 	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v.ID = "71"
-	client := &dy.Client{}
 	web := &collectFolderWeb{moveReply: `{"status_code":0}`}
-	client.SetWeb(web)
+	client := web.client(t)
 	a := withRoots(&app{pages: []*page{p}, c: client, signedIn: true, paused: true, posted: make(chan func(), 8)})
 	tt := newTester(a)
 	tt.Frame()
@@ -175,9 +175,8 @@ func TestCollectHeldForPassportOpensVerification(t *testing.T) {
 	t.Parallel()
 	p := stub("推荐", 1)
 	p.list[0].v.ID = "71"
-	client := &dy.Client{}
 	web := &collectFolderWeb{moveReply: `{"status_code":0}`, held: "move:71/2/1/"}
-	client.SetWeb(web)
+	client := web.client(t)
 	a := withRoots(&app{pages: []*page{p}, c: client, signedIn: true, paused: true, posted: make(chan func(), 8)})
 	a.web.a = a
 	tt := newTester(a)
@@ -208,16 +207,42 @@ type collectFolderWeb struct {
 	requests  []string
 }
 
+func (w *collectFolderWeb) client(t *testing.T) *dy.Client {
+	t.Helper()
+	tr := &http.Transport{}
+	tr.RegisterProtocol("https", w)
+	c, err := dy.NewAt(t.TempDir(), tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SaveCookies(nil); err != nil {
+		t.Fatal(err)
+	}
+	c.SetWeb(w)
+	return c
+}
+
+func (w *collectFolderWeb) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet || r.URL.Path != "/aweme/v1/web/collects/list/" {
+		return nil, fmt.Errorf("unexpected native request: %s %s", r.Method, r.URL.Path)
+	}
+	var response string
+	cursor := r.URL.Query().Get("cursor")
+	w.requests = append(w.requests, "list:"+cursor)
+	if cursor == "0" {
+		response = `{"status_code":0,"collects_list":[{"collects_id_str":"1","collects_name":"旅行"}],"cursor":20,"has_more":1}`
+	} else {
+		response = `{"status_code":0,"collects_list":[{"collects_id_str":"9223372036854775900","collects_name":"稍后 & 再看"}],"has_more":false}`
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+}
+
 func (*collectFolderWeb) Load(context.Context, string, bool) error { return nil }
 func (*collectFolderWeb) Cookies() ([]dy.Cookie, error)            { return nil, nil }
 
 func (w *collectFolderWeb) Eval(_ context.Context, js string) ([]byte, error) {
 	var address, body, response string
-	if args, ok := strings.CutPrefix(js, "const url = "); ok {
-		if err := json.NewDecoder(strings.NewReader(args)).Decode(&address); err != nil {
-			return nil, err
-		}
-	} else if args, ok := strings.CutPrefix(js, "const [u, type, body] = "); ok {
+	if args, ok := strings.CutPrefix(js, "const [u, type, body] = "); ok {
 		var write [3]string
 		if err := json.NewDecoder(strings.NewReader(args)).Decode(&write); err != nil {
 			return nil, err
@@ -230,14 +255,6 @@ func (w *collectFolderWeb) Eval(_ context.Context, js string) ([]byte, error) {
 	}
 	q := u.Query()
 	switch u.Path {
-	case "/aweme/v1/web/collects/list/":
-		cursor := q.Get("cursor")
-		w.requests = append(w.requests, "list:"+cursor)
-		if cursor == "0" {
-			response = `{"status_code":0,"collects_list":[{"collects_id_str":"1","collects_name":"旅行"}],"cursor":20,"has_more":1}`
-		} else {
-			response = `{"status_code":0,"collects_list":[{"collects_id_str":"9223372036854775900","collects_name":"稍后 & 再看"}],"has_more":false}`
-		}
 	case "/aweme/v1/web/aweme/collect/":
 		w.requests = append(w.requests, "save:"+body)
 		response = `{"status_code":0}`

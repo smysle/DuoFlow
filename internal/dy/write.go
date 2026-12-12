@@ -347,16 +347,13 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 // iframe#nocaptcha-container (src …/rc-verifycenter/rmc-nocaptcha/…), which is
 // no captcha: only the captcha's own iframe (…/verifycenter/captcha/v2) or its
 // frameless wrapper counts (2026-11-24, measured on www.douyin.com and signPage).
-func (c *Client) pageGet(path, query string) ([]byte, error) {
+func (c *Client) pageGet(path, query string, eval func(context.Context, string) ([]byte, error)) ([]byte, error) {
 	writeGate.lock(true)
 	defer writeGate.unlock()
-	if c.web == nil {
-		return nil, ErrVerify
-	}
 	args, _ := json.Marshal("https://www.douyin.com" + pagePath(path, query))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	b, err := c.web.Eval(ctx, "const url = "+string(args)+`;
+	b, err := eval(ctx, "const url = "+string(args)+`;
 const capEl = document.getElementById("captcha_container");
 const capBefore = capEl ? capEl.childElementCount : 0;
 const bodyBefore = document.body ? document.body.childElementCount : 0;

@@ -405,17 +405,23 @@ func TestWave11MyFanqieScrollModeChapterEndAutoAdvance(t *testing.T) {
 		t.Fatalf("last chapter downward wheel should not advance, got itemID=%q loading=%v", rd.itemID, rd.loading)
 	}
 
-	// In paged mode on chapter 1 at bottom, scroll-mode auto-advance must not trigger.
+	// In paged mode on chapter 1, downward wheel uses whole-page pagination
+	// (#577): page 0 steps to page 1 (not chapter 2), and stepping past the
+	// last page advances to chapter 2.
 	a.fqPageMode = "paged"
 	a.fqOpenChapter(fq.BuiltinSourceID, bookID, ch1ID, 1)
 	waitFQ(t, a, tt, func() bool { return a.fq.reader.itemID == ch1ID && a.fq.reader.chapter != nil }, "reload ch1 in paged mode")
 	tt.Frame()
 	tt.Frame()
-	rd.scroll.Y = rd.scroll.MaxY
-	tt.Frame()
 	tt.Wheel(cx, cy, 0, 120)
 	tt.Frame()
-	if rd.itemID != ch1ID || rd.loading {
-		t.Fatalf("paged mode downward wheel should not trigger scroll-mode auto-advance, got itemID=%q loading=%v", rd.itemID, rd.loading)
+	if rd.itemID != ch1ID || rd.loading || rd.pageIdx != 1 {
+		t.Fatalf("paged mode downward wheel on page 0 should step to page 1, got itemID=%q loading=%v pageIdx=%d", rd.itemID, rd.loading, rd.pageIdx)
 	}
+	rd.pageIdx = rd.totalPages - 1
+	rd.pageSnap = true
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	tt.Wheel(cx, cy, 0, 120)
+	waitFQ(t, a, tt, func() bool { return a.fq.reader.itemID == ch2ID && a.fq.reader.chapter != nil }, "paged mode wheel on last page turns to chapter 2")
 }

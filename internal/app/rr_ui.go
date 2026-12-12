@@ -79,6 +79,7 @@ func (a *app) rrView(c *ui.Context) {
 				}
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
 }
 
@@ -488,6 +489,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 			a.rrLoadHome(ch, false)
 		}
 	}
+	a.registerBackToTopList(&feed.list)
 	ui.List(c.Key("rr-home-scroll:"+feedKey), &feed.list, end+1, func(row int) {
 		if row < head {
 			ui.Column(c).Padding(14, inset+barGutter, 14, inset).Children(func() {
@@ -744,6 +746,7 @@ func (a *app) rrRankView(c *ui.Context, r *rrApp) {
 		}
 		return fmt.Sprintf("%d:%d:%s", bd.ID, cols, l.items[row*cols].ID)
 	}
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key(fmt.Sprintf("rr-rank-list:%d", bd.ID)), &l.list, nRows+1, func(row int) {
 		if row >= nRows-2 && l.hasMore && !l.loading && l.err == "" {
 			a.rrLoadRankList(bd.ID, false)
@@ -971,6 +974,7 @@ func (a *app) rrHistoryListView(c *ui.Context, r *rrApp, winW, inset float32) {
 		return fmt.Sprintf("%d:%s:%s", cols, it.DramaID, it.EpisodeSID)
 	}
 
+	a.registerBackToTopList(&r.historyList)
 	ui.List(c.Key("rr-history-list"), &r.historyList, nRows+1, func(row int) {
 		if row >= nRows-2 && r.historyHasMore && !r.historyLoading && r.historyErr == "" {
 			a.rrLoadHistory(false)
@@ -1142,6 +1146,7 @@ func (a *app) rrDramaGrid(c *ui.Context, r *rrApp, key string, l *rrDramaList, e
 		return fmt.Sprintf("%d:%d", cols, row)
 	}
 
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("rr-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()

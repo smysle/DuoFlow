@@ -150,6 +150,18 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 	args := opts
 	switch playerKind(player) {
 	case "mpv":
+		queue := player.MPVPlaylist
+		if queue != nil {
+			args = append(args, "--loop-file=no", fmt.Sprintf("--playlist-start=%d", queue.Index))
+			if queue.Before != "" {
+				args = append(args, "--playlist="+queue.Before)
+			}
+			// Scope the title and resume time to the current episode.
+			args = append(args, "--{")
+			if queue.StartSec >= 3 {
+				args = append(args, fmt.Sprintf("--start=%d", queue.StartSec))
+			}
+		}
 		if title != "" {
 			args = append(args, "--force-media-title="+title)
 		}
@@ -163,7 +175,14 @@ func BuildExternalPlayerArgs(player ExternalPlayer, streamURL, title string, hea
 		for _, h := range other {
 			args = append(args, "--http-header-fields-append="+h)
 		}
-		args = append(args, "--", streamURL)
+		if queue == nil {
+			args = append(args, "--", streamURL)
+		} else {
+			args = append(args, streamURL, "--}")
+			if queue.After != "" {
+				args = append(args, "--playlist="+queue.After)
+			}
+		}
 	case "vlc":
 		if title != "" {
 			args = append(args, "--meta-title="+title)

@@ -2,6 +2,7 @@ package app
 
 import (
 	"log"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -10,13 +11,13 @@ import (
 // stealth is 隐身模式 (#370): while on, the window the video plays in, the
 // main one or 小窗, turns invisible and lets the mouse through to what is
 // under it as the pointer leaves it, and shows again as the pointer comes
-// back over where it is. Not hidden (Hide): a hidden window is not there
-// for the pointer to come back to. On for this run alone, so that no
-// launch starts with a window that vanishes.
+// back over its screen bounds. On for this run alone, so that no launch
+// starts with a window that vanishes.
 type stealth struct {
 	on         bool
 	hid        stealthWindow // the window made invisible, nil while it shows
 	shadow     bool          // its shadow before, to give back
+	hidMain    bool          // Windows task switcher entry hidden by stealth
 	outAt      time.Time     // when the pointer was first seen out of it, zero while in
 	stop       chan struct{} // ends the look at the pointer every stealthTick
 	resume     func()        // resumes main playback paused by stealth hide
@@ -111,7 +112,7 @@ func (a *app) shownOpacity(w stealthWindow) float64 {
 
 // stealthStep looks at the pointer, on the main thread.
 func (a *app) stealthStep() {
-	hold := a.bossHidden || a.inTray || a.quitting || a.dl.pickingDir || a.ext.picking || a.dragging
+	hold := a.bossHidden || a.inTray || a.quitting || a.dl.pickingDir || a.ext.picking || a.dragging || a.pipPress.down
 	var p mygo.Point
 	if a.stealth.on && !hold {
 		p = mygo.Screen.CursorScreenPoint()
@@ -131,7 +132,21 @@ func (a *app) stealthApply(w stealthWindow, p mygo.Point, hold bool, now time.Ti
 	switch {
 	case wasHid == nil && nowHid != nil:
 		a.stealthPausePlayback(nowHid)
+		// The Windows switcher can show even a transparent window's last
+		// thumbnail. The main window owns our entry, including during PiP.
+		if runtime.GOOS == "windows" && a.win != nil && a.win.IsVisible() {
+			a.stealth.hidMain = true
+			a.win.Hide()
+		}
 	case wasHid != nil && nowHid == nil:
+		if a.stealth.hidMain && a.win != nil && !a.inTray && !a.bossHidden && !a.quitting && !a.win.IsVisible() {
+			if a.win.IsMinimized() {
+				a.win.Minimize()
+			} else {
+				a.win.ShowInactive()
+			}
+		}
+		a.stealth.hidMain = false
 		keepPaused := a.bossHidden || a.inTray || a.quitting || (w != nil && w.IsMinimized())
 		a.stealthRestorePlayback(keepPaused)
 	}

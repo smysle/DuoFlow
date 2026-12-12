@@ -280,7 +280,17 @@ public final class PlaybackController: ObservableObject {
     private var playbackHealthySinceClock: Double?
     private var commentsCursor: String = ""
     private var transientRetryCount: Int = 0
+    private var attemptedLiveRouteIds: Set<String> = []
+    private var liveFailoverRoutes: [RouteRef] = []
+    private var needsReloadOnResume: Bool = false
     private var isSurfaceReadyForDisplay: Bool = false
+
+    // Injectable delay hooks for unit testing (production defaults: 1s / 2s retry backoff, 1.5s + 6.5s = 8s live stall).
+    var transientRetryBackoffNs: (Int) -> UInt64 = { attempt in
+        attempt == 1 ? 1_000_000_000 : 2_000_000_000
+    }
+    var liveStallInitialDelayNs: UInt64 = 1_500_000_000
+    var liveStallReconnectDelayNs: UInt64 = 6_500_000_000
     private var stageCallbacksOwnerID: UUID?
     private var activeSurfaceOwnerID: UUID?
     private var subtitleAutoSelectAttemptedSessionId: String?
@@ -397,6 +407,47 @@ public final class PlaybackController: ObservableObject {
         if miniBarState.subtitle != nextSubtitle {
             miniBarState.subtitle = nextSubtitle
         }
+    }
+
+    private func resetFailoverState() {
+        transientRetryCount = 0
+        attemptedLiveRouteIds.removeAll()
+        liveFailoverRoutes = []
+    }
+
+    private func uniqueLiveRouteCount(in routes: [RouteRef]) -> Int {
+        Set(routes.map(\.id).filter { !$0.isEmpty }).count
+    }
+
+    private func liveRetryCap(for routes: [RouteRef]) -> Int {
+        let uniqueCount = uniqueLiveRouteCount(in: routes)
+        guard uniqueCount > 1 else {
+            return Self.maxTransientRetries
+        }
+        return max(Self.maxTransientRetries, min(uniqueCount, 4))
+    }
+
+    private func advanceLiveFailoverRequest(
+        from request: PlayRequest,
+        routes: [RouteRef],
+        toastPrefix: String
+    ) -> PlayRequest? {
+        guard !routes.isEmpty else { return nil }
+        if !request.routeId.isEmpty {
+            attemptedLiveRouteIds.insert(request.routeId)
+        }
+        let cap = liveRetryCap(for: routes)
+        guard transientRetryCount < cap,
+              let nextRoute = Self.nextFallbackLiveRoute(in: routes, excluding: attemptedLiveRouteIds)
+        else {
+            return nil
+        }
+        transientRetryCount += 1
+        attemptedLiveRouteIds.insert(nextRoute.id)
+        var nextReq = request
+        nextReq.routeId = nextRoute.id
+        emitToast("\(toastPrefix) \(nextRoute.name)")
+        return nextReq
     }
 
     private func cancelPlaybackTasks() {
@@ -565,11 +616,12 @@ public final class PlaybackController: ObservableObject {
         playGeneration &+= 1
         let generation = playGeneration
         if resetRetryCount {
-            transientRetryCount = 0
+            resetFailoverState()
         }
 
         // Cancel in-flight tasks from previous playback immediately.
         cancelPlaybackTasks()
+        needsReloadOnResume = false
 
         // Immediately clear stale state & detach previous AVPlayerItem + secondary audio BEFORE awaiting network I/O
         // so old video/audio/subtitles/comments never bleed into the incoming item.
@@ -653,30 +705,66 @@ public final class PlaybackController: ObservableObject {
                 return
             }
 
-            applyResolvedSession(
+            if let nextFallbackReq = applyResolvedSession(
                 resolved,
                 card: card,
                 request: request,
                 settings: settings,
                 startAtSec: startAtSec,
                 autoPlay: autoPlay,
-                generation: generation
-            )
+                generation: generation,
+                isFailoverAttempt: !resetRetryCount
+            ) {
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                await startPlayInternal(
+                    card: card,
+                    request: nextFallbackReq,
+                    settings: settings,
+                    startAtSec: nil,
+                    autoPlay: autoPlay,
+                    resetRetryCount: false
+                )
+            }
         } catch {
             guard generation == playGeneration else { return }
+            let isCancellation = Task.isCancelled || (error is CancellationError)
+            if !isCancellation,
+               !resetRetryCount,
+               let nextFallbackReq = advanceLiveFailoverRequest(
+                   from: request,
+                   routes: liveFailoverRoutes,
+                   toastPrefix: "线路中断，正在切换至"
+               )
+            {
+                await startPlayInternal(
+                    card: card,
+                    request: nextFallbackReq,
+                    settings: settings,
+                    startAtSec: nil,
+                    autoPlay: autoPlay,
+                    resetRetryCount: false
+                )
+                return
+            }
             isLoading = false
             isBuffering = false
             isPlaying = false
             shouldAutoPlayWhenReady = false
+            if !isCancellation, !resetRetryCount, !liveFailoverRoutes.isEmpty {
+                // Live failover exhausted with `session == nil`: clear dead fallback route so manual Retry
+                // lets Go auto-fallback from line 0 instead of staying pinned to a dead fallback line.
+                lastRequest?.routeId = ""
+                liveFailoverRoutes = []
+            }
             if session == nil {
                 setMiniBarSession(isAudioActive: false, card: nil, request: nil)
                 backgroundEpisodeQueue = []
             }
-            if !Task.isCancelled {
+            if !isCancellation {
                 if let apiError = error as? CoreAPIError {
                     errorMessage = apiError.errorDescription ?? "加载播放地址失败"
                     errorAction = apiError.detail.action
-                } else if !(error is CancellationError) {
+                } else {
                     errorMessage = error.localizedDescription
                     errorAction = .retry
                 }
@@ -695,8 +783,14 @@ public final class PlaybackController: ObservableObject {
         } else {
             flushTask = nil
         }
+        if retryTask != nil {
+            needsReloadOnResume = true
+        }
+        retryTask?.cancel()
+        retryTask = nil
         stallRecoveryTask?.cancel()
         stallRecoveryTask = nil
+        playbackHealthySinceClock = nil
         if player.timeControlStatus != .paused {
             player.pause()
         }
@@ -739,7 +833,10 @@ public final class PlaybackController: ObservableObject {
         }
 
         let shouldAutoPlay = isPlaying || shouldAutoPlayWhenReady
-        let itemFailed = player.currentItem == nil || player.currentItem?.status == .failed
+        let itemFailed = needsReloadOnResume
+            || player.currentItem == nil
+            || player.currentItem?.status == .failed
+            || player.currentItem?.error != nil
         if portsChanged || sessionsInvalidated || currentSession.isLive || itemFailed || errorMessage != nil {
             let savedPos = currentSession.isLive ? nil : max(0, currentTimeSec)
             await play(
@@ -795,7 +892,8 @@ public final class PlaybackController: ObservableObject {
         shouldAutoPlayWhenReady = true
         wasPlayingBeforeInterruption = false
         playbackHealthySinceClock = nil
-        transientRetryCount = 0
+        needsReloadOnResume = false
+        resetFailoverState()
         isLoading = false
         isPlaying = false
         isBuffering = false
@@ -837,12 +935,18 @@ public final class PlaybackController: ObservableObject {
         let wantsToPause = isPlaying
             || player.timeControlStatus == .playing
             || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            || ((pendingSeekSec != nil || isBuffering) && shouldAutoPlayWhenReady)
+            || ((pendingSeekSec != nil || isBuffering || retryTask != nil) && shouldAutoPlayWhenReady)
 
         if wantsToPause {
             shouldAutoPlayWhenReady = false
+            if retryTask != nil {
+                needsReloadOnResume = true
+            }
+            retryTask?.cancel()
+            retryTask = nil
             stallRecoveryTask?.cancel()
             stallRecoveryTask = nil
+            playbackHealthySinceClock = nil
             player.pause()
             audioPlayer?.pause()
             isPlaying = false
@@ -852,15 +956,17 @@ public final class PlaybackController: ObservableObject {
             }
             updateNowPlayingInfo()
         } else {
-            if session?.isLive == true,
-               endedFired
+            if let currentSession = session,
+               let card = currentCard,
+               let req = lastRequest,
+               needsReloadOnResume
                 || player.currentItem == nil
                 || player.currentItem?.status == .failed
-                || player.currentItem?.error != nil,
-               let card = currentCard,
-               let req = lastRequest
+                || player.currentItem?.error != nil
+                || (currentSession.isLive && endedFired)
             {
                 let settings = currentSettings
+                let savedPos: Double? = currentSession.isLive ? nil : max(0, currentTimeSec)
                 shouldAutoPlayWhenReady = true
                 isBuffering = true
                 Task { [weak self] in
@@ -868,7 +974,7 @@ public final class PlaybackController: ObservableObject {
                         card: card,
                         request: req,
                         settings: settings,
-                        startAtSec: nil,
+                        startAtSec: savedPos,
                         autoPlay: true
                     )
                 }
@@ -1549,6 +1655,7 @@ public final class PlaybackController: ObservableObject {
         return options.isEmpty ? nil : options
     }
 
+    @discardableResult
     private func applyResolvedSession(
         _ resolved: PlaySession,
         card: MediaCard,
@@ -1556,8 +1663,43 @@ public final class PlaybackController: ObservableObject {
         settings: CoreSettings,
         startAtSec: Double?,
         autoPlay: Bool,
-        generation: UInt64
-    ) {
+        generation: UInt64,
+        isFailoverAttempt: Bool
+    ) -> PlayRequest? {
+        let trimmedStream = resolved.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedStreamURL = trimmedStream.isEmpty ? nil : URL(string: trimmedStream)
+
+        // During live failover, skip routes that resolve to an empty URL or unsupported format (e.g. `.flv`)
+        // and continue trying remaining untried routes before surfacing an error or external-player screen.
+        if isFailoverAttempt && resolved.isLive {
+            let isUnusable = (parsedStreamURL == nil)
+                || requiresExternalPlayer(session: resolved, url: parsedStreamURL!)
+            if isUnusable {
+                if resolved.routes.count > 1 {
+                    liveFailoverRoutes = resolved.routes
+                }
+                let candidateRoutes = resolved.routes.count > 1 ? resolved.routes : liveFailoverRoutes
+                if let activeRouteId = candidateRoutes.first(where: { $0.active })?.id, !activeRouteId.isEmpty {
+                    attemptedLiveRouteIds.insert(activeRouteId)
+                }
+                if !request.routeId.isEmpty {
+                    attemptedLiveRouteIds.insert(request.routeId)
+                }
+                if let nextReq = advanceLiveFailoverRequest(
+                    from: request,
+                    routes: candidateRoutes,
+                    toastPrefix: "线路中断，正在切换至"
+                ) {
+                    closeCoreSession(resolved.sessionId)
+                    return nextReq
+                }
+                if !liveFailoverRoutes.isEmpty {
+                    lastRequest?.routeId = ""
+                    liveFailoverRoutes = []
+                }
+            }
+        }
+
         if let leaked = activeCoreSessionIdBox.set(resolved.sessionId), leaked != resolved.sessionId {
             closeCoreSession(leaked)
         }
@@ -1588,7 +1730,7 @@ public final class PlaybackController: ObservableObject {
             }
         }
 
-        guard !resolved.streamUrl.isEmpty, let streamURL = URL(string: resolved.streamUrl) else {
+        guard let streamURL = parsedStreamURL else {
             isLoading = false
             isBuffering = false
             shouldAutoPlayWhenReady = false
@@ -1597,7 +1739,7 @@ public final class PlaybackController: ObservableObject {
             errorMessage = "未获取到有效的播放地址"
             errorAction = .retry
             clearNowPlayingAndDeactivateAudioSession()
-            return
+            return nil
         }
 
         if requiresExternalPlayer(session: resolved, url: streamURL) {
@@ -1611,7 +1753,11 @@ public final class PlaybackController: ObservableObject {
             errorMessage = "当前流格式暂不支持内置播放器，请点击使用 Infuse / VLC 等外部播放器打开"
             errorAction = .none
             clearNowPlayingAndDeactivateAudioSession()
-            return
+            return nil
+        }
+
+        if resolved.isLive && resolved.routes.count > 1 && isFailoverAttempt {
+            liveFailoverRoutes = resolved.routes
         }
 
         if isAudioMode {
@@ -1673,6 +1819,7 @@ public final class PlaybackController: ObservableObject {
             source: resolved.source,
             generation: generation
         )
+        return nil
     }
 
     private func loadPlayerItems(
@@ -1684,6 +1831,8 @@ public final class PlaybackController: ObservableObject {
     ) {
         teardownAudioPlayer()
         clearCurrentItemObservers()
+        playbackHealthySinceClock = nil
+        needsReloadOnResume = false
 
         let assetOptions = buildAssetOptions(for: streamURL, headers: resolved.headers)
         let asset = AVURLAsset(url: streamURL, options: assetOptions)
@@ -2143,6 +2292,14 @@ public final class PlaybackController: ObservableObject {
                     || self.player.timeControlStatus != .paused
                     || (self.audioPlayer?.timeControlStatus ?? .paused) != .paused
                 self.shouldAutoPlayWhenReady = false
+                if self.retryTask != nil {
+                    self.needsReloadOnResume = true
+                }
+                self.retryTask?.cancel()
+                self.retryTask = nil
+                self.stallRecoveryTask?.cancel()
+                self.stallRecoveryTask = nil
+                self.playbackHealthySinceClock = nil
                 self.player.pause()
                 self.audioPlayer?.pause()
                 self.isPlaying = false
@@ -2352,10 +2509,12 @@ public final class PlaybackController: ObservableObject {
                     self.syncAudioPlayerPlayState()
                 case .waitingToPlayAtSpecifiedRate:
                     // Strictly mark buffering and pause advancing state so Danmaku & secondary audio freeze cleanly.
+                    self.playbackHealthySinceClock = nil
                     self.isPlaying = false
                     self.isBuffering = true
                     self.audioPlayer?.pause()
                 case .paused:
+                    self.playbackHealthySinceClock = nil
                     self.isPlaying = false
                     self.audioPlayer?.pause()
                     if self.pendingSeekSec == nil {
@@ -2474,6 +2633,7 @@ public final class PlaybackController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
                 if empty && self.shouldAutoPlayWhenReady && self.player.timeControlStatus != .playing {
+                    self.playbackHealthySinceClock = nil
                     self.isBuffering = true
                     self.isPlaying = false
                     self.audioPlayer?.pause()
@@ -2544,15 +2704,18 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func handlePlaybackStalled(sessionId: String, generation: UInt64) {
-        guard shouldAutoPlayWhenReady else { return }
+        guard shouldAutoPlayWhenReady, retryTask == nil else { return }
+        playbackHealthySinceClock = nil
         isBuffering = true
         isPlaying = false
         audioPlayer?.pause()
 
+        let initialDelayNs = liveStallInitialDelayNs
+        let reconnectDelayNs = liveStallReconnectDelayNs
         stallRecoveryTask?.cancel()
         stallRecoveryTask = Task { @MainActor [weak self] in
             // Attempt gentle resume after 1.5s if buffer recovers; for live streams, reconnect if still stalled after 8s.
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: initialDelayNs)
             guard !Task.isCancelled,
                   let self,
                   self.playGeneration == generation,
@@ -2574,28 +2737,117 @@ public final class PlaybackController: ObservableObject {
                 }
             }
 
-            guard self.session?.isLive == true else { return }
-            try? await Task.sleep(nanoseconds: 6_500_000_000)
+            guard self.session?.isLive == true else {
+                self.stallRecoveryTask = nil
+                return
+            }
+            try? await Task.sleep(nanoseconds: reconnectDelayNs)
             guard !Task.isCancelled,
                   self.playGeneration == generation,
                   self.session?.sessionId == sessionId,
                   self.shouldAutoPlayWhenReady,
                   self.player.timeControlStatus != .playing,
+                  let currentSession = self.session,
                   let card = self.currentCard,
                   let req = self.lastRequest
             else {
                 return
             }
-            // Live stream remained stalled > 8s: silently reconnect via fresh `/api/v1/play`.
+
+            // Clear owning handle BEFORE invoking recovery so `startPlayInternal -> cancelPlaybackTasks()`
+            // never cancels this currently executing recovery task.
+            self.stallRecoveryTask = nil
+
+            // Live stream remained stalled > 8s: share retry budget with transient failures (#594)
+            // and never wipe `attemptedLiveRouteIds` in an endless loop.
+            if self.uniqueLiveRouteCount(in: currentSession.routes) > 1 && self.liveFailoverRoutes.isEmpty {
+                self.liveFailoverRoutes = currentSession.routes
+            }
+            let candidateRoutes = currentSession.routes.count > 1 ? currentSession.routes : self.liveFailoverRoutes
+            var fallbackRoute: RouteRef?
+            if candidateRoutes.count > 1 {
+                if let activeRouteId = candidateRoutes.first(where: { $0.active })?.id, !activeRouteId.isEmpty {
+                    self.attemptedLiveRouteIds.insert(activeRouteId)
+                }
+                if !req.routeId.isEmpty {
+                    self.attemptedLiveRouteIds.insert(req.routeId)
+                }
+                fallbackRoute = Self.nextFallbackLiveRoute(in: candidateRoutes, excluding: self.attemptedLiveRouteIds)
+            }
+
+            let effectiveLimit = (fallbackRoute == nil)
+                ? Self.maxTransientRetries
+                : self.liveRetryCap(for: candidateRoutes)
+            guard self.transientRetryCount < effectiveLimit else {
+                self.surfacePlaybackFailure(
+                    error: self.player.currentItem?.error,
+                    fallbackMessage: "直播流长时间卡顿，请重试或切换线路"
+                )
+                return
+            }
+
+            self.transientRetryCount += 1
+            var reconnectReq = req
+            if let nextRoute = fallbackRoute {
+                self.attemptedLiveRouteIds.insert(nextRoute.id)
+                reconnectReq.routeId = nextRoute.id
+                self.emitToast("直播卡顿，正在切换至 \(nextRoute.name)")
+            }
             await self.startPlayInternal(
                 card: card,
-                request: req,
+                request: reconnectReq,
                 settings: self.currentSettings,
                 startAtSec: nil,
                 autoPlay: true,
-                resetRetryCount: true
+                resetRetryCount: false
             )
         }
+    }
+
+    nonisolated public static func nextFallbackLiveRoute(
+        in routes: [RouteRef],
+        excluding attemptedRouteIds: Set<String>
+    ) -> RouteRef? {
+        guard routes.count > 1 else { return nil }
+        if let activeIdx = routes.firstIndex(where: { $0.active }) {
+            let activeId = routes[activeIdx].id
+            for offset in 1..<routes.count {
+                let candidate = routes[(activeIdx + offset) % routes.count]
+                if !candidate.id.isEmpty,
+                   candidate.id != activeId,
+                   !attemptedRouteIds.contains(candidate.id)
+                {
+                    return candidate
+                }
+            }
+            return nil
+        }
+        for candidate in routes {
+            if !candidate.id.isEmpty && !attemptedRouteIds.contains(candidate.id) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func surfacePlaybackFailure(error: Error?, fallbackMessage: String) {
+        clearCurrentItemObservers()
+        observerBag.clearAudioItemObservation()
+        player.pause()
+        audioPlayer?.pause()
+        playbackHealthySinceClock = nil
+        if !liveFailoverRoutes.isEmpty {
+            lastRequest?.routeId = ""
+            liveFailoverRoutes = []
+        }
+        isLoading = false
+        isBuffering = false
+        isPlaying = false
+        shouldAutoPlayWhenReady = false
+        needsExternalPlayer = true
+        errorMessage = error?.localizedDescription ?? fallbackMessage
+        errorAction = .retry
+        clearNowPlayingAndDeactivateAudioSession()
     }
 
     private func handleTransientPlaybackFailure(
@@ -2604,69 +2856,113 @@ public final class PlaybackController: ObservableObject {
         sessionId: String,
         generation: UInt64
     ) {
+        // Deduplicate overlapping AVFoundation failure callbacks (e.g. `status == .failed` +
+        // `.AVPlayerItemFailedToPlayToEndTime` or split audio item failure) while a retry is pending.
+        guard retryTask == nil else { return }
+
         pendingSeekSec = nil
+        playbackHealthySinceClock = nil
         stallRecoveryTask?.cancel()
         stallRecoveryTask = nil
         audioPlayer?.pause()
 
-        if transientRetryCount < Self.maxTransientRetries,
-           let currentSession = session,
+        if let currentSession = session,
            let card = currentCard,
            let req = lastRequest
         {
-            transientRetryCount += 1
-            let attempt = transientRetryCount
-            let resumeSec: Double? = currentSession.isLive ? nil : max(0, currentTimeSec)
-            let wantPlay = shouldAutoPlayWhenReady
-            let backoffNs: UInt64 = attempt == 1 ? 1_000_000_000 : 2_000_000_000
+            var fallbackRoute: RouteRef?
+            var effectiveMaxRetries = Self.maxTransientRetries
 
-            isPlaying = false
-            isBuffering = true
-            errorMessage = nil
-
-            retryTask?.cancel()
-            retryTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: backoffNs)
-                guard !Task.isCancelled,
-                      let self,
-                      self.playGeneration == generation,
-                      self.session?.sessionId == sessionId
-                else {
-                    return
+            if currentSession.isLive {
+                if uniqueLiveRouteCount(in: currentSession.routes) > 1 && liveFailoverRoutes.isEmpty {
+                    liveFailoverRoutes = currentSession.routes
                 }
-
-                if attempt == 1, let streamURL = URL(string: currentSession.streamUrl) {
-                    // Retry 1: fast local AVPlayerItem reload on the same resolved stream URL.
-                    self.loadPlayerItems(
-                        for: currentSession,
-                        streamURL: streamURL,
-                        startSec: resumeSec ?? 0,
-                        autoPlay: wantPlay,
-                        generation: generation
-                    )
-                } else {
-                    // Retry 2: re-fetch `/api/v1/play` to obtain fresh CDN URLs/tokens before failing.
-                    await self.startPlayInternal(
-                        card: card,
-                        request: req,
-                        settings: self.currentSettings,
-                        startAtSec: resumeSec,
-                        autoPlay: wantPlay,
-                        resetRetryCount: false
-                    )
+                let candidateRoutes = currentSession.routes.count > 1 ? currentSession.routes : liveFailoverRoutes
+                if candidateRoutes.count > 1 {
+                    if let activeRouteId = candidateRoutes.first(where: { $0.active })?.id, !activeRouteId.isEmpty {
+                        attemptedLiveRouteIds.insert(activeRouteId)
+                    }
+                    if !req.routeId.isEmpty {
+                        attemptedLiveRouteIds.insert(req.routeId)
+                    }
+                    fallbackRoute = Self.nextFallbackLiveRoute(in: candidateRoutes, excluding: attemptedLiveRouteIds)
                 }
+                effectiveMaxRetries = (fallbackRoute == nil)
+                    ? Self.maxTransientRetries
+                    : liveRetryCap(for: candidateRoutes)
             }
-            return
+
+            if transientRetryCount < effectiveMaxRetries {
+                let nextAttempt = transientRetryCount + 1
+                let resumeSec: Double? = currentSession.isLive ? nil : max(0, currentTimeSec)
+                let wantPlay = shouldAutoPlayWhenReady
+                let backoffNs = transientRetryBackoffNs(nextAttempt)
+
+                isPlaying = false
+                isBuffering = true
+                errorMessage = nil
+
+                retryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: backoffNs)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.playGeneration == generation,
+                          self.session?.sessionId == sessionId
+                    else {
+                        return
+                    }
+                    // Clear owning handle BEFORE invoking recovery so `startPlayInternal -> cancelPlaybackTasks()`
+                    // never cancels this currently executing retry task.
+                    self.retryTask = nil
+                    if wantPlay && !self.shouldAutoPlayWhenReady {
+                        return
+                    }
+
+                    // Commit retry count and fallback route consumption only once recovery actually starts
+                    // so cancelling during backoff never burns untried routes or retry budget.
+                    self.transientRetryCount = nextAttempt
+                    let targetAutoPlay = self.shouldAutoPlayWhenReady
+
+                    if let fallbackRoute {
+                        self.attemptedLiveRouteIds.insert(fallbackRoute.id)
+                        var nextReq = req
+                        nextReq.routeId = fallbackRoute.id
+                        self.emitToast("线路中断，正在切换至 \(fallbackRoute.name)")
+                        await self.startPlayInternal(
+                            card: card,
+                            request: nextReq,
+                            settings: self.currentSettings,
+                            startAtSec: nil,
+                            autoPlay: targetAutoPlay,
+                            resetRetryCount: false
+                        )
+                    } else if nextAttempt == 1, let streamURL = URL(string: currentSession.streamUrl) {
+                        // Retry 1: fast local AVPlayerItem reload on the same resolved stream URL.
+                        self.loadPlayerItems(
+                            for: currentSession,
+                            streamURL: streamURL,
+                            startSec: resumeSec ?? 0,
+                            autoPlay: targetAutoPlay,
+                            generation: generation
+                        )
+                    } else {
+                        // Retry 2: re-fetch `/api/v1/play` to obtain fresh CDN URLs/tokens before failing.
+                        await self.startPlayInternal(
+                            card: card,
+                            request: req,
+                            settings: self.currentSettings,
+                            startAtSec: resumeSec,
+                            autoPlay: targetAutoPlay,
+                            resetRetryCount: false
+                        )
+                    }
+                }
+                return
+            }
         }
 
         // Retries exhausted: surface actionable error & external player fallback.
-        isBuffering = false
-        isPlaying = false
-        shouldAutoPlayWhenReady = false
-        needsExternalPlayer = true
-        errorMessage = error?.localizedDescription ?? fallbackMessage
-        errorAction = .retry
-        clearNowPlayingAndDeactivateAudioSession()
+        surfacePlaybackFailure(error: error, fallbackMessage: fallbackMessage)
     }
 
     private func startPeriodicObserver() {
@@ -2711,9 +3007,17 @@ public final class PlaybackController: ObservableObject {
             hasRenderedFirstFrame = true
         }
 
-        // Reset transient retry counter once playback runs cleanly for > 3 seconds.
-        if isActivelyAdvancing, let healthySince = playbackHealthySinceClock, nowClock - healthySince >= 3.0 {
-            transientRetryCount = 0
+        // Reset transient retry & live failover state once playback runs continuously for >= 3 seconds.
+        if isActivelyAdvancing {
+            if let healthySince = playbackHealthySinceClock {
+                if nowClock - healthySince >= 3.0 {
+                    resetFailoverState()
+                }
+            } else {
+                playbackHealthySinceClock = nowClock
+            }
+        } else {
+            playbackHealthySinceClock = nil
         }
 
         // Keep split video+audio players tightly synchronized within 150ms.

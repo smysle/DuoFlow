@@ -789,6 +789,7 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 		return row
 	}
 
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("bili-pgc-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()

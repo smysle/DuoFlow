@@ -703,6 +703,10 @@ func biliOrderedMediaURLs(primary string, backups []string) []string {
 // full detail (pages, UGC season, stats), starts playback, and preloads
 // danmaku, comments, and related recommendations.
 func (a *app) biliOpenVideo(v bili.Video) {
+	if v.EPID > 0 {
+		a.biliOpenPGC(0, v.EPID, v.Title, v.Cover)
+		return
+	}
 	a.biliOpenVideoAt(v, 0)
 }
 
@@ -2226,6 +2230,10 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		at := bp.at()
 		dur := bp.duration()
 		a.biliTick(bp, at, dur)
+		if bp.paused && bp.seeking {
+			at = bp.seekTo
+			c.AnimationFrame()
+		}
 
 		if !clear && !pipActive { // 小窗 flies them meanwhile
 			top, height := a.danmakuBand(bp.pl.vp, bounds)
@@ -2274,7 +2282,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 
 		a.biliControls(c, bp, at, dur, bounds.W, alpha, wantControls, inlineDM)
 		if !clear && bp.pl.vp != nil { // 清屏 shows no bars (#330)
-			a.miniProgress(c, "bili-mini-progress", bp.at, dur, !bp.paused, alpha, pal.accent)
+			a.miniProgress(c, "bili-mini-progress", bp.currentPos, dur, !bp.paused, alpha, pal.accent)
 		}
 	})
 }

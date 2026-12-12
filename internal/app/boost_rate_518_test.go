@@ -155,6 +155,35 @@ func TestBoostRateDouyinHoldAndRelease(t *testing.T) {
 	}
 }
 
+func TestBiliPausedForwardStepsOnceOnPress(t *testing.T) {
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	bp := a.bili.player
+	waitUntil(t, a, tt, "video ready", func() bool { return bp.pl.vp != nil && !bp.loading })
+	tt.KeyDown(ui.KeySpace)
+	tt.Frame()
+	tt.KeyUp(ui.KeySpace)
+	tt.Frame()
+	if !bp.paused {
+		t.Fatal("space did not pause")
+	}
+	start := bp.currentPos()
+	for i, held := range []time.Duration{50 * time.Millisecond, time.Second} {
+		tt.KeyDown(ui.KeyRight)
+		tt.Frame()
+		tt.Frame()
+		want := start + time.Duration(i+1)*5*time.Second
+		if got := bp.currentPos(); got != want || !tt.HasText("+5秒") {
+			t.Fatalf("paused press at %v, want %v with feedback", got, want)
+		}
+		tt.Advance(held)
+		tt.KeyUp(ui.KeyRight)
+		tt.Frame()
+		if !bp.paused || bp.currentPos() != want || bp.pl.vp.Playing() {
+			t.Fatalf("release at %v, want paused at %v", bp.currentPos(), want)
+		}
+	}
+}
+
 func TestBoostRateBilibiliHoldAndRelease(t *testing.T) {
 	t.Parallel()
 	a, tt := newBiliPlayingApp(t, &stubBiliService{})

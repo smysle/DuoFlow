@@ -21,7 +21,7 @@ func (c *Client) CollectFolders() ([]CollectFolder, error) {
 	seen := map[string]bool{}
 	for cursor := "0"; ; {
 		q := url.Values{"cursor": {cursor}, "count": {"20"}}
-		b, err := c.pageGet(path, q.Encode())
+		b, err := c.call("GET", path, q.Encode(), "")
 		if err != nil {
 			return nil, err
 		}

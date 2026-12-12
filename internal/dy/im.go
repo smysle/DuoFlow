@@ -3,9 +3,7 @@ package dy
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +119,14 @@ func imRequest(cmd int, seq, inboxType uint64, body pb) pb {
 // reply's body for it.
 func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 	req := imRequest(cmd, uint64(10000+c.imSeq.Add(1)), 1, body)
+	b, err := c.imPost(path, req, c.requestCookies())
+	if err != nil {
+		return nil, err
+	}
+	return imReply(path, cmd, b)
+}
+
+func (c *Client) imPost(path string, req []byte, session login) ([]byte, error) {
 	hr, err := http.NewRequest("POST", "https://imapi.douyin.com"+path, bytes.NewReader(req))
 	if err != nil {
 		return nil, err
@@ -129,9 +135,24 @@ func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 	hr.Header.Set("Accept", "application/x-protobuf")
 	hr.Header.Set("User-Agent", ua)
 	hr.Header.Set("Referer", "https://www.douyin.com/")
-	hr.Header.Set("Cookie", c.requestCookies().cookie)
+	hr.Header.Set("Cookie", session.cookie)
+	if path == "/v1/message/send" {
+		hr.Header.Set("Origin", "https://www.douyin.com")
+		q := url.Values{}
+		if session.msToken != "" {
+			q.Set("msToken", session.msToken)
+		}
+		if session.verifyFp != "" {
+			q.Set("verifyFp", session.verifyFp)
+			q.Set("fp", session.verifyFp)
+		}
+		hr.URL.RawQuery = q.Encode()
+	}
 	resp, err := c.http.Do(hr)
 	if err != nil {
+		if path == "/v1/message/send" {
+			return nil, errors.New("私信发送结果未确认，请稍后刷新私信确认")
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -139,9 +160,22 @@ func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrNeedLogin
+	}
+	if resp.Header.Get("X-Vc-Bdturing-Parameters") != "" {
+		return nil, ErrVerify
+	}
 	if resp.StatusCode != 200 {
+		if path == "/v1/message/send" {
+			return nil, fmt.Errorf("私信发送失败（HTTP %d）", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("dy: %s %s", path, resp.Status)
 	}
+	return b, nil
+}
+
+func imReply(path string, cmd int, b []byte) ([]byte, error) {
 	fs, err := fields(b)
 	if err != nil {
 		return nil, fmt.Errorf("dy: %s: %w", path, err)
@@ -173,13 +207,16 @@ func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 // holds of it, oldest first. A group chat's Peer is the group, its name and
 // picture, with no ID.
 type Chat struct {
-	ID        string
-	ShortID   uint64
-	InboxType uint64
-	Ticket    string
-	Group     bool
-	Peer      User
-	Msgs      []Message
+	ownerUID     string
+	ownerSession string
+	fileBlocked  bool
+	ID           string
+	ShortID      uint64
+	InboxType    uint64
+	Ticket       string
+	Group        bool
+	Peer         User
+	Msgs         []Message
 }
 
 // Message is a direct message. Tip marks Douyin's own notes in a chat, as
@@ -214,6 +251,7 @@ type Share struct {
 // with its recent messages. It marks nothing read.
 // shortcut: only the messages the inbox's first sync carries; older ones need get_by_conversation (cmd 301), whose fields past the anchor are not read off yet.
 func (c *Client) Chats() ([]Chat, error) {
+	owner := imSession(c.cookies())
 	me, err := c.Self()
 	if err != nil {
 		return nil, err
@@ -266,124 +304,61 @@ func (c *Client) Chats() ([]Chat, error) {
 		}
 	}
 	for i := range chats {
+		chats[i].ownerUID, chats[i].ownerSession = me.UID, owner
 		sort.SliceStable(chats[i].Msgs, func(a, b int) bool { return chats[i].Msgs[a].Time.Before(chats[i].Msgs[b].Time) })
 	}
 	sort.SliceStable(chats, func(a, b int) bool { return last(chats[a]).After(last(chats[b])) })
 	return chats, c.names(chats)
 }
 
-// SendDirectMessage sends one plain-text message through the web signing page.
+// SendDirectMessage sends one plain-text message using the conversation’s login.
 // A failed or ambiguous response is returned to the caller without a resend.
 func (c *Client) SendDirectMessage(ch Chat, text string) (Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Message{}, errors.New("请输入私信内容")
 	}
-	if ch.ID == "" || ch.ShortID == 0 {
-		return Message{}, errors.New("当前会话暂不支持回复")
-	}
-	writeGate.lock(true)
-	defer writeGate.unlock()
-	if c.web == nil {
-		return Message{}, errNoWeb
-	}
-	var id [16]byte
-	rand.Read(id[:])
-	id[6] = (id[6] & 0x0f) | 0x40
-	id[8] = (id[8] & 0x3f) | 0x80
-	clientMsgID := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
-	now := time.Now()
-	req := buildSendMessageRequest(ch, uint64(10000+c.imSeq.Add(1)), clientMsgID, text, now)
-	args, _ := json.Marshal([]string{base64.StdEncoding.EncodeToString(req)})
-	js := "const [payloadB64] = " + string(args) + `;
-const ck = (n) => {
-  const s = document.cookie || "";
-  const m = s.match(new RegExp("(?:^|;\\s*)" + n + "=([^;]*)"));
-  return m ? decodeURIComponent(m[1]) : "";
-};
-const fp = ck("s_v_web_id") || ck("verifyFp");
-const q = new URLSearchParams();
-for (const [k, v] of [["msToken", ck("msToken")], ["verifyFp", fp], ["fp", fp]]) {
-  if (v) q.set(k, v);
-}
-const u = "https://imapi.douyin.com/v1/message/send?" + q.toString();
-const bytes = Uint8Array.from(atob(payloadB64), (c) => c.charCodeAt(0));
-const capEl = document.getElementById("captcha_container");
-const capBefore = capEl ? capEl.childElementCount : 0;
-const bodyBefore = document.body ? document.body.childElementCount : 0;
-const hasCaptcha = () => {
-  if (capEl && capEl.childElementCount > capBefore) return true;
-  if (window.__mdSignPage && document.body && document.body.childElementCount > bodyBefore) {
-    for (let i = bodyBefore; i < document.body.children.length; i++) {
-      const tag = document.body.children[i].tagName;
-      if (tag !== "SCRIPT" && tag !== "STYLE" && tag !== "LINK") return true;
-    }
-  }
-  return !!document.querySelector(".captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper, iframe[src*='/verifycenter/captcha/'], #vc_captcha_wrapper");
-};
-return await new Promise((resolve, reject) => {
-  const verify = { http: 200, b64: "", verify: true };
-  const finish = (settle, value) => {
-    clearInterval(iv);
-    clearTimeout(to);
-    settle(value);
-  };
-  const iv = setInterval(() => {
-    if (hasCaptcha()) finish(resolve, verify);
-  }, 200);
-  const to = setTimeout(() => finish(resolve, verify), 15000);
-  fetch(u, {
-    method: "POST",
-    credentials: "include",
-    headers: { "content-type": "application/x-protobuf", "accept": "application/x-protobuf" },
-    body: bytes,
-  }).then(async (r) => {
-    let binary = "";
-    for (const byte of new Uint8Array(await r.arrayBuffer())) binary += String.fromCharCode(byte);
-    finish(resolve, hasCaptcha() ? verify : { http: r.status, b64: btoa(binary) });
-  }).catch((e) => finish(reject, e));
-});`
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	b, err := c.web.Eval(ctx, js)
-	if err != nil {
-		return Message{}, err
-	}
-	var resp struct {
-		HTTP   int
-		B64    string
-		Verify bool
-	}
-	if err := json.Unmarshal(b, &resp); err != nil {
-		return Message{}, err
-	}
-	if resp.Verify {
-		return Message{}, ErrVerify
-	}
-	if resp.HTTP == 401 {
-		return Message{}, ErrNeedLogin
-	}
-	if resp.HTTP != 200 {
-		return Message{}, fmt.Errorf("私信发送失败（HTTP %d）", resp.HTTP)
-	}
-	b, err = base64.StdEncoding.DecodeString(resp.B64)
-	if err != nil {
-		return Message{}, err
-	}
-	if err := parseSendMessageResponse(b); err != nil {
-		return Message{}, err
-	}
-	c.syncCookies()
-	return Message{Mine: true, Text: text, Time: now}, nil
-}
-
-func buildSendMessageRequest(ch Chat, seq uint64, clientMsgID, text string, now time.Time) pb {
 	content, _ := json.Marshal(struct {
 		Text          string    `json:"text"`
 		AweType       int       `json:"aweType"`
 		MentionUsers  [0]string `json:"mention_users"`
 		RichTextInfos [0]string `json:"richTextInfos"`
 	}{Text: text, AweType: 700})
+	return c.sendIM(ch, 7, content, Message{Text: text}, newIMID())
+}
+
+func newIMID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = (id[6] & 0x0f) | 0x40
+	id[8] = (id[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+func (c *Client) sendIM(ch Chat, kind uint64, content []byte, sent Message, clientMsgID string) (Message, error) {
+	if ch.ID == "" || ch.ShortID == 0 {
+		return Message{}, errors.New("当前会话暂不支持回复")
+	}
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	now := time.Now()
+	req := buildSendMessageRequest(ch, uint64(10000+c.imSeq.Add(1)), clientMsgID, kind, content, now)
+	session := c.cookies()
+	if !ch.sameLogin(session) {
+		return Message{}, ErrNeedLogin
+	}
+	b, err := c.imPost("/v1/message/send", req, session)
+	if err != nil {
+		return Message{}, err
+	}
+	if err := parseSendMessageResponse(b); err != nil {
+		return Message{}, err
+	}
+	sent.Mine, sent.Time = true, now
+	return sent, nil
+}
+
+func buildSendMessageRequest(ch Chat, seq uint64, clientMsgID string, kind uint64, content []byte, now time.Time) pb {
 	conversationType := uint64(1)
 	if ch.Group {
 		conversationType = 2
@@ -394,7 +369,7 @@ func buildSendMessageRequest(ch Chat, seq uint64, clientMsgID, text string, now 
 	} {
 		msg = msg.bytes(5, pb(nil).str(1, kv[0]).str(2, kv[1]))
 	}
-	msg = msg.uint(6, 7)
+	msg = msg.uint(6, kind)
 	if ch.Ticket != "" {
 		msg = msg.str(7, ch.Ticket)
 	}
@@ -519,7 +494,8 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 		if err != nil {
 			return ch, err
 		}
-		if g, ok, _ := groupInfo(info); ok {
+		if g, ok, allowed, _ := groupInfo(info); ok {
+			ch.fileBlocked = !allowed
 			ch.Group, ch.Peer = true, User{Name: cmp.Or(g.Name, "群聊"), Avatar: g.Avatar}
 		}
 		for _, x := range info {
@@ -598,6 +574,7 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 			Cover     addr   `json:"cover_url"`
 			Comment   string // a shared comment's, on the work
 			Commenter string `json:"comment_user_name"`
+			FileName  string `json:"name"`
 			AweType   int    `json:"aweType"`
 			Name      string `json:"display_name"`
 			Width     int    `json:"width"`
@@ -617,6 +594,12 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 		switch {
 		case kind == 1 || body.Tips != "":
 			m.Tip, m.Text = true, body.Tips
+		case kind == 27:
+			m.Text = "[图片]"
+		case kind == 30:
+			m.Text = "[视频]"
+		case kind == 150:
+			m.Text = strings.TrimSpace("[文件] " + body.FileName)
 		case kind == 5 || kind == 51 || body.AweType >= 500 && body.AweType <= 508 || body.AweType == 510:
 			m.Text = strings.TrimSpace("[表情] " + body.Name)
 			var urls []string
@@ -683,6 +666,7 @@ func (c *Client) names(chats []Chat) error {
 	name := func(u *User) {
 		if got, ok := users[u.ID]; ok {
 			u.Name, u.Avatar = got.Nickname, got.Avatar.first()
+			u.UID, u.FollowStatus = string(got.UID), got.FollowStatus
 		}
 	}
 	for i := range chats {
@@ -698,10 +682,9 @@ func (c *Client) names(chats []Chat) error {
 // its short ID (2), its type (3), 2 for a group, whether the user is in it
 // (8), and its core info (50), with the name (5), the icon (7) and ext (11),
 // whose a:ab_avatar the web page shows before the icon. ok is false for a
-// conversation not a group; shareable is whether Douyin's share panel lists
-// it, not for one the user left, a banned one (a:s_banned) nor one of group
-// type 1021 (the page's ShareContent and IM chunks, 2026-12-04).
-func groupInfo(info []field) (g Sharee, ok, shareable bool) {
+// conversation not a group; files require membership without a ban.
+// The share panel additionally excludes group type 1021.
+func groupInfo(info []field) (g Sharee, ok, files, shareable bool) {
 	var icon string
 	var member bool
 	ext := map[string]string{}
@@ -738,7 +721,8 @@ func groupInfo(info []field) (g Sharee, ok, shareable bool) {
 		}
 	}
 	g.Group, g.Avatar = true, cmp.Or(ext["a:ab_avatar"], icon)
-	return g, ok, ok && member && ext["a:s_banned"] != "1" && ext["a:s_group_type"] != "1021"
+	files = ok && member && ext["a:s_banned"] != "1"
+	return g, ok, files, files && ext["a:s_group_type"] != "1021"
 }
 
 // imGroups asks for the group chats with the given short IDs
@@ -773,7 +757,7 @@ func (c *Client) imGroups(shortIDs []string) (map[string]Sharee, error) {
 		if err != nil {
 			return out, err
 		}
-		if g, ok, shareable := groupInfo(info); ok && shareable && g.Name != "" {
+		if g, ok, _, shareable := groupInfo(info); ok && shareable && g.Name != "" {
 			out[g.ID] = g
 		}
 	}

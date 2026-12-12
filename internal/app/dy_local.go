@@ -609,6 +609,7 @@ func (a *app) localGrid(c *ui.Context, p *page) {
 	cols := max(2, int((inner+16)/(180+16)))
 	rows := (len(p.list) + cols - 1) / cols
 	p.gridList.KeepOffset = true
+	a.registerBackToTopList(&p.gridList)
 	ui.List(c.Key("local-grid"), &p.gridList, rows+1, func(row int) {
 		if row == rows {
 			ui.Row(c.Key("local-foot")).Padding(24, 0, 32, 0).Justify(ui.Center).Children(func() {

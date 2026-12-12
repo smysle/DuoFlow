@@ -731,43 +731,7 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 					})
 					return
 				}
-				list := a.orderedEmojis()
-				if len(list) == 0 {
-					ui.Box(c).Fill().Center().Children(func() {
-						msg := "正在加载表情…"
-						if !a.emojiLoading && a.c != nil {
-							msg = "暂时加载不到表情"
-						}
-						ui.Text(c, tl(msg)).FontSize(12).TextColor(pal.muted)
-					})
-					return
-				}
-				ui.Scroll(c.Key("emoji-grid-scroll")).Fill().Children(func() {
-					const cols = 8
-					ui.Column(c).Gap(4).Children(func() {
-						for rowStart := 0; rowStart < len(list); rowStart += cols {
-							end := min(rowStart+cols, len(list))
-							ui.Row(c.Key(rowStart)).Gap(4).AlignItems(ui.Center).Children(func() {
-								for _, e := range list[rowStart:end] {
-									eb := ui.ButtonBase(c.Key(e.Name)).Size(34, 34).Radius(7).Center().FocusRing(false).Label(tl(e.Name))
-									if eb.Hovered() {
-										eb.Background(pal.hover)
-									}
-									eb.Children(func() {
-										if bmp := a.img.getSized(e.URL, emojiEdge); bmp != nil {
-											ui.Image(c, bmp).Size(24, 24)
-										} else {
-											ui.Text(c, tl(strings.Trim(e.Name, "[]"))).FontSize(10).TextColor(pal.muted).SingleLine()
-										}
-									})
-									if eb.Clicked() {
-										a.insertCommentEmoji(sh, e.Name)
-									}
-								}
-							})
-						}
-					})
-				})
+				a.douyinEmojiGrid(c, func(name string) { a.insertCommentEmoji(sh, name) })
 			})
 		}
 
@@ -776,6 +740,46 @@ func (a *app) commentComposer(c *ui.Context, sh *sheet) {
 		} else if d.err != "" {
 			ui.Text(c, tl(d.err)).FontSize(11).TextColor(commentLinkColor)
 		}
+	})
+}
+
+func (a *app) douyinEmojiGrid(c *ui.Context, pick func(string)) {
+	list := a.orderedEmojis()
+	if len(list) == 0 {
+		ui.Box(c).Fill().Center().Children(func() {
+			msg := "正在加载表情…"
+			if !a.emojiLoading && a.c != nil {
+				msg = "暂时加载不到表情"
+			}
+			ui.Text(c, tl(msg)).FontSize(12).TextColor(pal.muted)
+		})
+		return
+	}
+	ui.Scroll(c.Key("emoji-grid-scroll")).Fill().Children(func() {
+		const cols = 8
+		ui.Column(c).Gap(4).Children(func() {
+			for rowStart := 0; rowStart < len(list); rowStart += cols {
+				end := min(rowStart+cols, len(list))
+				ui.Row(c.Key(rowStart)).Gap(4).AlignItems(ui.Center).Children(func() {
+					for _, e := range list[rowStart:end] {
+						eb := ui.ButtonBase(c.Key(e.Name)).Size(34, 34).Radius(7).Center().FocusRing(false).Label(tl(e.Name))
+						if eb.Hovered() {
+							eb.Background(pal.hover)
+						}
+						eb.Children(func() {
+							if bmp := a.img.getSized(e.URL, emojiEdge); bmp != nil {
+								ui.Image(c, bmp).Size(24, 24)
+							} else {
+								ui.Text(c, tl(strings.Trim(e.Name, "[]"))).FontSize(10).TextColor(pal.muted).SingleLine()
+							}
+						})
+						if eb.Clicked() {
+							pick(e.Name)
+						}
+					}
+				})
+			}
+		})
 	})
 }
 

@@ -2298,6 +2298,23 @@ func TestHGPlayerPip(t *testing.T) {
 	}
 	pip.Move(160, 90) // its bar shows under the pointer
 	pip.Frame()
+	pip.ClickAt(160, 90)
+	pip.Frame()
+	if !a.hg.player.paused {
+		t.Fatal("clicking the picture did not pause the episode")
+	}
+	pip.ClickAt(160, 90)
+	pip.Frame()
+	if a.hg.player.paused {
+		t.Fatal("clicking the picture again did not resume")
+	}
+	pip.Press(160, 90)
+	pip.Move(195, 100)
+	pip.Release(160, 90)
+	pip.Frame()
+	if a.hg.player.paused {
+		t.Fatal("dragging the window paused the episode")
+	}
 	if err := pip.Click("暂停"); err != nil {
 		t.Fatal(err)
 	}

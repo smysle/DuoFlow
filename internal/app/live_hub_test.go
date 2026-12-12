@@ -99,7 +99,7 @@ func (p *fakeLiveVideoPlayer) isClosed() bool {
 func (p *fakeLiveVideoPlayer) isMuted() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.muted
+	return p.muted || p.volume == 0
 }
 
 func (p *fakeLiveVideoPlayer) setErr(err error) {
@@ -637,6 +637,29 @@ func TestMyLiveQuadGridSoloAudioFocusMaximizeAndChat(t *testing.T) {
 	env.settle()
 	if len(env.backend.sentDanmaku) != 1 || env.backend.sentDanmaku[0] != "6:干杯 MyLive!" {
 		t.Fatalf("sentDanmaku = %v, want [6:干杯 MyLive!]", env.backend.sentDanmaku)
+	}
+}
+
+func TestMyLiveBiliSelectedLineAndFailover(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	const hls, flv, backup = "https://a/live.m3u8", "https://b/live.flv", "https://c/live.m3u8"
+	env.backend.plans["bilibili:6"] = livepkg.StreamPlan{
+		Platform: livepkg.PlatformBili, RoomID: "6", State: livepkg.StateLive, HlsURL: hls, FlvURL: flv,
+		Lines: []livepkg.Line{{URL: flv, Protocol: "flv"}, {URL: hls, Protocol: "hls", Active: true}, {URL: backup, Protocol: "hls", Label: "线路 3"}},
+	}
+	env.a.switchMode(modeLive)
+	env.a.liveOpenRoomInSlot(0, livepkg.PlatformBili, "6", "", "", "", "")
+	env.settle()
+	cell := &env.a.ml.cells[0]
+	if cell.activeURL != hls {
+		t.Fatalf("selected line ignored, playing %q", cell.activeURL)
+	}
+	env.advance(10 * time.Second)
+	env.failURL[flv] = errors.New("CDN unavailable")
+	cell.pl.vp.(*fakeLiveVideoPlayer).setErr(errors.New("decoder failed"))
+	env.advance(100 * time.Millisecond)
+	if cell.activeURL != backup || cell.errMsg != "" || cell.lineShown() != "线路 3" {
+		t.Fatalf("backup line = %q (%s), error = %q", cell.activeURL, cell.lineShown(), cell.errMsg)
 	}
 }
 
@@ -1598,9 +1621,22 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 	if got := getVol(); got != 3.0 {
 		t.Fatalf("player volume at 300%% = %v, want 3.0", got)
 	}
+	env.tt.Move(650, 700)
+	env.settle()
+	mute, found := env.tt.Find("静音")
+	fit, ok := env.tt.Find("铺满去黑边")
+	if !ok {
+		fit, ok = env.tt.Find("适应画面")
+	}
+	pause, playing := env.tt.Find("暂停播放")
+	if !found || !ok || !playing || mute.X < (pause.X+fit.X)/2 || mute.X+mute.W > fit.X || fit.X-mute.X-mute.W > 8 || mute.Y+mute.H/2 != pause.Y+pause.H/2 {
+		t.Fatalf("volume must be just before fit on the right: mute=%v fit=%v play=%v", mute, fit, pause)
+	}
+	shot(t, env.tt, "live-bar.png")
+	env.tt.Move(mute.X+mute.W/2, mute.Y+mute.H/2)
 	env.tt.Frame()
 	if _, ok := env.tt.Find("300%"); !ok {
-		t.Fatal("expected 300% indicator on cell toolbar")
+		t.Fatal("expected 300% on hover")
 	}
 
 	// Lower global pane gain to 40% (0.4): at 250% cell boost, effective gain
@@ -1615,20 +1651,39 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 
 	// Mute and unmute preserves boosted volume (250%), not clobbered back to 100%.
 	env.a.setVolume(1.0, false)
-	env.a.liveToggleCellMute(0)
+	env.tt.Frame()
+	if err := env.tt.Click("静音"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if !fp.Playing() || env.a.ml.cells[0].paused || fp.muted {
+		t.Fatal("mute must silence audio without triggering the engine's reduced-motion pause")
+	}
 	if !fp.isMuted() || getVol() != 0 {
 		t.Fatalf("muted state mismatch: muted=%v vol=%v", fp.isMuted(), getVol())
 	}
-	env.a.liveToggleCellMute(0)
+	if err := env.tt.Click("取消静音"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
 	if fp.isMuted() || env.a.ml.cells[0].volume != 2.5 || getVol() != 2.5 {
 		t.Fatalf("unmute did not restore 250%%: muted=%v cellVol=%v playerVol=%v", fp.isMuted(), env.a.ml.cells[0].volume, getVol())
 	}
 
-	// Open volume popover and click the quick 100% reset button.
-	if err := env.tt.Click("调节本窗音量"); err != nil {
-		t.Fatalf("open volume popover: %v", err)
-	}
+	env.tt.Advance(time.Second)
 	env.tt.Frame()
+	slider, ok := env.tt.Find("画面音量")
+	if !ok || slider.H <= slider.W || slider.Y+slider.H > mute.Y {
+		t.Fatalf("expected a vertical slider above the speaker, got %v", slider)
+	}
+	shot(t, env.tt, "live-volume.png")
+	x := slider.X + slider.W/2
+	env.tt.Move(x, slider.Y+slider.H/2)
+	env.tt.ClickAt(x, slider.Y+slider.H/2)
+	env.tt.Frame()
+	if got := getVol(); got != 1.5 {
+		t.Fatalf("halfway up the slider: got %v, want 150%%", got)
+	}
 	if err := env.tt.Click("重置为 100%"); err != nil {
 		t.Fatalf("click 100%% reset: %v", err)
 	}

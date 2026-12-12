@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MediaPlayer
 import SwiftUI
@@ -27,6 +28,79 @@ fileprivate final class RecordedFiltersBox: @unchecked Sendable {
     }
 }
 
+fileprivate final class RecordedStringsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+
+    func append(_ value: String) {
+        lock.withLock {
+            values.append(value)
+        }
+    }
+
+    var all: [String] {
+        lock.withLock { values }
+    }
+}
+
+/// Deterministic local loopback TCP listener that accepts connections into the kernel backlog and holds them open
+/// so `AVPlayerItem` stays `.unknown` without spurious `ECONNREFUSED` failures during unit tests.
+fileprivate final class LoopbackHoldListener {
+    private var fd: Int32 = -1
+    let port: UInt16
+
+    init() throws {
+        let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(sock, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, Darwin.listen(sock, 32) == 0 else {
+            let err = errno
+            Darwin.close(sock)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(sock, saPtr, &boundLen)
+            }
+        }
+        guard nameRes == 0 else {
+            let err = errno
+            Darwin.close(sock)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        self.fd = sock
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+    }
+
+    func url(_ path: String) -> String {
+        "http://127.0.0.1:\(port)/\(path)"
+    }
+
+    func close() {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    deinit {
+        close()
+    }
+}
+
 fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable {
     var endpoint: CoreEndpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "t")
     var playCallCount: Int = 0
@@ -51,6 +125,7 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         }
     }
     var nextPlayResult: Result<PlaySession, Error>
+    var playHandler: (@Sendable (PlayRequest) throws -> PlaySession)?
     var feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
     var interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)?
 
@@ -89,6 +164,9 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func deleteRecent(query: String) async throws {}
     func play(request: PlayRequest) async throws -> PlaySession {
         playCallCount += 1
+        if let playHandler {
+            return try playHandler(request)
+        }
         return try nextPlayResult.get()
     }
     private func recordClosedSession(_ sessionId: String) {
@@ -2649,5 +2727,611 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertNotEqual(cache.feedInvalidationToken(for: .bili, channelId: "discover"), biliAfterFullTrim)
         XCTAssertNotEqual(cache.channelInvalidationToken(for: .douyin), douyinChAfterMode)
         XCTAssertNotEqual(cache.channelInvalidationToken(for: .bili), biliChBefore)
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSec: TimeInterval = 2.0,
+        intervalNs: UInt64 = 10_000_000,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: intervalNs)
+        }
+        return condition()
+    }
+
+    @MainActor
+    func testBiliDynamicPGCEpisodeRoutesToDetail() {
+        // #589: Bilibili dynamic PGC episode cards (`ep<epid>`) route to Detail rather than dynamic sheet.
+        let pgcCard = MediaCard(
+            source: .bili,
+            id: "ep1002",
+            title: "凡人修仙传 第100集",
+            badge: "国创"
+        )
+        XCTAssertFalse(pgcCard.isDynamicPostCard)
+        XCTAssertEqual(
+            AppStore.resolveCardDestination(pgcCard, queue: [pgcCard], modeInfos: []),
+            .detail(pgcCard)
+        )
+
+        let store = AppStore()
+        store.openCard(pgcCard, queue: [pgcCard])
+        XCTAssertNil(store.activeDynamicPost)
+        XCTAssertEqual(store.destination, .detail(pgcCard))
+    }
+
+    func testNextFallbackLiveRouteCyclesHandlesUnsetActiveAndDuplicateIDs() {
+        // #594: `nextFallbackLiveRoute` is `nonisolated` and advances through untried lines cleanly.
+        let routes = [
+            RouteRef(id: "route-0", name: "线路 1", active: true),
+            RouteRef(id: "live-1", name: "线路 2", active: false),
+            RouteRef(id: "live-2", name: "线路 3", active: false),
+        ]
+        var attempted: Set<String> = ["route-0"]
+        let firstFallback = PlaybackController.nextFallbackLiveRoute(in: routes, excluding: attempted)
+        XCTAssertEqual(firstFallback?.id, "live-1")
+        attempted.insert("live-1")
+
+        let secondFallback = PlaybackController.nextFallbackLiveRoute(in: routes, excluding: attempted)
+        XCTAssertEqual(secondFallback?.id, "live-2")
+        attempted.insert("live-2")
+
+        XCTAssertNil(PlaybackController.nextFallbackLiveRoute(in: routes, excluding: attempted))
+
+        // Wraps around when active route is not index 0.
+        let midActiveRoutes = [
+            RouteRef(id: "route-0", name: "线路 1", active: false),
+            RouteRef(id: "live-1", name: "线路 2", active: true),
+            RouteRef(id: "live-2", name: "线路 3", active: false),
+        ]
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: midActiveRoutes, excluding: ["live-1", "live-2"])?.id,
+            "route-0"
+        )
+        XCTAssertNil(PlaybackController.nextFallbackLiveRoute(in: [routes[0]], excluding: []))
+
+        // When no route is marked `active`, scans from index 0 (never skipping `routes[0]`).
+        let unsetActiveRoutes = [
+            RouteRef(id: "route-0", name: "线路 1", active: false),
+            RouteRef(id: "live-1", name: "线路 2", active: false),
+            RouteRef(id: "live-2", name: "线路 3", active: false),
+        ]
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: unsetActiveRoutes, excluding: ["live-1"])?.id,
+            "route-0"
+        )
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: unsetActiveRoutes, excluding: [])?.id,
+            "route-0"
+        )
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: unsetActiveRoutes, excluding: ["route-0"])?.id,
+            "live-1"
+        )
+
+        // Duplicate active IDs are skipped even when `excluding` is empty.
+        let duplicateActiveRoutes = [
+            RouteRef(id: "route-0", name: "线路 1", active: true),
+            RouteRef(id: "route-0", name: "线路 1 备用", active: false),
+            RouteRef(id: "live-1", name: "线路 2", active: false),
+        ]
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: duplicateActiveRoutes, excluding: [])?.id,
+            "live-1"
+        )
+        XCTAssertNil(
+            PlaybackController.nextFallbackLiveRoute(
+                in: [duplicateActiveRoutes[0], duplicateActiveRoutes[1]],
+                excluding: []
+            )
+        )
+
+        // Empty route IDs are skipped.
+        let withEmptyId = [
+            RouteRef(id: "", name: "", active: false),
+            RouteRef(id: "live-1", name: "线路 2", active: false),
+        ]
+        XCTAssertEqual(
+            PlaybackController.nextFallbackLiveRoute(in: withEmptyId, excluding: [])?.id,
+            "live-1"
+        )
+    }
+
+    @MainActor
+    func testPlaybackControllerLiveFailoverAdvancesRoutesViaPlayerItemFailureAndEmitsToast() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let requestedRoutes = RecordedStringsBox()
+        let toasts = RecordedStringsBox()
+        let streamURLs = [
+            "route-0": listener.url("route0.m3u8"),
+            "live-1": listener.url("live1.m3u8"),
+            "live-2": listener.url("live2.m3u8"),
+        ]
+
+        client.playHandler = { req in
+            requestedRoutes.append(req.routeId)
+            let activeId = req.routeId.isEmpty ? "route-0" : req.routeId
+            let routes = [
+                RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                RouteRef(id: "live-2", name: "线路 3", active: activeId == "live-2"),
+            ]
+            return PlaySession(
+                sessionId: "sess-\(activeId)",
+                source: .live,
+                id: "room-594",
+                title: "多线路直播间",
+                isLive: true,
+                streamUrl: streamURLs[activeId] ?? "",
+                streamType: "hls",
+                routes: routes
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        controller.transientRetryBackoffNs = { _ in 10_000_000 }
+        controller.onToast = { toasts.append($0) }
+
+        let card = MediaCard(source: .live, id: "room-594", title: "多线路直播间", isLive: true)
+        await controller.play(
+            card: card,
+            request: PlayRequest(source: .live, id: "room-594"),
+            settings: CoreSettings(),
+            autoPlay: true
+        )
+        XCTAssertEqual(controller.session?.sessionId, "sess-route-0")
+
+        // 1. Real AVPlayerItemFailedToPlayToEndTime on route-0 -> seamlessly advances to live-1 (no self-cancellation!).
+        let item0 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item0,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+        )
+        let reachedLine1 = await waitUntil { controller.session?.sessionId == "sess-live-1" }
+        XCTAssertTrue(reachedLine1, "Expected failover to advance to live-1")
+        XCTAssertEqual(controller.lastRequest?.routeId, "live-1")
+        XCTAssertEqual(controller.transientToast, "线路中断，正在切换至 线路 2")
+        XCTAssertEqual(toasts.all, ["线路中断，正在切换至 线路 2"])
+        XCTAssertNil(controller.errorMessage)
+
+        // 2. Real failure on live-1 -> advances to live-2.
+        let item1 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item1,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+        )
+        let reachedLine2 = await waitUntil { controller.session?.sessionId == "sess-live-2" }
+        XCTAssertTrue(reachedLine2, "Expected failover to advance to live-2")
+        XCTAssertEqual(controller.lastRequest?.routeId, "live-2")
+        XCTAssertEqual(controller.transientToast, "线路中断，正在切换至 线路 3")
+        XCTAssertEqual(toasts.all, ["线路中断，正在切换至 线路 2", "线路中断，正在切换至 线路 3"])
+
+        // 3. Real failure on final route live-2 -> exhausts immediately without redundant retry on live-2
+        //    and restores `lastRequest?.routeId == ""` for manual Retry auto-fallback.
+        let item2 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item2,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+        )
+        let surfacedError = await waitUntil { controller.errorMessage != nil }
+        XCTAssertTrue(surfacedError, "Expected exhaustion to surface an actionable error")
+        XCTAssertEqual(requestedRoutes.all, ["", "live-1", "live-2"])
+        XCTAssertEqual(client.playCallCount, 3)
+        XCTAssertEqual(controller.lastRequest?.routeId, "")
+        XCTAssertTrue(controller.needsExternalPlayer)
+        XCTAssertEqual(controller.errorAction, .retry)
+    }
+
+    @MainActor
+    func testPlaybackControllerDuplicateFailureCallbacksDoNotSkipFallbackRoute() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let requestedRoutes = RecordedStringsBox()
+        let streamURLs = [
+            "route-0": listener.url("dup0.m3u8"),
+            "live-1": listener.url("dup1.m3u8"),
+            "live-2": listener.url("dup2.m3u8"),
+        ]
+
+        client.playHandler = { req in
+            requestedRoutes.append(req.routeId)
+            let activeId = req.routeId.isEmpty ? "route-0" : req.routeId
+            return PlaySession(
+                sessionId: "dup-\(activeId)",
+                source: .live,
+                id: "room-dup",
+                title: "防重入直播间",
+                isLive: true,
+                streamUrl: streamURLs[activeId] ?? "",
+                streamType: "hls",
+                routes: [
+                    RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                    RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                    RouteRef(id: "live-2", name: "线路 3", active: activeId == "live-2"),
+                ]
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        controller.transientRetryBackoffNs = { _ in 80_000_000 }
+
+        let card = MediaCard(source: .live, id: "room-dup", title: "防重入直播间", isLive: true)
+        await controller.play(
+            card: card,
+            request: PlayRequest(source: .live, id: "room-dup"),
+            settings: CoreSettings(),
+            autoPlay: true
+        )
+        let item0 = try XCTUnwrap(controller.player.currentItem)
+
+        // Fire overlapping failure notifications back-to-back and mid-backoff on the same broken item.
+        let err = NSError(domain: "TestLive", code: -1001)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item0,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: err]
+        )
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item0,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: err]
+        )
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item0,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: err]
+        )
+
+        let reachedLine1 = await waitUntil { controller.session?.sessionId == "dup-live-1" }
+        XCTAssertTrue(reachedLine1, "Duplicate failure notifications must not skip live-1")
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(requestedRoutes.all, ["", "live-1"])
+        XCTAssertEqual(controller.session?.sessionId, "dup-live-1")
+        XCTAssertEqual(client.playCallCount, 2)
+    }
+
+    @MainActor
+    func testPlaybackControllerLiveFailoverContinuesAcrossAPIErrorAndFLVAndClearsRouteOnExhaustion() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let card = MediaCard(source: .live, id: "room-chain", title: "链路穿透测试", isLive: true)
+
+        // 1. API error (502) on live-1 continues cleanly to live-2.
+        do {
+            let client = StubCoreClient()
+            let requestedRoutes = RecordedStringsBox()
+            let hls0 = listener.url("api0.m3u8")
+            let hls2 = listener.url("api2.m3u8")
+
+            client.playHandler = { req in
+                requestedRoutes.append(req.routeId)
+                let activeId = req.routeId.isEmpty ? "route-0" : req.routeId
+                if activeId == "live-1" {
+                    throw CoreAPIError(status: 502, detail: ErrorDetail(code: "upstream", message: "线路2上游异常"))
+                }
+                return PlaySession(
+                    sessionId: "api-\(activeId)",
+                    source: .live,
+                    id: card.id,
+                    title: card.title,
+                    isLive: true,
+                    streamUrl: activeId == "route-0" ? hls0 : hls2,
+                    streamType: "hls",
+                    routes: [
+                        RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                        RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                        RouteRef(id: "live-2", name: "线路 3", active: activeId == "live-2"),
+                    ]
+                )
+            }
+
+            let controller = PlaybackController(client: client, imageLoader: nil)
+            defer { controller.stop() }
+            controller.transientRetryBackoffNs = { _ in 10_000_000 }
+
+            await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+            let item0 = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: item0,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+
+            let reachedLine2 = await waitUntil { controller.session?.sessionId == "api-live-2" }
+            XCTAssertTrue(reachedLine2, "API 502 on live-1 must continue failover to live-2")
+            XCTAssertEqual(requestedRoutes.all, ["", "live-1", "live-2"])
+            XCTAssertEqual(controller.lastRequest?.routeId, "live-2")
+            XCTAssertNil(controller.errorMessage)
+        }
+
+        // 2. Unsupported `.flv` (`requiresExternalPlayer`) on live-1 and empty `streamUrl` on live-2 continue to live-3.
+        do {
+            let client = StubCoreClient()
+            let requestedRoutes = RecordedStringsBox()
+            let hls0 = listener.url("flv0.m3u8")
+            let flv1 = listener.url("flv1.flv")
+            let hls3 = listener.url("flv3.m3u8")
+
+            client.playHandler = { req in
+                requestedRoutes.append(req.routeId)
+                let activeId = req.routeId.isEmpty ? "route-0" : req.routeId
+                let url: String
+                switch activeId {
+                case "route-0": url = hls0
+                case "live-1": url = flv1
+                case "live-2": url = ""
+                default: url = hls3
+                }
+                return PlaySession(
+                    sessionId: "flv-\(activeId)",
+                    source: .live,
+                    id: card.id,
+                    title: card.title,
+                    isLive: true,
+                    streamUrl: url,
+                    streamType: activeId == "live-1" ? "flv" : "hls",
+                    routes: [
+                        RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                        RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                        RouteRef(id: "live-2", name: "线路 3", active: activeId == "live-2"),
+                        RouteRef(id: "live-3", name: "线路 4", active: activeId == "live-3"),
+                    ]
+                )
+            }
+
+            let controller = PlaybackController(client: client, imageLoader: nil)
+            defer { controller.stop() }
+            controller.transientRetryBackoffNs = { _ in 10_000_000 }
+
+            await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+            let item0 = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: item0,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+
+            let reachedLine3 = await waitUntil { controller.session?.sessionId == "flv-live-3" }
+            XCTAssertTrue(reachedLine3, "`.flv` and empty streamUrl must continue failover to live-3")
+            XCTAssertEqual(requestedRoutes.all, ["", "live-1", "live-2", "live-3"])
+            XCTAssertFalse(controller.needsExternalPlayer)
+            XCTAssertNil(controller.errorMessage)
+            let closedUnusable = await waitUntil {
+                client.closedSessionIds.contains("flv-live-1") && client.closedSessionIds.contains("flv-live-2")
+            }
+            XCTAssertTrue(closedUnusable, "Unusable intermediate failover sessions must be closed")
+        }
+
+        // 3. Exhausting all fallback routes via API errors leaves `session == nil` AND restores `lastRequest?.routeId == ""`.
+        do {
+            let client = StubCoreClient()
+            let requestedRoutes = RecordedStringsBox()
+            let hls0 = listener.url("dead0.m3u8")
+
+            client.playHandler = { req in
+                requestedRoutes.append(req.routeId)
+                if req.routeId.isEmpty {
+                    return PlaySession(
+                        sessionId: "dead-route-0",
+                        source: .live,
+                        id: card.id,
+                        title: card.title,
+                        isLive: true,
+                        streamUrl: hls0,
+                        streamType: "hls",
+                        routes: [
+                            RouteRef(id: "route-0", name: "线路 1", active: true),
+                            RouteRef(id: "live-1", name: "线路 2", active: false),
+                            RouteRef(id: "live-2", name: "线路 3", active: false),
+                        ]
+                    )
+                }
+                throw CoreAPIError(status: 502, detail: ErrorDetail(code: "upstream", message: "线路不可用"))
+            }
+
+            let controller = PlaybackController(client: client, imageLoader: nil)
+            defer { controller.stop() }
+            controller.transientRetryBackoffNs = { _ in 10_000_000 }
+
+            await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+            let item0 = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: item0,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+
+            let surfaced = await waitUntil { controller.errorMessage != nil }
+            XCTAssertTrue(surfaced, "Expected API error after all fallback routes fail")
+            XCTAssertEqual(requestedRoutes.all, ["", "live-1", "live-2"])
+            XCTAssertNil(controller.session)
+            XCTAssertEqual(controller.lastRequest?.routeId, "")
+        }
+    }
+
+    @MainActor
+    func testPlaybackControllerLiveStallFailoverIsBoundedWithoutInfiniteResetLoop() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let client = StubCoreClient()
+        let requestedRoutes = RecordedStringsBox()
+        let toasts = RecordedStringsBox()
+        let streamURLs = [
+            "route-0": listener.url("stall0.m3u8"),
+            "live-1": listener.url("stall1.m3u8"),
+            "live-2": listener.url("stall2.m3u8"),
+        ]
+
+        client.playHandler = { req in
+            requestedRoutes.append(req.routeId)
+            let activeId = req.routeId.isEmpty ? "route-0" : req.routeId
+            return PlaySession(
+                sessionId: "stall-\(activeId)",
+                source: .live,
+                id: "room-stall",
+                title: "卡顿切线直播间",
+                isLive: true,
+                streamUrl: streamURLs[activeId] ?? "",
+                streamType: "hls",
+                routes: [
+                    RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                    RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                    RouteRef(id: "live-2", name: "线路 3", active: activeId == "live-2"),
+                ]
+            )
+        }
+
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        controller.liveStallInitialDelayNs = 10_000_000
+        controller.liveStallReconnectDelayNs = 15_000_000
+        controller.onToast = { toasts.append($0) }
+
+        let card = MediaCard(source: .live, id: "room-stall", title: "卡顿切线直播间", isLive: true)
+        await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+
+        // Stall 1 on route-0 -> live-1.
+        let item0 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item0)
+        let reachedLine1 = await waitUntil { controller.session?.sessionId == "stall-live-1" }
+        XCTAssertTrue(reachedLine1, "Expected stall failover from route-0 to live-1")
+        XCTAssertEqual(controller.transientToast, "直播卡顿，正在切换至 线路 2")
+
+        // Stall 2 on live-1 -> live-2.
+        let item1 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item1)
+        let reachedLine2 = await waitUntil { controller.session?.sessionId == "stall-live-2" }
+        XCTAssertTrue(reachedLine2, "Expected stall failover from live-1 to live-2")
+        XCTAssertEqual(controller.transientToast, "直播卡顿，正在切换至 线路 3")
+
+        // Stall 3 on live-2 -> bounded exhaustion (surfaces error, NEVER resets attemptedLiveRouteIds to wrap to route-0).
+        let item2 = try XCTUnwrap(controller.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item2)
+        let surfaced = await waitUntil { controller.errorMessage != nil }
+        XCTAssertTrue(surfaced, "Expected bounded stall exhaustion to surface error")
+
+        // Confirm no runaway loop fires extra requests or toasts after exhaustion.
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(requestedRoutes.all, ["", "live-1", "live-2"])
+        XCTAssertEqual(toasts.all, ["直播卡顿，正在切换至 线路 2", "直播卡顿，正在切换至 线路 3"])
+        XCTAssertEqual(controller.lastRequest?.routeId, "")
+        XCTAssertEqual(controller.errorAction, .retry)
+    }
+
+    @MainActor
+    func testPlaybackControllerPauseAndBackgroundSuspendCancelPendingRetryWithoutFailover() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+
+        let card = MediaCard(source: .live, id: "room-pause", title: "暂停取消重试直播间", isLive: true)
+        let hls0 = listener.url("pause0.m3u8")
+        let hls1 = listener.url("pause1.m3u8")
+
+        let makeSession: @Sendable (String) -> PlaySession = { activeId in
+            PlaySession(
+                sessionId: "pause-\(activeId)",
+                source: .live,
+                id: card.id,
+                title: card.title,
+                isLive: true,
+                streamUrl: activeId == "route-0" ? hls0 : hls1,
+                streamType: "hls",
+                routes: [
+                    RouteRef(id: "route-0", name: "线路 1", active: activeId == "route-0"),
+                    RouteRef(id: "live-1", name: "线路 2", active: activeId == "live-1"),
+                ]
+            )
+        }
+
+        // 1. User pause (`togglePlayPause`) during retry backoff cancels `retryTask` without firing failover or toast.
+        do {
+            let client = StubCoreClient()
+            client.playHandler = { req in
+                makeSession(req.routeId.isEmpty ? "route-0" : req.routeId)
+            }
+            let controller = PlaybackController(client: client, imageLoader: nil)
+            defer { controller.stop() }
+            controller.transientRetryBackoffNs = { _ in 120_000_000 }
+
+            await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+            XCTAssertEqual(client.playCallCount, 1)
+
+            let item0 = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: item0,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            controller.togglePlayPause()
+
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            XCTAssertEqual(client.playCallCount, 1, "Pausing during backoff must cancel pending retry failover")
+            XCTAssertNil(controller.transientToast)
+            XCTAssertFalse(controller.isPlaying)
+            XCTAssertFalse(controller.isBuffering)
+
+            // Resuming after pause reloads cleanly with intact observers and unburned `live-1` fallback.
+            controller.transientRetryBackoffNs = { _ in 10_000_000 }
+            controller.togglePlayPause()
+            let reloaded = await waitUntil { client.playCallCount == 2 && controller.player.currentItem != nil }
+            XCTAssertTrue(reloaded, "Resuming after pause during retry backoff must reload playback")
+
+            let reloadedItem = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: reloadedItem,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+            let failedOverToLine1 = await waitUntil { controller.session?.sessionId == "pause-live-1" }
+            XCTAssertTrue(failedOverToLine1, "Unburned live-1 route and item observers must still work after pause+resume")
+            XCTAssertEqual(controller.transientToast, "线路中断，正在切换至 线路 2")
+        }
+
+        // 2. Background suspend (`pauseForBackgroundSuspend`) during retry backoff also cancels `retryTask`.
+        do {
+            let client = StubCoreClient()
+            client.playHandler = { req in
+                makeSession(req.routeId.isEmpty ? "route-0" : req.routeId)
+            }
+            let controller = PlaybackController(client: client, imageLoader: nil)
+            defer { controller.stop() }
+            controller.transientRetryBackoffNs = { _ in 120_000_000 }
+
+            await controller.play(card: card, request: PlayRequest(source: .live, id: card.id), settings: CoreSettings(), autoPlay: true)
+            XCTAssertEqual(client.playCallCount, 1)
+
+            let item0 = try XCTUnwrap(controller.player.currentItem)
+            NotificationCenter.default.post(
+                name: .AVPlayerItemFailedToPlayToEndTime,
+                object: item0,
+                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: "TestLive", code: -1005)]
+            )
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            controller.pauseForBackgroundSuspend()
+
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            XCTAssertEqual(client.playCallCount, 1, "Background suspend during backoff must cancel pending retry failover")
+            XCTAssertNil(controller.transientToast)
+            XCTAssertFalse(controller.isPlaying)
+            XCTAssertFalse(controller.isBuffering)
+        }
     }
 }

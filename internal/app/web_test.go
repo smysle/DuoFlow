@@ -16,7 +16,7 @@ import (
 
 func TestWebIdleKeepsPageInUse(t *testing.T) {
 	t.Parallel()
-	for _, held := range []string{"script", "login", "layout", "stale timer", "comments"} {
+	for _, held := range []string{"script", "login", "layout", "stale timer"} {
 		t.Run(held, func(t *testing.T) {
 			a := &app{}
 			w := &a.web
@@ -37,8 +37,6 @@ func TestWebIdleKeepsPageInUse(t *testing.T) {
 				w.layout = true
 			case "stale timer":
 				w.touch()
-			case "comments": // their replies go through the page
-				a.signedIn, a.sheet = true, &sheet{}
 			}
 			page := w.v
 			w.expire(gen)
@@ -49,6 +47,15 @@ func TestWebIdleKeepsPageInUse(t *testing.T) {
 				t.Fatal("idle deadline was not renewed")
 			}
 		})
+	}
+}
+
+func TestCommentsLeaveSigningPageIdle(t *testing.T) {
+	a := &app{signedIn: true, sheet: &sheet{}}
+	a.web.a, a.web.v = a, &mygo.WebView{}
+	a.showSheetTab(a.sheet, sheetTabComments)
+	if !a.web.warmIdle() || a.web.idle != nil {
+		t.Fatal("opening comments kept the signing page alive")
 	}
 }
 
@@ -139,6 +146,11 @@ func TestSignPageStateResetOnDestroy(t *testing.T) {
 	w.destroy()
 	if w.signOnly {
 		t.Fatal("destroy left signOnly set")
+	}
+	w.verified = true
+	w.destroy()
+	if w.verified {
+		t.Fatal("a new document would inherit verification")
 	}
 }
 

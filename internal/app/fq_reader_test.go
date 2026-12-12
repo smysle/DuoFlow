@@ -7,8 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1135,10 +1139,10 @@ func TestFQReaderCurrentParagraphIndexBinarySearch(t *testing.T) {
 		scrollY float32
 		want    int
 	}{
-		{0, 0},           // probe 24 < paraY[0]=100 -> falls back to ratio 0
-		{76, 0},          // probe 100 == paraY[0]
-		{123, 0},         // probe 147 < paraY[1]=148
-		{124, 1},         // probe 148 == paraY[1]
+		{0, 0},   // probe 24 < paraY[0]=100 -> falls back to ratio 0
+		{76, 0},  // probe 100 == paraY[0]
+		{123, 0}, // probe 147 < paraY[1]=148
+		{124, 1}, // probe 148 == paraY[1]
 		{100 + 99*48, 99},
 		{rd.scroll.MaxY, 199},
 	}
@@ -1147,5 +1151,399 @@ func TestFQReaderCurrentParagraphIndexBinarySearch(t *testing.T) {
 		if got := rd.currentParagraphIndex(); got != tc.want {
 			t.Errorf("scrollY=%.1f: currentParagraphIndex() = %d, want %d", tc.scrollY, got, tc.want)
 		}
+	}
+}
+
+func fqRectHasNonBgPixels(img *image.RGBA, r ui.Rect, bg ui.Color) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	x0 := max(b.Min.X, int(math.Floor(float64(r.X))))
+	y0 := max(b.Min.Y, int(math.Floor(float64(r.Y))))
+	x1 := min(b.Max.X, int(math.Ceil(float64(r.X+r.W))))
+	y1 := min(b.Max.Y, int(math.Ceil(float64(r.Y+r.H))))
+	br, bgc, bb := int(bg.R), int(bg.G), int(bg.B)
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			dr := int(c.R) - br
+			dg := int(c.G) - bgc
+			db := int(c.B) - bb
+			if dr < 0 {
+				dr = -dr
+			}
+			if dg < 0 {
+				dg = -dg
+			}
+			if db < 0 {
+				db = -db
+			}
+			if dr+dg+db >= 12 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestFQReaderPagedWheelTapTurnSwipeChromeHideAndEdgeButtons(t *testing.T) {
+	const bookID = "7200000000000095001"
+	const ch1ID = "7200000000000095101"
+	const ch2ID = "7200000000000095102"
+
+	ch1Paras := makeFQParagraphs(42, "翻页交互首章")
+	ch2Paras := makeFQParagraphs(12, "翻页交互次章")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reader/" + ch1ID:
+			fmt.Fprint(w, fqReaderHTMLChapter(bookID, ch1ID, "触控翻页录", "青岚", "第一章 春水生", "", ch2ID, ch1Paras, map[string]any{"order": 1}))
+		case "/reader/" + ch2ID:
+			fmt.Fprint(w, fqReaderHTMLChapter(bookID, ch2ID, "触控翻页录", "青岚", "第二章 归舟", ch1ID, "", ch2Paras, map[string]any{"order": 2}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a, tt := newFQTestApp(t, srv)
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	a.settingsFile = settingsPath
+	a.fqPaperTheme = "paper"
+	tt.SetSize(960, 640)
+	a.switchMode(modeFanqie)
+	a.fqOpenChapter(fq.BuiltinSourceID, bookID, ch1ID, 1)
+	waitFQ(t, a, tt, func() bool { return a.fq.reader.chapter != nil }, "chapter 1 load")
+	tt.Frame()
+	tt.Frame()
+
+	// In scroll mode, typography popover must hide 点击翻页.
+	if err := tt.Click("排版"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("点击翻页") {
+		t.Fatal("点击翻页 row should stay hidden in scroll mode")
+	}
+
+	// Switch to single-page 翻页 mode -> 点击翻页 row appears and defaults to 关闭.
+	if err := tt.Click("翻页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for _, lbl := range []string{"点击翻页", "关闭", "左右", "左中右"} {
+		if !tt.HasText(lbl) {
+			t.Fatalf("missing tap-turn control %q in typography popover; texts=%q", lbl, tt.Texts())
+		}
+	}
+	if a.fqTapTurnValue() != fqTapTurnOff {
+		t.Fatalf("default tapTurn = %q, want %q", a.fqTapTurnValue(), fqTapTurnOff)
+	}
+	a.fq.reader.typoOpen = false
+	tt.Frame()
+	tt.Frame()
+
+	rd := &a.fq.reader
+	if rd.totalPages < 4 {
+		t.Fatalf("expected >= 4 pages in paged mode, got %d", rd.totalPages)
+	}
+
+	// 1. Default 关闭: tapping body does not turn pages.
+	tt.ClickAt(760, 320)
+	tt.Frame()
+	if rd.pageIdx != 0 {
+		t.Fatalf("tap with tapTurn=off should not turn page, got pageIdx=%d", rd.pageIdx)
+	}
+
+	// 2. Always-visible edge ‹ › buttons render visibly without hover and step pages when clicked.
+	tt.Move(480, 320)
+	tt.Frame()
+	nextEdge, okNext := tt.Access("下一页")
+	if !okNext {
+		t.Fatal("missing right edge button 下一页 in paged mode")
+	}
+	if nextEdge.Bounds.W < 44 {
+		t.Fatalf("right edge zone width = %.1f, want >= 44", nextEdge.Bounds.W)
+	}
+	paperBg := fqReaderPaletteFor("paper", lightPal).bg
+	if !fqRectHasNonBgPixels(tt.Image(), nextEdge.Bounds, paperBg) {
+		t.Fatalf("right edge pill should render visibly even without hover (bounds=%+v)", nextEdge.Bounds)
+	}
+	if err := tt.Click("下一页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("after clicking edge 下一页: pageIdx=%d, want 1", rd.pageIdx)
+	}
+	tt.Move(480, 320)
+	tt.Frame()
+	prevEdge, okPrev := tt.Access("上一页")
+	if !okPrev {
+		t.Fatal("missing left edge button 上一页 on page 1")
+	}
+	if prevEdge.Bounds.W < 44 {
+		t.Fatalf("left edge zone width = %.1f, want >= 44", prevEdge.Bounds.W)
+	}
+	if !fqRectHasNonBgPixels(tt.Image(), prevEdge.Bounds, paperBg) {
+		t.Fatalf("left edge pill should render visibly even without hover (bounds=%+v)", prevEdge.Bounds)
+	}
+	if err := tt.Click("上一页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if rd.pageIdx != 0 {
+		t.Fatalf("after clicking edge 上一页: pageIdx=%d, want 0", rd.pageIdx)
+	}
+
+	// 3. Single-page 翻页 mode wheel: whole-page step, cooldown, and zero scroll.Y drift on tiny/momentum scroll.
+	tt.Move(480, 320)
+	tt.Wheel(480, 320, 0, 60)
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("downward wheel in paged mode: pageIdx=%d, want 1", rd.pageIdx)
+	}
+	wantY := rd.scroll.Y
+	// Sub-threshold tick must be consumed without stepping or drifting rd.scroll.Y.
+	tt.Advance(200 * time.Millisecond)
+	tt.Scroll(480, 320, 0, 1)
+	tt.Frame()
+	if rd.pageIdx != 1 || math.Abs(float64(rd.scroll.Y-wantY)) > 0.5 {
+		t.Fatalf("sub-threshold scroll drifted paged state: pageIdx=%d scrollY=%.2f (want 1, %.2f)", rd.pageIdx, rd.scroll.Y, wantY)
+	}
+	// Momentum scroll must be consumed without stepping or drifting rd.scroll.Y.
+	tt.Advance(200 * time.Millisecond)
+	if !a.fqHandlePagedWheel(nil, rd, ui.InputEvent{Kind: ui.InputScroll, DY: 60, Momentum: true, Time: tt.Now()}) {
+		t.Fatal("momentum scroll must be consumed in paged mode")
+	}
+	tt.Frame()
+	if rd.pageIdx != 1 || math.Abs(float64(rd.scroll.Y-wantY)) > 0.5 {
+		t.Fatalf("momentum scroll drifted paged state: pageIdx=%d scrollY=%.2f (want 1, %.2f)", rd.pageIdx, rd.scroll.Y, wantY)
+	}
+	// Finger swipe & fling over paged scroll container steps once and momentum never drifts rd.scroll.Y.
+	tt.Advance(200 * time.Millisecond)
+	tt.FingerDown(480, 420)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(480, 405)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(480, 340)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(480, 260)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerUp(480, 260)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("finger swipe up in paged mode: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	expectedPage2Y := min(rd.scroll.MaxY, float32(rd.pageIdx)*rd.pageStep)
+	if math.Abs(float64(rd.scroll.Y-expectedPage2Y)) > 0.5 {
+		t.Fatalf("finger fling momentum drifted scroll.Y=%.2f off page boundary %.2f", rd.scroll.Y, expectedPage2Y)
+	}
+	// Upward wheel after cooldown steps back one page.
+	tt.Advance(200 * time.Millisecond)
+	tt.Wheel(480, 320, 0, -60)
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("upward wheel in paged mode: pageIdx=%d, want 1", rd.pageIdx)
+	}
+
+	// 4. Tap-to-turn 左右 mode: left half prev, right half next, horizontal swipe left/right, canceled press ignored.
+	a.fqSetTapTurn(fqTapTurnLR)
+	tt.Frame()
+	// Right half tap -> next page (1 -> 2).
+	tt.ClickAt(700, 320)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("lr right-half tap: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	// Left half tap -> prev page (2 -> 1).
+	tt.ClickAt(260, 320)
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("lr left-half tap: pageIdx=%d, want 1", rd.pageIdx)
+	}
+	// Horizontal swipe left -> next page (1 -> 2).
+	tt.Press(600, 320)
+	tt.Move(520, 324)
+	tt.Release(520, 324)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("horizontal swipe left: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	// Horizontal swipe right -> prev page (2 -> 1).
+	tt.Press(340, 320)
+	tt.Move(430, 316)
+	tt.Release(430, 316)
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("horizontal swipe right: pageIdx=%d, want 1", rd.pageIdx)
+	}
+	// Canceled press must not step.
+	tt.Press(700, 320)
+	tt.CancelPress()
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("canceled press should not step page, got %d", rd.pageIdx)
+	}
+	// Interactive child button (end-of-chapter 返回目录) must remain clickable with tap-to-turn active.
+	rd.pageIdx = rd.totalPages - 1
+	rd.pageSnap = true
+	tt.Frame()
+	tt.Frame()
+	if err := tt.Click("返回目录"); err != nil {
+		t.Fatalf("child button 返回目录 not clickable under tapTurn=lr: %v", err)
+	}
+	tt.Frame()
+	if !rd.tocOpen {
+		t.Fatal("clicking 返回目录 inside paged body should open TOC instead of turning page")
+	}
+	rd.tocOpen = false
+	rd.pageIdx = 1
+	rd.pageSnap = true
+	tt.Frame()
+
+	// 5. Tap-to-turn 左中右 mode: left 1/3 prev, right 1/3 next, middle 1/3 toggles chromeHidden, Escape restores chrome.
+	a.fqSetTapTurn(fqTapTurnLCR)
+	tt.Frame()
+	// Right 1/3 tap (> 640 on 960px stage) -> next page (1 -> 2).
+	tt.ClickAt(800, 320)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("lcr right-third tap: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	// Left 1/3 tap (< 320 on 960px stage) -> prev page (2 -> 1).
+	tt.ClickAt(160, 320)
+	tt.Frame()
+	if rd.pageIdx != 1 {
+		t.Fatalf("lcr left-third tap: pageIdx=%d, want 1", rd.pageIdx)
+	}
+	// Middle 1/3 tap (480 on 960px stage) -> hides top bar & status strip, grows viewport height.
+	visibleViewportH := rd.viewportH
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	tt.Frame()
+	if !rd.chromeHidden || !a.fqReaderChromeHidden(rd) {
+		t.Fatalf("middle-third tap should hide chrome: chromeHidden=%v", rd.chromeHidden)
+	}
+	if _, ok := tt.Find("排版"); ok {
+		t.Fatalf("top bar 排版 should be hidden when chromeHidden=true; texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("目录"); ok {
+		t.Fatalf("top bar 目录 should be hidden when chromeHidden=true; texts=%q", tt.Texts())
+	}
+	if tt.HasText(fmt.Sprintf("第 %d / %d 页", rd.pageIdx+1, rd.totalPages)) {
+		t.Fatalf("status strip should be hidden when chromeHidden=true; texts=%q", tt.Texts())
+	}
+	if rd.viewportH <= visibleViewportH+40 {
+		t.Fatalf("hiding chrome should expand viewportH: before=%.1f after=%.1f", visibleViewportH, rd.viewportH)
+	}
+	// Escape restores chrome instead of popping the reader.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if rd.chromeHidden {
+		t.Fatal("Escape should restore chromeHidden=false")
+	}
+	if a.fq.top() == nil || a.fq.top().kind != fqPageReader {
+		t.Fatal("Escape with chromeHidden=true must not exit the reader")
+	}
+	if !tt.HasText("排版") || !tt.HasText("目录") {
+		t.Fatalf("top bar should be visible after Escape restores chrome; texts=%q", tt.Texts())
+	}
+
+	// Middle 1/3 tap again hides chrome; tapping middle 1/3 a second time restores it.
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	if !rd.chromeHidden {
+		t.Fatal("second middle tap should hide chrome")
+	}
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	if rd.chromeHidden {
+		t.Fatal("third middle tap should show chrome again")
+	}
+
+	// With auto-read active in 左中右 mode, middle 1/3 toggles pause instead of chromeHidden and does not double-fire.
+	a.fqAutoReadStart()
+	rd.autoRead.panelOpen = false
+	tt.Frame()
+	if rd.autoRead.paused {
+		t.Fatal("auto-read should start unpaused")
+	}
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	if !rd.autoRead.paused || rd.chromeHidden {
+		t.Fatalf("middle tap during auto-read should pause without hiding chrome: paused=%v chromeHidden=%v", rd.autoRead.paused, rd.chromeHidden)
+	}
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	if rd.autoRead.paused {
+		t.Fatal("second middle tap during auto-read should resume")
+	}
+	a.fqAutoReadStop()
+	tt.Frame()
+
+	// Switching mode to scroll resets chromeHidden; leaving reader resets chromeHidden.
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	if !rd.chromeHidden {
+		t.Fatal("expected chromeHidden=true before mode switch")
+	}
+	a.fqReaderSetPageMode(fqPageModeScroll)
+	tt.Frame()
+	if rd.chromeHidden {
+		t.Fatal("switching to scroll mode must reset chromeHidden")
+	}
+	a.fqReaderSetPageMode(fqPageModePaged)
+	tt.Frame()
+	tt.ClickAt(480, 320)
+	tt.Frame()
+	a.fqPop()
+	if rd.chromeHidden {
+		t.Fatal("leaving reader via fqPop must reset chromeHidden")
+	}
+
+	// 6. Settings persistence round-trip for fqTapTurn (and invalid fallback).
+	if err := a.flushSettings(); err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawJSON), `"fqTapTurn": "lcr"`) {
+		t.Fatalf("settings.json missing fqTapTurn lcr:\n%s", rawJSON)
+	}
+	var reloaded app
+	reloaded.loadSettings(settingsPath)
+	if reloaded.fqTapTurnValue() != fqTapTurnLCR {
+		t.Fatalf("reloaded fqTapTurn = %q, want %q", reloaded.fqTapTurnValue(), fqTapTurnLCR)
+	}
+
+	// Settings UI row & English translations check.
+	var missed []string
+	prevMissed := trMissed
+	trMissed = func(zh, en string) {
+		missed = append(missed, zh+" -> "+en)
+	}
+	defer func() {
+		trMissed = prevMissed
+		setUILang("")
+	}()
+	a.fqOpenChapter(fq.BuiltinSourceID, bookID, ch1ID, 1)
+	waitFQ(t, a, tt, func() bool { return a.fq.reader.chapter != nil }, "reopen chapter for i18n check")
+	setUILang(langEnglish)
+	a.fq.reader.typoOpen = true
+	tt.Frame()
+	for _, enWant := range []string{"Tap to turn", "L / R", "L / C / R"} {
+		if !tt.HasText(enWant) {
+			t.Fatalf("missing English tap-turn label %q; texts=%q", enWant, tt.Texts())
+		}
+	}
+	a.fq.reader.typoOpen = false
+	if len(missed) > 0 {
+		t.Fatalf("untranslated strings in English tap-turn UI: %v", missed)
 	}
 }

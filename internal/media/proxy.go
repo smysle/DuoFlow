@@ -107,6 +107,7 @@ const (
 )
 
 type proxyRoute struct {
+	playlist      http.HandlerFunc
 	addr          string       // host:port the route's player reaches the proxy at
 	requests      atomic.Int32 // the route's requests the proxy got, as logMFPlaybackFailure tells
 	originSource  string       // original registered URL before redirect pinning
@@ -1510,6 +1511,139 @@ func ExposeProxy(ctx context.Context, source string, opts StreamOptions, vod boo
 	return localProxy.registerOptions(ctx, source, opts, vod)
 }
 
+// PlaylistURLs lets mpv scope --start to one file between two playlists.
+// Players taking a single M3U open FromCurrent instead.
+type PlaylistURLs struct {
+	Before, Current, After, FromCurrent string
+}
+
+// ExposePlaylist resolves signed streams only when the external player
+// reaches them, including jumps (#591).
+func ExposePlaylist(titles []string, start int, at time.Duration, open func(context.Context, int) (string, func(), error)) (PlaylistURLs, func(), error) {
+	var urls PlaylistURLs
+	if start < 0 || start >= len(titles) {
+		return urls, nil, errors.New("media: invalid playlist position")
+	}
+	addr, err := LoopbackAddr()
+	if err != nil {
+		return urls, nil, err
+	}
+	token, err := newRouteToken()
+	if err != nil {
+		return urls, nil, err
+	}
+	base := "http://" + addr + "/s/" + token + "/"
+	episodeURL := func(i int) string { return base + strconv.Itoa(i+1) + ".mp4" }
+	clean := strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
+	lists := make(map[string]string)
+	playlist := func(name string, from, to int) string {
+		if from == to {
+			return ""
+		}
+		var list strings.Builder
+		list.WriteString("#EXTM3U\n")
+		for i := from; i < to; i++ {
+			fmt.Fprintf(&list, "#EXTINF:-1,%s\n", clean.Replace(titles[i]))
+			if i == start && at >= 3*time.Second {
+				fmt.Fprintf(&list, "#EXTVLCOPT:start-time=%d\n", at/time.Second)
+			}
+			fmt.Fprintln(&list, episodeURL(i))
+		}
+		lists[name] = list.String()
+		return base + name
+	}
+	urls.Before = playlist("before.m3u", 0, start)
+	urls.Current = episodeURL(start)
+	urls.After = playlist("after.m3u", start+1, len(titles))
+	urls.FromCurrent = playlist("series.m3u", start, len(titles))
+	ctx, cancel := context.WithCancel(context.Background())
+	// Keep the current stream and its neighbours for range requests and
+	// prefetch. A long series must not retain every episode's media cache.
+	type entry struct {
+		index int
+		url   string
+		close func()
+	}
+	var mu sync.Mutex
+	var recent []entry
+	opening := make([]sync.Mutex, len(titles))
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		leaf := path.Base(r.URL.Path)
+		if body, ok := lists[leaf]; ok {
+			w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
+			http.ServeContent(w, r, leaf, time.Time{}, strings.NewReader(body))
+			return
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(leaf, ".mp4"))
+		if err != nil || n < 1 || n > len(titles) || leaf != strconv.Itoa(n)+".mp4" {
+			http.NotFound(w, r)
+			return
+		}
+		// A player may probe and open the same episode concurrently.
+		opening[n-1].Lock()
+		defer opening[n-1].Unlock()
+		if ctx.Err() != nil || r.Context().Err() != nil {
+			return
+		}
+		mu.Lock()
+		for _, e := range recent {
+			if e.index == n {
+				mu.Unlock()
+				http.Redirect(w, r, e.url, http.StatusTemporaryRedirect)
+				return
+			}
+		}
+		mu.Unlock()
+		req, stop := context.WithCancel(r.Context())
+		defer stop()
+		stopCancel := context.AfterFunc(ctx, stop)
+		defer stopCancel()
+		u, closeStream, err := open(req, n-1)
+		if err != nil {
+			http.Error(w, "episode unavailable", http.StatusBadGateway)
+			return
+		}
+		if closeStream == nil {
+			closeStream = func() {}
+		}
+		mu.Lock()
+		if ctx.Err() != nil {
+			mu.Unlock()
+			closeStream()
+			return
+		}
+		recent = append(recent, entry{n, u, closeStream})
+		if len(recent) > 3 {
+			defer recent[0].close()
+			recent = recent[1:]
+		}
+		mu.Unlock()
+		http.Redirect(w, r, u, http.StatusTemporaryRedirect)
+	}
+	localProxy.mu.Lock()
+	localProxy.routes[token] = &proxyRoute{ctx: ctx, playlist: handler}
+	localProxy.mu.Unlock()
+	release := func() {
+		localProxy.mu.Lock()
+		delete(localProxy.routes, token)
+		localProxy.mu.Unlock()
+		cancel()
+		mu.Lock()
+		old := recent
+		recent = nil
+		mu.Unlock()
+		for _, e := range old {
+			e.close()
+		}
+	}
+	return urls, release, nil
+}
+
 // coreVODPassthrough controls whether ExposeCoreProxy passes VOD streams
 // through untouched (Android Media3) vs enabling AVFoundation remuxing (iOS).
 var coreVODPassthrough = runtime.GOOS != "ios"
@@ -2243,6 +2377,10 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route.requests.Add(1)
+	if route.playlist != nil {
+		route.playlist(w, r)
+		return
+	}
 	if route.dash != nil {
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()

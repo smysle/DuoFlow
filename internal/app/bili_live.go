@@ -341,6 +341,10 @@ func (a *app) openBiliLiveDefault(ctx context.Context, rawURL string, opts media
 }
 
 func (a *app) biliLoadLiveStream(lp *biliLivePlayer) {
+	a.biliOpenLiveLine(lp, 0)
+}
+
+func (a *app) biliOpenLiveLine(lp *biliLivePlayer, first int) {
 	b := a.bili
 	if b == nil || b.svc == nil || lp == nil || lp.room.RoomID <= 0 {
 		return
@@ -358,19 +362,26 @@ func (a *app) biliLoadLiveStream(lp *biliLivePlayer) {
 		openFn = a.openBiliLiveDefault
 	}
 
+	pb := lp.pb
 	go func() {
-		rctx, rcancel := context.WithTimeout(ctx, biliRequestTimeout)
-		pb, err := svc.LivePlayURL(rctx, roomID, qn)
-		rcancel()
-
+		var err error
+		if first == 0 {
+			rctx, rcancel := context.WithTimeout(ctx, biliRequestTimeout)
+			pb, err = svc.LivePlayURL(rctx, roomID, qn)
+			rcancel()
+		}
 		var pl players
+		if err == nil && first >= len(pb.URLs) {
+			err = errors.New("未获取到直播流地址")
+		}
 		if err == nil {
 			opts := media.StreamOptions{
 				Headers: pb.MediaHeaders,
 				Client:  svc.MediaClient(),
 			}
 			var lastErr error
-			for i, u := range pb.URLs {
+			for i := first; i < len(pb.URLs); i++ {
+				u := pb.URLs[i]
 				if ctx.Err() != nil {
 					lastErr = ctx.Err()
 					break
@@ -415,7 +426,9 @@ func (a *app) biliLoadLiveStream(lp *biliLivePlayer) {
 			lp.pb = pb
 			lp.pl = pl
 			lp.errMsg = ""
-			lp.paused = pauseOnOpen()
+			if first == 0 {
+				lp.paused = pauseOnOpen()
+			}
 			if lp.paused {
 				lp.pl.pause()
 				return
@@ -691,6 +704,7 @@ func (a *app) biliLiveRoomGrid(c *ui.Context, b *biliApp, key string, l *biliLiv
 		return row
 	}
 
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("bili-live-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nRows-2 && l.hasMore && !l.loading && l.err == "" && onMore != nil {
 			onMore()
@@ -940,6 +954,12 @@ func (a *app) biliLiveHeaderBar(c *ui.Context, b *biliApp, lp *biliLivePlayer) {
 }
 
 func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attachHeader bool) {
+	// Media Foundation can reject a live stream after open has succeeded.
+	if lp.pl.vp != nil && lp.pl.stream+1 < len(lp.pb.URLs) {
+		if err := lp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
+			a.biliOpenLiveLine(lp, lp.pl.stream+1)
+		}
+	}
 	radius := float32(8)
 	if a.theater && !lp.drawerOpen {
 		radius = 0

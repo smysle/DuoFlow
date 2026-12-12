@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/bili"
@@ -279,6 +280,14 @@ func TestBiliMultiWindowSideBySideOpenCloseAndIsolation(t *testing.T) {
 	if !w1.player.paused || w2.player.paused {
 		t.Fatalf("Space in w1: w1.paused=%v w2.paused=%v, want (true, false)", w1.player.paused, w2.player.paused)
 	}
+	start := fp1.Position()
+	w1T.KeyDown(ui.KeyRight)
+	w1T.Advance(time.Second)
+	w1T.KeyUp(ui.KeyRight)
+	w1T.Frame()
+	if !w1.player.paused || fp1.Position() != start+5*time.Second || len(fp2.seekLog()) != 0 {
+		t.Fatalf("paused hold in w1: w1 seeks=%v w2 seeks=%v", fp1.seekLog(), fp2.seekLog())
+	}
 	w1T.Key(0, ui.KeySpace)
 	w1T.Frame()
 	if w1.player.paused {
@@ -307,7 +316,7 @@ func TestBiliMultiWindowSideBySideOpenCloseAndIsolation(t *testing.T) {
 	w1T.Key(0, ui.KeyRight)
 	w1T.Frame()
 	w1T.Frame()
-	if len(fp1.seekLog()) == 0 || len(fp2.seekLog()) != 0 {
+	if fp1.Position() != start+10*time.Second || len(fp2.seekLog()) != 0 {
 		t.Fatalf("Right seek in w1: fp1 seeks=%v fp2 seeks=%v", fp1.seekLog(), fp2.seekLog())
 	}
 	w1T.KeyDown(ui.KeyRight)
@@ -639,6 +648,24 @@ func TestBiliMultiWindowJSONSettingsRoundTrip(t *testing.T) {
 	a.loadSettings(path)
 	if !a.biliMultiWindow() {
 		t.Fatal("expected biliWindowMode=multi from JSON file")
+	}
+	work := mygo.Rectangle{X: -1600, Width: 1600, Height: 900}
+	if r := a.biliWindowBounds(work); r.Width != 1180 || r.Height != 720 {
+		t.Fatalf("default window: %v", r)
+	}
+	a.settingsFile = path
+	a.settingsSave.biliWindowSize = [2]int{920, 630}
+	if err := a.flushSettings(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	reopened.loadSettings(path)
+	if r := reopened.biliWindowBounds(work); r.Width != 920 || r.Height != 630 || r.X >= 0 {
+		t.Fatalf("reopened window on secondary display: %v", r)
+	}
+	small := mygo.Rectangle{X: 10, Y: 30, Width: 800, Height: 600}
+	if got := reopened.biliWindowBounds(small); got != small {
+		t.Fatalf("reopened window outside smaller display: %v", got)
 	}
 	// Unknown / malformed values normalize safely back to default single-window.
 	if err := os.WriteFile(path, []byte(`{"biliWindowMode":"bogus"}`), 0o644); err != nil {

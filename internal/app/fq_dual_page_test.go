@@ -825,3 +825,145 @@ func TestFQReaderDualPageInlineBubblePlacementAndStableTTSSpeedControl(t *testin
 		_ = f.Close()
 	}
 }
+
+func TestFQReaderDualPageTapTurnSwipeChromeHideAndAlwaysVisibleEdges(t *testing.T) {
+	const bookID = "7200000000000096001"
+	const ch1ID = "7200000000000096101"
+	const ch2ID = "7200000000000096102"
+
+	ch1Paras := makeFQParagraphs(42, "双页触控首章")
+	ch2Paras := makeFQParagraphs(12, "双页触控次章")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reader/" + ch1ID:
+			fmt.Fprint(w, fqReaderHTMLChapter(bookID, ch1ID, "双页触控书", "长风", "第一章 双页开卷", "", ch2ID, ch1Paras, map[string]any{"order": 1}))
+		case "/reader/" + ch2ID:
+			fmt.Fprint(w, fqReaderHTMLChapter(bookID, ch2ID, "双页触控书", "长风", "第二章 翻页如风", ch1ID, "", ch2Paras, map[string]any{"order": 2}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a, tt := newFQTestApp(t, srv)
+	tt.SetSize(1280, 760)
+	a.fqPageMode = fqPageModeDouble
+	a.fqPaperTheme = "paper"
+	a.switchMode(modeFanqie)
+	a.fqOpenChapter(fq.BuiltinSourceID, bookID, ch1ID, 1)
+	waitFQ(t, a, tt, func() bool { return a.fq.reader.chapter != nil }, "chapter 1 load")
+	tt.Frame()
+	tt.Frame()
+
+	rd := &a.fq.reader
+	if rd.totalPages < 6 {
+		t.Fatalf("expected >= 6 pages in dual-page mode, got %d", rd.totalPages)
+	}
+
+	// Default 关闭: tapping body does not step spreads.
+	tt.ClickAt(960, 380)
+	tt.Frame()
+	if rd.pageIdx != 0 {
+		t.Fatalf("dual tap with tapTurn=off should not step, got %d", rd.pageIdx)
+	}
+
+	// Always-visible edge ‹ › pill renders visibly without hover in dual-page mode.
+	tt.Move(640, 380)
+	tt.Frame()
+	nextEdge, okNext := tt.Access("下一页")
+	if !okNext || nextEdge.Bounds.W < 44 {
+		t.Fatalf("dual right edge button invalid: ok=%v bounds=%+v", okNext, nextEdge.Bounds)
+	}
+	paperBg := fqReaderPaletteFor("paper", lightPal).bg
+	if !fqRectHasNonBgPixels(tt.Image(), nextEdge.Bounds, paperBg) {
+		t.Fatalf("dual right edge pill should render visibly without hover (bounds=%+v)", nextEdge.Bounds)
+	}
+
+	// Dual wheel steps by spread (2 pages) and ignores momentum/sub-threshold ticks.
+	tt.Wheel(640, 380, 0, 60)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("dual downward wheel: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	tt.Advance(200 * time.Millisecond)
+	tt.Scroll(640, 380, 0, 1)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("dual sub-threshold scroll should not step: pageIdx=%d", rd.pageIdx)
+	}
+	if !a.fqHandlePagedWheel(nil, rd, ui.InputEvent{Kind: ui.InputScroll, DY: 60, Momentum: true, Time: tt.Now()}) {
+		t.Fatal("dual momentum scroll must be consumed")
+	}
+	if rd.pageIdx != 2 {
+		t.Fatalf("dual momentum scroll should not step: pageIdx=%d", rd.pageIdx)
+	}
+
+	// Tap-to-turn 左右 in dual-page mode: right/left half taps & horizontal swipes step full spreads.
+	a.fqSetTapTurn(fqTapTurnLR)
+	tt.Frame()
+	tt.ClickAt(960, 380)
+	tt.Frame()
+	if rd.pageIdx != 4 {
+		t.Fatalf("dual lr right-half tap: pageIdx=%d, want 4", rd.pageIdx)
+	}
+	tt.ClickAt(320, 380)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("dual lr left-half tap: pageIdx=%d, want 2", rd.pageIdx)
+	}
+	tt.Press(800, 380)
+	tt.Move(710, 385)
+	tt.Release(710, 385)
+	tt.Frame()
+	if rd.pageIdx != 4 {
+		t.Fatalf("dual swipe left: pageIdx=%d, want 4", rd.pageIdx)
+	}
+	tt.Press(400, 380)
+	tt.Move(500, 376)
+	tt.Release(500, 376)
+	tt.Frame()
+	if rd.pageIdx != 2 {
+		t.Fatalf("dual swipe right: pageIdx=%d, want 2", rd.pageIdx)
+	}
+
+	// Tap-to-turn 左中右 in dual-page mode: left/right thirds step spreads, middle third hides chrome & expands colH.
+	a.fqSetTapTurn(fqTapTurnLCR)
+	tt.Frame()
+	beforeColH := rd.bookLayout.colH
+	tt.ClickAt(640, 380)
+	tt.Frame()
+	tt.Frame()
+	if !rd.chromeHidden || !a.fqReaderChromeHidden(rd) {
+		t.Fatalf("dual middle-third tap should hide chrome")
+	}
+	if tt.HasText("排版") || tt.HasText("目录") {
+		t.Fatalf("dual top bar should hide when chromeHidden=true; texts=%q", tt.Texts())
+	}
+	if rd.bookLayout.colH <= beforeColH+40 {
+		t.Fatalf("dual colH should grow when chrome hidden: before=%.1f after=%.1f", beforeColH, rd.bookLayout.colH)
+	}
+	afterHidePage := rd.pageIdx
+	// Right 1/3 tap steps spread even with chrome hidden.
+	tt.ClickAt(1080, 380)
+	tt.Frame()
+	if rd.pageIdx != afterHidePage+2 {
+		t.Fatalf("dual lcr right-third tap: pageIdx=%d, want %d", rd.pageIdx, afterHidePage+2)
+	}
+	// Left 1/3 tap steps spread back.
+	tt.ClickAt(200, 380)
+	tt.Frame()
+	if rd.pageIdx != afterHidePage {
+		t.Fatalf("dual lcr left-third tap: pageIdx=%d, want %d", rd.pageIdx, afterHidePage)
+	}
+	// Escape restores chrome without exiting dual reader.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if rd.chromeHidden || !tt.HasText("排版") {
+		t.Fatalf("dual Escape should restore chrome: chromeHidden=%v texts=%q", rd.chromeHidden, tt.Texts())
+	}
+	if a.fq.top() == nil || a.fq.top().kind != fqPageReader {
+		t.Fatal("dual Escape restoring chrome must keep reader open")
+	}
+}

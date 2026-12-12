@@ -1720,6 +1720,22 @@ func (a *app) fqSettingsSection(
 				}
 			})
 		})
+		row("点击翻页", "翻页或双页模式下点击正文与左右滑动翻页（开启时停用正文划词）", func() {
+			labels := make([]string, len(fqTapTurnModes))
+			cur := fqTapTurnModes[0].label
+			curVal := a.fqTapTurnValue()
+			for i, tm := range fqTapTurnModes {
+				labels[i] = tm.label
+				if tm.value == curVal {
+					cur = tm.label
+				}
+			}
+			seg("fqTapTurn", "点击翻页选择", cur, labels, func(picked string) {
+				if idx := slices.Index(labels, picked); idx >= 0 {
+					a.fqSetTapTurn(fqTapTurnModes[idx].value)
+				}
+			})
+		})
 		cacheNote := "目录与已解锁章节的本地 LRU 缓存上限，设为关闭则不写入磁盘"
 		if a.fq != nil && a.fq.svc != nil {
 			st := a.fq.cacheStats

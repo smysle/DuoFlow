@@ -199,11 +199,11 @@ func TestFanqieSettingsRoundTripAndZeroCache(t *testing.T) {
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.loadSettings(file)
 	if a.fqFontSizeValue() != 18 || a.fqLineHeightPctValue() != 175 || a.fqPageWidthValue() != 760 ||
-		a.fqPaperThemeValue() != "follow" || a.fqPageModeValue() != "scroll" ||
+		a.fqPaperThemeValue() != "follow" || a.fqPageModeValue() != "scroll" || a.fqTapTurnValue() != fqTapTurnOff ||
 		a.fqCacheLimitMBValue() != 100 || !a.fqRecordHistoryEnabled() {
-		t.Fatalf("defaults mismatch: font=%d line=%d width=%d theme=%q mode=%q cache=%d hist=%v",
+		t.Fatalf("defaults mismatch: font=%d line=%d width=%d theme=%q mode=%q tap=%q cache=%d hist=%v",
 			a.fqFontSizeValue(), a.fqLineHeightPctValue(), a.fqPageWidthValue(),
-			a.fqPaperThemeValue(), a.fqPageModeValue(), a.fqCacheLimitMBValue(), a.fqRecordHistoryEnabled())
+			a.fqPaperThemeValue(), a.fqPageModeValue(), a.fqTapTurnValue(), a.fqCacheLimitMBValue(), a.fqRecordHistoryEnabled())
 	}
 
 	// Explicitly disable cache (0 MB) and change every Fanqie setting.
@@ -213,6 +213,7 @@ func TestFanqieSettingsRoundTripAndZeroCache(t *testing.T) {
 	a.fqPageWidth = 900
 	a.fqPaperTheme = "sepia"
 	a.fqPageMode = "paged"
+	a.fqTapTurn = fqTapTurnLR
 	a.fqSetCacheLimitMB(0)
 	a.fqRecordHistoryOff = true
 	a.fqSidecarURL = "http://127.0.0.1:8787"
@@ -232,6 +233,7 @@ func TestFanqieSettingsRoundTripAndZeroCache(t *testing.T) {
 		`"fqPageWidth": 900`,
 		`"fqPaperTheme": "sepia"`,
 		`"fqPageMode": "paged"`,
+		`"fqTapTurn": "lr"`,
 		`"fqCacheLimitMB": 0`,
 		`"fqRecordHistory": false`,
 		`"fqSidecarURL": "http://127.0.0.1:8787"`,
@@ -247,10 +249,11 @@ func TestFanqieSettingsRoundTripAndZeroCache(t *testing.T) {
 	next.loadSettings(file)
 	if next.mode != modeFanqie || next.fqFontSizeValue() != 22 || next.fqLineHeightPctValue() != 200 ||
 		next.fqPageWidthValue() != 900 || next.fqPaperThemeValue() != "sepia" || next.fqPageModeValue() != "paged" ||
+		next.fqTapTurnValue() != fqTapTurnLR ||
 		next.fqCacheLimitMBValue() != 0 || !next.fqCacheLimitSet || next.fqRecordHistoryEnabled() ||
 		next.fqSidecarURL != "http://127.0.0.1:8787" || !next.fqSidecarAllowRemote || next.fqSidecarChapterPath != "/v1/chapter" {
-		t.Fatalf("round-trip mismatch: cache=%d (set=%v) hist=%v sidecar=%q/%v/%q",
-			next.fqCacheLimitMBValue(), next.fqCacheLimitSet, next.fqRecordHistoryEnabled(),
+		t.Fatalf("round-trip mismatch: tap=%q cache=%d (set=%v) hist=%v sidecar=%q/%v/%q",
+			next.fqTapTurnValue(), next.fqCacheLimitMBValue(), next.fqCacheLimitSet, next.fqRecordHistoryEnabled(),
 			next.fqSidecarURL, next.fqSidecarAllowRemote, next.fqSidecarChapterPath)
 	}
 	if cfg := next.fqConfig(); cfg.CacheLimitMB != 0 {
@@ -259,14 +262,14 @@ func TestFanqieSettingsRoundTripAndZeroCache(t *testing.T) {
 
 	// Out-of-range values clamp properly on load.
 	clampedFile := filepath.Join(t.TempDir(), "clamped.json")
-	os.WriteFile(clampedFile, []byte(`{"fqFontSize":99,"fqLineHeight":50,"fqPageWidth":2500,"fqPaperTheme":"bogus","fqPageMode":"weird","fqCacheLimitMB":99999}`), 0o644)
+	os.WriteFile(clampedFile, []byte(`{"fqFontSize":99,"fqLineHeight":50,"fqPageWidth":2500,"fqPaperTheme":"bogus","fqPageMode":"weird","fqTapTurn":"invalid","fqCacheLimitMB":99999}`), 0o644)
 	clamped := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	clamped.loadSettings(clampedFile)
 	if clamped.fqFontSizeValue() != 32 || clamped.fqLineHeightPctValue() != 130 || clamped.fqPageWidthValue() != fqMaxPageWidth ||
-		clamped.fqPaperThemeValue() != "follow" || clamped.fqPageModeValue() != "scroll" || clamped.fqCacheLimitMBValue() != 2048 {
-		t.Fatalf("clamp mismatch: font=%d line=%d width=%d theme=%q mode=%q cache=%d",
+		clamped.fqPaperThemeValue() != "follow" || clamped.fqPageModeValue() != "scroll" || clamped.fqTapTurnValue() != fqTapTurnOff || clamped.fqCacheLimitMBValue() != 2048 {
+		t.Fatalf("clamp mismatch: font=%d line=%d width=%d theme=%q mode=%q tap=%q cache=%d",
 			clamped.fqFontSizeValue(), clamped.fqLineHeightPctValue(), clamped.fqPageWidthValue(),
-			clamped.fqPaperThemeValue(), clamped.fqPageModeValue(), clamped.fqCacheLimitMBValue())
+			clamped.fqPaperThemeValue(), clamped.fqPageModeValue(), clamped.fqTapTurnValue(), clamped.fqCacheLimitMBValue())
 	}
 }
 
@@ -282,6 +285,11 @@ func TestFanqieSettingsDialogOpensChannelsTab(t *testing.T) {
 		t.Fatalf("expected settings to open on settingsModes/modeGroupRead, got open=%v page=%v group=%v", a.settingsOpen, a.settingsPage, a.settingsModeGroup)
 	}
 	// Scroll to reveal the 番茄小说 settings card.
+	tvClickScrolled(t, a, tt, "左中右")
+	tt.Frame()
+	if a.fqTapTurnValue() != fqTapTurnLCR {
+		t.Fatalf("expected settings 点击翻页 click to set %q, got %q", fqTapTurnLCR, a.fqTapTurnValue())
+	}
 	tvClickScrolled(t, a, tt, "记录阅读历史开关")
 	tt.Frame()
 	if a.fqRecordHistoryEnabled() {

@@ -646,13 +646,16 @@ func (rd *fqReaderState) dualEdgeZonePad(bodyW float32) float32 {
 	return max(float32(24), bodyW*0.04)
 }
 
-func (a *app) fqReaderSyncDualLayout(c *ui.Context, f *fqApp, rd *fqReaderState, nb fqNeighborInfo, bodyW, winH float32, winHChanged bool, fontSize, lineH float32) float32 {
-	stageH := max(float32(200), winH-topBarHeight-fqStatusBarHeight-2)
-	if sb := rd.stageBox.Bounds(c); sb.H > 80 {
-		if winHChanged && rd.lastWinH > 0 {
-			stageH = max(float32(200), sb.H+(winH-rd.lastWinH))
-		} else {
-			stageH = sb.H
+func (a *app) fqReaderSyncDualLayout(c *ui.Context, f *fqApp, rd *fqReaderState, nb fqNeighborInfo, bodyW, winH float32, winHChanged, chromeHidden, chromeHiddenChanged bool, fontSize, lineH float32) float32 {
+	chromeReserve := onOff[float32](chromeHidden, 0, topBarHeight+fqStatusBarHeight+2)
+	stageH := max(float32(200), winH-chromeReserve)
+	if !chromeHiddenChanged {
+		if sb := rd.stageBox.Bounds(c); sb.H > 80 {
+			if winHChanged && rd.lastWinH > 0 {
+				stageH = max(float32(200), sb.H+(winH-rd.lastWinH))
+			} else {
+				stageH = sb.H
+			}
 		}
 	}
 	if rd.chapter == nil {
@@ -806,37 +809,18 @@ func (a *app) fqReaderDualBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 
 	spread := ui.Row(c.Key("fq-rd-dual-spread:"+ch.ItemID)).Fill().
 		Padding(fqDualPadTop, layout.outerPadX, layout.padBottom, layout.outerPadX)
+	spreadBounds := spread.Bounds()
+	if spreadBounds.W <= 0 || math.Abs(float64(spreadBounds.W-bodyW)) > 1 {
+		spreadBounds.W = bodyW
+	}
 	spread.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind != ui.InputScroll || ev.Momentum || ev.Mods&(ui.Shift|ui.Ctrl|ui.Alt|ui.Super) != 0 {
-			return false
-		}
-		if rd.loading || rd.pendingPara >= 0 || rd.pendingRestoreRatio >= 0 {
-			return false
-		}
-		dir := 0
-		switch {
-		case ev.DY > 2 || ev.DX > 2:
-			dir = 1
-		case ev.DY < -2 || ev.DX < -2:
-			dir = -1
-		default:
-			return false
-		}
-		now := ev.Time
-		if now.IsZero() {
-			now = c.Now()
-		}
-		if now.IsZero() {
-			now = time.Now()
-		}
-		if !rd.lastDualWheelAt.IsZero() && now.Sub(rd.lastDualWheelAt) < fqDualWheelCooldown {
+		if a.fqHandlePagedWheel(c, rd, ev) {
 			return true
 		}
-		rd.lastDualWheelAt = now
-		a.fqReaderStepPage(dir)
-		return true
+		return a.fqHandlePagedPointer(rd, spreadBounds, ev)
 	})
-	if rd.autoRead.active {
+	tapTurnOn := a.fqTapTurnValue() != fqTapTurnOff
+	if rd.autoRead.active && !tapTurnOn {
 		spread.OnClick(func() {
 			a.fqAutoReadTogglePause()
 		})
@@ -895,7 +879,7 @@ func (a *app) fqReaderDualLeaf(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 	ttsPara, ttsHighlighted := a.fqTTSHighlightPara(f, rd)
 	customFont := rd.fontFamily
 	shapeFont := fqFirstNonEmpty(customFont, layout.key.fontFamily)
-	selectable := !ch.FontUnmapped && !rd.autoRead.active
+	selectable := !ch.FontUnmapped && !rd.autoRead.active && a.fqTapTurnValue() == fqTapTurnOff
 	indentOn := !rd.noIndent
 	paraGap := fontSize * 0.72
 	bubbleGutter := layout.bubbleGutter
@@ -1126,15 +1110,15 @@ func (a *app) fqReaderDualLockedCard(c *ui.Context, rd *fqReaderState, rp fqRead
 		ui.Text(c, tl(title)).FontSize(14).FontWeight(700).TextColor(rp.strong)
 		ui.Text(c, tl(body)).FontSize(12).LineHeight(1.48).TextColor(rp.muted).TextAlign(ui.Center).MaxWidth(420)
 		ui.Row(c).Gap(8).Justify(ui.Center).AlignItems(ui.Center).Wrap().Children(func() {
-			if fqReaderPrimaryBtn(c.Key("fq-rd-lock-login"), rp, iconUser, "登录网页账号").Clicked() {
+			if fqReaderPrimaryBtn(c.Key("fq-rd-lock-login"), rp, iconUser, "登录网页账号").HandleInput(fqShieldPointer).Clicked() {
 				a.fqOpenAuthDialog()
 			}
 			if !isPaid {
-				if fqReaderOutlineBtn(c.Key("fq-rd-lock-src"), rp, iconLayers, "配置外部解析 / 书源").Clicked() {
+				if fqReaderOutlineBtn(c.Key("fq-rd-lock-src"), rp, iconLayers, "配置外部解析 / 书源").HandleInput(fqShieldPointer).Clicked() {
 					a.fqOpenSourcesDialog()
 				}
 			}
-			if fqReaderOutlineBtn(c.Key("fq-rd-lock-reload"), rp, nil, "重新加载").Clicked() {
+			if fqReaderOutlineBtn(c.Key("fq-rd-lock-reload"), rp, nil, "重新加载").HandleInput(fqShieldPointer).Clicked() {
 				a.fqOpenChapterAt(rd.sourceID, rd.bookID, rd.itemID, rd.order, -1, false, true)
 			}
 		})
@@ -1169,7 +1153,7 @@ func (a *app) fqReaderDualEndCard(c *ui.Context, rd *fqReaderState, rp fqReaderP
 
 		if nb.nextID != "" {
 			nextBtn := ui.ButtonBase(c.Key("fq-next-ch")).Column().Padding(11, 20).Gap(3).Radius(12).
-				Center().FocusRing(false).Background(rp.accent).Label(tl("下一章"))
+				Center().FocusRing(false).Background(rp.accent).Label(tl("下一章")).HandleInput(fqShieldPointer)
 			if nextBtn.Hovered() {
 				nextBtn.Opacity(0.92)
 			}
@@ -1194,7 +1178,7 @@ func (a *app) fqReaderDualEndCard(c *ui.Context, rd *fqReaderState, rp fqReaderP
 
 		ui.Row(c).Gap(8).Justify(ui.Center).AlignItems(ui.Center).Wrap().Children(func() {
 			prevBtn := ui.ButtonBase(c.Key("fq-prev-ch")).Row().Height(34).PaddingX(14).Gap(5).Radius(9).
-				Center().FocusRing(false).Border(1, rp.hairline).Disabled(nb.prevID == "").Label(tl("上一章"))
+				Center().FocusRing(false).Border(1, rp.hairline).Disabled(nb.prevID == "").Label(tl("上一章")).HandleInput(fqShieldPointer)
 			prevBtn.Background(onOff(prevBtn.Hovered() && nb.prevID != "", rp.hover, rp.chrome))
 			prevBtn.Children(func() {
 				ui.Icon(c, iconBack).Size(13, 13).TextColor(onOff(nb.prevID == "", rp.faint, rp.muted))
@@ -1205,7 +1189,7 @@ func (a *app) fqReaderDualEndCard(c *ui.Context, rd *fqReaderState, rp fqReaderP
 			}
 
 			tocBtn := ui.ButtonBase(c.Key("fq-toc-back")).Row().Height(34).PaddingX(14).Gap(5).Radius(9).
-				Center().FocusRing(false).Border(1, rp.hairline).Label(tl("返回目录"))
+				Center().FocusRing(false).Border(1, rp.hairline).Label(tl("返回目录")).HandleInput(fqShieldPointer)
 			tocBtn.Background(onOff(tocBtn.Hovered(), rp.hover, rp.chrome))
 			tocBtn.Children(func() {
 				ui.Icon(c, fqIconTOC).Size(13, 13).TextColor(rp.muted)
@@ -1217,7 +1201,7 @@ func (a *app) fqReaderDualEndCard(c *ui.Context, rd *fqReaderState, rp fqReaderP
 
 			if fqNormSource(rd.sourceID) == fq.BuiltinSourceID {
 				cmBtn := ui.ButtonBase(c.Key("fq-end-comments")).Row().Height(34).PaddingX(14).Gap(5).Radius(9).
-					Center().FocusRing(false).Border(1, rp.hairline).Label(tl("查看本章评论"))
+					Center().FocusRing(false).Border(1, rp.hairline).Label(tl("查看本章评论")).HandleInput(fqShieldPointer)
 				cmBtn.Background(onOff(cmBtn.Hovered(), rp.hover, rp.chrome))
 				cmBtn.Children(func() {
 					ui.Icon(c, fqIconComment).Size(13, 13).TextColor(rp.muted)

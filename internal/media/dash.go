@@ -1128,6 +1128,8 @@ func (p *dashPlan) serveSplitAudio(ctx context.Context, w http.ResponseWriter, r
 		return
 	}
 	flusher, _ := w.(http.Flusher)
+	// All subsegments share one TS connection and its per-PID counters.
+	var mux tsMuxer
 	for i := from; i < len(a.sidx.Refs); i++ {
 		if i > from && p.waitForAudio(ctx, i) != nil {
 			return
@@ -1135,7 +1137,7 @@ func (p *dashPlan) serveSplitAudio(ctx context.Context, w http.ResponseWriter, r
 		samples, err := p.getAudioSubsegment(ctx, i)
 		var ts []byte
 		if err == nil {
-			ts, err = muxDASHSegmentToTS(nil, nil, a.meta, samples)
+			ts, err = mux.muxSegment(nil, nil, a.meta, samples)
 		}
 		if err != nil {
 			VideoDiagf("DASH split audio %d: %v", i, err)

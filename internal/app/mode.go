@@ -908,7 +908,7 @@ func (a *app) switchMode(next appMode) {
 // releaseIdleWebViews destroys background WebViews that have no active eval,
 // login modal, or pinned layout so hidden windows do not keep WebContent alive.
 func (a *app) releaseIdleWebViews() {
-	if a.web.warmIdle() && (a.sheet == nil || !a.signedIn) {
+	if a.web.warmIdle() {
 		a.web.destroy()
 	}
 	if a.ttWeb.warmIdle() {

@@ -232,6 +232,10 @@ func buildCommitImageUploadReq(gateway string, auth commentUploadAuth, sessionKe
 }
 
 func buildSignedImageXReq(gateway, method string, query map[string]string, body []byte, auth commentUploadAuth, now time.Time) (*http.Request, error) {
+	return signedUploadRequest(gateway, imagexService, method, query, body, auth, now)
+}
+
+func signedUploadRequest(gateway, service, method string, query map[string]string, body []byte, auth commentUploadAuth, now time.Time) (*http.Request, error) {
 	amzDate := auth.signingTime(now).UTC().Format("20060102T150405Z")
 	headers := map[string]string{
 		"X-Amz-Date":           amzDate,
@@ -240,7 +244,7 @@ func buildSignedImageXReq(gateway, method string, query map[string]string, body 
 	if body != nil {
 		headers["X-Amz-Content-Sha256"] = sha256Hex(body)
 	}
-	headers["Authorization"] = aws4Authorization(method, "/", query, headers, auth.AccessKey, auth.SecretKey, imagexRegion, imagexService, amzDate)
+	headers["Authorization"] = aws4Authorization(method, "/", query, headers, auth.AccessKey, auth.SecretKey, imagexRegion, service, amzDate)
 
 	rawURL := strings.TrimRight(gateway, "/") + "/?" + aws4CanonicalQuery(query)
 	var reader io.Reader

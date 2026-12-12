@@ -26,6 +26,10 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 			mu.Lock()
 			queries = append(queries, r.URL.Query())
 			mu.Unlock()
+			if r.URL.Query().Get("offset") == "" {
+				w.Write([]byte(`{"code":0,"data":{"has_more":true,"offset":"off_1","items":[{"type":"DYNAMIC_TYPE_WORD","modules":{"module_dynamic":{"desc":{"text":"只有文字"}}}}]}}`))
+				return
+			}
 			w.Write([]byte(`{"code":0,"data":{"has_more":true,"offset":"off_2","items":[
 				{"id_str":"1","type":"DYNAMIC_TYPE_AV","modules":{"module_author":{"mid":99,"name":"影视飓风","pub_ts":1735000000},
 					"module_dynamic":{"major":{"type":"MAJOR_TYPE_ARCHIVE","archive":{"aid":"500","bvid":"BV1dyn000001","title":"动态新片","cover":"//i0.hdslb.com/c.jpg","duration_text":"12:34","stat":{"play":"15.2万","danmaku":"1.2万"}}}}}},
@@ -39,6 +43,8 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 						"module_dynamic":{"major":{"archive":{"aid":"600","bvid":"BV1orig00001","title":"被转发的片","duration_text":"01:00","stat":{"play":"10","danmaku":"0"}}}}}}},
 				{"id_str":"6","type":"DYNAMIC_TYPE_DRAW","modules":{"module_author":{"mid":99,"name":"影视飓风"},
 					"module_dynamic":{"desc":null,"topic":{"id":7,"name":"新器材"},"major":{"type":"MAJOR_TYPE_DRAW","draw":{"id":1,"items":[{"src":"http://i0.hdslb.com/d1.jpg","width":1080}]},"opus":null}}}},
+				{"id_str":"7","type":"DYNAMIC_TYPE_PGC","modules":{"module_author":{"name":"凡人修仙传"},
+					"module_dynamic":{"major":{"type":"MAJOR_TYPE_PGC","pgc":{"epid":785544,"title":"第1话 凡人风起天南","cover":"//i0.hdslb.com/ep.jpg","sub_type":4}}}}},
 				{"id_str":"5","type":"DYNAMIC_TYPE_LIVE_RCMD","modules":{"module_author":{"mid":99,"name":"影视飓风"},
 					"module_dynamic":{"major":{"type":"MAJOR_TYPE_LIVE_RCMD","live_rcmd":{"content":"{}"}}}}}
 			]}}`))
@@ -57,7 +63,7 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 	ctx := context.Background()
 
 	all, err := c.DynamicVideos(ctx, DynamicQuery{All: true, MID: 99, Offset: "off_1"})
-	if err != nil || len(all.Items) != 4 || all.NextOffset != "off_2" || !all.HasMore {
+	if err != nil || len(all.Items) != 5 || all.NextOffset != "off_2" || !all.HasMore {
 		t.Fatalf("综合: %+v, %v", all, err)
 	}
 	video, pics, fwd, draw := all.Items[0], all.Items[1], all.Items[2], all.Items[3]
@@ -75,8 +81,13 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 	}
 
 	videos, err := c.DynamicVideos(ctx, DynamicQuery{})
-	if err != nil || len(videos.Items) != 2 || videos.Items[0].BVID != "BV1dyn000001" || videos.Items[1].BVID != "BV1orig00001" {
+	if err != nil || len(videos.Items) != 3 || videos.Items[0].BVID != "BV1dyn000001" || videos.Items[1].BVID != "BV1orig00001" {
 		t.Fatalf("视频: %+v, %v", videos.Items, err)
+	}
+	for _, ep := range []Video{all.Items[4], videos.Items[2]} {
+		if ep.EPID != 785544 || ep.Title != "第1话 凡人风起天南" || ep.Cover != "https://i0.hdslb.com/ep.jpg" || ep.TName != "国创" {
+			t.Fatalf("episode card = %+v", ep)
+		}
 	}
 	mu.Lock()
 	q1, q2 := queries[0], queries[1]
@@ -84,7 +95,7 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 	if q1.Get("type") != "all" || q1.Get("host_mid") != "99" || q1.Get("offset") != "off_1" {
 		t.Fatalf("综合 of one UP asked %v", q1)
 	}
-	if q2.Get("type") != "video" || q2.Has("host_mid") || q2.Has("offset") {
+	if q2.Get("type") != "all" || q2.Has("host_mid") || q2.Has("offset") {
 		t.Fatalf("视频 of everyone asked %v", q2)
 	}
 

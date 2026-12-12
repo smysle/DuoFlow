@@ -65,7 +65,7 @@ type liveCell struct {
 	videoFit         string // "contain" or "cover"
 	activeURL        string
 	activeProto      string // "FLV" or "HLS"
-	fallbackStage    int    // 0 = primary FlvURL, 1 = FlvFallbackURL (H.264), 2 = HlsURL
+	fallbackStage    int    // Bili line attempt index, otherwise primary FLV / H.264 / HLS
 	forceFlvFallback bool   // sticky H.264 preference for current room after primary HEVC failure
 
 	loading   bool
@@ -75,8 +75,10 @@ type liveCell struct {
 	startedAt time.Time
 	healthyAt time.Time
 
-	volume float64
-	muted  bool
+	volume     float64
+	muted      bool
+	volumeRect ui.Rect
+	volumeHeld bool
 
 	paused            bool
 	pausedAt          time.Time
@@ -149,18 +151,25 @@ func (cell *liveCell) qualityShown() string {
 	return "原画"
 }
 
+func (cell *liveCell) lineActive(ln livepkg.Line) bool {
+	if cell.platform == livepkg.PlatformBili && cell.activeURL != "" && ln.URL != "" {
+		return ln.URL == cell.activeURL
+	}
+	return ln.Active && cell.fallbackStage == 0
+}
+
 func (cell *liveCell) lineShown() string {
 	if cell == nil {
 		return "线路"
 	}
-	if cell.fallbackStage == 1 {
+	if cell.platform != livepkg.PlatformBili && cell.fallbackStage == 1 {
 		return "H.264 备线"
 	}
-	if cell.fallbackStage == 2 {
+	if cell.platform != livepkg.PlatformBili && cell.fallbackStage == 2 {
 		return "HLS 备线"
 	}
 	for _, ln := range cell.plan.Lines {
-		if ln.Active && strings.TrimSpace(ln.Label) != "" {
+		if cell.lineActive(ln) && strings.TrimSpace(ln.Label) != "" {
 			return ln.Label
 		}
 	}
@@ -269,12 +278,14 @@ func (cell *liveCell) applyVolume(gain float64, muted bool) {
 		// MyLive streams carry no LoudnessMeta; enabling ScalarLeveler on them
 		// applies a static -6 dB headroom cut that halves output volume (#386).
 		cell.pl.live.SetLoudnessNorm(false)
-		cell.pl.live.SetMuted(muted)
+		// MyGo holds muted videos under Reduce Motion. Silence the audio
+		// with gain alone so visible rooms keep playing (#595).
 		cell.pl.live.SetVolume(effGain)
+		cell.pl.live.SetMuted(false)
 	}
 	if cp, ok := cell.pl.vp.(hgClockPlayer); ok {
-		cp.SetMuted(muted)
 		cp.SetVolume(effGain)
+		cp.SetMuted(false)
 	}
 }
 
@@ -660,19 +671,20 @@ func (a *app) liveNudgeCellVolume(slotIdx int, d float64) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) || !l.cells[slotIdx].hasRoom() {
 		return
 	}
+	a.liveSetCellVolume(l, slotIdx, l.cells[slotIdx].volume+d)
+	a.toast = fmt.Sprintf("#%d 音量 %d%%", slotIdx+1, int(math.Round(l.cells[slotIdx].volume*100)))
+}
+
+func (a *app) liveSetCellVolume(l *liveApp, slotIdx int, volume float64) {
 	cell := &l.cells[slotIdx]
-	cell.volume = min(liveMaxVolume, max(0, math.Round((cell.volume+d)*20)/20))
-	if cell.volume > 0 && cell.muted {
-		cell.muted = false
-	}
-	if cell.volume > 0 && l.soloSlot >= 0 && l.soloSlot != slotIdx {
-		l.soloSlot = -1
-	}
+	cell.volume = min(liveMaxVolume, max(0, math.Round(volume*20)/20))
 	if cell.volume > 0 {
-		l.globalMuted = false
+		cell.muted, l.globalMuted = false, false
+		if l.soloSlot >= 0 && l.soloSlot != slotIdx {
+			l.soloSlot = -1
+		}
 	}
 	a.liveApplyVolume()
-	a.toast = fmt.Sprintf("#%d 音量 %d%%", slotIdx+1, int(math.Round(cell.volume*100)))
 }
 
 // liveAuthTarget is the platform 账号 opens on: the focused cell's, while it
@@ -716,25 +728,17 @@ func (a *app) liveToggleCellMute(slotIdx int) {
 	if slotIdx < 0 || slotIdx >= len(l.cells) {
 		return
 	}
-	if l.soloSlot >= 0 {
-		if l.soloSlot == slotIdx {
-			l.soloSlot = -1
-			l.cells[slotIdx].muted = true
-		} else {
-			l.soloSlot = -1
-			l.cells[slotIdx].muted = false
-		}
-	} else {
-		l.cells[slotIdx].muted = !l.cells[slotIdx].muted
-		if !l.cells[slotIdx].muted {
-			l.globalMuted = false
-			if l.cells[slotIdx].volume <= 0 {
-				l.cells[slotIdx].volume = 1.0
-			}
+	cell := &l.cells[slotIdx]
+	silent := a.liveEffectiveCellMuted(l, slotIdx) || cell.volume == 0
+	l.soloSlot = -1
+	cell.muted = !silent
+	if silent {
+		l.globalMuted = false
+		if cell.volume == 0 {
+			cell.volume = 1
 		}
 	}
 	a.liveApplyVolume()
-	cell := &l.cells[slotIdx]
 	if cell.hasRoom() && cell.occludedSuspended && !a.liveEffectiveCellMuted(l, slotIdx) {
 		cell.occludedSuspended = false
 		cell.occludedSince = time.Time{}
@@ -933,6 +937,21 @@ func buildLiveStreamCandidates(plan livepkg.StreamPlan, minStage int, forceFlvFa
 		}
 		seen[u] = true
 		out = append(out, liveStreamCand{stage: stage, proto: proto, url: u})
+	}
+	if plan.Platform == livepkg.PlatformBili && len(plan.Lines) > 0 {
+		// Preserve the selected line, then try the remaining formats and CDNs.
+		stage := 0
+		for _, active := range []bool{true, false} {
+			for _, ln := range plan.Lines {
+				if ln.Active == active && ln.URL != "" {
+					add(stage, strings.ToUpper(ln.Protocol), ln.URL)
+					stage++
+				}
+			}
+		}
+		if stage > 0 {
+			return out
+		}
 	}
 	startPrimary := !forceFlvFallback || strings.TrimSpace(plan.FlvFallbackURL) == ""
 	if startPrimary {
@@ -1154,7 +1173,7 @@ func (a *app) liveLoadCellStream(slotIdx int, resetFallback bool) {
 			cell.activeURL = picked.url
 			cell.activeProto = picked.proto
 			cell.fallbackStage = picked.stage
-			if picked.stage >= 1 && strings.TrimSpace(plan.FlvURL) != "" {
+			if plan.Platform != livepkg.PlatformBili && picked.stage >= 1 && strings.TrimSpace(plan.FlvURL) != "" {
 				cell.forceFlvFallback = true
 			}
 			cell.errMsg = ""
@@ -1262,7 +1281,7 @@ func (a *app) liveOpenCellPlanStream(slotIdx int, minStage int) bool {
 			cell.activeURL = picked.url
 			cell.activeProto = picked.proto
 			cell.fallbackStage = picked.stage
-			if picked.stage >= 1 && strings.TrimSpace(plan.FlvURL) != "" {
+			if plan.Platform != livepkg.PlatformBili && picked.stage >= 1 && strings.TrimSpace(plan.FlvURL) != "" {
 				cell.forceFlvFallback = true
 			}
 			cell.errMsg = ""
@@ -1491,9 +1510,10 @@ func (a *app) liveTick(c *ui.Context) {
 		}
 		if cell.pl.vp != nil {
 			if verr := cell.pl.vp.Err(); verr != nil && !cell.loading {
-				// Primary FlvURL (e.g. Huya HEVC) failed before stable healthy playback -> auto-fallback to H.264 FLV, then HLS!
-				if cell.healthyAt.IsZero() || now.Sub(cell.healthyAt) < 8*time.Second {
-					if cell.fallbackStage == 0 {
+				// Bili has alternate CDNs even after startup. Other platforms
+				// use these stages for initial codec negotiation only.
+				if cell.platform == livepkg.PlatformBili || cell.healthyAt.IsZero() || now.Sub(cell.healthyAt) < 8*time.Second {
+					if cell.platform != livepkg.PlatformBili && cell.fallbackStage == 0 {
 						cell.forceFlvFallback = true
 					}
 					if a.liveOpenCellPlanStream(i, cell.fallbackStage+1) {
@@ -1923,7 +1943,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 				return false
 			})
 			head.Children(func() {
-				a.liveCellHeaderContent(c, l, slotIdx, paneKey, false)
+				a.liveCellHeaderContent(c, l, slotIdx, paneKey, false, head.Bounds().W)
 			})
 
 			ui.Box(c).Height(1).Background(pal.hairline)
@@ -1931,13 +1951,15 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 
 		// 2. Cell Video Stage (clicking selects focus WITHOUT unintended pause!)
 		stage := ui.Box(c.Key(paneKey + "-stage")).Grow(1).MinHeight(0).Clip()
+		bounds := stage.Bounds()
 		// A click focuses the cell, not pausing it; a double click toggles
 		// fullscreen (1x1 or already fullscreen) or maximizes in multi-cell
 		// grid; the wheel turns its sound.
 		stage.HandleInput(func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
 				l.focusedSlot = slotIdx
-				if ev.Clicks == 2 && hasRoom {
+				// A second click on a control belongs to that button.
+				if ev.Clicks == 2 && hasRoom && ev.Y < bounds.H-liveCellBarHeight {
 					if a.fullScreen() || vis == 1 {
 						a.liveToggleFullScreen(slotIdx)
 					} else {
@@ -1955,7 +1977,6 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 		if hasRoom {
 			stage.ContextMenu(func(m *ui.Menu) { a.liveCellMenu(m, slotIdx) })
 		}
-		bounds := stage.Bounds()
 		px, py, over := stage.PointerPosition()
 		overTop := over && bounds.H > 0 && py <= 48
 		overBar := over && bounds.H > 0 && py >= bounds.H-52
@@ -2039,7 +2060,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 					})
 				default:
 					liveTxt := "LIVE"
-					if cell.fallbackStage == 1 {
+					if cell.platform != livepkg.PlatformBili && cell.fallbackStage == 1 {
 						liveTxt = "LIVE · H.264"
 					} else if cell.activeProto != "" {
 						liveTxt = "LIVE · " + cell.activeProto
@@ -2112,7 +2133,7 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 					head.PassThrough()
 				}
 				head.Children(func() {
-					a.liveCellHeaderContent(c, l, slotIdx, paneKey, true)
+					a.liveCellHeaderContent(c, l, slotIdx, paneKey, true, head.Bounds().W)
 				})
 			}
 
@@ -2126,12 +2147,11 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 	})
 }
 
-func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, paneKey string, floating bool) {
+func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, paneKey string, floating bool, w float32) {
 	cell := &l.cells[slotIdx]
 	vis := l.layout.visibleCount()
 	focused := l.focusedSlot == slotIdx
 	isSolo := l.soloSlot == slotIdx
-	effMuted := a.liveEffectiveCellMuted(l, slotIdx)
 	isMax := l.maximizedSlot == slotIdx
 	hasRoom := cell.hasRoom()
 	full := a.fullScreen()
@@ -2190,21 +2210,19 @@ func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, pane
 		}
 	}
 
-	// Quality menu trigger
-	if len(cell.plan.Qualities) > 0 {
+	// On small tiles keep room for maximize and close. Quality, line and
+	// swap remain available in the context menu.
+	if w >= 360 && len(cell.plan.Qualities) > 0 {
 		a.liveCellQualityMenu(c, l, slotIdx, paneKey)
 	}
 
 	// Line menu trigger (shown directly in single-pane / maximized / fullscreen header)
-	if len(cell.plan.Lines) > 1 && (vis == 1 || isMax || full) {
+	if w >= 430 && len(cell.plan.Lines) > 1 && (vis == 1 || isMax || full) {
 		a.liveCellLineMenu(c, l, slotIdx, paneKey)
 	}
 
-	// Mute & Volume popover, in every layout: a mix of the cells' sounds
-	a.liveCellVolumeControl(c, l, slotIdx, paneKey, effMuted, true)
-
 	// A side cell to the main one's place, the main one to its place
-	if vis > 1 && slotIdx > 0 && !isMax && !full {
+	if w >= 360 && vis > 1 && slotIdx > 0 && !isMax && !full {
 		if iconButton(c.Key(paneKey+"-swap"), iconSwap, 13, iconCol, "与主画面互换").
 			Tooltip(tl("与 #1 主画面互换位置，不重新缓冲")).Clicked() {
 			a.liveSwapCells(0, slotIdx)
@@ -2212,7 +2230,7 @@ func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, pane
 	}
 
 	// Reload stream
-	if iconButton(c.Key(paneKey+"-reload"), iconRefresh, 13, iconCol, "刷新画面").
+	if w >= 285 && iconButton(c.Key(paneKey+"-reload"), iconRefresh, 13, iconCol, "刷新画面").
 		Tooltip(tl("重新连接直播流 (R)")).Clicked() {
 		l.focusedSlot = slotIdx
 		a.liveReloadCell(slotIdx)
@@ -2229,7 +2247,7 @@ func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, pane
 
 	// Fullscreen / Exit Fullscreen
 	fsLbl := onOff(full, "退出全屏", "全屏")
-	if iconButton(c.Key(paneKey+"-fs"), onOff(full, iconShrink, iconExpand), 13, iconCol, fsLbl).
+	if w >= 285 && iconButton(c.Key(paneKey+"-fs"), onOff(full, iconShrink, iconExpand), 13, iconCol, fsLbl).
 		Tooltip(tl(onOff(full, "退出全屏 (F)", "全屏播放 (F)"))).Clicked() {
 		a.liveToggleFullScreen(slotIdx)
 	}
@@ -2241,19 +2259,18 @@ func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, pane
 	}
 }
 
-// liveCellBar is a cell's bar, at its bottom over the picture as the other
-// players' bars are: play, 弹 and its settings at the left; 线路, 适应/铺满,
-// 小窗, 网页全屏 and 互动 at the right, 互动 at the very corner. A cell w
-// wide under 380 drops the settings and 适应, and 互动 its word.
+const liveCellBarHeight = 44
+
+// Volume precedes fit and window controls on the right, as on the Bili player.
 func (a *app) liveCellBar(c *ui.Context, l *liveApp, slotIdx int, paneKey string, w, alpha float32, want bool) {
 	cell := &l.cells[slotIdx]
 	vis := l.layout.visibleCount()
 	isMax := l.maximizedSlot == slotIdx
 	live := cell.state != livepkg.StateOffline
-	narrow := w < 380
+	narrow := w < 440
 	pipSlot, _ := a.livePipCell()
 	inPip := pipSlot == slotIdx
-	bar := ui.Row(c.Key(paneKey+"-hud")).Absolute().Left(0).Right(0).Bottom(0).Height(44).PaddingX(8).Gap(2).
+	bar := ui.Row(c.Key(paneKey+"-hud")).Absolute().Left(0).Right(0).Bottom(0).Height(liveCellBarHeight).PaddingX(8).Gap(2).
 		AlignItems(ui.Center).Opacity(alpha).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.68), 180)
 	if !want {
 		bar.PassThrough()
@@ -2281,25 +2298,23 @@ func (a *app) liveCellBar(c *ui.Context, l *liveApp, slotIdx int, paneKey string
 			}
 		}
 		ui.Box(c).Grow(1)
-		if live && !inPip {
-			// 线路 is in the cell's top bar alone on the stage or made big.
-			if len(cell.plan.Lines) > 1 && vis > 1 && !isMax && !a.fullScreen() {
-				a.liveCellLineMenu(c, l, slotIdx, paneKey+"-hud")
-			}
-			if !narrow {
+		if live && !inPip && w >= 350 && len(cell.plan.Lines) > 1 && vis > 1 && !isMax && !a.fullScreen() {
+			a.liveCellLineMenu(c, l, slotIdx, paneKey+"-hud")
+		}
+		if live {
+			a.liveCellVolumeControl(c, l, slotIdx, paneKey)
+			if !narrow && !inPip {
 				fitLbl := onOff(cell.isCover(), "适应画面", "铺满去黑边")
 				if chip(c.Key(paneKey+"-fit"), onOff(cell.isCover(), "铺满", "适应"), cell.isCover()).Label(tl(fitLbl)).Tooltip(tl(fitLbl)).Clicked() {
 					l.focusedSlot = slotIdx
 					cell.videoFit = onOff(cell.isCover(), "contain", "cover")
 				}
 			}
-		}
-		if live {
-			if iconButton(c.Key(paneKey+"-pip"), iconPip, 15, onOff(inPip, vid.accent, white), onOff(inPip, "关闭小窗", "小窗 (P)")).Clicked() {
+			if w >= 260 && iconButton(c.Key(paneKey+"-pip"), iconPip, 15, onOff(inPip, vid.accent, white), onOff(inPip, "关闭小窗", "小窗 (P)")).Clicked() {
 				a.liveTogglePip(slotIdx)
 			}
 			theater := a.theater && !a.fullScreen()
-			if iconButton(c.Key(paneKey+"-theater"), onOff(theater, iconUnfill, iconFillWindow), 15, white, onOff(theater, "退出网页全屏 (Y)", "网页全屏 (Y)")).Clicked() {
+			if w >= 295 && iconButton(c.Key(paneKey+"-theater"), onOff(theater, iconUnfill, iconFillWindow), 15, white, onOff(theater, "退出网页全屏 (Y)", "网页全屏 (Y)")).Clicked() {
 				l.focusedSlot = slotIdx
 				if a.fullScreen() && a.win == nil {
 					a.winFS = false
@@ -2390,7 +2405,7 @@ func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 	if len(cell.plan.Lines) > 1 {
 		m.Submenu(tl("线路"), func(m *ui.Menu) {
 			for _, ln := range cell.plan.Lines {
-				if m.Item(rawStr(ln.Label)).Radio(ln.Active && cell.fallbackStage == 0).Chosen() {
+				if m.Item(rawStr(ln.Label)).Radio(cell.lineActive(ln)).Chosen() {
 					cell.lineID = ln.ID
 					a.liveLoadCellStream(slotIdx, true)
 				}
@@ -2568,9 +2583,10 @@ func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey s
 		panel.Children(func() {
 			for _, ln := range cell.plan.Lines {
 				opt := ln
+				opt.Active = cell.lineActive(ln)
 				item := ui.ButtonBase(c.Key(paneKey + "-ln:" + opt.ID)).Row().Height(28).PaddingX(8).Gap(6).Radius(6).
 					AlignItems(ui.Center).FocusRing(false).Label(rawStr(opt.Label))
-				if opt.Active && cell.fallbackStage == 0 {
+				if opt.Active {
 					item.Background(pal.accent.Alpha(0.14))
 				} else if item.Hovered() {
 					item.Background(pal.popoverHover)
@@ -2578,7 +2594,7 @@ func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey s
 				item.Children(func() {
 					rawText(c, opt.Label).FontSize(12).FontWeight(onOff(opt.Active, 700, 500)).
 						TextColor(onOff(opt.Active, pal.accent, pal.text)).Grow(1).SingleLine()
-					if opt.Active && cell.fallbackStage == 0 {
+					if opt.Active {
 						ui.Icon(c, iconCheck).Size(12, 12).TextColor(pal.accent)
 					}
 				})
@@ -2595,93 +2611,37 @@ func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, slotIdx int, paneKey s
 	}
 }
 
-func (a *app) liveCellVolumeControl(c *ui.Context, l *liveApp, slotIdx int, paneKey string, effMuted, showPct bool) {
+func (a *app) liveCellVolumeControl(c *ui.Context, l *liveApp, slotIdx int, paneKey string) {
 	cell := &l.cells[slotIdx]
-	muteLbl := onOff(effMuted, "取消静音", "静音")
-	btn := ui.ButtonBase(c.Key(paneKey+"-mute")).Size(22, 22).Radius(5).Center().FocusRing(false).
-		Label(tl(muteLbl)).Tooltip(tl(muteLbl + " (M)"))
-	if btn.Hovered() {
-		btn.Background(pal.hover)
-	}
-	btn.Children(func() {
-		ui.Icon(c, onOff(effMuted, iconMuted, iconVolume)).Size(13, 13).
-			TextColor(onOff(effMuted, pal.muted, pal.accent))
-	})
-	if btn.Clicked() {
+	silent := a.liveEffectiveCellMuted(l, slotIdx) || cell.volume == 0
+	b := iconButton(c.Key(paneKey+"-mute"), onOff(silent, iconMuted, iconVolume), 17, white, onOff(silent, "取消静音", "静音"))
+	if b.Clicked() {
 		l.focusedSlot = slotIdx
 		a.liveToggleCellMute(slotIdx)
 	}
-
-	if !showPct {
-		return
+	open := volumeHovered(b, cell.volumeRect, cell.volumeHeld)
+	if open {
+		cell.menuOpen = "volume"
+	} else {
+		cell.volumeRect, cell.volumeHeld = ui.Rect{}, false
 	}
-	volBtn := ui.ButtonBase(c.Key(paneKey + "-vol-pop")).Height(20).PaddingX(4).Radius(4).Center().
-		FocusRing(false).Label(tl("调节本窗音量"))
-	pct := int(math.Round(cell.volume * 100))
-	if effMuted {
-		pct = 0
-	}
-	volBtn.Children(func() {
-		tc := pal.faint
-		if pct > 100 && !effMuted {
-			tc = pal.accent
+	barMenuRect(c, paneKey+"-vmenu", b, &open, 48, func() {
+		v := onOff(silent, 0, cell.volume)
+		ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(v*100)))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
+		if volumeSlider(c.Key(paneKey+"-vslider"), &v, liveMaxVolume, 0.05, "画面音量", &cell.volumeHeld) {
+			l.focusedSlot = slotIdx
+			a.liveSetCellVolume(l, slotIdx, v)
 		}
-		ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(10).TextColor(tc).SingleLine()
-	})
-	if volBtn.Clicked() {
-		l.focusedSlot = slotIdx
-		cell.menuOpen = onOff(cell.menuOpen == "volume", "", "volume")
-	}
-	open := cell.menuOpen == "volume"
-	ui.PopoverBase(c.Key(paneKey+"-vmenu"), volBtn, &open, func(panel ui.Element) {
-		panel.AttachTo(volBtn, ui.AnchorBottomRight, ui.AnchorTopRight).Margin(4, 0, 0, 0).Padding(10, 12).
-			Width(204).Radius(10).Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 24, -6, pal.cardShadow)
-		panel.Children(func() {
-			ui.Column(c).Gap(6).FillWidth().Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).FillWidth().Children(func() {
-					ui.Text(c, tl("画面音量")).FontSize(11.5).TextColor(pal.muted).SingleLine()
-					ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(11.5).FontWeight(600).
-						TextColor(onOff(pct > 100 && !effMuted, pal.accent, pal.strong)).Grow(1).SingleLine()
-					if pct != 100 {
-						rst := ui.ButtonBase(c.Key(paneKey + "-vreset")).Height(20).PaddingX(6).Radius(5).Center().
-							FocusRing(false).Label(tl("重置为 100%"))
-						rst.Background(onOff(rst.Hovered(), pal.hover, pal.pillBg)).Border(1, pal.hairline)
-						rst.Children(func() {
-							ui.Text(c, "100%").FontSize(10.5).TextColor(pal.text).SingleLine()
-						})
-						if rst.Clicked() {
-							cell.volume = 1.0
-							cell.muted = false
-							l.globalMuted = false
-							if l.soloSlot >= 0 && l.soloSlot != slotIdx {
-								l.soloSlot = -1
-							}
-							a.liveApplyVolume()
-						}
-					}
-				})
-				vol := max(0, min(liveMaxVolume, cell.volume))
-				if ui.Slider(c.Key(paneKey+"-vslider"), &vol, 0, liveMaxVolume).Step(0.05).FillWidth().Label(tl("画面音量")).Changed() {
-					cell.volume = vol
-					if vol > 0 && cell.muted {
-						cell.muted = false
-						if l.soloSlot >= 0 && l.soloSlot != slotIdx {
-							l.soloSlot = -1
-						}
-					}
-					if vol > 0 {
-						l.globalMuted = false
-					}
-					a.liveApplyVolume()
-				}
-				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Children(func() {
-					ui.Text(c, "0%").FontSize(10).TextColor(pal.faint).SingleLine()
-					ui.Text(c, "100%").FontSize(10).TextColor(pal.faint).SingleLine()
-					ui.Text(c, "300%").FontSize(10).TextColor(pal.faint).SingleLine()
-				})
-			})
-		})
-	})
+		reset := ui.ButtonBase(c.Key(paneKey + "-vreset")).Height(24).FillWidth().Center().Radius(5).FocusRing(false).Label(tl("重置为 100%"))
+		if reset.Hovered() {
+			reset.Background(vid.press)
+		}
+		reset.Children(func() { ui.Text(c, "100%").FontSize(11).TextColor(vid.text).SingleLine() })
+		if reset.Clicked() {
+			l.focusedSlot = slotIdx
+			a.liveSetCellVolume(l, slotIdx, 1)
+		}
+	}, &cell.volumeRect)
 	if !open && cell.menuOpen == "volume" {
 		cell.menuOpen = ""
 	}

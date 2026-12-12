@@ -236,7 +236,11 @@ func (a *app) biliLoadDynamic(reset bool) {
 				d.seen = map[string]bool{}
 			}
 			for _, v := range pg.Items {
-				if id := biliFirstNonEmpty(v.BVID, v.Link); id != "" {
+				id := biliFirstNonEmpty(v.BVID, v.Link)
+				if v.EPID > 0 {
+					id = fmt.Sprintf("ep%d", v.EPID)
+				}
+				if id != "" {
 					if d.seen[id] {
 						continue
 					}
@@ -746,6 +750,7 @@ func (a *app) biliMineHistoryBody(c *ui.Context, b *biliApp, h *biliHistoryState
 		it := h.items[row*cols]
 		return fmt.Sprintf("%d:%s:%s:%d", cols, it.Business, it.Video.BVID, it.EPID)
 	}
+	a.registerBackToTopList(&h.list)
 	ui.List(c.Key("bili-hist-list"), &h.list, nRows+1, func(row int) {
 		if row >= nRows-2 && h.hasMore && !h.loading && h.err == "" {
 			a.biliLoadHistory(false)
@@ -923,6 +928,7 @@ func (a *app) biliMineWatchLaterBody(c *ui.Context, b *biliApp, m *biliMineState
 		}
 		return fmt.Sprintf("%d:%s", cols, m.watchLater[row*cols].BVID)
 	}
+	a.registerBackToTopList(&m.watchLaterList)
 	ui.List(c.Key("bili-wl-list"), &m.watchLaterList, nRows+1, func(row int) {
 		if row == nRows {
 			ui.Column(c.Key("bwl-foot")).Padding(16, inset, 32, inset).AlignItems(ui.Center).Children(func() {

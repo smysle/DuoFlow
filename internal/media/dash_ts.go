@@ -44,6 +44,10 @@ type tsSample struct {
 // samples into a single-program ISO/IEC 13818-1 MPEG-TS byte slice suitable for
 // native HLS playback on Windows Media Foundation and macOS AVFoundation.
 func muxDASHSegmentToTS(videoMeta *InitTrackMeta, videoSamples []fMP4Sample, audioMeta *InitTrackMeta, audioSamples []fMP4Sample) ([]byte, error) {
+	return new(tsMuxer).muxSegment(videoMeta, videoSamples, audioMeta, audioSamples)
+}
+
+func (m *tsMuxer) muxSegment(videoMeta *InitTrackMeta, videoSamples []fMP4Sample, audioMeta *InitTrackMeta, audioSamples []fMP4Sample) ([]byte, error) {
 	var videoStreamType byte
 	if videoMeta != nil {
 	switch videoMeta.Codec {
@@ -133,9 +137,7 @@ func muxDASHSegmentToTS(videoMeta *InitTrackMeta, videoSamples []fMP4Sample, aud
 	for _, a := range aItems {
 		estBytes += len(a.payload) + 32
 	}
-	m := &tsMuxer{
-		buf: make([]byte, 0, estBytes+4096),
-	}
+	m.buf = make([]byte, 0, estBytes+4096)
 	m.writePAT()
 	var audioStreamType byte
 	if hasAudio {

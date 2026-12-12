@@ -22,6 +22,20 @@ import (
 	"github.com/coder/websocket"
 )
 
+func TestWindowsLiveKeepsAlternativeFormats(t *testing.T) {
+	var payload biliPlayInfoPayload
+	if err := json.Unmarshal([]byte(`{"live_status":1,"playurl_info":{"playurl":{"stream":[
+		{"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[{"codec_name":"avc","current_qn":400,"base_url":"/a.m3u8","url_info":[{"host":"https://a"},{"host":"https://b"}]}]}]},
+		{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","current_qn":400,"base_url":"/a.flv","url_info":[{"host":"https://c"}]}]}]}
+	]}}}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	p, err := parseBiliLivePlay(1, "windows", payload)
+	if err != nil || strings.Join(p.urls, " ") != "https://a/a.m3u8 https://c/a.flv https://b/a.m3u8" {
+		t.Fatalf("Windows live alternatives = %v, %v", p.urls, err)
+	}
+}
+
 func TestLivePlayURLSilentDowngradeRetryAndCDNScoring(t *testing.T) {
 	var (
 		mu          sync.Mutex

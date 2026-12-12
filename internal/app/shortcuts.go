@@ -941,6 +941,11 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 	}
 	forward := func() {
 		if !c.ShortcutRepeated() && !a.fwd.held {
+			if a.mode == modeBili && a.bili.player != nil && a.bili.player.paused {
+				seek(5 * time.Second)
+				a.indicate("快进", "+5秒")
+				return
+			}
 			a.fwd.held = true
 			a.fwd.downAt = c.Now()
 			c.After(boostHoldDelay)

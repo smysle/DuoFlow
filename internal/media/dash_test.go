@@ -1143,6 +1143,16 @@ func TestDASHSplitServesPictureAndSoundApart(t *testing.T) {
 		if pids := pidsWithPayload(ts); pids[tsPIDVideo] {
 			t.Fatalf("audio.ts?from=%d carries video", from)
 		}
+		// One audio.ts response is a continuous transport stream across DASH boundaries.
+		next := map[uint16]byte{}
+		for pkt := range slices.Chunk(ts, tsPacketSize) {
+			pid := binary.BigEndian.Uint16(pkt[1:3]) & 0x1fff
+			cc := pkt[3] & 15
+			if want, seen := next[pid]; seen && cc != want {
+				t.Errorf("audio.ts PID %d continuity counter %d, want %d", pid, cc, want)
+			}
+			next[pid] = (cc + 1) & 15
+		}
 		pts, frames := audioTSFrames(t, ts)
 		if wantPTS := tsBasePTS90k + int64(at*90000/time.Second); pts != wantPTS {
 			t.Fatalf("audio.ts?from=%d begins at PTS %d, want %d (%v)", from, pts, wantPTS, at)

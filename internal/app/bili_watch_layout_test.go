@@ -456,6 +456,26 @@ func TestBiliPipLeavesWithThePlayer(t *testing.T) {
 	}
 }
 
+func TestBiliLiveTriesNextURLAfterAsyncFailure(t *testing.T) {
+	svc := &stubBiliService{livePlayURLFn: func(context.Context, int64, int) (bili.LivePlayback, error) {
+		return bili.LivePlayback{RoomID: 7, LiveStatus: 1, URLs: []string{"https://a/live.m3u8", "https://b/live.flv"}}, nil
+	}}
+	a, tt, opened := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+	a.biliOpenLive(bili.LiveRoom{RoomID: 7, Title: "音乐直播"})
+	lp := a.bili.live
+	waitUntil(t, a, tt, "first line opened", func() bool { return lp.pl.vp != nil })
+	opened.at(0).setErr(fmt.Errorf("decoder rejected stream"))
+	tt.Frame()
+	if !lp.loading && lp.pl.stream == 0 {
+		t.Fatal("stayed on failed line")
+	}
+	waitUntil(t, a, tt, "second line playing", func() bool { return lp.pl.vp != nil && lp.pl.vp.Playing() })
+	if lp.pl.stream != 1 || opened.at(1).url != "https://b/live.flv" {
+		t.Fatalf("wrong fallback line %d", lp.pl.stream)
+	}
+}
+
 // #297: a live room plays in 小窗 too, with its bullet comments and no
 // progress or episodes; leaving the room closes it.
 func TestBiliLivePip(t *testing.T) {

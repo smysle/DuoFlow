@@ -324,6 +324,14 @@ type ExternalPlayer struct {
 	// mpv's --vf=d3d11vpp=scale=2:scaling-mode=nvidia. A macOS .app opened
 	// with `open -a` takes none.
 	Args []string `json:"args,omitempty"`
+	// Only set for a single mpv launch with an episode queue.
+	MPVPlaylist *MPVPlaylist `json:"-"`
+}
+
+type MPVPlaylist struct {
+	Before, After string
+	Index         int
+	StartSec      int
 }
 
 // SkipRule stores per-title intro/outro skip durations in seconds.

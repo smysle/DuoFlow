@@ -47,6 +47,10 @@ const (
 	fqSpineLine             = "line"
 	fqSpineNone             = "none"
 	fqDefaultSpineStyle     = fqSpineCrease
+	fqTapTurnOff            = "off"
+	fqTapTurnLR             = "lr"
+	fqTapTurnLCR            = "lcr"
+	fqDefaultTapTurn        = fqTapTurnOff
 	fqCommentsLayoutModal   = "modal"
 	fqCommentsLayoutDocked  = "docked"
 	fqDefaultCommentsLayout = fqCommentsLayoutModal
@@ -71,6 +75,12 @@ var fqSpineStyles = []struct{ value, label string }{
 	{fqSpineCrease, "书脊"},
 	{fqSpineLine, "细线"},
 	{fqSpineNone, "无界"},
+}
+
+var fqTapTurnModes = []struct{ value, label string }{
+	{fqTapTurnOff, "关闭"},
+	{fqTapTurnLR, "左右"},
+	{fqTapTurnLCR, "左中右"},
 }
 
 var fqCachePresetsMB = []int{0, 50, 100, 200, 500, 1024, 2048}
@@ -133,6 +143,19 @@ func normalizeFQSpineStyle(s string) string {
 	}
 }
 
+func normalizeFQTapTurn(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case fqTapTurnLR:
+		return fqTapTurnLR
+	case fqTapTurnLCR:
+		return fqTapTurnLCR
+	case fqTapTurnOff:
+		return fqTapTurnOff
+	default:
+		return fqDefaultTapTurn
+	}
+}
+
 func normalizeFQCommentsLayout(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case fqCommentsLayoutDocked:
@@ -168,6 +191,22 @@ func (a *app) fqSetSpineStyle(style string) {
 		return
 	}
 	a.fqSpineStyle = norm
+	a.saveSettings()
+}
+
+func (a *app) fqTapTurnValue() string {
+	return normalizeFQTapTurn(a.fqTapTurn)
+}
+
+func (a *app) fqSetTapTurn(mode string) {
+	norm := normalizeFQTapTurn(mode)
+	if a.fq != nil && norm != fqTapTurnLCR {
+		a.fq.reader.chromeHidden = false
+	}
+	if a.fqTapTurnValue() == norm {
+		return
+	}
+	a.fqTapTurn = norm
 	a.saveSettings()
 }
 
@@ -1025,6 +1064,8 @@ func (a *app) fqPop() {
 		a.fqAutoReadStop()
 		a.fqTTSStop()
 		a.fqReaderCheckpoint()
+		f.reader.chromeHidden = false
+		f.reader.pagedGesture = fqPagedGesture{}
 	}
 	f.stack = f.stack[:len(f.stack)-1]
 	f.reloadLocal()

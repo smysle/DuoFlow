@@ -511,6 +511,7 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 		}
 		return row
 	}
+	a.registerBackToTopList(&h.resList)
 	ui.List(c.Key(fmt.Sprintf("hg-res-list:%d", h.resFilter)), &h.resList, len(groups), func(row int) {
 		g := groups[row]
 		if g.MultiSeason() {
