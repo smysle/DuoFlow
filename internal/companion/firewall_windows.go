@@ -14,35 +14,30 @@ import (
 	"unicode/utf16"
 )
 
-// firewallRule is the inbound rule that lets TVs reach this program: on
-// any network profile, as Windows 11 takes a new network for a public
-// one, but only from the local subnet (#336). Windows asks about a
-// program the first time it listens only if no rule names it, and the
-// rule it then adds covers private networks alone; a dismissed prompt
-// leaves block rules, which win over any allow rule.
-const firewallRule = "MyDouyin 客厅伴侣"
-
-// FirewallAllowed reports whether Windows Firewall lets TVs reach this
-// program: firewallRule is there, and no inbound block rule names it.
-// It needs no administrator rights.
+// FirewallAllowed checks the private-network rule and any overriding inbound
+// block left by a dismissed Windows Firewall prompt. It needs no elevation.
 func FirewallAllowed(ctx context.Context) (bool, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return false, err
 	}
-	out, err := runPowerShell(ctx, fmt.Sprintf(`$exe = %s
-$rule = %s
-$rules = @(Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' })
-if ($rules | Where-Object { $_.Action -eq 'Block' }) { 'blocked' }
-elseif ($rules | Where-Object { $_.Action -eq 'Allow' -and ($_.DisplayName -eq $rule -or $_.Profile -eq 'Any') }) { 'allowed' }
-else { 'missing' }`, psUTF8(exe), psUTF8(firewallRule)))
+	script, err := firewallScript(exe, false)
 	if err != nil {
 		return false, err
 	}
-	switch out {
-	case "allowed":
-		return true, nil
-	case "blocked", "missing":
+	out, err := runPowerShell(ctx, script)
+	if err != nil {
+		return false, err
+	}
+	if out == "blocked" {
+		return false, nil
+	}
+	if scopes, ok := strings.CutPrefix(out, "scopes="); ok {
+		for scope := range strings.SplitSeq(scopes, ";") {
+			if firewallScopeOK(scope) {
+				return true, nil
+			}
+		}
 		return false, nil
 	}
 	return false, fmt.Errorf("companion: firewall check: %s", out)
@@ -59,15 +54,10 @@ func AllowFirewall(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	admin := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-try {
-  $exe = %s
-  $rule = %s
-  Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule
-  Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-  New-NetFirewallRule -DisplayName $rule -Direction Inbound -Action Allow -Program $exe -Profile Any -RemoteAddress LocalSubnet | Out-Null
-  exit 0
-} catch { exit 1 }`, psUTF8(exe), psUTF8(firewallRule))
+	admin, err := firewallScript(exe, true)
+	if err != nil {
+		return err
+	}
 	out, err := runPowerShell(ctx, fmt.Sprintf(`try {
   $ps = %s
   $p = Start-Process -FilePath $ps -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','%s'
@@ -108,12 +98,6 @@ func runPowerShell(ctx context.Context, script string) (string, error) {
 		return "", fmt.Errorf("companion: PowerShell: %w", err)
 	}
 	return "", errors.New("companion: PowerShell printed nothing")
-}
-
-// psUTF8 decodes s from base64 inside PowerShell so Unicode smart quotes or
-// unusual executable path characters cannot break literal quoting.
-func psUTF8(s string) string {
-	return "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString([]byte(s)) + "'))"
 }
 
 func encodePowerShell(script string) string {

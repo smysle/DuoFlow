@@ -32,7 +32,6 @@ type web struct {
 	a        *app
 	v        *mygo.WebView
 	signOnly bool // loaded signPage rather than a full Douyin page
-	verified bool // the current document passed interactive verification
 	layout   bool // laid out under the app, for a script that finds things by their place
 	idle     *time.Timer
 	idleGen  int
@@ -101,7 +100,7 @@ func (w *web) open(url string) error {
 	defer w.touch()
 	if w.v != nil {
 		if url != "" {
-			w.signOnly, w.verified = false, false
+			w.signOnly = false
 			return w.v.Page().LoadURL(url)
 		}
 		return nil
@@ -140,7 +139,8 @@ func (w *web) expire(gen int) {
 	if gen != w.idleGen || w.v == nil {
 		return
 	}
-	if !w.warmIdle() {
+	// While the comments show, logged in, their replies and likes go through the page (warm).
+	if w.busy > 0 || w.a.loginOpen || w.layout || w.a.sheet != nil && w.a.signedIn {
 		w.touch()
 		return
 	}
@@ -167,7 +167,7 @@ func (w *web) destroy() {
 		w.v.Destroy()
 		w.v = nil
 	}
-	w.signOnly, w.verified = false, false
+	w.signOnly = false
 	w.touch()
 }
 
@@ -301,20 +301,12 @@ func (w *web) Eval(ctx context.Context, js string) ([]byte, error) {
 	return []byte(s), err
 }
 
-// EvalVerified never opens a page. The verified document may have expired
-// while the request was waiting for another operation to finish.
-func (w *web) EvalVerified(ctx context.Context, js string) ([]byte, error) {
-	return w.evalFullPageNow(ctx, js, true)
-}
-
-func (w *web) evalFullPageNow(ctx context.Context, js string, verifiedOnly bool) ([]byte, error) {
+func (w *web) evalFullPageNow(ctx context.Context, js string) ([]byte, error) {
 	defer w.use()()
 	var p *mygo.Page
 	var err error
 	w.a.call(func() {
 		switch {
-		case verifiedOnly && (!w.verified || w.v == nil || w.signOnly):
-			err = dy.ErrVerify
 		case w.v == nil:
 			err = errors.New("抖音页面没打开")
 		case w.signOnly:
@@ -709,7 +701,7 @@ func (a *app) pollLogin(gen int) {
 			if inVerify {
 				js = "window.__mdNoTabClick = true;\n" + dy.LoginStateJS
 			}
-			if b, err := a.web.evalFullPageNow(ctx, js, false); err == nil {
+			if b, err := a.web.evalFullPageNow(ctx, js); err == nil {
 				json.Unmarshal(b, &st)
 			}
 			cancel()
@@ -799,7 +791,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 			confirmed = false
 		}
 		stateCtx, cancel := context.WithTimeout(ctx, time.Second)
-		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS, false)
+		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS)
 		cancel()
 		if string(state) == `"shown"` || string(state) == `"hidden"` {
 			break
@@ -962,6 +954,12 @@ func (a *app) verify(path string, retry func()) {
 // an active verification panel) so callers can pause automatic retries until
 // retry or onCancel runs (#421).
 func (a *app) verifyFor(key any, path string, retry, onCancel func()) bool {
+	return a.verifyPanel(key, retry, onCancel, func(ctx context.Context, gen int) bool {
+		return a.passVerification(ctx, gen, path)
+	})
+}
+
+func (a *app) verifyPanel(key any, retry, onCancel func(), verify func(context.Context, int) bool) bool {
 	if a.loginOpen {
 		if a.login.verify && a.login.stop != nil { // one verification open already: runs this too once passed
 			if key != nil && slices.ContainsFunc(a.login.retry, func(r verifyRetry) bool { return r.key == key }) {
@@ -992,10 +990,13 @@ func (a *app) verifyFor(key any, path string, retry, onCancel func()) bool {
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
-		passed := a.passVerification(ctx, gen, path)
+		passed := verify(ctx, gen)
 		if passed && a.c != nil {
 			a.c.SyncCookies()
 			_ = a.c.RefreshGuard()
+			// Keep replies routed through the just-verified page during cooldown:
+			// Douyin continues holding back direct Go requests right after page verification.
+			a.c.KeepReplyPage()
 		}
 		a.post(func() {
 			if a.loginGen != gen { // closed already
@@ -1005,10 +1006,6 @@ func (a *app) verifyFor(key any, path string, retry, onCancel func()) bool {
 			a.loginOpen, a.web.layout, a.login = false, false, login{}
 			a.loginGen++
 			if passed {
-				a.web.verified = true
-				if a.c != nil {
-					a.c.KeepReplyPage()
-				}
 				a.web.touch()
 				for _, r := range retries {
 					if r.run != nil {

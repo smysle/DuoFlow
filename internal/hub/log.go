@@ -3,6 +3,7 @@ package hub
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -87,7 +88,13 @@ func OpenLog(path string) (*Log, error) {
 	}
 	var f logFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, err
+		// Keep the original path so the next record starts a clean history.
+		if moveErr := os.Rename(path, path+".corrupt"); moveErr != nil {
+			log.Printf("douyin: hub history: %v; could not save damaged file: %v", err, moveErr)
+		} else {
+			log.Printf("douyin: hub history: %v; saved damaged file as %s.corrupt", err, path)
+		}
+		return l, nil
 	}
 	for _, it := range f.Watched {
 		if it.ID == "" {

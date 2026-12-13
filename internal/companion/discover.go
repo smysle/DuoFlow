@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ type responder struct {
 func startResponder(peer func() Peer) *responder {
 	r := &responder{peer: peer}
 	mdnsBound := 0
-	for _, ifc := range multicastInterfaces() {
+	for _, ifc := range multicastInterfaces(LocalInterfaces()) {
 		ifc := ifc
 		if c, err := net.ListenMulticastUDP("udp4", &ifc, mdnsGroup); err == nil {
 			r.conns = append(r.conns, c)
@@ -62,31 +63,11 @@ func startResponder(peer func() Peer) *responder {
 	return r
 }
 
-func multicastInterfaces() []net.Interface {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
+func multicastInterfaces(ifs []LANInterface) []net.Interface {
 	var out []net.Interface
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagMulticast == 0 || ifc.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := n.IP.To4()
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-				continue
-			}
-			out = append(out, ifc)
-			break
+		if ifc.Flags&net.FlagMulticast != 0 && ifc.Index > 0 {
+			out = append(out, ifc.Interface)
 		}
 	}
 	return out
@@ -227,7 +208,8 @@ func parseMDNS(b []byte, from *net.UDPAddr) (Peer, bool) {
 // probe, falling back to a private /24 unicast sweep when multicast and
 // broadcast get no reply (such as 5 GHz Wi-Fi routers isolating L2 broadcasts).
 func Discover(ctx context.Context, wait time.Duration) ([]Peer, error) {
-	return discoverWith(ctx, wait, DiscoveryPort, broadcastAddrs(), lanUnicastTargets, true)
+	ifs := LocalInterfaces()
+	return discoverWith(ctx, wait, DiscoveryPort, broadcastAddrs(ifs), func() []net.IP { return lanUnicastTargets(ifs) }, true)
 }
 
 func discoverWith(ctx context.Context, wait time.Duration, probePort int, bcasts []net.IP, unicastTargets func() []net.IP, sendMDNS bool) ([]Peer, error) {
@@ -369,14 +351,18 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
-	_, _ = c.WriteToUDP([]byte(probeMessage), target)
+	if _, err := c.WriteToUDP([]byte(probeMessage), target); err != nil {
+		return Peer{}, err
+	}
 	lastSent := time.Now()
 	buf := make([]byte, 2048)
 
 	for time.Now().Before(deadline) && ctx.Err() == nil {
 		now := time.Now()
 		if now.Sub(lastSent) >= 400*time.Millisecond {
-			_, _ = c.WriteToUDP([]byte(probeMessage), target)
+			if _, err := c.WriteToUDP([]byte(probeMessage), target); err != nil {
+				return Peer{}, err
+			}
 			lastSent = now
 		}
 		step := now.Add(200 * time.Millisecond)
@@ -386,7 +372,10 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 		_ = c.SetReadDeadline(step)
 		n, from, err := c.ReadFromUDP(buf)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue
+			}
+			return Peer{}, err
 		}
 		if from == nil || (!from.IP.Equal(ip4) && !(ip4.IsLoopback() && from.IP.IsLoopback())) {
 			continue
@@ -418,25 +407,10 @@ type LANAddr struct {
 // interfaces before virtual/container/bridge interfaces and common home LAN
 // ranges (192.168.x.x) first within each group.
 func LocalLANAddrDetails() []LANAddr {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	var entries []LANAddr
-	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagPointToPoint != 0 {
-			continue
-		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
+	for _, ifc := range LocalInterfaces() {
 		virt := isVirtualInterfaceName(ifc.Name)
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
+		for _, n := range ifc.IPv4 {
 			if ip4 := n.IP.To4(); isLANIPv4(ip4) {
 				entries = append(entries, LANAddr{
 					Addr:      ip4.String(),
@@ -638,25 +612,10 @@ func rankLANIPs(ips []net.IP) []string {
 	return out
 }
 
-func lanUnicastTargets() []net.IP {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
+func lanUnicastTargets(ifs []LANInterface) []net.IP {
 	var nets []*net.IPNet
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagPointToPoint != 0 {
-			continue
-		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok {
-				nets = append(nets, n)
-			}
-		}
+		nets = append(nets, ifc.IPv4...)
 	}
 	return subnetUnicastTargets(nets, maxUnicastSubnets)
 }
@@ -731,17 +690,14 @@ func subnetUnicastTargets(nets []*net.IPNet, maxSubnets int) []net.IP {
 
 // broadcastAddrs is the limited broadcast and each IPv4 interface's
 // directed broadcast.
-func broadcastAddrs() []net.IP {
+func broadcastAddrs(ifs []LANInterface) []net.IP {
 	out := []net.IP{net.IPv4bcast}
-	ifs, _ := net.Interfaces()
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagBroadcast == 0 {
+		if ifc.Flags&net.FlagBroadcast == 0 {
 			continue
 		}
-		addrs, _ := ifc.Addrs()
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok || n.IP.To4() == nil || n.IP.IsLoopback() {
+		for _, n := range ifc.IPv4 {
+			if !n.IP.IsGlobalUnicast() {
 				continue
 			}
 			ip, mask := n.IP.To4(), n.Mask

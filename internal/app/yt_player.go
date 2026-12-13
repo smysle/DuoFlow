@@ -28,6 +28,7 @@ const (
 	ytDrawerTabComments  = 0
 	ytDrawerTabChapters  = 1
 	ytDrawerTabRelated   = 2
+	ytDrawerTabPlaylist  = 3
 	ytHoverPrefetchDelay = 180 * time.Millisecond
 	ytPrefetchTTL        = 60 * time.Second
 	ytPrefetchMaxEntries = 4
@@ -348,6 +349,9 @@ type ytPlayer struct {
 	// Comments & related
 	comments    *ytCommentFeed
 	relatedList ui.ListState
+	playlist    yt.Playlist
+	queueList   ui.ListState
+	played      map[string]bool // videos in this chain of related recommendations
 	chapList    ui.ListState
 
 	// Local hub timeline reporting (throttled on per-frame ticks)
@@ -431,9 +435,7 @@ func (yp *ytPlayer) at() time.Duration {
 			}
 			return yp.resolveLivePos(yp.pl.live.Position(), yp.pl.live.Seeking())
 		} else if cp, ok := yp.pl.vp.(hgClockPlayer); ok {
-			if pos := cp.Position(); pos > 0 {
-				return pos
-			}
+			return yp.resolveLivePos(cp.Position(), cp.Seeking())
 		}
 	}
 	return yp.resume
@@ -604,19 +606,92 @@ func (a *app) ytCheckpointAt(pos time.Duration, force bool) {
 	})
 }
 
+func (yp *ytPlayer) ended(at, dur time.Duration) bool {
+	if yp.isLive() || yp.seeking || yp.dragging {
+		return false
+	}
+	if errors.Is(yp.pl.vp.Err(), io.EOF) {
+		return true
+	}
+	if yp.pl.live != nil {
+		if reporter, ok := any(yp.pl.live).(hgEndReporter); ok && reporter.Ended() {
+			return true
+		}
+	}
+	if sp, ok := yp.pl.vp.(*streamPlayer); ok && sp.engine != nil && sp.engine.Ended() {
+		return true
+	}
+	return dur > 0 && at >= dur-500*time.Millisecond
+}
+
+func (yp *ytPlayer) trackIndex() int {
+	return slices.IndexFunc(yp.playlist.Items, func(v yt.Video) bool { return v.ID == yp.video.ID })
+}
+
+func (yp *ytPlayer) mergePlaylist(list yt.Playlist) {
+	if len(list.Items) == 0 {
+		return
+	}
+	first := len(yp.playlist.Items) == 0
+	yp.playlist.Title = ytFirstNonEmpty(list.Title, yp.playlist.Title)
+	seen := make(map[string]bool, len(yp.playlist.Items))
+	for _, v := range yp.playlist.Items {
+		seen[v.ID] = true
+	}
+	// A radio refresh can start at the current track. Keep previous tracks
+	// available for back navigation and append only new suggestions.
+	for _, v := range list.Items {
+		if !seen[v.ID] {
+			seen[v.ID] = true
+			v.PlaylistID = yp.video.PlaylistID
+			yp.playlist.Items = append(yp.playlist.Items, v)
+		}
+	}
+	if first && yp.drawerTab == ytDrawerTabRelated {
+		yp.drawerTab = ytDrawerTabPlaylist
+		if i := yp.trackIndex(); i > 0 {
+			yp.queueList.ScrollTo(i, ui.Center)
+		}
+	}
+}
+
+func (a *app) ytAutoAdvance(yp *ytPlayer) bool {
+	if !a.autoNext || a.yt == nil || a.yt.player != yp {
+		return false
+	}
+	items := yp.detail.Related
+	if yp.video.PlaylistID != "" {
+		i := yp.trackIndex()
+		if i < 0 {
+			return false
+		}
+		items = yp.playlist.Items[i+1:]
+	}
+	for _, v := range items {
+		if v.ID != "" && !v.IsLive && v.PlaylistID == yp.video.PlaylistID && !yp.played[v.ID] {
+			a.ytStartVideo(v, 0, yp)
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) ytUpdatePlayback(yp *ytPlayer, at, dur time.Duration) {
 	if yp == nil || yp.pl.vp == nil || yp.paused {
 		return
 	}
 	yp.lastAt = at
 	yp.resume = at
-	if !yp.isLive() && dur > 0 && !yp.seeking && (at >= dur-500*time.Millisecond || errors.Is(yp.pl.vp.Err(), io.EOF)) {
+	if yp.ended(at, dur) {
 		yp.finished = true
 		yp.paused = true
-		yp.lastAt = dur
-		yp.resume = dur
+		if dur > 0 {
+			yp.lastAt, yp.resume = dur, dur
+		}
 		yp.pauseMedia()
-		a.ytCheckpointAt(dur, true)
+		if !a.ytAutoAdvance(yp) {
+			a.ytCheckpointAt(yp.resume, true)
+		}
 		return
 	}
 	a.ytCheckpointAt(at, false)
@@ -660,6 +735,10 @@ func (a *app) ytOpenVideo(v yt.Video) {
 
 // ytOpenVideoAt opens v at resume, as the hub's history does.
 func (a *app) ytOpenVideoAt(v yt.Video, resume time.Duration) {
+	a.ytStartVideo(v, resume, nil)
+}
+
+func (a *app) ytStartVideo(v yt.Video, resume time.Duration, from *ytPlayer) {
 	if strings.TrimSpace(v.ID) == "" {
 		return
 	}
@@ -669,7 +748,7 @@ func (a *app) ytOpenVideoAt(v yt.Video, resume time.Duration) {
 	}
 	a.ytStopPlayer()
 
-	if a.ytTheater && a.mode == modeYouTube && !a.theater && !a.fullScreen() { // 网页全屏 is the main pane's, not 分屏's side
+	if from == nil && a.ytTheater && a.mode == modeYouTube && !a.theater && !a.fullScreen() { // 网页全屏 is the main pane's, not 分屏's side
 		a.theater = true
 	}
 	yp := &ytPlayer{
@@ -680,6 +759,23 @@ func (a *app) ytOpenVideoAt(v yt.Video, resume time.Duration) {
 		activeSubIdx: -1,
 		subBilingual: true,
 		comments:     newYTCommentFeed(),
+	}
+	if from != nil {
+		yp.drawerInit, yp.drawerOpen, yp.drawerFull = from.drawerInit, from.drawerOpen, from.drawerFull
+		yp.played = from.played
+		if v.PlaylistID != "" {
+			yp.playlist = from.playlist
+			yp.drawerTab = ytDrawerTabPlaylist
+			yp.queueList.ScrollTo(yp.trackIndex(), ui.Center)
+		}
+	} else if v.PlaylistID != "" {
+		yp.playlist.Title = v.Title
+	}
+	if v.PlaylistID == "" {
+		if yp.played == nil {
+			yp.played = make(map[string]bool)
+		}
+		yp.played[v.ID] = true
 	}
 	p := &ytPage{
 		kind:  ytPagePlayer,
@@ -731,7 +827,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 	yp.resume = max(0, resume)
 
 	gen := yp.loadGen
-	videoID := yp.video.ID
+	videoID, playlistID := yp.video.ID, yp.video.PlaylistID
 	wantH := yp.wantHeight
 	wantAudio := yp.wantAudioTrackID
 	svc := y.svc
@@ -819,13 +915,19 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			}
 		})
 
-		if retrySession == nil && (ws.DetailPending || ws.AccountPending) {
-			needPage := ws.DetailPending
+		if (retrySession == nil && (ws.DetailPending || ws.AccountPending)) || playlistID != "" {
+			needPage := ws.DetailPending || playlistID != ""
 			needAccount := ws.AccountPending
 			chID := ws.Detail.ChannelID
 			go func() {
 				dctx, dcancel := context.WithTimeout(ctx, ytRequestTimeout)
-				det, derr := svc.WatchDetail(dctx, videoID, chID, needPage)
+				var det yt.VideoDetail
+				var derr error
+				if lists, ok := svc.(yt.PlaylistDetailer); ok && playlistID != "" {
+					det, derr = lists.WatchDetailInPlaylist(dctx, videoID, chID, playlistID)
+				} else {
+					det, derr = svc.WatchDetail(dctx, videoID, chID, needPage)
+				}
 				dcancel()
 				if derr != nil {
 					return
@@ -835,6 +937,12 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 						return
 					}
 					mergeYTWatchDetail(yp, det, needAccount)
+					if playlistID != "" {
+						yp.mergePlaylist(det.Playlist)
+					}
+					if yp.finished && a.ytAutoAdvance(yp) {
+						return
+					}
 					if yp.detail.CommentsToken != "" && yp.comments.token == "" {
 						yp.comments.token = yp.detail.CommentsToken
 						a.ytLoadComments(yp, true)
@@ -939,9 +1047,10 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			}
 			yp.loading = false
 			yp.adWait, yp.adWaitFrom = 0, time.Time{}
-			yp.cancel = nil
-			cancel()
+			// /next can outlive stream startup. releasePlayer cancels it on a track change.
 			if err != nil {
+				yp.cancel = nil
+				cancel()
 				pl.close()
 				if !a.ytRetrySDR(yp, selItag, resume, err) {
 					yp.errMsg = err.Error()
@@ -2161,17 +2270,23 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 			key, label string
 		}
 		var tabs []tabSpec
+		hasQueue := len(yp.playlist.Items) > 0
+		if hasQueue {
+			tabs = append(tabs, tabSpec{ytDrawerTabPlaylist, "list", "合辑"})
+		}
+		compact := hasQueue && len(yp.detail.Chapters) > 0
 		if n := len(yp.detail.Chapters); n > 0 {
-			tabs = append(tabs, tabSpec{ytDrawerTabChapters, "ch", fmt.Sprintf("章节 %d", n)})
+			label := onOff(compact, "章节", fmt.Sprintf("章节 %d", n))
+			tabs = append(tabs, tabSpec{ytDrawerTabChapters, "ch", label})
 		} else if yp.drawerTab == ytDrawerTabChapters {
 			yp.drawerTab = ytDrawerTabComments
 		}
 		cmLbl := "评论"
-		if yp.comments != nil && yp.comments.total != "" {
+		if !compact && yp.comments != nil && yp.comments.total != "" {
 			cmLbl = "评论 " + yp.comments.total
 		}
 		tabs = append(tabs, tabSpec{ytDrawerTabComments, "cm", cmLbl}, tabSpec{ytDrawerTabRelated, "rel", "相关推荐"})
-		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(18).AlignItems(ui.Center).Children(func() {
+		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(onOff[float32](hasQueue, 10, 18)).AlignItems(ui.Center).Children(func() {
 			for _, tb := range tabs {
 				if a.biliUnderlineTab(c, "yt-dtab:"+tb.key, tb.label, yp.drawerTab == tb.idx) {
 					yp.drawerTab = tb.idx
@@ -2183,34 +2298,63 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 		})
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 
+		if yp.drawerTab == ytDrawerTabPlaylist || yp.drawerTab == ytDrawerTabRelated {
+			ui.Row(c.Key("yt-queue-controls")).Padding(5, 14).Gap(6).AlignItems(ui.Center).Children(func() {
+				if yp.drawerTab == ytDrawerTabPlaylist {
+					i := yp.trackIndex()
+					ui.Text(c, tl(yp.playlist.Title)).FontSize(13).FontWeight(600).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					if iconButton(c.Key("yt-prev"), iconBack, 15, onOff(i > 0, pal.text, pal.faint), "上一首").Disabled(i <= 0).Clicked() {
+						a.ytStartVideo(yp.playlist.Items[i-1], 0, yp)
+					}
+					hasNext := i >= 0 && i+1 < len(yp.playlist.Items)
+					if iconButton(c.Key("yt-next"), iconNext, 15, onOff(hasNext, pal.text, pal.faint), "下一首").Disabled(!hasNext).Clicked() {
+						a.ytStartVideo(yp.playlist.Items[i+1], 0, yp)
+					}
+				} else {
+					ui.Spacer(c)
+				}
+				ui.Text(c, tl("自动连播")).FontSize(12.5).TextColor(pal.text).SingleLine()
+				if ui.Switch(c.Key("yt-autonext"), &a.autoNext).Label(tl("自动连播开关")).Changed() {
+					a.saveSettings()
+				}
+			})
+		}
 		switch yp.drawerTab {
 		case ytDrawerTabComments:
 			a.ytDrawerComments(c, y, yp)
 		case ytDrawerTabChapters:
 			a.ytDrawerChapters(c, yp, width)
 		default:
-			a.ytDrawerRelated(c, y, yp, width)
+			a.ytDrawerVideos(c, y, yp, width)
 		}
 	})
 }
 
-// ytDrawerRelated is 相关推荐 in rows as B 站's (sideRow).
-func (a *app) ytDrawerRelated(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
-	items := yp.detail.Related
+func (a *app) ytDrawerVideos(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
+	queue := yp.drawerTab == ytDrawerTabPlaylist
+	items, list, key := yp.detail.Related, &yp.relatedList, "yt-rel-list"
+	if queue {
+		items, list, key = yp.playlist.Items, &yp.queueList, "yt-queue-list"
+	}
 	if len(items) == 0 {
 		ui.Column(c.Key("yt-rel-empty")).Grow(1).Center().Padding(20).Children(func() {
 			ui.Text(c, tl("暂无相关推荐")).FontSize(12.5).TextColor(pal.faint)
 		})
 		return
 	}
-	yp.relatedList.KeepOffset = true
-	ui.List(c.Key("yt-rel-list"), &yp.relatedList, len(items), func(i int) {
+	list.KeepOffset = true
+	ui.List(c.Key(key), list, len(items), func(i int) {
 		v := items[i]
 		var cover *ui.Bitmap
 		if y.img != nil && v.Cover != "" {
 			cover = y.img.getSized(v.Cover, thumbEdge)
 		}
-		row := sideRow(c, "ytrel:"+v.ID, v.Title, true, cover, v.DurationText, width, false, func() {
+		active := queue && v.ID == yp.video.ID
+		badge := onOff(!queue && v.PlaylistID != "", "合辑", v.DurationText)
+		row := sideRow(c, key+":"+v.CardKey(), v.Title, true, cover, badge, width, active, func() {
+			if active {
+				ui.Text(c, tl("正在播放")).FontSize(12).TextColor(pal.accent).SingleLine()
+			}
 			ui.Text(c, tl(v.Author)).FontSize(12).TextColor(pal.faint).SingleLine()
 			if v.ViewText != "" {
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
@@ -2222,8 +2366,12 @@ func (a *app) ytDrawerRelated(c *ui.Context, y *ytApp, yp *ytPlayer, width float
 		if row.Hovered() {
 			a.ytNoteCardHover(c, v)
 		}
-		if row.Clicked() {
-			a.ytOpenVideo(v)
+		if row.Clicked() && !active {
+			if queue {
+				a.ytStartVideo(v, 0, yp)
+			} else {
+				a.ytOpenVideo(v)
+			}
 		}
 	}).Grow(1).Padding(4, 8, 12, 8)
 }

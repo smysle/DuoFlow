@@ -19,13 +19,26 @@ type videoPlayer interface {
 	Size() (int, int)
 }
 
+// Both Media Foundation and the Source Reader presenter report the pictures
+// they actually show to the same stall watchdog.
+type streamEngine interface {
+	videoPlayer
+	Position() time.Duration
+	Duration() time.Duration
+	PictureCount() uint64
+	Ready() bool
+	Ended() bool
+	Buffering() bool
+	Muted() bool
+}
+
 // AVPlayer already schedules frames. Drawing its current one on the UI thread
 // needs one RGBA buffer, without VideoPlayer's copied first/ahead/free frames.
-// On Windows, engine holds a mygo/ui/video player backed by Media Foundation
-// and D3D11 shared GPU textures (zero CPU pixel copies).
+// On Windows, the native player uses D3D11 shared textures. Source Reader
+// supplies CPU pictures when the native player cannot decode the stream.
 type streamPlayer struct {
 	live                 *media.Live
-	engine               *ui.VideoPlayer
+	engine               streamEngine
 	bitmap               *ui.Bitmap
 	layer                *media.Layer
 	native               bool
@@ -75,7 +88,7 @@ const livePictureTimeout = 5 * time.Second
 var errLivePictureStalled = errors.New("media: live picture stopped advancing for 5 s")
 
 func newStreamPlayer(live *media.Live, loop bool) (*streamPlayer, error) {
-	if vp := live.Player(); vp != nil {
+	if vp := streamEngineFor(live); vp != nil {
 		live.SetLoop(loop) // through live, which a cancel may be closing
 		return &streamPlayer{live: live, engine: vp, loop: loop}, nil
 	}
@@ -237,6 +250,13 @@ func (p *streamPlayer) watch(c *ui.Context) {
 	// MyGo holds a muted video still while it is out of sight or the
 	// desktop asks for less motion, so only one with sound must move on.
 	ready, buffering, playing, pos := e.Ready(), e.Buffering(), e.Playing(), e.Position()
+	// Live owns an asynchronous replacement after Media Engine fails. The
+	// failed engine cannot produce a picture during the bounded download.
+	if !playing && p.live != nil && e.Err() != nil && p.Err() == nil {
+		p.waitFrom, p.lastUpdate = now, now
+		c.After(100 * time.Millisecond)
+		return
+	}
 	mustAdvance := playing && !e.Muted()
 	if media.VideoDiag() {
 		p.diag(now, ready, buffering, mustAdvance, pos)
@@ -365,11 +385,24 @@ func pictureWait(p videoPlayer) time.Duration {
 	return 0
 }
 
+func streamEngineFor(live *media.Live) streamEngine {
+	if source := live.SourcePlayer(); source != nil {
+		return source
+	}
+	if vp := live.Player(); vp != nil {
+		return vp
+	}
+	return nil
+}
+
 func (p *streamPlayer) syncEngine() {
+	if p.live == nil {
+		return
+	}
 	p.live.Sync()
-	if vp := p.live.Player(); vp != nil && vp != p.engine {
+	if vp := streamEngineFor(p.live); vp != nil && vp != p.engine {
 		p.engine = vp
-		p.lastUpdate, p.waitFrom = time.Time{}, time.Now()
+		p.lastUpdate, p.waitFrom = time.Time{}, time.Time{}
 		p.hasPos = false
 	}
 }
@@ -378,7 +411,13 @@ func video(c *ui.Context, p videoPlayer) ui.Element {
 	if s, ok := p.(*streamPlayer); ok {
 		if s.engine != nil {
 			s.syncEngine()
-			element := ui.Video(c, s.engine)
+			var element ui.Element
+			switch e := s.engine.(type) {
+			case *media.SourcePlayer:
+				element = e.Draw(c)
+			case *ui.VideoPlayer:
+				element = ui.Video(c, e)
+			}
 			s.watch(c)
 			return element
 		}

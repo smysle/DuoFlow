@@ -924,6 +924,13 @@ private fun LazyListScope.generalSettingsItems(
             vm.cycleThemeMode()
         }
     }
+    item {
+        if (isTv) {
+            SettingRow("播放时间显示", vm.tvPlayerClockMode.label) { vm.cycleTvPlayerClockMode() }
+        } else {
+            SettingRow("屏幕方向", vm.touchOrientation.label) { vm.cycleTouchOrientation() }
+        }
+    }
     item { SettingRow("竖屏氛围光", if (s.oledPureBlack) "OLED 纯黑" else "柔光") { set { it.copy(oledPureBlack = !it.oledPureBlack) } } }
     item {
         SettingRow("短视频画面缩放", s.shortVideoScale.label) {

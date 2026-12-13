@@ -1,4 +1,4 @@
-package core
+package companion
 
 import (
 	"encoding/binary"
@@ -12,7 +12,7 @@ import (
 // SIOCGIFFLAGS ioctls. Android 11 and later deny apps the netlink socket
 // net.Interfaces reads (b/155595000), which left the phone remote's QR code
 // on 127.0.0.1 (#306); these ioctls are still allowed.
-func ifconfIfaces() ([]lanIface, error) {
+func ifconfIfaces() ([]LANInterface, error) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -31,7 +31,7 @@ func ifconfIfaces() ([]lanIface, error) {
 		return nil, errno
 	}
 
-	var out []lanIface
+	var out []LANInterface
 	index := map[string]int{}
 	for off := 0; off+reqSize <= int(conf.len); off += reqSize {
 		req := buf[off : off+reqSize]
@@ -44,10 +44,21 @@ func ifconfIfaces() ([]lanIface, error) {
 		if !ok {
 			i = len(out)
 			index[name] = i
-			out = append(out, lanIface{name: name, flags: ifaceFlags(fd, name)})
+			iface := net.Interface{Name: name, Flags: ifaceFlags(fd, name)}
+			if r, err := unix.NewIfreq(name); err == nil && unix.IoctlIfreq(fd, unix.SIOCGIFINDEX, r) == nil {
+				iface.Index = int(r.Uint32())
+			}
+			out = append(out, LANInterface{Interface: iface})
 		}
 		ip := net.IPv4(sa[4], sa[5], sa[6], sa[7])
-		out[i].addrs = append(out[i].addrs, &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)})
+		// SIOCGIFCONF returns addresses only. A /32 placeholder would disable discovery.
+		mask := net.CIDRMask(24, 32)
+		if r, err := unix.NewIfreq(name); err == nil && unix.IoctlIfreq(fd, unix.SIOCGIFNETMASK, r) == nil {
+			if m, err := r.Inet4Addr(); err == nil {
+				mask = net.IPMask(m)
+			}
+		}
+		out[i].IPv4 = append(out[i].IPv4, &net.IPNet{IP: ip, Mask: mask})
 	}
 	return out, nil
 }
@@ -57,7 +68,7 @@ func ifconfIfaces() ([]lanIface, error) {
 func ifaceFlags(fd int, name string) net.Flags {
 	req, err := unix.NewIfreq(name)
 	if err != nil || unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, req) != nil {
-		return net.FlagUp
+		return net.FlagUp | net.FlagBroadcast
 	}
 	raw := req.Uint16()
 	var f net.Flags

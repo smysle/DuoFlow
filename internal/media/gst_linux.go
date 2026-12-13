@@ -380,6 +380,9 @@ func openVideoFile(path string) (*ui.VideoPlayer, error) {
 	return vp, nil
 }
 
+func (l *Live) SourcePlayer() *SourcePlayer { return nil }
+func (l *Live) UsedSourceReader() bool      { return false }
+
 func (l *Live) Player() *ui.VideoPlayer {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -734,6 +734,7 @@ const boostHoldDelay = 300 * time.Millisecond
 // configured boost rate until let go of, as Douyin's.
 type forward struct {
 	held, boosted bool
+	fromPip       bool // only the window that received the press knows when it is released
 	downAt        time.Time
 	backAt        time.Time // ← held repeats a step back at most every backEvery
 }
@@ -834,12 +835,13 @@ var xmVideoOnlyActs = map[keyActionID]bool{
 func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 	seek := a.seekBy()
 	keysBlocked := blocked || (a.fqBeside() && !a.split.detached && a.split.zoomed)
-	if a.fwd.held {
+	if a.fwd.held && (a.fwd.fromPip == pip || !a.pipOn) {
 		if !anyKeyDown(c, a.bound(actSeekForward).combos) {
 			switch {
 			case a.fwd.boosted:
 				a.fwd.boosted = false
 				a.applyRate()
+				a.redraw()
 			case seek != nil:
 				seek(5 * time.Second)
 				a.indicate("快进", "+5秒")
@@ -850,6 +852,7 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 			if left := a.fwd.downAt.Add(boostHoldDelay).Sub(c.Now()); left <= 0 {
 				a.fwd.boosted = true
 				a.applyRate()
+				a.redraw()
 			} else {
 				c.After(left)
 			}
@@ -947,6 +950,7 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 				return
 			}
 			a.fwd.held = true
+			a.fwd.fromPip = pip
 			a.fwd.downAt = c.Now()
 			c.After(boostHoldDelay)
 		}
@@ -995,9 +999,13 @@ func (a *app) boostBadge(c *ui.Context) {
 	if !a.fwd.boosted {
 		return
 	}
-	ui.Row(c.Key("boost")).Absolute().Top(18).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
-		ui.Row(c).Height(30).PaddingX(14).Radius(15).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
-			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(13).FontWeight(600).TextColor(white)
+	var top, height, pad, font float32 = 18, 30, 14, 13
+	if w, h := c.Size(); w < 300 || h < 250 {
+		top, height, pad, font = 8, 24, 8, 11
+	}
+	ui.Row(c.Key("boost")).Absolute().Top(top).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
+		ui.Row(c).Height(height).PaddingX(pad).Radius(height / 2).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
+			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(font).FontWeight(600).TextColor(white)
 		})
 	})
 }

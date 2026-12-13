@@ -105,6 +105,7 @@ public struct SettingsView: View {
     public let crashReport: CoreCrashReport?
     public let coreVersion: String
     public let isActive: Bool
+    public let preferredOrientation: DuoOrientationPreference
     public let onSettingsSaved: (CoreSettings) -> Void
     public let onAuthChanged: () -> Void
     public let onCompanionChanged: () -> Void
@@ -114,6 +115,7 @@ public struct SettingsView: View {
     public let onClearModeCookies: ((CoreMode) async -> Void)?
     public let onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)?
     public let onModesChanged: (() -> Void)?
+    public let onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)?
     public let onToast: ((String) -> Void)?
 
     @State private var selectedCategory: SettingsCategory = .general
@@ -157,6 +159,7 @@ public struct SettingsView: View {
         crashReport: CoreCrashReport?,
         coreVersion: String = "",
         isActive: Bool = true,
+        preferredOrientation: DuoOrientationPreference = .automatic,
         onSettingsSaved: @escaping (CoreSettings) -> Void,
         onAuthChanged: @escaping () -> Void,
         onCompanionChanged: @escaping () -> Void,
@@ -166,6 +169,7 @@ public struct SettingsView: View {
         onClearModeCookies: ((CoreMode) async -> Void)? = nil,
         onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)? = nil,
         onModesChanged: (() -> Void)? = nil,
+        onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)? = nil,
         onToast: ((String) -> Void)? = nil
     ) {
         self.client = client
@@ -178,6 +182,7 @@ public struct SettingsView: View {
         self.crashReport = crashReport
         self.coreVersion = coreVersion
         self.isActive = isActive
+        self.preferredOrientation = preferredOrientation
         self.onSettingsSaved = onSettingsSaved
         self.onAuthChanged = onAuthChanged
         self.onCompanionChanged = onCompanionChanged
@@ -187,6 +192,7 @@ public struct SettingsView: View {
         self.onClearModeCookies = onClearModeCookies
         self.onCookiesImported = onCookiesImported
         self.onModesChanged = onModesChanged
+        self.onPreferredOrientationChange = onPreferredOrientationChange
         self.onToast = onToast
     }
 
@@ -694,6 +700,30 @@ public struct SettingsView: View {
                 ForEach(VideoScaleMode.allCases) { mode in
                     Text(mode.label).tag(mode)
                 }
+            }
+
+            if UIDevice.current.userInterfaceIdiom != .pad {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(
+                        "屏幕方向",
+                        selection: Binding(
+                            get: { preferredOrientation },
+                            set: { preference in
+                                onPreferredOrientationChange?(preference)
+                            }
+                        )
+                    ) {
+                        ForEach(DuoOrientationPreference.allCases) { preference in
+                            Text(preference.label).tag(preference)
+                        }
+                    }
+                    if postureStore.metrics.isFoldableHardware {
+                        Text("仅在外屏折叠时生效；内屏展开与悬停形态自动跟随姿态。")
+                            .font(.caption2)
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    }
+                }
+                .padding(.vertical, postureStore.metrics.isFoldableHardware ? 2 : 0)
             }
 
             Toggle(

@@ -48,7 +48,9 @@ type Client struct {
 	web          Web          // the app's Douyin page, which writes go through (write.go)
 	imSeq        atomic.Int32 // the IM requests' sequence
 	refresh      atomic.Int32 // the feed's page, which two lists of it share
-	// Only a successful interactive verification enables page fallback.
+	// replyPageUntil holds a UnixNano deadline while Replies routes through
+	// pageGet, and reads Douyin holds back for verification go to the page:
+	// after the page passed it, or answered replies the client could not.
 	replyPageUntil atomic.Int64
 	// generalVerifyUntil holds a UnixNano deadline after /general/search/single/
 	// returned ErrVerify so SearchGeneralElseVideos goes straight to /search/item/
@@ -78,7 +80,9 @@ func (c *Client) cooldown() time.Duration {
 	return replyPageCooldown
 }
 
-// KeepReplyPage allows blocked reads to reuse the page that just passed verification.
+// KeepReplyPage routes Replies through pageGet for the cooldown window, and
+// reads held back for verification to the page, e.g. after completing page
+// verification: Douyin keeps holding back the client's then, not the page's.
 func (c *Client) KeepReplyPage() {
 	c.replyPageUntil.Store(c.now().Add(c.cooldown()).UnixNano())
 	c.generalVerifyUntil.Store(0)
@@ -91,8 +95,11 @@ func (c *Client) KeepReplyPage() {
 // verification asks it from a page laid out instead.
 func (c *Client) onPage() bool { return c.now().UnixNano() < c.replyPageUntil.Load() }
 
-// ResetReplyPage forgets a discarded verification page, leaving search throttling intact.
-func (c *Client) ResetReplyPage() { c.replyPageUntil.Store(0) }
+// ResetReplyPage lets the next Replies call try the direct Go client again.
+func (c *Client) ResetReplyPage() {
+	c.replyPageUntil.Store(0)
+	c.generalVerifyUntil.Store(0)
+}
 
 func (c *Client) generalBlocked() bool {
 	return !c.onPage() && c.now().UnixNano() < c.generalVerifyUntil.Load()
@@ -1532,12 +1539,12 @@ func (c *Client) getJSONOrPage(path, q string, v interface{ code() int }) error 
 	verified := c.web != nil && c.onPage()
 	switch {
 	case verified && (blocked || empty):
-		b, err = c.pageGet(path, q, c.web.Eval)
+		b, err = c.pageGet(path, q)
 	case path == videoDetailPath && (blocked || empty) && !hasLoggedInOrTicketGuardCookie(l.cookie):
 		c.refreshAnonymous(l)
 		b, err = c.callWithLogin(c.cookies(), "GET", path, q, "")
 	case empty && c.web != nil:
-		b, err = c.pageGet(path, q, c.web.Eval)
+		b, err = c.pageGet(path, q)
 	}
 	if err == nil && path == videoDetailPath && len(b) == 0 {
 		return ErrVerify
@@ -2505,47 +2512,93 @@ func (c *Client) Emojis() (map[string]string, error) {
 
 // Comments pages through a video's comments, as Douyin orders them.
 func (c *Client) Comments(videoID string) Pager[Comment] {
-	return c.commentPages(videoID, "")
-}
-
-// Replies pages through a comment's replies using the current login, if any.
-func (c *Client) Replies(videoID, commentID string) Pager[Comment] {
-	return c.commentPages(videoID, commentID)
-}
-
-func (c *Client) commentPages(videoID, commentID string) Pager[Comment] {
-	path := "/aweme/v1/web/comment/list/"
-	if commentID != "" {
-		path += "reply/"
-	}
+	const path = "/aweme/v1/web/comment/list/"
 	cursor := 0
 	return pager(func() ([]Comment, bool, error) {
-		var headers []http.Header
-		var q string
-		if commentID == "" {
-			q = fmt.Sprintf("aweme_id=%s&cursor=%d&count=20&item_type=0&insert_ids=&whale_cut_token=&cut_version=1&rcFT=", videoID, cursor)
-		} else {
-			q = fmt.Sprintf("item_id=%s&comment_id=%s&cut_version=1&cursor=%d&count=20&item_type=0", videoID, commentID, cursor)
-			if h, err := c.guardHeaders(path, c.now()); err == nil {
-				headers = append(headers, h)
+		var r struct {
+			status
+			List    []comment `json:"comments"`
+			Cursor  int       `json:"cursor"`
+			HasMore int       `json:"has_more"`
+		}
+		q := fmt.Sprintf("aweme_id=%s&cursor=%d&count=20&item_type=0&insert_ids=&whale_cut_token=&cut_version=1&rcFT=", videoID, cursor)
+		if err := c.getJSONOrPage(path, q, &r); err != nil {
+			return nil, false, err
+		}
+		out := make([]Comment, len(r.List))
+		for i, x := range r.List {
+			out[i] = x.comment()
+		}
+		more := r.HasMore != 0 && r.Cursor > cursor
+		cursor = r.Cursor
+		return out, more, nil
+	})
+}
+
+// Replies pages through the replies to a comment of a video. Their endpoint
+// wants the ticket guard's headers (guard.go): without the material, or
+// with it gone stale (an empty answer), the app's page gives it again and
+// the endpoint is asked once more; if it still answers empty, it falls back
+// to pageGet in the WebView. Held back for verification, it is ErrVerify
+// (onPage).
+func (c *Client) Replies(videoID, commentID string) Pager[Comment] {
+	const path = "/aweme/v1/web/comment/list/reply/"
+	cursor := 0
+	return pager(func() ([]Comment, bool, error) {
+		q := fmt.Sprintf("item_id=%s&comment_id=%s&cut_version=1&cursor=%d&count=20&item_type=0", videoID, commentID, cursor)
+		var b []byte
+		for try := 0; try < 2 && len(b) == 0; try++ {
+			if c.onPage() {
+				var err error
+				if b, err = c.pageGet(path, q); err != nil {
+					return nil, false, err
+				}
+				break
+			}
+			h, err := c.guardHeaders(path, c.now())
+			if err == nil {
+				if b, err = c.call("GET", path, q, "", h); err != nil {
+					if !errors.Is(err, ErrVerify) || c.web == nil {
+						return nil, false, err
+					}
+					// Douyin holds back every reply the client asks once it wants
+					// its verification (2026-12-06: 6 of 6, verifyFp or not), and
+					// gives them to the page that passed it, in this run or one
+					// before: the page is asked, and only held back there too is
+					// it ErrVerify, the verification shown (#256). A captcha
+					// that comes up in the hidden page is no harm: pageGet tells
+					// it, and verify shows a page of its own.
+					c.KeepReplyPage()
+					if b, err = c.pageGet(path, q); err != nil {
+						return nil, false, err
+					}
+					break
+				}
 			} else if !errors.Is(err, errNoGuard) {
 				return nil, false, err
 			}
-		}
-		b, err := c.call("GET", path, q, "", headers...)
-		// The verified page can still be the only one allowed to read (#256).
-		// Never start a hidden page to refresh credentials or probe a challenge.
-		if errors.Is(err, ErrVerify) || err == nil && len(b) == 0 {
-			page, ok := c.web.(interface {
-				EvalVerified(context.Context, string) ([]byte, error)
-			})
-			if !c.onPage() || !ok {
-				return nil, false, ErrVerify
+			if len(b) == 0 && try == 0 {
+				if err := c.RefreshGuard(); err != nil {
+					if c.web != nil {
+						c.KeepReplyPage()
+						if b, err = c.pageGet(path, q); err != nil {
+							return nil, false, err
+						}
+						break
+					}
+					return nil, false, err
+				}
 			}
-			b, err = c.pageGet(path, q, page.EvalVerified)
 		}
-		if err != nil {
-			return nil, false, err
+		if len(b) == 0 && c.web != nil {
+			c.KeepReplyPage()
+			var err error
+			if b, err = c.pageGet(path, q); err != nil {
+				return nil, false, err
+			}
+		}
+		if len(b) == 0 {
+			return nil, false, errors.New("抖音没给回复，可能要重新扫码登录")
 		}
 		var r struct {
 			status

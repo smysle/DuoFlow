@@ -115,7 +115,9 @@ func (th *biliReplyThread) appendUnique(items []bili.Comment) {
 }
 
 type biliCommentFeed struct {
-	aid          int64
+	oid          int64
+	commentType  int
+	sending      bool
 	sortMode     int // 3 = hot, 2 = latest
 	items        []bili.Comment
 	seen         map[int64]bool
@@ -132,19 +134,18 @@ type biliCommentFeed struct {
 	list         ui.ListState
 }
 
-func newBiliCommentFeed(aid int64) *biliCommentFeed {
+func newBiliCommentFeed(oid int64) *biliCommentFeed {
 	return &biliCommentFeed{
-		aid:      aid,
-		sortMode: 3,
-		seen:     map[int64]bool{},
-		threads:  map[int64]*biliReplyThread{},
+		oid:         oid,
+		commentType: 1,
+		sortMode:    3,
+		seen:        map[int64]bool{},
+		threads:     map[int64]*biliReplyThread{},
 	}
 }
 
-func (f *biliCommentFeed) reset(aid int64, sortMode int) {
+func (f *biliCommentFeed) reset() {
 	f.gen++
-	f.aid = aid
-	f.sortMode = sortMode
 	f.items = nil
 	f.seen = map[int64]bool{}
 	f.total = 0
@@ -313,14 +314,8 @@ type biliPlayer struct {
 	favOrig     map[int64]bool
 
 	// Comments & composer + related videos
-	comments       *biliCommentFeed
-	cmDraft        string
-	cmInputBox     ui.Handle
-	cmSending      bool
-	cmReplyRoot    int64
-	cmReplyParent  int64
-	cmReplyToName  string
-	cmWantFocus    bool // a reply button asked for the comment input
+	comments *biliCommentFeed
+	biliCommentComposer
 	related        []bili.Video
 	relatedLoaded  bool
 	relatedLoading bool
@@ -905,7 +900,7 @@ func (a *app) biliLoadDetail(bp *biliPlayer) {
 			if detail.Owner.MID > 0 {
 				a.biliLoadRelations(bp)
 			}
-			if bp.video.AID > 0 && (bp.comments == nil || bp.comments.aid != bp.video.AID) {
+			if bp.video.AID > 0 && (bp.comments == nil || bp.comments.oid != bp.video.AID) {
 				bp.comments = newBiliCommentFeed(bp.video.AID)
 				a.biliLoadComments(bp.comments, false)
 			}
@@ -1503,22 +1498,31 @@ func (a *app) biliLoadDanmaku(bp *biliPlayer, cid int64, dur time.Duration) {
 
 func (a *app) biliLoadComments(f *biliCommentFeed, reset bool) {
 	b := a.bili
-	if b == nil || b.svc == nil || f == nil || f.aid <= 0 {
+	if b == nil || b.svc == nil || f == nil || f.oid <= 0 || f.commentType <= 0 {
 		return
 	}
 	if reset {
-		f.reset(f.aid, f.sortMode)
+		f.reset()
 	}
 	if f.loading || (!reset && f.loaded && !f.hasMore) {
 		return
 	}
 	f.loading = true
 	f.err = ""
-	gen, aid, offset, sortMode, svc := f.gen, f.aid, f.offset, f.sortMode, b.svc
+	gen, oid, offset, sortMode, svc := f.gen, f.oid, f.offset, f.sortMode, b.svc
+	kind := f.commentType
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		page, err := svc.Comments(ctx, aid, offset, sortMode)
+		var page bili.CommentPage
+		var err error
+		if kind == 1 {
+			page, err = svc.Comments(ctx, oid, offset, sortMode)
+		} else if dyn, ok := svc.(bili.DynamicCommentService); ok {
+			page, err = dyn.CommentsByType(ctx, kind, oid, offset, sortMode)
+		} else {
+			err = errors.New("动态评论暂不可用")
+		}
 		cancel()
 		a.post(func() {
 			if a.bili != b || f.gen != gen {
@@ -1564,10 +1568,19 @@ func (a *app) biliLoadReplies(f *biliCommentFeed, rootRPID int64, th *biliReplyT
 	}
 	th.loading = true
 	th.err = ""
-	gen, aid, reqPage, svc := th.gen, f.aid, max(1, th.page), b.svc
+	gen, oid, reqPage, svc := th.gen, f.oid, max(1, th.page), b.svc
+	kind := f.commentType
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		page, err := svc.Replies(ctx, aid, rootRPID, reqPage)
+		var page bili.CommentPage
+		var err error
+		if kind == 1 {
+			page, err = svc.Replies(ctx, oid, rootRPID, reqPage)
+		} else if dyn, ok := svc.(bili.DynamicCommentService); ok {
+			page, err = dyn.RepliesByType(ctx, kind, oid, rootRPID, reqPage)
+		} else {
+			err = errors.New("动态评论暂不可用")
+		}
 		cancel()
 		a.post(func() {
 			if a.bili != b || th.gen != gen {
@@ -1648,8 +1661,7 @@ func (a *app) biliTick(bp *biliPlayer, at, dur time.Duration) {
 	a.biliReportProgress(bp, at, false)
 }
 
-// biliFinish ends the part at dur: the next part, episode or 合集 video
-// plays, or the last pauses.
+// biliFinish records completion before deciding whether to advance.
 func (a *app) biliFinish(bp *biliPlayer, at, dur time.Duration) {
 	b := a.bili
 	bp.finished = true
@@ -1663,7 +1675,10 @@ func (a *app) biliFinish(bp *biliPlayer, at, dur time.Duration) {
 	bp.lastAt = donePos
 	bp.resume = donePos
 	a.biliReportProgress(bp, donePos, true)
-	if bp.pgc != nil && bp.pgcEpIdx+1 < len(bp.pgc.Episodes) {
+	if !a.autoNext {
+		bp.paused = true
+		bp.pauseMedia()
+	} else if bp.pgc != nil && bp.pgcEpIdx+1 < len(bp.pgc.Episodes) {
 		nextIdx := bp.pgcEpIdx + 1
 		a.post(func() {
 			if a.bili == b && b.ownsPlayer(bp) && bp.pgcEpIdx+1 == nextIdx {
@@ -3257,7 +3272,7 @@ func (a *app) biliDrawer(c *ui.Context, b *biliApp, bp *biliPlayer, sideW float3
 			case biliDrawerTabDanmaku:
 				a.biliDanmakuDrawerBody(c, bp)
 			default:
-				a.biliCommentsDrawerBody(c, b, bp)
+				a.biliCommentsDrawerBody(c, b, bp.commentPanel())
 			}
 		})
 	})
@@ -3456,7 +3471,7 @@ func (a *app) biliPartsDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) {
 	}).Grow(1).Padding(4, 8, 12, 8)
 }
 
-func (a *app) biliCommentsDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) {
+func (a *app) biliCommentsDrawerBody(c *ui.Context, b *biliApp, bp biliCommentPanel) {
 	f := bp.comments
 	if f == nil {
 		return
@@ -3513,7 +3528,7 @@ func (a *app) biliCommentsDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 				if in.Submitted() {
 					a.biliPostComment(bp)
 				}
-				if ui.Button(c.Key("bili-cm-send"), tl(onOff(bp.cmSending, "…", "发布"))).Disabled(bp.cmSending || strings.TrimSpace(bp.cmDraft) == "").Clicked() {
+				if ui.Button(c.Key("bili-cm-send"), tl(onOff(f.sending, "…", "发布"))).Disabled(f.sending || strings.TrimSpace(bp.cmDraft) == "").Clicked() {
 					a.biliPostComment(bp)
 				}
 			})
@@ -3540,7 +3555,7 @@ func (a *app) biliCommentsDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 		return f.items[row].RPID
 	}
 
-	ui.List(c.Key(fmt.Sprintf("bili-cm-list:%d:%d", f.aid, f.sortMode)), &f.list, totalRows, func(row int) {
+	ui.List(c.Key(fmt.Sprintf("bili-cm-list:%d:%d:%d", f.commentType, f.oid, f.sortMode)), &f.list, totalRows, func(row int) {
 		if row >= nItems-2 && f.hasMore && !f.loading && f.err == "" {
 			a.biliLoadComments(f, false)
 		}
@@ -3564,7 +3579,7 @@ func (a *app) biliCommentsDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 			})
 			return
 		}
-		a.biliCommentItem(c, b, bp, f, f.items[row])
+		a.biliCommentItem(c, b, bp, f.items[row])
 	}).Grow(1)
 	composer()
 }

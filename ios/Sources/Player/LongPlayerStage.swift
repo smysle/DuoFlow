@@ -22,6 +22,7 @@ public struct LongPlayerStage: View {
     public let onSettingsChange: (CoreSettings) -> Void
     public let onOpenLogin: ((CoreMode) -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let defaultOrientation: DuoOrientationPreference
 
     private enum SideTab: String, CaseIterable, Identifiable {
         case danmaku = "弹幕"
@@ -113,7 +114,8 @@ public struct LongPlayerStage: View {
         onClose: @escaping () -> Void,
         onSettingsChange: @escaping (CoreSettings) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         self.card = card
         self.initialRequest = initialRequest
@@ -128,6 +130,7 @@ public struct LongPlayerStage: View {
         self.onSettingsChange = onSettingsChange
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+        self.defaultOrientation = defaultOrientation
         _activeCard = State(initialValue: card)
         _activeRequest = State(initialValue: initialRequest)
     }
@@ -198,7 +201,11 @@ public struct LongPlayerStage: View {
         let isEffectiveFoldedFullscreen = landscapeOrientation.isForcedLandscape || isFoldedLandscape
         let isFullscreenActive = (canToggleFullCinema && isFullCinema)
             || (isFolded && isEffectiveFoldedFullscreen)
-        let desiredOrientation = landscapeOrientation.desiredOrientation(isFolded: isFolded)
+        let resolvedDefaultOrientation = effectiveDefaultOrientation
+        let desiredOrientation = landscapeOrientation.desiredOrientation(
+            isFolded: isFolded,
+            defaultOrientation: resolvedDefaultOrientation
+        )
         let isCompactFolded = isFolded && !isEffectiveFoldedFullscreen
 
         let baseCompactHeight = max(
@@ -262,6 +269,7 @@ public struct LongPlayerStage: View {
         )
         .observePlayerLandscapeOrientation(
             isFoldedLandscape: isFoldedLandscape,
+            defaultOrientation: resolvedDefaultOrientation,
             state: $landscapeOrientation
         )
         .onChange(of: isCompactFolded) { _, compact in
@@ -710,6 +718,7 @@ public struct LongPlayerStage: View {
         isFullscreenActive: Bool,
         isFoldedLandscape: Bool
     ) -> some View {
+        let isFolded = !canToggleFullCinema && !metrics.isTabletop
         let isExpanded = canToggleFullCinema ? isFullCinema : (landscapeOrientation.isForcedLandscape || isFoldedLandscape)
         let topPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.top) : 10
         let bottomPad: CGFloat = isFullscreenActive ? max(10, metrics.safeAreaInsets.bottom) : 10
@@ -724,11 +733,17 @@ public struct LongPlayerStage: View {
                     font: .subheadline.weight(.bold),
                     accessibilityLabel: "返回"
                 ) {
-                    if !canToggleFullCinema && (landscapeOrientation.isForcedLandscape || isFoldedLandscape) {
+                    let resolvedDefaultOrientation = effectiveDefaultOrientation
+                    if landscapeOrientation.shouldExitLandscapeOnBack(
+                        isFolded: isFolded,
+                        isCurrentlyLandscape: isFoldedLandscape,
+                        defaultOrientation: resolvedDefaultOrientation
+                    ) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                             landscapeOrientation.exitLandscape(
                                 isCurrentlyLandscape: isFoldedLandscape,
-                                deviceOrientation: UIDevice.current.orientation
+                                deviceOrientation: UIDevice.current.orientation,
+                                defaultOrientation: resolvedDefaultOrientation
                             )
                         }
                         scheduleHUDAutoHide()
@@ -796,7 +811,8 @@ public struct LongPlayerStage: View {
                         } else {
                             landscapeOrientation.toggleLandscape(
                                 isCurrentlyLandscape: isFoldedLandscape,
-                                deviceOrientation: UIDevice.current.orientation
+                                deviceOrientation: UIDevice.current.orientation,
+                                defaultOrientation: effectiveDefaultOrientation
                             )
                         }
                     }
@@ -2097,6 +2113,10 @@ public struct LongPlayerStage: View {
 
     private func scheduleHUDAutoHide() {
         hud.scheduleAutoHide(canAutoHide: { canAutoHideHUD })
+    }
+
+    private var effectiveDefaultOrientation: DuoOrientationPreference {
+        defaultOrientation.effectiveBaseOrientation(for: postureStore.metrics)
     }
 }
 

@@ -21,6 +21,7 @@ public struct AudioPlayerStage: View {
     public let onSettingsChange: (CoreSettings) -> Void
     public let onOpenLogin: ((CoreMode) -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let defaultOrientation: DuoOrientationPreference
 
     private enum ActiveSheet: Identifiable {
         case speed
@@ -60,7 +61,8 @@ public struct AudioPlayerStage: View {
         onClose: @escaping () -> Void,
         onSettingsChange: @escaping (CoreSettings) -> Void = { _ in },
         onOpenLogin: ((CoreMode) -> Void)? = nil,
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         self.card = card
         self.initialRequest = initialRequest
@@ -74,6 +76,7 @@ public struct AudioPlayerStage: View {
         self.onSettingsChange = onSettingsChange
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
+        self.defaultOrientation = defaultOrientation
     }
 
     private func updateSettings(_ mutate: (inout CoreSettings) -> Void) {
@@ -111,6 +114,7 @@ public struct AudioPlayerStage: View {
 
     public var body: some View {
         let metrics = postureStore.effectiveMetrics
+        let effectiveDefaultOrientation = defaultOrientation.effectiveBaseOrientation(for: postureStore.metrics)
 
         ZStack {
             ambientBackdrop
@@ -131,7 +135,7 @@ public struct AudioPlayerStage: View {
             PlayerStageToastOverlay(controller: controller)
         }
         .preferredColorScheme(.dark)
-        .duoChromePreferences(.default)
+        .duoChromePreferences(DuoChromePreferences(orientation: effectiveDefaultOrientation))
         .task(id: sessionTaskKey) {
             if controller.modeInfos.isEmpty && !modeInfos.isEmpty {
                 controller.modeInfos = modeInfos

@@ -232,6 +232,7 @@ func TestBiliPlaylistOrderModesAutoNextAndMultiP(t *testing.T) {
 		return bp != nil && bp.detailLoaded && len(bp.detail.Pages) == 2 && bp.pl.vp != nil
 	})
 
+	a.autoNext = true
 	// 1. Multi-P video finishing P1 advances to P2 first, NOT the next playlist item.
 	a.biliFinish(a.bili.player, time.Minute, time.Minute)
 	waitUntil(t, a, tt, "advanced to P2", func() bool {

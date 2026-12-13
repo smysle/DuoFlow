@@ -34,6 +34,7 @@ import dev.margbug.mydouyin.tv.ui.theme.TvIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +73,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.ui.PillButton
+import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.formatTime
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import kotlinx.coroutines.delay
@@ -190,30 +192,51 @@ internal fun touchPlayerOrientation(
     measuredAspect: Float?,
     manualLandscape: Boolean?,
     original: Int,
+    autoLandscape: Boolean = true,
+    orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
 ): Int? = when {
     manualLandscape == true -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     manualLandscape == false -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-    smallestWidthDp !in 1..599 -> original
+    orientationPref != TouchScreenOrientation.AUTO -> orientationPref.baseActivityOrientation()
+    !autoLandscape || smallestWidthDp !in 1..599 -> original
     measuredAspect == null -> null // Keep the current orientation while resolving the next item.
     measuredAspect > 1f -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     else -> original
 }
 
 @Composable
-internal fun TouchPlayerHeader(pb: PlaybackController, title: String, visible: Boolean, modifier: Modifier, onBack: () -> Unit) {
+internal fun TouchPlayerHeader(
+    pb: PlaybackController,
+    title: String,
+    visible: Boolean,
+    modifier: Modifier,
+    autoLandscape: Boolean = true,
+    orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
+    onBack: () -> Unit,
+) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
     var original by remember(activity) { mutableStateOf<Int?>(null) }
+    val currentPref by rememberUpdatedState(orientationPref)
     DisposableEffect(activity) {
-        val previous = activity?.requestedOrientation
-        original = previous
+        // Returning to AUTO must not retain a fixed orientation captured on entry.
+        val autoOrientation = when (orientationPref) {
+            TouchScreenOrientation.AUTO -> activity?.requestedOrientation
+            else -> TouchScreenOrientation.AUTO.baseActivityOrientation()
+        }
+        original = autoOrientation
         onDispose {
-            if (activity != null && previous != null && activity.requestedOrientation != previous) {
-                activity.requestedOrientation = previous
+            val restore = if (currentPref == TouchScreenOrientation.AUTO) autoOrientation else currentPref.baseActivityOrientation()
+            if (activity != null && restore != null && activity.requestedOrientation != restore) {
+                activity.requestedOrientation = restore
             }
         }
     }
-    val target = original?.let { touchPlayerOrientation(config.smallestScreenWidthDp, pb.measuredAspect, pb.manualLandscape, it) }
+    val target = original?.let {
+        touchPlayerOrientation(
+            config.smallestScreenWidthDp, pb.measuredAspect, pb.manualLandscape, it, autoLandscape, orientationPref,
+        )
+    }
     LaunchedEffect(activity, target) {
         if (activity != null && target != null && activity.requestedOrientation != target) {
             activity.requestedOrientation = target
@@ -300,8 +323,8 @@ internal fun Modifier.seekBarInput(durationMs: Long, inset: Dp, onPreview: (Long
 }
 
 @Composable
-internal fun TouchSeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit) {
-    var previewMs by remember { mutableStateOf<Long?>(null) }
+internal fun TouchSeekBar(positionMs: Long, durationMs: Long, preview: MutableState<Long?>, onSeek: (Long) -> Unit) {
+    var previewMs by preview
     val displayMs = previewMs ?: positionMs
     val fraction = (displayMs.toFloat() / durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
     val accent = LocalAccent.current
@@ -330,8 +353,8 @@ internal fun TouchSeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> 
 
 /** Compact single-row seek bar + inline timestamp for the mobile short-feed controls. */
 @Composable
-internal fun TouchShortSeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit, modifier: Modifier = Modifier) {
-    var previewMs by remember(durationMs) { mutableStateOf<Long?>(null) }
+internal fun TouchShortSeekBar(positionMs: Long, durationMs: Long, preview: MutableState<Long?>, onSeek: (Long) -> Unit, modifier: Modifier = Modifier) {
+    var previewMs by preview
     val displayMs = previewMs ?: positionMs
     val fraction = (displayMs.toFloat() / durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
     val accent = LocalAccent.current

@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,11 +163,12 @@ func TestSettingsPatchAndProxyValidation(t *testing.T) {
 }
 
 func TestPickLANIP(t *testing.T) {
+	type lanIface = companion.LANInterface
 	const up = net.FlagUp | net.FlagBroadcast
 	iface := func(name string, flags net.Flags, ips ...string) lanIface {
-		i := lanIface{name: name, flags: flags}
+		i := lanIface{Interface: net.Interface{Name: name, Flags: flags}}
 		for _, ip := range ips {
-			i.addrs = append(i.addrs, &net.IPNet{IP: net.ParseIP(ip)})
+			i.IPv4 = append(i.IPv4, &net.IPNet{IP: net.ParseIP(ip)})
 		}
 		return i
 	}
@@ -231,40 +232,6 @@ func TestPickLANIP(t *testing.T) {
 	}
 }
 
-// Android denies apps net.Interfaces (#306); the ioctl listing must name the
-// same interfaces and IPv4 addresses where both work.
-func TestIfconfListsWhatNetInterfacesDoes(t *testing.T) {
-	got, err := ifconfIfaces()
-	if errors.Is(err, errors.ErrUnsupported) {
-		t.Skip("Linux and Android only")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]bool{}
-	all, _ := net.Interfaces()
-	for _, iface := range all {
-		addrs, _ := iface.Addrs()
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
-				want[fmt.Sprintf("%s %s up=%v", iface.Name, n.IP, iface.Flags&net.FlagUp != 0)] = true
-			}
-		}
-	}
-	for _, iface := range got {
-		for _, a := range iface.addrs {
-			line := fmt.Sprintf("%s %s up=%v", iface.name, a.(*net.IPNet).IP, iface.flags&net.FlagUp != 0)
-			if !want[line] {
-				t.Errorf("ifconf %q not in net.Interfaces %v", line, want)
-			}
-			delete(want, line)
-		}
-	}
-	for line := range want {
-		t.Errorf("net.Interfaces %q missing from ifconf", line)
-	}
-}
-
 func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 	c := startCore(t, Config{EnableRemoteWeb: true, DeviceName: "客厅电视"})
 	remote := c.Info().RemoteWebURL
@@ -274,6 +241,20 @@ func TestPhoneRemotePushesEventsToTheTV(t *testing.T) {
 	var health struct{ RemoteWebURL string }
 	if call(t, c, "GET", "/api/v1/health", nil, &health); health.RemoteWebURL != remote {
 		t.Fatalf("health remoteWebUrl = %q, want %q", health.RemoteWebURL, remote)
+	}
+	// A touch device opens the same page through loopback, even with Wi-Fi off.
+	local, err := url.Parse(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.Host = net.JoinHostPort("127.0.0.1", local.Port())
+	localResp, err := http.Get(local.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localResp.Body.Close()
+	if localResp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback remote: %d", localResp.StatusCode)
 	}
 	events := dialWS(t, c, "/api/v1/events")
 	// The QR code's URL serves the page, and the TV hears a phone opened it; a guess does not.

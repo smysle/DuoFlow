@@ -41,7 +41,7 @@ public enum DuoOrientationLock {
         supportedInterfaceOrientations = mask(for: preference)
     }
 
-    public static func mask(for preference: DuoOrientationPreference) -> UIInterfaceOrientationMask {
+    nonisolated public static func mask(for preference: DuoOrientationPreference) -> UIInterfaceOrientationMask {
         switch preference {
         case .automatic:
             return .allButUpsideDown
@@ -50,6 +50,28 @@ public enum DuoOrientationLock {
         case .landscape:
             return .landscape
         }
+    }
+
+    /// Computes the geometry-update mask when moving from `previous` to `desired`.
+    /// Unlocking `.landscape` -> `.automatic` on non-unfolded hardware while the window is still
+    /// landscape and the device is not physically sideways requests a one-shot `.portrait` snap
+    /// while `supportedInterfaceOrientations` remains `.allButUpsideDown` for normal autorotation.
+    /// Never forces landscape on `.portrait` -> `.automatic` so Control Center Portrait Lock is respected.
+    nonisolated public static func geometryUpdateMask(
+        from previous: DuoOrientationPreference?,
+        to desired: DuoOrientationPreference,
+        currentInterfaceOrientation: UIInterfaceOrientation,
+        deviceOrientation: UIDeviceOrientation,
+        isUnfoldedFoldable: Bool
+    ) -> UIInterfaceOrientationMask {
+        if desired == .automatic,
+           !isUnfoldedFoldable,
+           previous == .landscape,
+           currentInterfaceOrientation.isLandscape,
+           !deviceOrientation.isLandscape {
+            return .portrait
+        }
+        return mask(for: desired)
     }
 }
 
@@ -424,12 +446,28 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         DuoOrientationLock.setPreference(desired)
         guard let windowScene = view.window?.windowScene else { return }
 
+        let previous = lastAppliedOrientation
         lastAppliedOrientation = desired
 
-        let mask = DuoOrientationLock.mask(for: desired)
+        let isUnfoldedFoldable = postureStore.metrics.isFoldableHardware && postureStore.metrics.posture != .folded
+        let mask = DuoOrientationLock.geometryUpdateMask(
+            from: previous,
+            to: desired,
+            currentInterfaceOrientation: windowScene.interfaceOrientation,
+            deviceOrientation: UIDevice.current.orientation,
+            isUnfoldedFoldable: isUnfoldedFoldable
+        )
         setNeedsUpdateOfSupportedInterfaceOrientations()
-        if let rootVC = view.window?.rootViewController, rootVC !== self {
+        let rootVC = view.window?.rootViewController
+        if let rootVC, rootVC !== self {
             rootVC.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+        var presented = rootVC?.presentedViewController ?? presentedViewController
+        while let current = presented {
+            if current !== self && current !== rootVC {
+                current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            presented = current.presentedViewController
         }
         let geometryPreferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
         windowScene.requestGeometryUpdate(geometryPreferences) { _ in
@@ -516,9 +554,9 @@ public final class DuoHingeHostViewController<Content: View>: UIViewController {
         )
 
         let baseline = pendingMetrics ?? postureStore.metrics
-        guard resolved != baseline else { return }
+        guard !postureStore.hasLiveMetrics || resolved != baseline else { return }
 
-        if resolved == postureStore.metrics {
+        if postureStore.hasLiveMetrics && resolved == postureStore.metrics {
             pendingMetrics = nil
             return
         }

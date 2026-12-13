@@ -3,8 +3,10 @@ package companion
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -23,6 +25,86 @@ func startProbeResponder(t *testing.T, peer Peer) int {
 	go r.serveProbe(c)
 	t.Cleanup(r.close)
 	return c.LocalAddr().(*net.UDPAddr).Port
+}
+
+// Android denies apps net.Interfaces (#306); the ioctl listing must name the
+// same interfaces and IPv4 addresses where both work.
+func TestIfconfListsWhatNetInterfacesDoes(t *testing.T) {
+	got, err := ifconfIfaces()
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("Linux and Android only")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{}
+	all, _ := net.Interfaces()
+	for _, iface := range all {
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+				want[fmt.Sprintf("%s %s index=%d up=%v", iface.Name, n, iface.Index, iface.Flags&net.FlagUp != 0)] = true
+			}
+		}
+	}
+	for _, iface := range got {
+		for _, a := range iface.IPv4 {
+			line := fmt.Sprintf("%s %s index=%d up=%v", iface.Name, a, iface.Index, iface.Flags&net.FlagUp != 0)
+			if !want[line] {
+				t.Errorf("ifconf %q not in net.Interfaces %v", line, want)
+			}
+			delete(want, line)
+		}
+	}
+	for line := range want {
+		t.Errorf("net.Interfaces %q missing from ifconf", line)
+	}
+}
+
+func TestDiscoveryWithoutNetlink(t *testing.T) {
+	denied := func() ([]net.Interface, error) { return nil, syscall.EACCES }
+	wlan := LANInterface{
+		Interface: net.Interface{Name: "wlan0", Index: 7, Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast},
+		IPv4:      []*net.IPNet{{IP: net.ParseIP("192.168.31.42"), Mask: net.CIDRMask(25, 32)}},
+	}
+	for _, tc := range []struct {
+		name                          string
+		iface                         []LANInterface
+		route, broadcast, first, last string
+		count                         int
+	}{
+		{"ioctl", []LANInterface{wlan}, "10.0.0.3", "192.168.31.127", "192.168.31.1", "192.168.31.126", 125},
+		{"route only", nil, "192.168.1.9", "192.168.1.255", "192.168.1.1", "192.168.1.254", 253},
+		{"public route", nil, "203.0.113.9", "", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ioctl := func() ([]LANInterface, error) {
+				if tc.iface == nil {
+					return nil, syscall.EACCES
+				}
+				return tc.iface, nil
+			}
+			ifs := localInterfaces(denied, ioctl, func() net.IP { return net.ParseIP(tc.route) })
+			b, targets := broadcastAddrs(ifs), lanUnicastTargets(ifs)
+			if len(targets) != tc.count || len(b) == 0 || !b[0].Equal(net.IPv4bcast) {
+				t.Fatalf("broadcasts %v, %d targets", b, len(targets))
+			}
+			if tc.count == 0 {
+				if len(b) != 1 {
+					t.Errorf("public directed broadcast: %v", b)
+				}
+				return
+			}
+			if len(b) != 2 || b[1].String() != tc.broadcast || targets[0].String() != tc.first || targets[len(targets)-1].String() != tc.last {
+				t.Fatalf("broadcasts %v, target range %v to %v", b, targets[0], targets[len(targets)-1])
+			}
+			if tc.iface != nil {
+				if m := multicastInterfaces(ifs); len(m) != 1 || m[0].Index != 7 {
+					t.Errorf("multicast: %v", m)
+				}
+			}
+		})
+	}
 }
 
 func TestProbeHostUnicast(t *testing.T) {

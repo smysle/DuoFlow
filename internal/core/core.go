@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"douyin/internal/companion"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
@@ -469,41 +470,13 @@ func (c *Core) remoteWebURLFor(port string) string {
 	return "http://" + net.JoinHostPort(lanIP(), port) + "/remote?k=" + c.remoteKey
 }
 
-type lanIface struct {
-	name  string
-	flags net.Flags
-	addrs []net.Addr
-}
-
 // lanIP finds the IPv4 address to advertise in the phone remote's QR code.
 func lanIP() string {
-	var routeIP net.IP
-	if conn, err := net.Dial("udp4", "223.5.5.5:53"); err == nil {
-		routeIP = conn.LocalAddr().(*net.UDPAddr).IP // dialing UDP sends nothing
-		conn.Close()
-	}
-	all, _ := net.Interfaces()
-	var ifaces []lanIface
-	listed := false
-	for _, iface := range all {
-		addrs, _ := iface.Addrs()
-		ifaces = append(ifaces, lanIface{iface.Name, iface.Flags, addrs})
-		listed = listed || len(addrs) > 0
-	}
-	if !listed { // Android 11+ denies the netlink socket behind net.Interfaces (#306)
-		if alt, err := ifconfIfaces(); err == nil {
-			ifaces = alt
-		}
-	}
-	return pickLANIP(routeIP, ifaces)
+	return pickLANIP(companion.RouteIPv4(), companion.LocalInterfaces())
 }
 
-func (iface lanIface) up() bool {
-	return iface.flags&net.FlagUp != 0 && iface.flags&(net.FlagLoopback|net.FlagPointToPoint) == 0
-}
-
-func (iface lanIface) virtualName() bool {
-	name := strings.ToLower(iface.name)
+func virtualRemoteInterface(name string) bool {
+	name = strings.ToLower(name)
 	if strings.TrimRight(name, "0123456789") == "lo" { // lo, lo0, etc.
 		return true
 	}
@@ -524,18 +497,14 @@ var (
 	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-func pickLANIP(routeIP net.IP, ifaces []lanIface) string {
+func pickLANIP(routeIP net.IP, ifaces []companion.LANInterface) string {
 	best, bestRank := "127.0.0.1", -1
 	for _, iface := range ifaces {
-		if !iface.up() {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
-		virtual := iface.virtualName()
-		for _, addr := range iface.addrs {
-			n, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
+		virtual := virtualRemoteInterface(iface.Name)
+		for _, n := range iface.IPv4 {
 			ip, ok := netip.AddrFromSlice(n.IP.To4())
 			if !ok || !ip.IsGlobalUnicast() || benchmarkPrefix.Contains(ip) {
 				continue

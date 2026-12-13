@@ -747,7 +747,7 @@ func (a *app) tvDiagBanner(c *ui.Context, t *tvApp) {
 		msg = fmt.Sprintf("有 %d 个安卓站点（JAR / 脚本，type 3）暂时用不了，装好安卓源引擎就能用", d.SkippedType3)
 	}
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("tv-diag")).Margin(8, inset+barGutter, 0, inset).Padding(8, 8, 8, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 		Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
 		ui.Icon(c, iconInfo).Size(15, 15).TextColor(pal.accent)
@@ -768,7 +768,7 @@ func (a *app) tvDiagBanner(c *ui.Context, t *tvApp) {
 
 func (a *app) tvVodView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if len(t.sites()) == 0 {
 		a.tvEmpty(c, "这个订阅没有桌面端可用的点播站点", "可以去「直播」看看，或在片源管理里换一个仓库")
 		return
@@ -900,7 +900,7 @@ func (a *app) tvEmpty(c *ui.Context, title, desc string) {
 // wheel moves it between frames.
 func (a *app) tvVodGrid(c *ui.Context, t *tvApp, key string, l *tvVodList, list *ui.ListState, emptyText string, onMore, onRetry func()) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if l.err != "" && len(l.items) == 0 {
 		ui.Column(c.Key("tv-grid-err:"+key)).Padding(18, inset+barGutter, 32, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 			a.rrErrorBanner(c, "tv-"+key, l.err, onRetry)
@@ -925,7 +925,7 @@ func (a *app) tvVodGrid(c *ui.Context, t *tvApp, key string, l *tvVodList, list 
 		})
 		return
 	}
-	cols := rrPosterCols(winW, inset)
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(l.items) + cols - 1) / cols
 	list.KeepOffset = true
 	list.Key = func(row int) any {
@@ -996,7 +996,7 @@ func (a *app) tvVodCardBody(c *ui.Context, t *tvApp, v tvbox.Vod, siteBadge bool
 
 func (a *app) tvSearchView(c *ui.Context, t *tvApp, s *tvSearchState) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	hits := s.allHits()
 	n := 0
 	for _, h := range hits {
@@ -1072,8 +1072,8 @@ func (a *app) tvNoSources(c *ui.Context, title, desc string) {
 func (a *app) tvMergedGrid(c *ui.Context, t *tvApp, s *tvSearchState) {
 	ms := s.merged()
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(ms) + cols - 1) / cols
 	s.list.KeepOffset = true
 	a.registerBackToTopList(&s.list)
@@ -1220,8 +1220,8 @@ var tvViolet = ui.Hex("#7c5cff")
 // tvVodGridMixed is tvVodGrid for search, its cards tagged with their site.
 func (a *app) tvVodGridMixed(c *ui.Context, t *tvApp, l *tvVodList, list *ui.ListState) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(l.items) + cols - 1) / cols
 	list.KeepOffset = true
 	a.registerBackToTopList(list)
@@ -1266,7 +1266,7 @@ func tvDiscoverSource(src string) string {
 
 func (a *app) tvDiscoverView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if !t.hasSources() && !t.discHintGone {
 		ui.Row(c.Key("tv-disc-hint")).Margin(8, inset+barGutter, 0, inset).Padding(7, 8, 7, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 			Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
@@ -1310,7 +1310,7 @@ func (a *app) tvDiscoverView(c *ui.Context, t *tvApp) {
 		})
 	}
 	items := t.discItems
-	cols := rrPosterCols(winW, inset)
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(items) + cols - 1) / cols
 	t.discList.KeepOffset = true
 	a.registerBackToTopList(&t.discList)
@@ -1407,7 +1407,7 @@ func (a *app) tvSearchHistory(c *ui.Context, t *tvApp, skip string) {
 
 func (a *app) tvRemoteView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	lib, ok := t.remoteLib()
 	if !ok {
 		ui.Column(c.Key("tv-remote-empty")).Grow(1).Center().Padding(32).Children(func() {
@@ -1908,7 +1908,7 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if len(t.loaded.Lives) > 1 {
 		ui.ScrollHorizontal(c.Key("tv-live-srcs")).Height(38+barGutter).Padding(6, inset+barGutter, barGutter, inset).Gap(16).AlignItems(ui.Center).Children(func() {
 			for i, src := range t.loaded.Lives {
@@ -1943,7 +1943,7 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 		tvField(c, "tv-live-filter", &t.liveFilter, &t.liveFilterBx, "筛选频道").Width(180).Shrink(0)
 	})
 	chs := t.liveChannels()
-	cols := max(2, min(6, int((winW-contentLeft-inset*2-barGutter+12)/(220+12))))
+	cols := max(2, min(6, int((winW-a.pageLeft()-inset*2-barGutter+12)/(220+12))))
 	nRows := (len(chs) + cols - 1) / cols
 	t.liveList.KeepOffset = true
 	a.registerBackToTopList(&t.liveList)
@@ -1993,8 +1993,8 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 
 func (a *app) tvMineView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	var hist []tvbox.HistoryEntry
 	var favs []tvbox.FavoriteEntry
 	if t.store != nil {

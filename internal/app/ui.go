@@ -754,6 +754,12 @@ func (a *app) view(c *ui.Context) {
 			a.orbitView(c)
 			return
 		}
+		if p.order.hot() {
+			p.order.rank(p, nil, true)
+		}
+		if f := p.worksFeed; f != nil && f.page == p && f.order.hot() {
+			f.order.rank(p, nil, true)
+		}
 		ui.Row(c.Key("main-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c.Key("main")).Grow(1).Children(func() {
 				a.topBar(c, p)
@@ -772,6 +778,9 @@ func (a *app) view(c *ui.Context) {
 							a.mineHeader(c)
 						case p.user != nil:
 							a.profileHeader(c, *p.user, false)
+							if p.authorID != "" && !a.isTikTok() {
+								a.authorWorksHeader(c, p)
+							}
 						case len(p.users) > 0 || len(p.searchLive) > 0:
 							a.usersRow(c.Key("users"), p.users, a.searchLiveRooms(p))
 						}
@@ -959,7 +968,7 @@ func (a *app) searchField(c *ui.Context) (left, width float32) {
 		r = w - 330
 	}
 	l, r = l+topGap, r-topGap
-	mid := contentLeft + (w-contentLeft)/2
+	mid := (w + a.pageLeft()) / 2
 	if width = min(searchMaxW, 2*min(mid-l, r-mid)); width >= 220 {
 		return mid - width/2, width
 	}
@@ -1439,12 +1448,17 @@ func (a *app) topBar(c *ui.Context, p *page) {
 			if !a.isTikTok() && p.isLiveOnly() {
 				hint = "搜索直播间"
 			}
-			in := ui.TextInputBase(c.Key("search"), &a.query).Bind(&a.searchBox).Grow(1).
+			in := ui.TextInputBase(c.Key("search"), &a.query).Bind(&a.searchBox).Grow(1).MinWidth(0).
 				Placeholder(tl(hint)).FontSize(13.5).Label(tl("搜索"))
 			if in.Submitted() {
 				a.search(a.query)
 			} else if in.Changed() {
 				a.suggest()
+			}
+			if a.query != "" && iconButton(c.Key("search-clear"), iconClose, 12, pal.muted, "清空搜索").Tooltip(tl("清空搜索")).Clicked() {
+				a.query, a.sugFor, a.sugs = "", "", nil
+				a.sugSeq++
+				in.Focus()
 			}
 			ui.Box(c).Width(1).Height(16).Background(pal.hairline)
 			if searchButton(c, "go", fieldW).Clicked() {
@@ -1523,7 +1537,7 @@ func (s coverShape) minWidth() float32 {
 // via ui.List so off-screen covers are not built or retained in memory.
 func (a *app) grid(c *ui.Context, p *page) {
 	w, _ := a.roomSize(c)
-	inner := w - contentLeft - 24 - barGutter - 16 // the grid's padding, the row's
+	inner := w - a.pageLeft() - 24 - barGutter - 16 // the grid's padding, the row's
 	if a.notes != nil || a.dms != nil {
 		inner -= 360 + 16
 	}
@@ -3127,7 +3141,7 @@ func (a *app) pipView(c *ui.Context) {
 				canPrev, canNext = true, true
 				prevLabel, nextLabel = "上一格", "下一格"
 			}
-			if a.ml.danmakuOn && lcell.danmakuOn {
+			if a.ml.showsDanmaku(lcell) {
 				fly = func(w, h float32, late time.Duration) ([]dmFlying, time.Duration) {
 					return a.liveCellFly(lcell, w, h, late, dmPointer{})
 				}
@@ -3184,15 +3198,28 @@ func (a *app) pipView(c *ui.Context) {
 			})
 		}
 		if fly != nil && (hp != nil || lcell != nil || !a.clear) {
-			a.danmakuLayer(c, "pip-danmaku", !paused, func(w, h float32, late time.Duration, _ dmPointer) ([]dmFlying, time.Duration) {
+			paint := a.danmakuLayer
+			if lcell != nil {
+				paint = a.paintDanmakuLayer
+			}
+			paint(c, "pip-danmaku", !paused, func(w, h float32, late time.Duration, _ dmPointer) ([]dmFlying, time.Duration) {
 				return fly(w, h, late)
 			})
 		}
-		// Controls above the picture keep their own presses and scrubs.
-		ui.Box(c.Key("pip-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
-			return a.pipPictureInput(ev, toggle)
-		})
-		if !box.Hovered() && !paused {
+		canSpeed := hp != nil || bp != nil || shortVOD
+		speedOpen := ui.Local(box, "pip-speed-open", func() bool { return false })
+		if canSpeed {
+			a.boostBadge(c)
+		} else {
+			*speedOpen = false
+		}
+		// Popovers pass outside presses through. The first click should only dismiss the menu.
+		if !*speedOpen {
+			ui.Box(c.Key("pip-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
+				return a.pipPictureInput(ev, toggle, startPipSystemDrag)
+			})
+		}
+		if !box.Hovered() && !paused && !*speedOpen {
 			return
 		}
 		ui.Column(c).Absolute().Left(0).Right(0).Bottom(0).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.6), 180).Children(func() {
@@ -3220,8 +3247,8 @@ func (a *app) pipView(c *ui.Context) {
 					stepButton("pip-next", iconNext, nextLabel, canNext, 1)
 				}
 				ui.Text(c, tl(title)).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85)).SingleLine().Basis(0).Grow(1).MinWidth(0)
-				if hp != nil || bp != nil || shortVOD {
-					a.pipSpeedButton(c, bp)
+				if canSpeed {
+					a.pipSpeedButton(c, bp, speedOpen)
 				}
 				ui.Row(c).Wrap().GapX(4).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 					a.pipShapeButton(c)
@@ -3257,9 +3284,10 @@ type pipPress struct {
 	clicked       bool // the OS counts presses even when the first one was a drag
 }
 
-// DragWindow hands the press to the OS immediately, losing the release of a
-// plain click. Keep the grab point relative to the moving picture instead.
-func (a *app) pipPictureInput(ev ui.InputEvent, toggle func()) bool {
+// Keep presses in the client for clicks and double clicks under 4 px (#620).
+// At 4 px, hand the drag to the OS for snapping (#643), falling back to
+// SetPosition where native dragging is unavailable.
+func (a *app) pipPictureInput(ev ui.InputEvent, toggle func(), startDrag func(*mygo.Window) bool) bool {
 	p := &a.pipPress
 	if ev.Button != 0 {
 		return false
@@ -3272,7 +3300,18 @@ func (a *app) pipPictureInput(ev ui.InputEvent, toggle func()) bool {
 		return false
 	}
 	dx, dy := ev.X-p.x, ev.Y-p.y
-	p.dragged = p.dragged || dx*dx+dy*dy >= 16
+	if !p.dragged && dx*dx+dy*dy >= 16 {
+		p.dragged, p.clicked = true, false
+		if ev.Kind == ui.InputPointerMove {
+			// ReleaseCapture can synchronously send a canceled pointer up.
+			drag := *p
+			*p = pipPress{}
+			if startDrag(a.pip) {
+				return true
+			}
+			*p = drag
+		}
+	}
 	if ev.Kind == ui.InputPointerUp {
 		p.down = false
 		double := p.clicked && ev.Clicks == 2
@@ -3301,44 +3340,58 @@ func (a *app) pipShapeButton(c *ui.Context) {
 		}
 	}
 	label := pipShapes[i].label
-	if pipChip(c.Key("pip-shape"), label, "小窗方向："+label, "小窗方向：自动跟随视频 / 固定竖屏 / 固定横屏，点一下切换") {
+	if pipChip(c.Key("pip-shape"), label, "小窗方向："+label, "小窗方向：自动跟随视频 / 固定竖屏 / 固定横屏，点一下切换").Clicked() {
 		a.setPipShape(pipShapes[(i+1)%len(pipShapes)].value)
 	}
 }
 
-func (a *app) pipSpeedButton(c *ui.Context, bp *biliPlayer) {
-	speed := a.playSpeed()
+func (a *app) pipSpeedButton(c *ui.Context, bp *biliPlayer, open *bool) {
+	base := a.playSpeed()
 	if bp != nil {
-		speed = a.biliSpeedFor(bp)
+		base = a.biliSpeedFor(bp)
 	}
-	label := strings.TrimSuffix(fmt.Sprintf("%.2f", speed), "0") + "x"
-	if !pipChip(c.Key("pip-speed"), label, "倍速："+label, "倍速") {
-		return
+	label := strings.TrimSuffix(fmt.Sprintf("%.2f", base), "0") + "x"
+	if a.fwd.boosted {
+		label = fmt.Sprintf("%gx", a.boostRateValue())
 	}
-	next := 1.0
-	for _, rate := range []float64{1, 1.25, 1.5, 2} {
-		if rate > speed {
-			next = rate
-			break
-		}
+	b := pipChip(c.Key("pip-speed"), label, "倍速："+label, "倍速")
+	if a.fwd.boosted {
+		b.Background(vid.accent)
 	}
-	if bp != nil {
-		a.biliSetSpeedFor(bp, next)
-	} else {
-		a.setSpeed(a.mode, next)
+	if b.Clicked() {
+		*open = !*open
 	}
-	a.redraw()
+	// Fit both minimum shapes, 240×135 and 135×240.
+	w, _ := c.Size()
+	const cellW = 54
+	cols := onOff(w >= 240, 4, 2)
+	barMenu(c, "pip-speed-menu", b, open, float32(cols*cellW+12), func() {
+		ui.Row(c).Wrap().GapY(1).Children(func() {
+			for _, rate := range speeds {
+				item := choice(c, fmt.Sprintf("%gx", rate), rate == base).Size(cellW, 26).PaddingX(3)
+				if !item.Clicked() {
+					continue
+				}
+				*open = false
+				if bp != nil {
+					a.biliSetSpeedFor(bp, rate)
+				} else {
+					a.setSpeed(a.mode, rate)
+				}
+				a.redraw()
+			}
+		})
+	})
 }
 
-func pipChip(c *ui.Context, text, label, tip string) bool {
+func pipChip(c *ui.Context, text, label, tip string) ui.Element {
 	b := ui.ButtonBase(c).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl(label)).Tooltip(tl(tip))
 	if b.Hovered() {
 		b.Background(ui.RGBA(255, 255, 255, 0.16))
 	}
-	b.Children(func() {
+	return b.Children(func() {
 		ui.Text(c, tl(text)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
 	})
-	return b.Clicked()
 }
 
 // redraw has both windows build again, after a change in the other one.
@@ -3670,25 +3723,15 @@ func (a *app) showsBrandSwitcher() bool {
 	return a.pages[0] == p && !(p.grid && p.playing) && !(a.isMine(p) && a.mineFrom != nil)
 }
 
-// pageDockAtEdge reports whether the active mode parks its left dock off-edge
-// for hover slide-out: 播放时隐藏侧栏 (#331) or short-video theater playback (#548).
+// Short-video theater keeps its own slide-out dock even with auto-hide off.
 func (a *app) pageDockAtEdge() bool {
-	if a.split.on && !a.split.detached && a.split.zoomed {
-		return false
-	}
-	if !a.showsPlayer() {
-		return false
-	}
-	if a.theater {
-		return a.isShortVideo()
-	}
-	if a.mode == modeLive {
-		return false
+	if a.theater && a.showsPlayer() {
+		return a.isShortVideo() && !(a.split.on && !a.split.detached && a.split.zoomed)
 	}
 	if a.mode == modeBili && a.biliPlaying() && a.biliImmersiveWatch() && !a.commentsBelow {
 		return false
 	}
-	return a.dockAwayWhilePlaying
+	return a.dockAway()
 }
 
 // leftEdge resolves the single owner of the window's left edge (#538, #548).
@@ -5375,7 +5418,7 @@ func (a *app) worksTab(c *ui.Context, sh *sheet, panelW float32) {
 	vs, busy, done, msg := f.videos()
 	end := 1 + (len(vs)+2)/3
 	w := float32(int((panelW - 2*pad - 2*gap) / 3))
-	f.list.KeepOffset = false
+	f.list.KeepOffset = f.order.hot()
 	f.list.Key = func(row int) any {
 		switch row {
 		case 0:
@@ -5396,6 +5439,9 @@ func (a *app) worksTab(c *ui.Context, sh *sheet, panelW float32) {
 		}
 	}
 	a.locatePlaying(sh, f, vs, busy, done, msg)
+	if sh.tab == sheetTabAuthor && !f.seeking && !busy && !done && msg == "" {
+		f.order.prefetch(c, len(vs), func() { a.moreFeed(sh, sheetTabAuthor) })
+	}
 	if f.prevWaitLayout {
 		f.prevWaitLayout = false
 	} else if len(vs) > 0 {
@@ -5423,6 +5469,11 @@ func (a *app) worksTab(c *ui.Context, sh *sheet, panelW float32) {
 			case 0:
 				ui.Column(c).Children(func() {
 					a.worksHead(c, sh, f.profile)
+					if !a.isTikTok() {
+						f.order.controls(c, pad, len(vs), done, func(hot bool) {
+							a.setWorksSort(sh, hot)
+						})
+					}
 					if f.canLoadNewer() {
 						a.worksNewerBar(c, f)
 					}
@@ -5620,7 +5671,7 @@ func (a *app) locatePlaying(sh *sheet, f *sheetFeed, vs []dy.Video, busy, done b
 		row := 1 + at/3 // row 0 is the author (worksHead)
 		f.list.ScrollTo(row, ui.Center)
 		f.prevWaitLayout = true
-		if at+6 >= len(vs) && !done {
+		if at+6 >= len(vs) && !done && !f.order.hot() {
 			f.recenterID = sh.v.ID
 			a.moreFeed(sh, sheetTabAuthor)
 		}
@@ -5633,6 +5684,9 @@ func (a *app) locatePlaying(sh *sheet, f *sheetFeed, vs []dy.Video, busy, done b
 	}
 	if busy || f.busy { // f.busy: a jump on its way, while a page plays the grid
 		return
+	}
+	if f.order.hot() {
+		a.setWorksSort(sh, false)
 	}
 	if !a.isTikTok() && a.c != nil && !sh.v.Created.IsZero() {
 		a.jumpWorks(sh, f)
@@ -5866,6 +5920,16 @@ func (a *app) notePanel(c *ui.Context, n *notes) {
 // message, and a chat's messages once one is clicked, the user's on the
 // right. Opening a conversation sends no read receipt.
 func (a *app) dmPanel(c *ui.Context, d *dms) {
+	if d.account == "" && a.me.ID != "" {
+		d.account = a.me.ID // the profile arrived after the inbox opened
+		a.unhideNewDMs(d.account, d.chats)
+	}
+	if a.me.ID != "" && d.account != a.me.ID {
+		a.dms = nil
+		return
+	}
+	hidden := a.hiddenDMs[d.account]
+	hiddenCount := 0
 	panel := ui.Column(c.Key("dms")).Width(360).FillHeight().Radius(12).Clip().Background(pal.raised)
 	panel.Children(func() {
 		var open *dy.Chat
@@ -5900,11 +5964,28 @@ func (a *app) dmPanel(c *ui.Context, d *dms) {
 			if open != nil {
 				a.chatView(c, d, open)
 			} else {
+				if (d.loading || len(hidden) > 0) && !a.acctBusy && !d.sending && !d.preparing {
+					a.refreshDMs(d)
+					if !d.sync.busy {
+						c.After(max(time.Second, time.Until(d.sync.at.Add(accountCooldown))))
+					}
+				}
 				ui.Scroll(c.Key("chat-list")).Grow(1).Padding(0, 0, listFade, 0).Children(func() {
 					for i, ch := range d.chats {
+						if _, ok := hidden[ch.ID]; ok {
+							hiddenCount++
+							continue
+						}
 						b := ui.ButtonBase(c.Key(ch.ID)).Row().Padding(10, 16).Gap(10).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(ch.Peer.Name))
 						if b.Hovered() {
 							b.Background(pal.hover)
+						}
+						canHide := d.account != "" && ch.ID != ""
+						hide := false
+						if canHide {
+							b.ContextMenu(func(m *ui.Menu) {
+								hide = m.Item(tl("隐藏此会话")).Chosen()
+							})
 						}
 						b.Children(func() {
 							a.avatar(c, pal, ch.Peer.Avatar, ch.Peer.Name, 40)
@@ -5923,8 +6004,14 @@ func (a *app) dmPanel(c *ui.Context, d *dms) {
 								}
 								a.chatText(c, text, 12.5, pal.muted).SingleLine()
 							})
+							if canHide && b.Hovered() {
+								btn := iconButton(c.Key("hide"), iconEyeOff, 15, pal.muted, "隐藏此会话").Tooltip(tl("隐藏此会话"))
+								hide = hide || btn.Clicked()
+							}
 						})
-						if b.Clicked() {
+						if hide {
+							a.hideDM(d.account, ch)
+						} else if b.Clicked() {
 							a.openChat(d, i)
 						}
 					}
@@ -5942,6 +6029,16 @@ func (a *app) dmPanel(c *ui.Context, d *dms) {
 			}
 		})
 		if open == nil {
+			if hiddenCount > 0 {
+				label := fmt.Sprintf("已隐藏 %d 个会话 · 全部恢复", hiddenCount)
+				btn := ui.ButtonBase(c.Key("restore-dms")).Label(tl(label)).Padding(7, 16).FocusRing(false)
+				btn.Children(func() {
+					ui.Text(c, tl(label)).FontSize(12).TextColor(onOff(btn.Hovered(), pal.accent, pal.muted))
+				})
+				if btn.Clicked() {
+					a.setHiddenDMs(d.account, nil)
+				}
+			}
 			ui.Text(c, tl("查看私信不会标为已读")).FontSize(11).TextColor(pal.faint).Margin(6, 16, 12, 16)
 		} else {
 			a.dmReplyInput(c, d, open)

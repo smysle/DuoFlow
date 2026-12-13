@@ -23,6 +23,7 @@ type Music struct {
 	norm    *atomic.Bool // 音量均衡, read by the decoder ahead of the player
 	ended   atomic.Bool
 	release func()
+	group   *playbackGroup
 
 	mu     sync.Mutex
 	vol    float64
@@ -34,55 +35,25 @@ type Music struct {
 // has read its head. It loops over [start, end), end 0 or before start
 // meaning to its end. Play starts it.
 func OpenMusic(ctx context.Context, source string, opts StreamOptions, start, end time.Duration) (*Music, error) {
-	if source == "" {
-		return nil, errors.New("media: empty music address")
-	}
-	ensureMTAAnchor() // the player's goroutines read the decoder from threads with no COM of their own
-	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, true)
-	if err != nil {
-		return nil, err
-	}
-	dec, err := openAudioDecoder(proxyURL)
-	if err != nil {
-		release()
-		return nil, err
-	}
-	norm := &atomic.Bool{}
-	norm.Store(opts.LoudnessNorm)
-	proc := NewLoudnessProcessor()
-	proc.Reset(sampleRate, 2, opts.Loudness)
-	p := audio.NewPlayer(&levelledAudio{AudioDecoder: dec, proc: proc, on: norm})
-	start = max(0, start)
-	if end <= start {
-		end = 0
-	}
-	if dur := dec.f.Duration; dur > 0 {
-		if start >= dur {
-			start, end = 0, 0
-		} else if end >= dur {
-			end = 0
-		}
-	}
-	p.SetLoopRange(start, end)
-	if start > 0 {
-		p.Seek(start)
-	}
-	m := &Music{p: p, norm: norm, release: release, vol: 1}
-	m.apply()
-	return m, nil
+	return openAudio(ctx, source, opts, true, true, start, end)
 }
 
 func OpenAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
-	return openAudio(ctx, source, opts, true)
+	return openAudio(ctx, source, opts, true, false, 0, 0)
 }
 
 // OpenLiveAudio opens a live audio stream using vod=false so the loopback proxy
 // skips VOD head preflight buffering.
 func OpenLiveAudio(ctx context.Context, source string, opts StreamOptions) (*Music, error) {
-	return openAudio(ctx, source, opts, false)
+	return openAudio(ctx, source, opts, false, false, 0, 0)
 }
 
-func openAudio(ctx context.Context, source string, opts StreamOptions, vod bool) (*Music, error) {
+func openAudio(ctx context.Context, source string, opts StreamOptions, vod, loop bool, start, end time.Duration) (*Music, error) {
+	ctx, finish := playback.opening(ctx)
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	defer finish()
 	if source == "" {
 		return nil, errors.New("media: empty music address")
 	}
@@ -91,21 +62,51 @@ func openAudio(ctx context.Context, source string, opts StreamOptions, vod bool)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, release)
 	dec, err := openAudioDecoder(proxyURL)
+	stop()
 	if err != nil {
 		release()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		dec.Close()
 		return nil, err
 	}
 	norm := &atomic.Bool{}
 	norm.Store(opts.LoudnessNorm)
 	proc := NewLoudnessProcessor()
 	proc.Reset(sampleRate, 2, opts.Loudness)
-	p := audio.NewPlayer(&levelledAudio{AudioDecoder: dec, proc: proc, on: norm})
-	p.SetLoop(false)
-	p.SetPreservesPitch(true)
-	m := &Music{p: p, norm: norm, release: release, vol: 1}
-	p.OnEnd(func() { m.ended.Store(true) })
+	p := newAudioPlayer(&levelledAudio{AudioDecoder: dec, proc: proc, on: norm})
+	m := &Music{p: p, norm: norm, release: release, vol: 1, group: playback}
+	if loop {
+		start = max(0, start)
+		if end <= start {
+			end = 0
+		}
+		if dur := dec.f.Duration; dur > 0 {
+			if start >= dur {
+				start, end = 0, 0
+			} else if end >= dur {
+				end = 0
+			}
+		}
+		p.SetLoopRange(start, end)
+		if start > 0 {
+			p.Seek(start)
+		}
+	} else {
+		p.SetLoop(false)
+		p.SetPreservesPitch(true)
+		p.OnEnd(func() { m.ended.Store(true) })
+	}
 	m.apply()
+	if !m.group.add(m, m.Close) {
+		m.group = nil
+		m.Close()
+		return nil, context.Canceled
+	}
 	return m, nil
 }
 
@@ -210,6 +211,9 @@ func (m *Music) Close() {
 	}
 	m.closed = true
 	m.mu.Unlock()
-	m.p.Close() // closes the decoder
 	m.release()
+	m.p.Close()
+	if m.group != nil {
+		m.group.done(m)
+	}
 }

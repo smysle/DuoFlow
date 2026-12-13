@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -72,6 +73,24 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
             else -> "空闲"
         }
         buffer = "$state  ${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)} ms"
+    }
+
+    fun record(error: PlaybackException) = record(formatPlaybackErrorRecord(error))
+
+    private fun formatPlaybackErrorRecord(error: PlaybackException): String = buildString {
+        append("${error.errorCodeName} (${error.errorCode})")
+        var cause = error.cause ?: return@buildString
+        val seen = mutableListOf<Throwable>(error)
+        val whitespace = Regex("""[\s\p{Z}\u0085]+""")
+        repeat(3) { depth ->
+            if (seen.any { it === cause }) return@buildString
+            seen += cause
+            append(if (depth == 0) ": " else " <- ")
+            append(cause.javaClass.simpleName.ifEmpty { cause.javaClass.name })
+            val message = cause.message.orEmpty().replace(whitespace, " ").trim()
+            if (message.isNotEmpty()) append(": ${safeText(message).take(100)}")
+            cause = cause.cause ?: return@buildString
+        }
     }
 
     fun record(code: String) {

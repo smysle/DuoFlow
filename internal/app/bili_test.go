@@ -1370,7 +1370,7 @@ func TestBiliSubtitlesChaptersAndInteractions(t *testing.T) {
 
 	// Post comment and like existing comment.
 	a.bili.player.cmDraft = "做得很棒"
-	a.biliPostComment(a.bili.player)
+	a.biliPostComment(a.bili.player.commentPanel())
 	a.biliToggleCommentLike(a.bili.player.comments, 555)
 	waitUntil(t, a, tt, "comment posted", func() bool {
 		return len(a.bili.player.comments.items) == 2 && a.bili.player.comments.items[0].Content == "做得很棒"
@@ -2443,6 +2443,7 @@ func TestBiliUGCSeasonAutoNextAndStep(t *testing.T) {
 
 	t.Run("auto-next on end and stop at last episode", func(t *testing.T) {
 		a, tt := newSeasonApp(t, details)
+		a.autoNext = true
 		a.biliOpenVideo(details["BV1pS4y1H7e9"].Video)
 		waitUntil(t, a, tt, "ep1 detail loaded", func() bool {
 			return a.bili.player != nil && a.bili.player.detailLoaded && a.bili.player.video.BVID == "BV1pS4y1H7e9" && a.bili.player.pl.vp != nil && !a.bili.player.loading
@@ -2595,6 +2596,7 @@ func TestBiliUGCSeasonAutoNextAndStep(t *testing.T) {
 		})
 
 		// Auto-next from the last page (P2) of BV1 crosses into BV2.
+		a.autoNext = true
 		a.biliPlayPart(1)
 		waitUntil(t, a, tt, "BV1 P2 stream opened", func() bool {
 			return a.bili.player.partIdx == 1 && a.bili.player.pl.vp != nil && !a.bili.player.loading

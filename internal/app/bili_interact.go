@@ -907,31 +907,42 @@ func (a *app) biliSendDanmaku(bp *biliPlayer) {
 	}()
 }
 
-func (a *app) biliPostComment(bp *biliPlayer) {
-	if !a.biliRequireLogin("登录后可发表评论") || bp == nil || bp.comments == nil || bp.cmSending {
+func (a *app) biliPostComment(bp biliCommentPanel) {
+	if !a.biliRequireLogin("登录后可发表评论") || bp.comments == nil || bp.comments.sending {
 		return
 	}
 	msg := strings.TrimSpace(bp.cmDraft)
-	if msg == "" || bp.comments.aid <= 0 {
+	if msg == "" || bp.comments.oid <= 0 {
 		return
 	}
 	b := a.bili
-	bp.cmSending = true
-	aid := bp.comments.aid
+	kind, oid := bp.comments.commentType, bp.comments.oid
+	dyn, ok := b.svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
+	bp.comments.sending = true
 	rootRPID, parentRPID := bp.cmReplyRoot, bp.cmReplyParent
 	f, svc := bp.comments, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		cm, err := svc.PostComment(ctx, aid, rootRPID, parentRPID, msg)
+		var cm bili.Comment
+		var err error
+		if kind == 1 {
+			cm, err = svc.PostComment(ctx, oid, rootRPID, parentRPID, msg)
+		} else {
+			cm, err = dyn.PostCommentByType(ctx, kind, oid, rootRPID, parentRPID, msg)
+		}
 		cancel()
 		a.post(func() {
-			if a.bili != b || !b.ownsPlayer(bp) {
+			if a.bili != b || !b.hasCommentPanel(bp) {
 				return
 			}
-			bp.cmSending = false
+			bp.comments.sending = false
 			if err != nil {
-				a.biliNotify(bp, err.Error())
+				a.biliNotify(bp.player, err.Error())
 				return
 			}
 			bp.cmDraft = ""
@@ -963,13 +974,13 @@ func (a *app) biliPostComment(bp *biliPlayer) {
 				f.items = append([]bili.Comment{cm}, f.items...)
 				f.total++
 			}
-			a.biliNotify(bp, "评论已发布")
+			a.biliNotify(bp.player, "评论已发布")
 		})
 	}()
 }
 
 func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
-	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.aid <= 0 || rpid <= 0 {
+	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.oid <= 0 || rpid <= 0 {
 		return
 	}
 	b := a.bili
@@ -977,13 +988,23 @@ func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
 	if cm == nil {
 		return
 	}
+	kind, oid, svc := f.commentType, f.oid, b.svc
+	dyn, ok := svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
 	target := !cm.Liked
 	biliSetLiked(cm, target)
-	aid, svc := f.aid, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		err := svc.LikeComment(ctx, aid, rpid, target)
+		var err error
+		if kind == 1 {
+			err = svc.LikeComment(ctx, oid, rpid, target)
+		} else {
+			err = dyn.LikeCommentByType(ctx, kind, oid, rpid, target)
+		}
 		cancel()
 		if err == nil {
 			return

@@ -1953,7 +1953,15 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 	return sh
 }
 
-// danmakuLayer paints over the video the bullet comments fly gives for the
+func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
+	if a.dmOff {
+		a.clearDanmakuCanvases()
+		return
+	}
+	a.paintDanmakuLayer(c, key, moving, fly)
+}
+
+// paintDanmakuLayer paints over the video the bullet comments fly gives for the
 // layer's size and, while they move, where the pointer is over it, the one it
 // holds still on a dark pill. They move in repaint-only frames at the
 // display's native refresh rate: each comment is pre-composited into its own
@@ -1967,11 +1975,7 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 // frame's own time and they move evenly, not by how late their layer painted.
 // During a pending seek, fly skips layout because the player clock can still
 // report the old position and fill the lanes that the seek just reset.
-func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
-	if a.dmOff {
-		a.clearDanmakuCanvases()
-		return
-	}
+func (a *app) paintDanmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
 	st := a.danmakuStyle()
 	var tint ui.Color
 	if st.Opacity < 0.999 {

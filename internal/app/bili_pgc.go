@@ -736,7 +736,7 @@ func (a *app) biliPGCView(c *ui.Context, b *biliApp) {
 		b.pgcType = 1
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Column(c.Key("bili-pgc-header")).Padding(8, inset+barGutter, 0, inset).Children(func() {
 		ui.Row(c.Key("bili-pgc-cats")).Height(42).Gap(22).AlignItems(ui.Center).Children(func() {
 			for _, pc := range bili.PGCCategories {
@@ -772,8 +772,8 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 		return
 	}
 	w, _ := a.roomSize(c)
-	inset := biliFeedInset(w)
-	inner := max(480, w-contentLeft-inset*2-barGutter)
+	inset := biliFeedMargin(w - a.pageLeft())
+	inner := max(480, w-a.pageLeft()-inset*2-barGutter)
 	cols := max(4, min(6, int((inner+18)/(178+18))))
 	items := l.items
 	nRows := 0

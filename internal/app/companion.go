@@ -346,7 +346,10 @@ func (a *app) companionYT(ctx context.Context, req companion.YTPrepareRequest) (
 	}
 	switch {
 	case req.ServerABRURL != "":
-		u, tok, err := a.ytWeb.PrepareSABR(ctx, svc, &yt.WatchSession{VideoID: req.VideoID, ServerABRURL: req.ServerABRURL, PlayerJSURL: req.PlayerJSURL})
+		u, tok, err := a.ytWeb.PrepareSABR(ctx, svc, &yt.WatchSession{
+			VideoID: req.VideoID, ServerABRURL: req.ServerABRURL, PlayerJSURL: req.PlayerJSURL,
+			BgChallenge: (*yt.BotGuardChallenge)(req.BgChallenge), YTCfgRaw: req.YTCfgRaw,
+		})
 		return companion.YTPrepareResult{SolvedURL: u, PoToken: tok}, err
 	case req.OrigN != "":
 		n, err := a.ytWeb.SolveN(ctx, svc, req.PlayerJSURL, req.OrigN)

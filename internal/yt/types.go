@@ -60,19 +60,35 @@ const (
 // Video represents a video card across home, explore, search, channel, and
 // related recommendation lists.
 type Video struct {
-	ID           string
-	Title        string
-	Author       string
-	ChannelID    string
-	AuthorAvatar string
-	Cover        string
-	DurationText string
-	DurationSec  int
-	ViewText     string
-	PublishText  string
-	Description  string
-	IsLive       bool
-	IsShort      bool
+	ID            string
+	PlaylistID    string
+	IsMix         bool
+	PlaylistBadge string
+	Title         string
+	Author        string
+	ChannelID     string
+	AuthorAvatar  string
+	Cover         string
+	DurationText  string
+	DurationSec   int
+	ViewText      string
+	PublishText   string
+	Description   string
+	IsLive        bool
+	IsShort       bool
+}
+
+// CardKey keeps a mix distinct from its seed and different songs in the same list distinct.
+func (v Video) CardKey() string {
+	if v.PlaylistID != "" {
+		return v.ID + ":" + v.PlaylistID
+	}
+	return v.ID
+}
+
+type Playlist struct {
+	Title string
+	Items []Video
 }
 
 // Format describes one adaptive stream entry from streamingData.adaptiveFormats.
@@ -200,6 +216,7 @@ type VideoDetail struct {
 	Liked           bool
 	Chapters        []Chapter
 	Related         []Video
+	Playlist        Playlist
 	CommentsToken   string
 }
 
@@ -275,6 +292,10 @@ type PageSigning struct {
 	BgChallenge *BotGuardChallenge
 	YTCfgRaw    string
 	PlayerJSURL string
+}
+
+type PlaylistDetailer interface {
+	WatchDetailInPlaylist(ctx context.Context, videoID, channelID, playlistID string) (VideoDetail, error)
 }
 
 // Service defines the full YouTube client surface consumed by internal/app.

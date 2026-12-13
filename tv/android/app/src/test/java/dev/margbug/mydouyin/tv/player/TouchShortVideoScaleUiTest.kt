@@ -240,6 +240,47 @@ class TouchShortVideoScaleUiTest {
     }
 
     @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun douyinFeedKeepsEntryOrientationAndLimitsManualRotationToOneCard() {
+        val vm = createReadyVm()
+        val pb = vm.playback
+        val activity = composeRule.activity
+        val original = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+        activity.requestedOrientation = original
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) { AppRoot(vm) }
+        }
+        fun expect(request: Int) = composeRule.runOnIdle { assertEquals(request, activity.requestedOrientation) }
+        val first = PlaySession(sessionId = "first", source = Mode.DOUYIN, id = "1", streamUrl = "")
+        val request = PlayRequest(first.source, first.id)
+        composeRule.runOnIdle {
+            vm.intent(UiIntent.PlayShort)
+            pb.applyOpenedState(first, request)
+            pb.onVideoSize(VideoSize(1920, 1080))
+        }
+        expect(original)
+        composeRule.onNodeWithText("横屏").performClick()
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle { pb.applyOpenedState(first.copy(sessionId = "hd"), request.copy(quality = "hd")) }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle { pb.prepareSwitch(MediaCard(Mode.DOUYIN, first.id)) }
+        expect(original)
+        composeRule.runOnIdle {
+            pb.applyOpenedState(first.copy(sessionId = "repeat"), request)
+            pb.onVideoSize(VideoSize(1920, 1080))
+        }
+        expect(original)
+        composeRule.onNodeWithText("横屏").performClick()
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        composeRule.runOnIdle {
+            pb.prepareSwitch(MediaCard(Mode.DOUYIN, "2"))
+            pb.applyOpenedState(first.copy(sessionId = "second", id = "2"), PlayRequest(Mode.DOUYIN, "2"))
+            pb.onVideoSize(VideoSize(1920, 1080))
+        }
+        expect(original)
+    }
+
+    @Test
     fun touchShortFeedSwitchesAllFourScaleModesInPortraitAndLandscapeAndPersists() {
         val vm = createReadyVm()
         var viewport by mutableStateOf(DpSize(412.dp, 915.dp))

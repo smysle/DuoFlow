@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -245,6 +246,29 @@ func TestImportFilesTVBoxPendingProgress(t *testing.T) {
 	}
 }
 
+func TestCompanionPairMessage(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("dial tcp: %w", syscall.EHOSTUNREACH), "无路由"},
+		{errors.New("connect: no route to host"), "无路由"},
+		{errors.New("connect: EHOSTUNREACH"), "无路由"},
+		{errors.New("connect: connection refused"), "拒绝连接"},
+		{errors.New("read tcp: i/o timeout"), "超时"},
+	} {
+		got := companionPairMessage(tc.err)
+		for _, part := range []string{tc.want, "同一局域网", "VPN", "AP 隔离", "实体网卡"} {
+			if !strings.Contains(got, part) {
+				t.Errorf("%v: missing %q in %q", tc.err, part, got)
+			}
+		}
+	}
+	if got := companionPairMessage(errors.New("配对码已过期")); got != "配对码已过期" {
+		t.Errorf("non-network failure changed: %q", got)
+	}
+}
+
 func TestCompPairHostPortAndAutoProbe(t *testing.T) {
 	srv := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "书房电脑"}, companion.Handlers{})
 	if err := srv.Start(); err != nil {
@@ -306,7 +330,8 @@ func TestCompPairHostPortAndAutoProbe(t *testing.T) {
 			"port": 0,
 			"code": "123456",
 		}, &out)
-		if st != http.StatusBadGateway || out.Error.Code != "pair_failed" || !strings.Contains(out.Error.Message, "IP:端口") {
+		if st != http.StatusBadGateway || out.Error.Code != "pair_failed" || !strings.Contains(out.Error.Message, "IP:端口") ||
+			!strings.Contains(out.Error.Message, "超时") || !strings.Contains(out.Error.Message, "AP 隔离") {
 			t.Fatalf("probe fail = %d %+v", st, out)
 		}
 	})

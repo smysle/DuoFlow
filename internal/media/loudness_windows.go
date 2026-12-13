@@ -80,8 +80,9 @@ func (l *Live) syncMeterLocked() {
 	want := l.normEnabled && !l.paused && !l.muted && !l.closed && !l.meta.Valid
 	switch {
 	case want && l.meterStop == nil:
-		l.meterStop = make(chan struct{})
-		go l.runMeter(l.meterStop)
+		stop := make(chan struct{})
+		l.meterStop = stop
+		playback.jobs.Go(func() { l.runMeter(stop) })
 	case !want && l.meterStop != nil:
 		close(l.meterStop)
 		l.meterStop = nil

@@ -291,8 +291,7 @@ type Video struct {
 	TName          string
 	RcmdReason     string
 	DislikeReasons []DislikeReason
-	// Link is the page of a 关注动态 post that is no video (图文), opened in
-	// the browser; "" for a video, which plays.
+	// Link is the web permalink for a non-video dynamic post.
 	Link string
 	// Dynamic holds the full text, images, and optional forwarded post when
 	// this item came from a Bilibili dynamic feed.
@@ -519,7 +518,9 @@ type HotWord struct {
 // Bilibili dynamic feed post.
 type DynamicPost struct {
 	ID           string
-	Kind         string // "draw", "word", "forward"
+	Kind         string // "draw", "word", "article", "forward"
+	CommentOID   int64
+	CommentType  int
 	Title        string
 	Text         string
 	Topic        string
@@ -543,6 +544,7 @@ type DynamicQuery struct {
 	All         bool
 	IncludeText bool
 	MID         int64
+	Space       bool // public uploader space rather than the following feed
 }
 
 // DynamicUp is a followed uploader of 动态's side panel; Updated when they
@@ -783,6 +785,17 @@ type CollectionService interface {
 	Service
 	CollectedFolders(ctx context.Context) ([]Collection, error)
 	CollectionVideos(ctx context.Context, collection Collection) (Collection, []Video, error)
+}
+
+// DynamicCommentService addresses threads outside the video (type 1) namespace.
+type DynamicCommentService interface {
+	CommentsByType(ctx context.Context, commentType int, oid int64, offset string, sortMode int) (CommentPage, error)
+	RepliesByType(ctx context.Context, commentType int, oid, rootRPID int64, page int) (CommentPage, error)
+}
+
+type DynamicCommentInteractions interface {
+	PostCommentByType(ctx context.Context, commentType int, oid, rootRPID, parentRPID int64, message string) (Comment, error)
+	LikeCommentByType(ctx context.Context, commentType int, oid, rpid int64, like bool) error
 }
 
 // Service defines the Bilibili operations consumed by the UI layer.

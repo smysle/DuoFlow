@@ -1383,7 +1383,11 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 					if attemptCancel != nil {
 						attemptCancel()
 					}
-					engineBack = engineBack || err == nil && readerTried
+					if err == nil && pl.live != nil && pl.live.UsedSourceReader() {
+						viaReader, readerNeeded = true, true
+					} else {
+						engineBack = engineBack || err == nil && readerTried
+					}
 				}
 				rejected := !viaReader && hgSourceReaderError(hg.ClassifyError(err).Code)
 				if rejected && !readerTried && !onlyUnsupported {
@@ -1849,6 +1853,10 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 	h := a.hg
 	if h == nil || hp == nil || hp.pl.vp == nil || hp.finished {
 		return
+	}
+	if hp.readerRetry != nil && hp.pl.live != nil && hp.pl.live.UsedSourceReader() {
+		hp.readerRetry = nil
+		a.hgSourceReader = true
 	}
 	// Media Engine can report a codec failure after opening the URL. Retry
 	// that encoding with Source Reader before trying a different rendition.

@@ -253,6 +253,7 @@ type liveApp struct {
 	globalMuted            bool
 	autoHighest            bool
 	danmakuOn              bool
+	dmSettingsOpen         bool
 	chatOpen               bool
 	pipSlot                int          // the cell 小窗 plays, -1 for none
 	cells                  [4]*liveCell // Moving a room keeps its player and in-flight callbacks together.
@@ -603,13 +604,8 @@ func (a *app) liveEnsureActiveLoaded() {
 	}
 	if wasSuspended {
 		for i, cell := range l.cells {
-			if cell.hasRoom() && cell.occludedSuspended {
-				cell.occludedSuspended = false
-				cell.occludedSince = time.Time{}
-				if !cell.paused && !a.liveCellIsOccluded(l, i) {
-					a.liveLoadCellStream(i, false)
-					a.liveConnectCellDanmaku(i)
-				}
+			if cell.hasRoom() && cell.occludedSuspended && !a.liveCellIsOccluded(l, i) {
+				a.liveResumeOccludedCell(cell)
 			}
 		}
 	}
@@ -632,6 +628,7 @@ func (a *app) liveSuspend() {
 		a.liveCloseAuthDialog()
 		a.liveClosePip()
 		l.modeSuspended = true
+		l.dmSettingsOpen = false
 		l.fullscreenRestoresGrid = false
 		for _, cell := range l.cells {
 			cell.menuOpen = ""
@@ -639,6 +636,7 @@ func (a *app) liveSuspend() {
 			cell.surface.player = nil
 			if cell.hasRoom() && (cell.pl.vp != nil || cell.loading || cell.wsCancel != nil) {
 				cell.suspendForOcclusion()
+				cell.stopDanmaku()
 			}
 		}
 		if l.img != nil {

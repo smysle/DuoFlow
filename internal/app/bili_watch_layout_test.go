@@ -413,6 +413,7 @@ func TestBiliPipPlaysTheVideo(t *testing.T) {
 func TestBiliPipFollowsWhileMinimized(t *testing.T) {
 	t.Parallel()
 	a, tt := biliPipApp(t)
+	a.autoNext = true
 	a.setPip(true)
 	bp := a.bili.player
 	biliAt(bp, bp.duration())

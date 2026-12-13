@@ -46,6 +46,19 @@ private final class BackgroundTaskHandle {
     }
 }
 
+public extension AppDestination {
+    /// True for fullscreen media/reader stages that declare their own `DuoChromePreferences`,
+    /// preventing sibling `DuoChromePreferencesKey` collisions with the root chrome bridge.
+    var ownsChromePreferences: Bool {
+        switch self {
+        case .shortFeed, .longPlayer, .audioPlayer, .reader:
+            return true
+        case .browse, .detail, .creator:
+            return false
+        }
+    }
+}
+
 @MainActor
 public final class AppStore: ObservableObject {
     @Published public private(set) var bootState: AppBootState = .booting
@@ -58,6 +71,7 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var coreVersion: String = ""
     @Published public var currentMode: CoreMode = .tvbox
     @Published public private(set) var groupMemory: ModeGroupMemory = ModeGroupMemory()
+    @Published public private(set) var preferredOrientation: DuoOrientationPreference = .automatic
     @Published public var activeTab: ShellTab = .discover
     @Published public var requestedChannelKind: String?
     @Published public var historyRefreshToken: Int = 0
@@ -118,6 +132,7 @@ public final class AppStore: ObservableObject {
     private var lastConfirmedSettings: CoreSettings = CoreSettings()
     private var isCoreSuspended = false
     private var isInBackground = false
+    private let userDefaults: UserDefaults
     private var hasBootstrapped = false
     private let hasSavedLastMode: Bool
     private var userSelectedModeSinceLaunch = false
@@ -125,18 +140,23 @@ public final class AppStore: ObservableObject {
 
     private static let lastModeKey = "duoflow.ios.lastMode"
     private static let groupMemoryKey = "duoflow.ios.groupMemory"
+    private static let preferredOrientationKey = "duoflow.ios.preferredOrientation"
     private static let hongguoCloudSyncCooldownSec: TimeInterval = 45
     private static let douyinRecommendChannels: [String] = ["recommend", "picks"]
 
-    public init() {
-        let defaults = UserDefaults.standard
-        if let saved = defaults.string(forKey: Self.lastModeKey), !saved.isEmpty {
+    public init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        if let saved = userDefaults.string(forKey: Self.lastModeKey), !saved.isEmpty {
             currentMode = CoreMode(saved)
             hasSavedLastMode = true
         } else {
             hasSavedLastMode = false
         }
-        groupMemory = ModeGroupMemory.decode(defaults.string(forKey: Self.groupMemoryKey))
+        groupMemory = ModeGroupMemory.decode(userDefaults.string(forKey: Self.groupMemoryKey))
+        if let savedOrientation = userDefaults.string(forKey: Self.preferredOrientationKey),
+           let parsedOrientation = DuoOrientationPreference(rawValue: savedOrientation) {
+            preferredOrientation = parsedOrientation
+        }
         feedCache.shouldExcludeCard = { [weak self] mode, channelId, card in
             guard let self,
                   mode == .douyin,
@@ -368,6 +388,12 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    public func setPreferredOrientation(_ preference: DuoOrientationPreference) {
+        guard preferredOrientation != preference else { return }
+        preferredOrientation = preference
+        userDefaults.set(preference.rawValue, forKey: Self.preferredOrientationKey)
+    }
+
     public func selectMode(_ mode: CoreMode) {
         applyModeSelection(mode, userInitiated: true)
     }
@@ -378,9 +404,8 @@ public final class AppStore: ObservableObject {
         }
         currentMode = mode
         groupMemory = groupMemory.remembering(mode, modeInfos: modeInfos)
-        let defaults = UserDefaults.standard
-        defaults.set(mode.id, forKey: Self.lastModeKey)
-        defaults.set(groupMemory.encode(), forKey: Self.groupMemoryKey)
+        userDefaults.set(mode.id, forKey: Self.lastModeKey)
+        userDefaults.set(groupMemory.encode(), forKey: Self.groupMemoryKey)
     }
 
     public func applySavedSettings(_ newSettings: CoreSettings) {
@@ -393,7 +418,7 @@ public final class AppStore: ObservableObject {
         applyEffectiveWebViewProxy()
         reconcileCurrentMode()
         if previous.defaultMode != newSettings.defaultMode {
-            UserDefaults.standard.removeObject(forKey: Self.lastModeKey)
+            userDefaults.removeObject(forKey: Self.lastModeKey)
         }
         if previous.proxyUrl != newSettings.proxyUrl
             || previous.tiktokRegion != newSettings.tiktokRegion

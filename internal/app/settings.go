@@ -105,7 +105,8 @@ type settings struct {
 	CommentsWidth         float32       `json:"commentsWidth,omitempty"`         // 抖音's comments' width beside the video, as its divider left it; 0 for the default (#226)
 	BiliDrawerWidth       float32       `json:"biliDrawerWidth,omitempty"`       // MyBili video's side panel's, as its edge left it; 0 for the default (#349)
 	DockLabels            bool          `json:"dockLabels,omitempty"`            // 侧栏显示文字: each dock entry's name under its icon (#151)
-	DockAway              bool          `json:"dockAway,omitempty"`              // 播放时隐藏侧栏: the dock out of the way while a video plays (#331)
+	DockAway              bool          `json:"dockAway,omitempty"`              // compatibility with the playback-only toggle
+	DockAwayMode          string        `json:"dockAwayMode,omitempty"`          // "" (off), "playing", or "always"
 	SoftwareRender        bool          `json:"softwareRender,omitempty"`        // Windows 兼容渲染模式 (MYGO_GPU=0, #457)
 	Companion             bool          `json:"companion,omitempty"`             // 客厅伴侣服务: serve paired MyDouyin TVs on the LAN
 	CompanionMode         string        `json:"companionMode,omitempty"`         // "off", "server", or "client" (#416)
@@ -117,7 +118,9 @@ type settings struct {
 	AISubAuto             bool          `json:"aiSubAuto,omitempty"`             // 无自带字幕时自动启用 AI 字幕
 	Lang                  string        `json:"lang,omitempty"`                  // 界面语言: "" for Chinese, "en" for English (#228)
 
-	BiliGridDensity string `json:"biliGridDensity,omitempty"` // MyBili feed card density: "", "medium", or "compact"
+	BiliGridDensity        string `json:"biliGridDensity,omitempty"`        // default large
+	BiliDynamicGridDensity string `json:"biliDynamicGridDensity,omitempty"` // default medium
+
 	BiliWatchLayout string `json:"biliWatchLayout,omitempty"` // MyBili watch page layout: "" (classic wide) or "immersive"
 	BiliWindowMode  string `json:"biliWindowMode,omitempty"`  // MyBili window mode: "" (single window) or "multi" (independent video windows, #541)
 	BiliWindowSize  [2]int `json:"biliWindowSize,omitzero"`   // last normal video window size in DIPs
@@ -151,6 +154,7 @@ type settings struct {
 	// KeyBindings are the shortcuts bound to other keys than their defaults,
 	// by keyAction id, as "speedUp": "Shift+Period"; "" for none.
 	KeyBindings map[string]string `json:"keyBindings,omitempty"`
+	HiddenDMs   hiddenDMs         `json:"hiddenDMs,omitempty"`
 
 	// ModeSpeeds are each mode's speed by appMode.String, 1x left out (#217).
 	// nil, as written before, plays every mode at PlaybackSpeed.
@@ -276,6 +280,7 @@ func (s settings) equal(other settings) bool {
 		s.BiliDrawerWidth == other.BiliDrawerWidth &&
 		s.DockLabels == other.DockLabels &&
 		s.DockAway == other.DockAway &&
+		s.DockAwayMode == other.DockAwayMode &&
 		s.SoftwareRender == other.SoftwareRender &&
 		s.Companion == other.Companion &&
 		normalizeCompanionMode(s.CompanionMode, s.Companion) == normalizeCompanionMode(other.CompanionMode, other.Companion) &&
@@ -287,6 +292,7 @@ func (s settings) equal(other settings) bool {
 		s.AISubAuto == other.AISubAuto &&
 		s.Lang == other.Lang &&
 		s.BiliGridDensity == other.BiliGridDensity &&
+		s.BiliDynamicGridDensity == other.BiliDynamicGridDensity &&
 		s.BiliWatchLayout == other.BiliWatchLayout &&
 		normalizeBiliWindowMode(s.BiliWindowMode) == normalizeBiliWindowMode(other.BiliWindowMode) &&
 		s.BiliWindowSize == other.BiliWindowSize &&
@@ -308,7 +314,8 @@ func (s settings) equal(other settings) bool {
 		s.FQSidecarAllowRemote == other.FQSidecarAllowRemote &&
 		strings.TrimSpace(s.FQSidecarChapterPath) == strings.TrimSpace(other.FQSidecarChapterPath) &&
 		eqFQTTSSettings(s.FQTTS, other.FQTTS) &&
-		maps.Equal(s.KeyBindings, other.KeyBindings)
+		maps.Equal(s.KeyBindings, other.KeyBindings) &&
+		maps.EqualFunc(s.HiddenDMs, other.HiddenDMs, maps.Equal[map[string]int64, map[string]int64])
 }
 
 // defaultSettings are a first launch's. HGDirect stays nil so unmarshaling
@@ -659,6 +666,7 @@ func (a *app) loadSettings(file string) {
 	a.applyRate()
 	a.speedStep = s.SpeedStep
 	a.setKeyBindings(resolveKeys(s.KeyBindings))
+	a.hiddenDMs = s.HiddenDMs
 	a.subtitlesOff = s.Subtitles != nil && !*s.Subtitles
 	a.subTranslateOff = s.SubTranslate != nil && !*s.SubTranslate
 	a.subSize = s.SubtitleSize
@@ -677,7 +685,8 @@ func (a *app) loadSettings(file string) {
 	a.setClear(s.ClearScreen)
 	a.commentsBelow, a.commentsH, a.commentsW = s.CommentsBelow, max(0, s.CommentsHeight), max(0, s.CommentsWidth)
 	a.biliDrawerW = max(0, s.BiliDrawerWidth)
-	a.dockLabels, a.dockAwayWhilePlaying = s.DockLabels, s.DockAway
+	a.dockLabels = s.DockLabels
+	a.dockAwayMode = dockAwayMode(normalizeDockAwayMode(s.DockAwayMode, s.DockAway))
 	a.softwareRender = s.SoftwareRender
 	a.comp.mode = normalizeCompanionMode(s.CompanionMode, s.Companion)
 	a.comp.on = a.comp.mode == companionModeServer // started once the hub's log is open (Run)
@@ -696,6 +705,7 @@ func (a *app) loadSettings(file string) {
 	}
 	a.setAISubAuto(s.AISubAuto)
 	a.biliGridDensity = normalizeBiliGridDensity(s.BiliGridDensity)
+	a.biliDynamicGridDensity = normalizeBiliDynamicGridDensity(s.BiliDynamicGridDensity)
 	a.biliWatchLayout = normalizeBiliWatchLayout(s.BiliWatchLayout)
 	a.settingsSave.biliWindowMode = normalizeBiliWindowMode(s.BiliWindowMode)
 	a.settingsSave.biliWindowSize = s.BiliWindowSize
@@ -790,6 +800,7 @@ func (a *app) current() settings {
 	if norm := a.aiSub.cfg.Normalized(); !norm.IsZero() {
 		aiSubCfg = &norm
 	}
+	dynamicDensity := normalizeBiliDynamicGridDensity(a.biliDynamicGridDensity)
 	boostRate := a.boostRateValue()
 	modeOrder, hiddenModes := a.modes.names()
 	dockOrder, hiddenDock := a.dyDock.names()
@@ -875,7 +886,8 @@ func (a *app) current() settings {
 		CommentsWidth:         a.commentsW,
 		BiliDrawerWidth:       a.biliDrawerW,
 		DockLabels:            a.dockLabels,
-		DockAway:              a.dockAwayWhilePlaying,
+		DockAway:              a.dockAwayMode != dockAwayOff,
+		DockAwayMode:          string(a.dockAwayMode),
 		SoftwareRender:        a.softwareRender,
 		Companion:             compMode == companionModeServer,
 		CompanionMode:         onOff(compMode == companionModeOff, "", compMode),
@@ -887,8 +899,11 @@ func (a *app) current() settings {
 		AISubAuto:             a.aiSub.autoEnable,
 		Lang:                  uiLang(),
 		KeyBindings:           a.keyOverrides,
+		HiddenDMs:             a.hiddenDMs,
 
-		BiliGridDensity: normalizeBiliGridDensity(a.biliGridDensity),
+		BiliGridDensity:        normalizeBiliGridDensity(a.biliGridDensity),
+		BiliDynamicGridDensity: onOff(dynamicDensity == "medium", "", dynamicDensity),
+
 		BiliWatchLayout: normalizeBiliWatchLayout(a.biliWatchLayout),
 		BiliWindowMode:  a.biliWindowModeValue(),
 		BiliWindowSize:  a.settingsSave.biliWindowSize,
@@ -2033,21 +2048,25 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 					a.biliWatchLayout = onOff(v == "沉浸", "immersive", "")
 				})
 			})
-			s.row("首页卡片密度", "控制 B 站首页与热门页每行视频卡片列数", func() {
+			density := func(scope, key, label string) {
 				labels := make([]string, len(biliGridSpecs))
-				cur := biliGridSpecs[0].label
-				norm := normalizeBiliGridDensity(a.biliGridDensity)
+				cur := ""
+				norm := normalizeBiliGridDensity(a.biliDensity(scope))
 				for i, spec := range biliGridSpecs {
 					labels[i] = spec.label
 					if spec.key == norm {
 						cur = spec.label
 					}
 				}
-				s.seg("biliGridDensity", "首页卡片密度选择", cur, labels, func(v string) {
-					if idx := slices.Index(labels, v); idx >= 0 {
-						a.biliGridDensity = biliGridSpecs[idx].key
-					}
+				s.seg(key, label, cur, labels, func(v string) {
+					a.setBiliDensity(scope, biliGridSpecs[slices.Index(labels, v)].key)
 				})
+			}
+			s.row("首页卡片密度", "控制 B 站首页与热门页每行视频卡片列数", func() {
+				density("home", "biliGridDensity", "首页卡片密度选择")
+			})
+			s.row("动态卡片密度", "控制 B 站关注动态页每行卡片列数（默认 4 列）", func() {
+				density("dynamic", "biliDynamicGridDensity", "动态卡片密度选择")
 			})
 			for i, what := range [2]struct{ key, title, note string }{
 				{"biliRightClick", "B 站画面右键单击", "在 B 站视频画面上按一下鼠标右键"},
@@ -2438,8 +2457,13 @@ func (a *app) settingsLookBody(s *settingsUI) {
 		s.row("侧栏显示文字", "左侧栏图标下方常驻名称，宽度不变", func() {
 			ui.Switch(c.Key("dockLabels"), &a.dockLabels).Label(tl("侧栏显示文字开关"))
 		})
-		s.row("播放时隐藏侧栏", "播放视频时左侧栏收起，画面用满宽度；鼠标移到窗口左边缘时滑出", func() {
-			ui.Switch(c.Key("dockAway"), &a.dockAwayWhilePlaying).Label(tl("播放时隐藏侧栏开关"))
+		s.row("自动隐藏侧栏", "左侧栏收起让内容用满宽度，鼠标移到窗口左边缘时滑出", func() {
+			modes := []dockAwayMode{dockAwayOff, dockAwayPlaying, dockAwayAlways}
+			labels := []string{onOff(uiEnglish.Load(), "Off", "关闭"), "仅播放", "始终"}
+			cur := labels[slices.Index(modes, a.dockAwayMode)]
+			s.seg("dockAway", "自动隐藏侧栏选择", cur, labels, func(v string) {
+				a.dockAwayMode = modes[slices.Index(labels, v)]
+			})
 		})
 	})
 

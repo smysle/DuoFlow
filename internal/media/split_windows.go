@@ -203,7 +203,7 @@ func (s *splitAudio) syncLocked(l *Live, v time.Duration) {
 func (s *splitAudio) syncVideoLocked(l *Live, v, vDur time.Duration, vEnded, vBuffering bool, now time.Time) {
 	if s.p == nil {
 		s.dec = &splitDecoder{split: s.split, base: s.base}
-		s.p = audio.NewPlayer(s.dec)
+		s.p = newAudioPlayer(s.dec)
 		s.p.SetPreservesPitch(true)
 		s.p.SetVolume(l.splitVolumeLocked())
 		s.speed = 0
@@ -453,7 +453,7 @@ func openDASHSplit(original, base string, release func(), opts StreamOptions, p 
 		return nil
 	}
 	l := newLive(vp, release, true, opts)
-	l.split = &splitAudio{split: p, dec: dec, p: audio.NewPlayer(dec), native: original}
+	l.split = &splitAudio{split: p, dec: dec, p: newAudioPlayer(dec), native: original}
 	l.split.p.SetPreservesPitch(true)
 	l.split.attachEnd(l)
 	video.OnUnseen(vp, func() { l.onVideoUnseen(vp) })
@@ -518,7 +518,7 @@ func (l *Live) restoreNative(old *ui.VideoPlayer, oldErr error) bool {
 	l.mu.Unlock()
 
 	VideoDiagf("split sound failed, restoring native playback")
-	go l.openRestoredNative(s, native, route)
+	playback.jobs.Go(func() { l.openRestoredNative(s, native, route) })
 	return true
 }
 

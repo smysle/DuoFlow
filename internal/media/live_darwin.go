@@ -720,7 +720,9 @@ func (l *Live) markAudioOnly() {
 
 // Player returns nil on macOS, where Live presents through AVPlayerLayer or
 // AVPlayerItemVideoOutput rather than mygo/ui/video.
-func (l *Live) Player() *ui.VideoPlayer { return nil }
+func (l *Live) Player() *ui.VideoPlayer     { return nil }
+func (l *Live) SourcePlayer() *SourcePlayer { return nil }
+func (l *Live) UsedSourceReader() bool      { return false }
 func (l *Live) Sync() {
 	l.mu.Lock()
 	need := !l.closed && l.normEnabled && ((!l.tapDone && !l.hls) || (l.tap != nil && l.tap.active.Load() != l.tapApplied))

@@ -42,6 +42,7 @@ import dev.margbug.mydouyin.tv.core.ProgressReport
 import dev.margbug.mydouyin.tv.core.StreamType
 import dev.margbug.mydouyin.tv.core.SubtitleTrack
 import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -190,6 +191,8 @@ class PlaybackController(
         endedFired = false
         resetLiveRecovery()
         placeholderAspect = targetCard?.let { expectedAspectFor(it) } ?: videoAspect
+        // A queued card can repeat the same video ID. Restore orientation before it resolves.
+        if (targetCard != null && session?.isDouyinShortVideo == true) manualLandscape = null
         measuredAspect = null
         player?.let { p ->
             p.playWhenReady = false
@@ -375,7 +378,7 @@ class PlaybackController(
     internal fun handlePlayerError(e: PlaybackException) {
         if (switching) return
         player?.let(diagnostics::sample)
-        diagnostics.record("${e.errorCodeName} (${e.errorCode})")
+        diagnostics.record(e)
         val s = session
         if (s != null && !s.isLive) {
             when (e.errorCode) {
@@ -681,17 +684,21 @@ class PlaybackController(
         }
     }
 
-    private val loudnessProcessor = LoudnessAudioProcessor()
+    private var loudnessProcessor: LoudnessAudioProcessor? = null
 
     private fun buildRenderersFactory() = object : DefaultRenderersFactory(context) {
-        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enablePlaybackParams: Boolean) =
-            DefaultAudioSink.Builder(context)
-                .setAudioProcessors(arrayOf(loudnessProcessor))
+        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enablePlaybackParams: Boolean): DefaultAudioSink {
+            // A previous player can still reset its sink after release times out.
+            val processor = LoudnessAudioProcessor()
+            loudnessProcessor = processor
+            return DefaultAudioSink.Builder(context)
+                .setAudioProcessors(arrayOf(processor))
                 .build()
+        }
     }.setEnableDecoderFallback(true)
 
     private fun syncAudioGain(s: PlaySession, prefs: TvSettings) {
-        loudnessProcessor.targetGain = if (prefs.loudnessNorm && !s.isLive && s.volumeGain > 0f) s.volumeGain else 1f
+        loudnessProcessor?.targetGain = if (prefs.loudnessNorm && !s.isLive && s.volumeGain > 0f) s.volumeGain else 1f
     }
 
     private fun build(): ExoPlayer {

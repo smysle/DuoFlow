@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -32,6 +33,7 @@ func TestBiliFeedWideLayoutAndDensityColumns(t *testing.T) {
 	}{
 		{1280, "", 3},
 		{1920, "", 3},
+		{1920, "large", 3},
 		{2560, "", 3},
 		{3200, "", 3},
 		{1920, "medium", 4},
@@ -194,6 +196,92 @@ func TestBiliCardDisplaysLikeCountTagAndHoverWatchLater(t *testing.T) {
 	if a.bili.player != nil {
 		t.Fatalf("clicking hover 稍后再看 unexpectedly opened the video player")
 	}
+}
+
+func TestBiliDynamicGridDensity(t *testing.T) {
+	t.Parallel()
+	var videos []bili.Video
+	for i := 1; i <= 6; i++ {
+		videos = append(videos, bili.Video{BVID: fmt.Sprintf("BV1dyn%06d", i), Title: fmt.Sprintf("动态卡片%d", i)})
+	}
+	svc := &stubBiliService{
+		loggedIn: true,
+		account:  bili.Account{MID: 1, Name: "测试号"},
+		dynamicFn: func(context.Context, bili.DynamicQuery) (bili.DynamicPage, error) {
+			return bili.DynamicPage{Items: videos}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.settingsFile = filepath.Join(t.TempDir(), "settings.json")
+	tt.SetSize(1920, 960)
+	a.switchMode(modeBili)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "dynamic feed", func() bool { return tt.HasText("动态卡片1") })
+	checkColumns := func(want int) {
+		t.Helper()
+		tt.Frame()
+		tt.Frame()
+		first, ok := tt.Access("动态卡片1")
+		last, okLast := tt.Access(fmt.Sprintf("动态卡片%d", want))
+		next, okNext := tt.Access(fmt.Sprintf("动态卡片%d", want+1))
+		if !ok || !okLast || !okNext || first.Bounds.Y != last.Bounds.Y || next.Bounds.Y <= first.Bounds.Y {
+			t.Fatalf("want %d columns, first=%v last=%v next=%v", want, first.Bounds, last.Bounds, next.Bounds)
+		}
+	}
+	checkColumns(4)
+	tt.SetSize(1460, 960)
+	checkColumns(3)
+	before, _ := tt.Access("动态卡片1")
+	a.dockAwayMode = dockAwayAlways
+	checkColumns(4)
+	after, _ := tt.Access("动态卡片1")
+	if before.Bounds.X-after.Bounds.X != contentLeft-dockAwayLeft {
+		t.Fatalf("first card did not use the freed dock width: %v -> %v", before.Bounds, after.Bounds)
+	}
+	tt.SetSize(1920, 960)
+	a.biliGridDensity = "compact"
+	checkColumns(4)
+	refresh, ok := tt.Find("刷新动态")
+	standard, found := tt.Find("标准视图")
+	if !ok || !found || standard.X >= refresh.X || standard.Y < refresh.Y || standard.Y >= refresh.Y+refresh.H {
+		t.Fatalf("density bar %v should precede refresh %v", standard, refresh)
+	}
+	for _, tc := range []struct {
+		label, key string
+		cols       int
+	}{{"大卡视图", "large", 3}, {"紧凑视图", "compact", 5}, {"标准视图", "medium", 4}} {
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatal(err)
+		}
+		checkColumns(tc.cols)
+		for _, tab := range []string{"综合", "视频"} {
+			if err := tt.Click(tab); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, a, tt, tab, func() bool { return a.bili.dynamic.loaded && tt.HasText("动态卡片1") })
+			checkColumns(tc.cols)
+		}
+		flushTestSettings(t, a)
+		next := &app{}
+		next.loadSettings(a.settingsFile)
+		if next.biliGridDensity != "compact" || next.biliDynamicGridDensity != tc.key {
+			t.Fatalf("after %s, reloaded home=%q dynamic=%q", tc.label, next.biliGridDensity, next.biliDynamicGridDensity)
+		}
+	}
+	a.openModeSettings(modeBili)
+	tt.Frame()
+	row, ok := tt.Find("动态卡片密度选择")
+	if !ok {
+		t.Fatal("missing dynamic density setting")
+	}
+	tt.ClickAt(row.X+row.W/6, row.Y+row.H/2)
+	tt.Frame()
+	a.settingsOpen = false
+	checkColumns(3)
+	if a.biliGridDensity != "compact" {
+		t.Fatal("changing the dynamic density setting also changed Home")
+	}
+	flushTestSettings(t, a)
 }
 
 // 关注动态 (#280): a panel of followed UPs beside the cards filters to one

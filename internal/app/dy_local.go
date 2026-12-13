@@ -605,7 +605,7 @@ func (a *app) localGrid(c *ui.Context, p *page) {
 		return
 	}
 	w, _ := a.roomSize(c)
-	inner := w - contentLeft - 24 - barGutter - 16
+	inner := w - a.pageLeft() - 24 - barGutter - 16
 	cols := max(2, int((inner+16)/(180+16)))
 	rows := (len(p.list) + cols - 1) / cols
 	p.gridList.KeepOffset = true

@@ -87,6 +87,14 @@ class MainActivity : ComponentActivity() {
             }
             val appDark = vm.themeMode.isDark(isSystemInDarkTheme())
             val inDarkPlayer = isPlayerRemoteState(vm.remote)
+            LaunchedEffect(isTv, vm.touchOrientation, inDarkPlayer) {
+                val target = when {
+                    isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    inDarkPlayer -> return@LaunchedEffect // TouchPlayerHeader owns per-video rotation.
+                    else -> vm.touchOrientation.baseActivityOrientation()
+                }
+                if (requestedOrientation != target) requestedOrientation = target
+            }
             val systemBarsDark = appDark || inDarkPlayer
             val hideSystemBars = shouldHideTouchSystemBars(isTv, orientation, vm.remote)
             LaunchedEffect(isTv, appDark, systemBarsDark, hideSystemBars) {
@@ -172,9 +180,7 @@ class MainActivity : ComponentActivity() {
             if ((vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) {
                 vm.intent(UiIntent.PickedFromList)
             }
-            if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
+            requestedOrientation = vm.touchOrientation.baseActivityOrientation()
             configureTouchEdgeToEdge()
             syncTouchSystemBars()
         }

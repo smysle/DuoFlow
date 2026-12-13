@@ -209,6 +209,43 @@ private enum RootModalSheet: Identifiable, Equatable {
     }
 }
 
+/// Isolates `DuoPostureStore` observation into a tiny leaf so hinge angle / HUD safe-area
+/// updates never invalidate `RootContentView`, and skips posture observation entirely
+/// when the user leaves screen orientation on `.automatic`.
+private struct RootBaseOrientationChromeBridge: View {
+    let preferredOrientation: DuoOrientationPreference
+    let postureStore: DuoPostureStore
+
+    var body: some View {
+        if preferredOrientation == .automatic {
+            Color.clear
+                .duoChromePreferences(.default)
+        } else {
+            RootBaseOrientationChromeObserver(
+                preferredOrientation: preferredOrientation,
+                postureStore: postureStore
+            )
+        }
+    }
+}
+
+private struct RootBaseOrientationChromeObserver: View {
+    let preferredOrientation: DuoOrientationPreference
+    @ObservedObject var postureStore: DuoPostureStore
+
+    var body: some View {
+        let orientation: DuoOrientationPreference = postureStore.hasLiveMetrics
+            ? preferredOrientation.effectiveBaseOrientation(for: postureStore.metrics)
+            : .automatic
+        Color.clear
+            .duoChromePreferences(
+                DuoChromePreferences(
+                    orientation: orientation
+                )
+            )
+    }
+}
+
 private struct RootContentView: View {
     @ObservedObject var store: AppStore
     @State private var activeDisk: SourceEntry?
@@ -243,9 +280,23 @@ private struct RootContentView: View {
     }
 
     var body: some View {
+        let hasReadyStageHost = store.bootState == .ready
+            && store.client != nil
+            && store.imageLoader != nil
+            && store.playbackController != nil
+        let shouldApplyBaseOrientationChrome = !hasReadyStageHost || !store.destination.ownsChromePreferences
+
         ZStack {
             DuoTheme.canvasBackground(oledBlack: store.settings.oledBlack)
                 .ignoresSafeArea()
+                .background {
+                    if shouldApplyBaseOrientationChrome {
+                        RootBaseOrientationChromeBridge(
+                            preferredOrientation: store.preferredOrientation,
+                            postureStore: store.postureStore
+                        )
+                    }
+                }
 
             switch store.bootState {
             case .booting:
@@ -269,7 +320,11 @@ private struct RootContentView: View {
                 if let client = store.client,
                    let imageLoader = store.imageLoader,
                    let playbackController = store.playbackController {
-                    readyContent(client: client, imageLoader: imageLoader, playbackController: playbackController)
+                    readyContent(
+                        client: client,
+                        imageLoader: imageLoader,
+                        playbackController: playbackController
+                    )
                 }
             }
         }
@@ -360,6 +415,7 @@ private struct RootContentView: View {
                         crashReport: store.pendingCrashReport,
                         coreVersion: store.coreVersion,
                         isActive: store.activeTab == .settings && store.destination == .browse,
+                        preferredOrientation: store.preferredOrientation,
                         onSettingsSaved: { store.applySavedSettings($0) },
                         onAuthChanged: {
                             Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
@@ -382,6 +438,7 @@ private struct RootContentView: View {
                         onModesChanged: {
                             Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
                         },
+                        onPreferredOrientationChange: { store.setPreferredOrientation($0) },
                         onToast: { store.showToast($0) }
                     )
                 },
@@ -468,7 +525,11 @@ private struct RootContentView: View {
                 }
             )
 
-            destinationOverlay(client: client, imageLoader: imageLoader, playbackController: playbackController)
+            destinationOverlay(
+                client: client,
+                imageLoader: imageLoader,
+                playbackController: playbackController
+            )
         }
     }
 
@@ -591,7 +652,8 @@ private struct RootContentView: View {
                 },
                 onDislikeDouyinCard: { card in
                     await store.dislikeDouyinCard(card)
-                }
+                },
+                defaultOrientation: store.preferredOrientation
             )
             .id("short-\(store.destinationTransitionID)")
             .transition(.opacity)
@@ -614,7 +676,8 @@ private struct RootContentView: View {
                 },
                 onOpenSettings: {
                     store.openSettingsTab()
-                }
+                },
+                defaultOrientation: store.preferredOrientation
             )
             .id("long-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
             .transition(.opacity)
@@ -636,7 +699,8 @@ private struct RootContentView: View {
                 },
                 onOpenSettings: {
                     store.openSettingsTab()
-                }
+                },
+                defaultOrientation: store.preferredOrientation
             )
             .id("audio-\(store.destinationTransitionID)-\(card.source.id)-\(card.id)")
             .transition(.opacity)
@@ -662,7 +726,8 @@ private struct RootContentView: View {
                 onClose: {
                     store.feedCache.invalidate(mode: .fanqie)
                     store.closeStage()
-                }
+                },
+                defaultOrientation: store.preferredOrientation
             )
             .id("reader-\(store.destinationTransitionID)-\(book.id)")
             .transition(.opacity)

@@ -1754,27 +1754,37 @@ public struct PlayerLandscapeOrientationState: Equatable, Sendable {
         self.wantsPortraitExit = wantsPortraitExit
     }
 
-    public func desiredOrientation(isFolded: Bool) -> DuoOrientationPreference {
-        guard isFolded else { return .automatic }
+    public func desiredOrientation(
+        isFolded: Bool,
+        defaultOrientation: DuoOrientationPreference = .automatic
+    ) -> DuoOrientationPreference {
+        guard isFolded else { return defaultOrientation }
         if isForcedLandscape { return .landscape }
         if wantsPortraitExit { return .portrait }
-        return .automatic
+        return defaultOrientation
     }
 
     public mutating func exitLandscape(
         isCurrentlyLandscape: Bool,
-        deviceOrientation: UIDeviceOrientation
+        deviceOrientation: UIDeviceOrientation,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         isForcedLandscape = false
-        wantsPortraitExit = isCurrentlyLandscape || deviceOrientation.isLandscape
+        wantsPortraitExit = (defaultOrientation == .landscape)
+            || (defaultOrientation == .automatic && (isCurrentlyLandscape || deviceOrientation.isLandscape))
     }
 
     public mutating func toggleLandscape(
         isCurrentlyLandscape: Bool,
-        deviceOrientation: UIDeviceOrientation
+        deviceOrientation: UIDeviceOrientation,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         if isForcedLandscape || isCurrentlyLandscape {
-            exitLandscape(isCurrentlyLandscape: isCurrentlyLandscape, deviceOrientation: deviceOrientation)
+            exitLandscape(
+                isCurrentlyLandscape: isCurrentlyLandscape,
+                deviceOrientation: deviceOrientation,
+                defaultOrientation: defaultOrientation
+            )
         } else {
             wantsPortraitExit = false
             isForcedLandscape = true
@@ -1783,18 +1793,42 @@ public struct PlayerLandscapeOrientationState: Equatable, Sendable {
 
     public mutating func handleClipBecameNonLandscape(
         isCurrentlyLandscape: Bool,
-        deviceOrientation: UIDeviceOrientation
+        deviceOrientation: UIDeviceOrientation,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         guard isForcedLandscape else { return }
         isForcedLandscape = false
-        wantsPortraitExit = isCurrentlyLandscape || deviceOrientation.isLandscape
+        wantsPortraitExit = (defaultOrientation == .automatic) && isCurrentlyLandscape
     }
 
     public mutating func reconcile(
         isCurrentlyLandscape: Bool,
-        deviceOrientation: UIDeviceOrientation
+        deviceOrientation: UIDeviceOrientation,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
-        if wantsPortraitExit && !isCurrentlyLandscape && !deviceOrientation.isLandscape {
+        if wantsPortraitExit && defaultOrientation != .landscape && !isCurrentlyLandscape && !deviceOrientation.isLandscape {
+            wantsPortraitExit = false
+        }
+    }
+
+    public func shouldExitLandscapeOnBack(
+        isFolded: Bool,
+        isCurrentlyLandscape: Bool,
+        defaultOrientation: DuoOrientationPreference = .automatic
+    ) -> Bool {
+        guard isFolded else { return false }
+        return isForcedLandscape || (defaultOrientation != .landscape && isCurrentlyLandscape)
+    }
+
+    /// Resets per-card manual orientation overrides back to `defaultOrientation` when switching Douyin short cards.
+    public mutating func resetForNextDouyinShortCard(
+        isCurrentlyLandscape: Bool,
+        defaultOrientation: DuoOrientationPreference = .automatic
+    ) {
+        if isForcedLandscape {
+            isForcedLandscape = false
+            wantsPortraitExit = (defaultOrientation == .automatic) && isCurrentlyLandscape
+        } else if wantsPortraitExit {
             wantsPortraitExit = false
         }
     }
@@ -1813,6 +1847,7 @@ public struct PlayerLandscapeOrientationState: Equatable, Sendable {
 /// across window rotations and physical device orientation changes.
 internal struct PlayerDeviceOrientationObserverModifier: ViewModifier {
     let isFoldedLandscape: Bool
+    let defaultOrientation: DuoOrientationPreference
     @Binding var state: PlayerLandscapeOrientationState
 
     @State private var isObserving: Bool = false
@@ -1826,19 +1861,25 @@ internal struct PlayerDeviceOrientationObserverModifier: ViewModifier {
                 }
                 state.reconcile(
                     isCurrentlyLandscape: isFoldedLandscape,
-                    deviceOrientation: UIDevice.current.orientation
+                    deviceOrientation: UIDevice.current.orientation,
+                    defaultOrientation: defaultOrientation
                 )
             }
             .onChange(of: isFoldedLandscape) { _, landscape in
                 state.reconcile(
                     isCurrentlyLandscape: landscape,
-                    deviceOrientation: UIDevice.current.orientation
+                    deviceOrientation: UIDevice.current.orientation,
+                    defaultOrientation: defaultOrientation
                 )
+            }
+            .onChange(of: defaultOrientation) { _, _ in
+                state.reset()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
                 state.reconcile(
                     isCurrentlyLandscape: isFoldedLandscape,
-                    deviceOrientation: UIDevice.current.orientation
+                    deviceOrientation: UIDevice.current.orientation,
+                    defaultOrientation: defaultOrientation
                 )
             }
             .onDisappear {
@@ -1853,11 +1894,13 @@ internal struct PlayerDeviceOrientationObserverModifier: ViewModifier {
 internal extension View {
     func observePlayerLandscapeOrientation(
         isFoldedLandscape: Bool,
+        defaultOrientation: DuoOrientationPreference = .automatic,
         state: Binding<PlayerLandscapeOrientationState>
     ) -> some View {
         modifier(
             PlayerDeviceOrientationObserverModifier(
                 isFoldedLandscape: isFoldedLandscape,
+                defaultOrientation: defaultOrientation,
                 state: state
             )
         )

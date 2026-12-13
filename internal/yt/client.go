@@ -284,8 +284,8 @@ func (c *Client) topicWall(ctx context.Context) (FeedPage, error) {
 				continue
 			}
 			more = true
-			if v := l[i]; !seen[v.ID] {
-				seen[v.ID] = true
+			if v := l[i]; !seen[v.CardKey()] {
+				seen[v.CardKey()] = true
 				items = append(items, v)
 			}
 		}
@@ -753,6 +753,14 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 // subscriber count, chapters, related videos, comments token) via WEB /next
 // and the signed-in account's liked/subscribed state via TV /next concurrently.
 func (c *Client) WatchDetail(ctx context.Context, videoID, channelID string, needPage bool) (VideoDetail, error) {
+	return c.watchDetail(ctx, videoID, channelID, "", needPage)
+}
+
+func (c *Client) WatchDetailInPlaylist(ctx context.Context, videoID, channelID, playlistID string) (VideoDetail, error) {
+	return c.watchDetail(ctx, videoID, channelID, playlistID, true)
+}
+
+func (c *Client) watchDetail(ctx context.Context, videoID, channelID, playlistID string, needPage bool) (VideoDetail, error) {
 	id := ExtractVideoID(videoID)
 	if id == "" {
 		return VideoDetail{}, fmt.Errorf("yt: 无效视频 ID %q", videoID)
@@ -768,28 +776,41 @@ func (c *Client) WatchDetail(ctx context.Context, videoID, channelID string, nee
 		pageErr error
 		tvDoc   map[string]any
 	)
+	nextBody := func() map[string]any {
+		body := map[string]any{"videoId": id}
+		if playlistID != "" {
+			body["playlistId"] = playlistID
+		}
+		return body
+	}
 	if needPage {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pageDoc, pageErr = c.postInnerTube(ctx, "next", map[string]any{"videoId": id})
+			pageDoc, pageErr = c.postInnerTube(ctx, "next", nextBody())
 		}()
 	}
 	if needTV {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tvDoc, _ = c.postTVInnerTube(ctx, "next", map[string]any{"videoId": id})
+			tvDoc, _ = c.postTVInnerTube(ctx, "next", nextBody())
 		}()
 	}
 	wg.Wait()
 
-	detail := VideoDetail{Video: Video{ID: id, ChannelID: channelID}}
+	detail := VideoDetail{Video: Video{ID: id, ChannelID: channelID, PlaylistID: playlistID}}
 	if pageDoc != nil {
 		parseWatchInitialData(pageDoc, &detail)
 		detail.Chapters = parseChapters(pageDoc, detail.FullDescription)
 	}
 	if tvDoc != nil {
+		if playlistID != "" {
+			// The TV request carries the signed-in account's personalized mix.
+			if list := parseTVPlaylist(tvDoc, playlistID); len(list.Items) > 0 {
+				detail.Playlist = list
+			}
+		}
 		detail.Liked = tvLiked(tvDoc, id)
 		detail.Subscribed = tvSubscribed(tvDoc, detail.ChannelID)
 	}

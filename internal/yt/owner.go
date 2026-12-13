@@ -29,7 +29,7 @@ func (c *Client) FillOwners(ctx context.Context, items []Video) {
 	var wg sync.WaitGroup
 	for i := range items {
 		v := &items[i]
-		if v.AuthorAvatar != "" || v.Author == "" {
+		if v.PlaylistID != "" || v.AuthorAvatar != "" || v.Author == "" {
 			continue
 		}
 		c.mu.RLock()

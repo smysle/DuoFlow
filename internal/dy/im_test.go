@@ -2,6 +2,8 @@ package dy
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -417,12 +419,30 @@ func TestChatDecodeMetadata(t *testing.T) {
 	}
 }
 
+type imTestWeb struct {
+	fakeWeb
+	send func([]byte) (imSendReply, error)
+}
+
+func (w *imTestWeb) Eval(_ context.Context, js string) ([]byte, error) {
+	line, _, _ := strings.Cut(js, ";\n")
+	var raw []byte
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "const payload = ")), &raw); err != nil {
+		return nil, err
+	}
+	reply, err := w.send(raw)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(reply)
+}
+
 func TestSendDirectMessage(t *testing.T) {
 	config := t.TempDir()
 	t.Setenv("APPDATA", config)
 	t.Setenv("XDG_CONFIG_HOME", config)
 	t.Setenv("HOME", config)
-	chat := Chat{ID: "0:1:1:2", ShortID: 92837465123456789, InboxType: 3, Ticket: "ticket"}
+	chat := Chat{ID: "0:1:1:2", ShortID: 92837465123456789, InboxType: 3, Ticket: "ticket", ownerUID: "1"}
 	messageResponse := func(id, status uint64, extra string) pb {
 		return pb(nil).uint(3, 0).bytes(6, pb(nil).bytes(100, pb(nil).uint(1, id).uint(3, status).str(6, extra)))
 	}
@@ -442,21 +462,20 @@ func TestSendDirectMessage(t *testing.T) {
 	var attempts int
 	var verify, passport bool
 	status, reply := 200, messageResponse(123, 0, "")
-	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+	w := &imTestWeb{send: func(request []byte) (imSendReply, error) {
 		attempts++
-		if r.Method != "POST" || r.URL.Host != "imapi.douyin.com" || r.URL.Path != "/v1/message/send" || r.Header.Get("Cookie") == "" {
-			t.Fatal("unexpected IM request")
-		}
-		raw, _ = io.ReadAll(r.Body)
-		header := http.Header{}
+		raw = request
+		r := imSendReply{HTTP: status, Body: reply}
 		if passport {
-			header.Set("X-Tt-Verify-Passport-Decision", `{"account_flow":"verify","event_params":{"verify_scene":"/v1/message/send"}}`)
+			r.Passport = `{"account_flow":"verify","event_params":{"verify_scene":"/v1/message/send"}}`
 		}
 		if verify {
-			header.Set("X-Vc-Bdturing-Parameters", "required")
+			r.Captcha = "required"
 		}
-		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(reply))}, nil
-	})}}
+		return r, nil
+	}}
+	w.cookies = []Cookie{{Name: "sessionid", Value: "test"}}
+	c := &Client{web: w}
 	c.login.Store(&login{cookie: "sessionid=test"})
 	chat.ownerSession = imSession(c.cookies())
 	var previousID string
@@ -502,6 +521,9 @@ func TestSendDirectMessage(t *testing.T) {
 		}
 	}
 
+	const restricted = `{"status_code":8610,"tips":"","status_msg":{"msg_type":2,"msg_content":{"tips":"","template":[]}},"raw_check_code":2,"decision_conf":"","identity_verification_decision":""}`
+	const restriction = "私信发送受限（8610），请在抖音 App 查看提示或稍后再试"
+	const unconfirmed = "私信发送结果未确认，请稍后刷新私信确认"
 	for _, tc := range []struct {
 		name, want string
 		response   pb
@@ -510,6 +532,18 @@ func TestSendDirectMessage(t *testing.T) {
 		passport   bool
 		wantErr    error
 	}{
+		{name: "638 JSON", response: pb(restricted), want: restriction},
+		{name: "638 check", response: messageResponse(0, 3, restricted), want: restriction},
+		{name: "638 outer", response: pb(nil).uint(3, 9).str(4, restricted), want: restriction},
+		{name: "638 HTTP", httpCode: 403, response: pb(restricted), want: restriction},
+		{name: "nested tip", response: messageResponse(0, 3, `{"status_code":8610,"status_msg":{"msg_content":{"tips":"请前往{{1}}验证","template":[{"key":1,"name":"抖音"}]}}}`), want: "请前往抖音验证"},
+		{name: "JSON login", response: pb(`{"status_code":8}`), wantErr: ErrNeedLogin},
+		{name: "decision", response: messageResponse(0, 3, `{"status_code":8610,"decision_conf":"{\"type\":\"verify\"}"}`), wantErr: ErrVerify},
+		{name: "passport decision", response: pb(`{"status_code":8610,"identity_verification_decision":{"account_flow":"verify","verify_from":"verify_center"}}`), wantErr: ErrVerifyPassport},
+		{name: "no ack", response: pb(`{"status_code":0}`), want: unconfirmed},
+		{name: "broken JSON", response: pb(`{"status_code":`), want: unconfirmed},
+		{name: "broken protobuf", response: pb{3}, want: unconfirmed},
+		{name: "self visible", response: messageResponse(123, 4, ""), want: "这条私信仅自己可见，对方未收到"},
 		{name: "extra refusal", response: messageResponse(123, 0, `{"status_code":9,"status_msg":"blocked"}`), want: "blocked"},
 		{name: "8101", response: messageResponse(123, 0, `{"status_code":8101}`)},
 		{name: "7174", response: messageResponse(123, 0, `{"status_code":7174}`)},
@@ -535,6 +569,16 @@ func TestSendDirectMessage(t *testing.T) {
 			if tc.want == "" && !errors.Is(err, tc.wantErr) || tc.want != "" && (err == nil || err.Error() != tc.want) {
 				t.Fatalf("send error = %v, want %q %v", err, tc.want, tc.wantErr)
 			}
+			if tc.wantErr == ErrVerify {
+				var challenge *IMVerifyError
+				want := base64.StdEncoding.EncodeToString([]byte(`{"type":"verify"}`))
+				if tc.verify {
+					want = "required"
+				}
+				if !errors.As(err, &challenge) || challenge.parameters != want || challenge.uid != chat.ownerUID {
+					t.Fatal("missing or altered IM verification challenge")
+				}
+			}
 			if attempts != 1 {
 				t.Fatalf("attempts = %d, want 1", attempts)
 			}
@@ -555,6 +599,10 @@ func TestSendDirectMessage(t *testing.T) {
 	}
 	if attempts != 0 {
 		t.Fatalf("validation made %d attempts", attempts)
+	}
+	w.cookies[0].Value = "other"
+	if _, err := c.SendDirectMessage(chat, "hi"); !errors.Is(err, ErrNeedLogin) || attempts != 0 {
+		t.Fatalf("changed web account: %v, attempts %d", err, attempts)
 	}
 	if _, err := (&Client{}).SendDirectMessage(chat, "hi"); !errors.Is(err, ErrNeedLogin) {
 		t.Fatalf("without a login: %v", err)

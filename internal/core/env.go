@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"douyin/internal/companion"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/plugin"
@@ -67,12 +68,7 @@ type webCookie struct {
 // YTPrepare asks for YouTube's playback signing: with ServerABRURL and
 // PlayerJSURL the n parameter solved, with VideoID a poToken minted, with
 // OrigN alone n solved.
-type YTPrepare struct {
-	VideoID      string `json:"videoId"`
-	ServerABRURL string `json:"serverAbrUrl"`
-	PlayerJSURL  string `json:"playerJsUrl"`
-	OrigN        string `json:"origN"`
-}
+type YTPrepare companion.YTPrepareRequest
 
 type YTPrepared struct {
 	SolvedURL string `json:"solvedUrl"`

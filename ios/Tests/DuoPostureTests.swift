@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import XCTest
 @testable import DuoFlow
 
@@ -693,5 +694,239 @@ final class DuoPostureTests: XCTestCase {
             accuracy: 0.001
         )
         XCTAssertEqual(59 + spread.leftPaneWidth + spread.creaseWidth * 0.5, crease.frame.midX, accuracy: 2.0)
+    }
+
+    func testDuoOrientationPreferenceCasesLabelsAndEffectiveBaseOrientation() {
+        XCTAssertEqual(DuoOrientationPreference.allCases, [.automatic, .portrait, .landscape])
+        XCTAssertEqual(DuoOrientationPreference.automatic.id, "automatic")
+        XCTAssertEqual(DuoOrientationPreference.portrait.id, "portrait")
+        XCTAssertEqual(DuoOrientationPreference.landscape.id, "landscape")
+        XCTAssertEqual(DuoOrientationPreference.automatic.label, "自动")
+        XCTAssertEqual(DuoOrientationPreference.portrait.label, "默认竖屏")
+        XCTAssertEqual(DuoOrientationPreference.landscape.label, "默认横屏")
+
+        // Standard folded iPhone honors all explicit orientation preferences.
+        let standardIPhone = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 393, height: 852),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(standardIPhone.posture, .folded)
+        XCTAssertFalse(standardIPhone.isFoldableHardware)
+        for pref in DuoOrientationPreference.allCases {
+            XCTAssertEqual(pref.effectiveBaseOrientation(for: standardIPhone), pref)
+        }
+
+        // Folded iPhone Duo cover screen also honors explicit orientation preferences.
+        let foldedDuo = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .closed,
+            hingeAngleRadians: 0,
+            containerSize: CGSize(width: 466, height: 678),
+            isRegularWidth: false,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(foldedDuo.posture, .folded)
+        XCTAssertTrue(foldedDuo.isFoldableHardware)
+        for pref in DuoOrientationPreference.allCases {
+            XCTAssertEqual(pref.effectiveBaseOrientation(for: foldedDuo), pref)
+        }
+
+        // Unfolded iPhone Duo hardware stays `.automatic` so physical hinge layouts are never locked.
+        let unfoldedDuoLandscape = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(unfoldedDuoLandscape.posture, .unfolded)
+        XCTAssertTrue(unfoldedDuoLandscape.isFoldableHardware)
+        for pref in DuoOrientationPreference.allCases {
+            XCTAssertEqual(pref.effectiveBaseOrientation(for: unfoldedDuoLandscape), .automatic)
+        }
+
+        // Tabletop iPhone Duo hardware also stays `.automatic`.
+        let tabletopDuo = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: .pi / 2,
+            containerSize: CGSize(width: 669, height: 951),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        XCTAssertEqual(tabletopDuo.posture, .tabletop)
+        XCTAssertTrue(tabletopDuo.isFoldableHardware)
+        for pref in DuoOrientationPreference.allCases {
+            XCTAssertEqual(pref.effectiveBaseOrientation(for: tabletopDuo), .automatic)
+        }
+
+        // `effectiveBaseOrientation(for:)` is a pure posture helper: non-foldable `.unfolded` canvases
+        // (such as iPad) pass explicit preferences through here, while `SettingsView` hides the
+        // orientation picker on iPad because `UIRequiresFullScreen = false` multitasking ignores
+        // app-level orientation locks.
+        let standardIPadPortrait = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 768, height: 1024),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        let standardIPadLandscape = DuoLayoutMetrics.resolve(
+            hingeStatus: .unknown,
+            hingeAngleRadians: nil,
+            containerSize: CGSize(width: 1024, height: 768),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .unspecified,
+            divisionRegion: nil
+        )
+        for iPadMetrics in [standardIPadPortrait, standardIPadLandscape] {
+            XCTAssertEqual(iPadMetrics.posture, .unfolded)
+            XCTAssertFalse(iPadMetrics.isFoldableHardware)
+            for pref in DuoOrientationPreference.allCases {
+                XCTAssertEqual(pref.effectiveBaseOrientation(for: iPadMetrics), pref)
+            }
+        }
+    }
+
+    func testDuoOrientationLockGeometryUpdateMask() {
+        // Unlocking `.landscape` -> `.automatic` while window is landscape and device is upright/flat/unknown
+        // requests a one-shot `.portrait` snap on non-unfolded hardware.
+        for interfaceOrientation in [UIInterfaceOrientation.landscapeLeft, .landscapeRight] {
+            for deviceOrientation in [
+                UIDeviceOrientation.portrait,
+                .portraitUpsideDown,
+                .faceUp,
+                .faceDown,
+                .unknown,
+            ] {
+                XCTAssertEqual(
+                    DuoOrientationLock.geometryUpdateMask(
+                        from: .landscape,
+                        to: .automatic,
+                        currentInterfaceOrientation: interfaceOrientation,
+                        deviceOrientation: deviceOrientation,
+                        isUnfoldedFoldable: false
+                    ),
+                    .portrait
+                )
+            }
+        }
+
+        // Physically sideways device stays `.allButUpsideDown` when unlocking `.landscape` -> `.automatic`.
+        for deviceOrientation in [UIDeviceOrientation.landscapeLeft, .landscapeRight] {
+            XCTAssertEqual(
+                DuoOrientationLock.geometryUpdateMask(
+                    from: .landscape,
+                    to: .automatic,
+                    currentInterfaceOrientation: .landscapeLeft,
+                    deviceOrientation: deviceOrientation,
+                    isUnfoldedFoldable: false
+                ),
+                .allButUpsideDown
+            )
+        }
+
+        // Unfolded foldable hardware never snaps back to `.portrait`.
+        XCTAssertEqual(
+            DuoOrientationLock.geometryUpdateMask(
+                from: .landscape,
+                to: .automatic,
+                currentInterfaceOrientation: .landscapeLeft,
+                deviceOrientation: .portrait,
+                isUnfoldedFoldable: true
+            ),
+            .allButUpsideDown
+        )
+
+        // Already-portrait window stays `.allButUpsideDown`.
+        XCTAssertEqual(
+            DuoOrientationLock.geometryUpdateMask(
+                from: .landscape,
+                to: .automatic,
+                currentInterfaceOrientation: .portrait,
+                deviceOrientation: .portrait,
+                isUnfoldedFoldable: false
+            ),
+            .allButUpsideDown
+        )
+
+        // Unlocking `.portrait` -> `.automatic` never forces landscape (respects Control Center Portrait Lock).
+        for deviceOrientation in [UIDeviceOrientation.portrait, .landscapeLeft, .landscapeRight, .unknown] {
+            XCTAssertEqual(
+                DuoOrientationLock.geometryUpdateMask(
+                    from: .portrait,
+                    to: .automatic,
+                    currentInterfaceOrientation: .portrait,
+                    deviceOrientation: deviceOrientation,
+                    isUnfoldedFoldable: false
+                ),
+                .allButUpsideDown
+            )
+        }
+
+        // Explicit locks always return their target mask.
+        XCTAssertEqual(
+            DuoOrientationLock.geometryUpdateMask(
+                from: .automatic,
+                to: .landscape,
+                currentInterfaceOrientation: .portrait,
+                deviceOrientation: .portrait,
+                isUnfoldedFoldable: false
+            ),
+            .landscape
+        )
+        XCTAssertEqual(
+            DuoOrientationLock.geometryUpdateMask(
+                from: .automatic,
+                to: .portrait,
+                currentInterfaceOrientation: .landscapeLeft,
+                deviceOrientation: .landscapeLeft,
+                isUnfoldedFoldable: false
+            ),
+            .portrait
+        )
+    }
+
+    @MainActor
+    func testDuoPostureStoreHasLiveMetricsMarksFirstSnapshotEvenWhenUnchanged() {
+        let defaultMetrics = DuoLayoutMetrics()
+        let store = DuoPostureStore(initial: defaultMetrics)
+        XCTAssertFalse(store.hasLiveMetrics)
+
+        // First live snapshot flips `hasLiveMetrics` to true even when identical to the synthetic default.
+        store.update(defaultMetrics)
+        XCTAssertTrue(store.hasLiveMetrics)
+        XCTAssertEqual(store.metrics, defaultMetrics)
+
+        let unfolded = DuoLayoutMetrics.resolve(
+            hasHardwareHinge: true,
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: .pi,
+            containerSize: CGSize(width: 951, height: 669),
+            isRegularWidth: true,
+            isRegularHeight: true,
+            verticalBarEdge: .leading,
+            divisionRegion: nil
+        )
+        let secondStore = DuoPostureStore()
+        XCTAssertFalse(secondStore.hasLiveMetrics)
+        secondStore.update(unfolded)
+        XCTAssertTrue(secondStore.hasLiveMetrics)
+        XCTAssertEqual(secondStore.metrics, unfolded)
     }
 }

@@ -221,6 +221,7 @@ type page struct {
 	gen          int  // counts refreshes: a page fetched before one is dropped
 	done         bool // next returned its last page
 	msg          string
+	order        worksSort
 	paused       bool       // playback state while another page is open
 	authorID     string     // an author's works, where is_top is meaningful
 	worksFeed    *sheetFeed // TA的作品 feed backing this page, for bidirectional newer-works paging (#567)
@@ -429,6 +430,8 @@ type app struct {
 	sugFor          string
 	sugSeq          int  // the search box's changes, the last of which a suggestion waits for
 	dms             *dms // the direct messages open beside the page, or nil
+	hiddenDMs       hiddenDMs
+	fetchDMs        func() ([]dy.Chat, error)
 
 	mentionSeq int // invalidates a pending mention lookup on another click or navigation
 
@@ -523,6 +526,8 @@ type app struct {
 	// quitting is set once a quit is under way, which closes it all the same.
 	closeToTray  bool
 	quitting     bool
+	shutdownDone bool
+	stopReleases func()
 	uiScale      float32         // 界面大小, one of uiScales; 0 for 100% (#37)
 	uiFont       string          // 界面字体, "" for default, preset value, or custom family list (#498)
 	uiFontDraft  string          // draft text in 设置 → 外观与窗口's 自定义字体 input
@@ -567,9 +572,7 @@ type app struct {
 	commentsDrag   sideDrag
 	biliDrawerDrag sideDrag
 
-	// 播放时隐藏侧栏: while a video plays the dock waits past the window's
-	// left edge, and the page takes its room (dockAway, #331).
-	dockAwayWhilePlaying bool
+	dockAwayMode         dockAwayMode
 	dockFrameRect        dockFrameMetrics
 	backToTop            backToTopTarget
 	dockBackToTopKey     string
@@ -764,11 +767,14 @@ type app struct {
 	openHGStream         func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error)
 	newBiliService       func(bili.Config) bili.Service // test hook for lazy Bilibili service creation
 	openBiliStream       func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error)
-	biliGridDensity      string                     // "", "medium", or "compact" (MyBili wide feed grid density)
-	biliWatchLayout      string                     // "" (classic wide) or "immersive" (full-height player + integrated sidebar)
-	newYTService         func(yt.Config) yt.Service // test hook for lazy YouTube service creation
-	openYTStream         func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error)
-	prepareYTSABR        func(ctx context.Context, svc yt.Service, ws *yt.WatchSession) (string, []byte, error)
+
+	biliGridDensity        string // "" (large), "medium", or "compact"
+	biliDynamicGridDensity string // "large", "medium" (default), or "compact"
+	biliWatchLayout        string // "" (classic wide) or "immersive" (full-height player + integrated sidebar)
+
+	newYTService  func(yt.Config) yt.Service // test hook for lazy YouTube service creation
+	openYTStream  func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error)
+	prepareYTSABR func(ctx context.Context, svc yt.Service, ws *yt.WatchSession) (string, []byte, error)
 	// saveYTSABR is media.DownloadSABR; tests can supply a local downloader.
 	saveYTSABR           func(ctx context.Context, client *http.Client, headers map[string]string, src media.SABRSource, dst string, progress func(done, total time.Duration)) error
 	newRRService         func(rr.Config) rr.Service // test hook for lazy Renren Video service creation
@@ -833,7 +839,9 @@ type notes struct {
 // show of them that the messages leave out, and what a click plays at once;
 // one asked for and not yet read has no ID.
 type dms struct {
-	chats     []dy.Chat
+	chats     []dy.Chat // unfiltered, so hiding a row never shifts open
+	sync      syncGate
+	account   string
 	open      int
 	loading   bool
 	msg       string
@@ -965,10 +973,18 @@ func (a *app) sendDirectMessage(d *dms) {
 					})
 				case errors.Is(err, dy.ErrVerify):
 					showErr("需要完成验证，验证后请再点发送")
-					if !a.verifyFor(d, "/aweme/v1/web/im/spotlight/relation/?device_platform=webapp&aid=6383&channel=channel_pc_web&count=1&source=coldup", func() {
-						showErr("验证已完成，请再点发送")
-					}, nil) {
-						a.web.destroy()
+					passed := func() { showErr("验证已完成，请再点发送") }
+					var challenge *dy.IMVerifyError
+					if errors.As(err, &challenge) {
+						failed := func() { showErr("私信验证未完成，请在抖音 App 查看提示后再试") }
+						if a.loginOpen || !a.verifyPanel(d, passed, failed, func(ctx context.Context, _ int) bool {
+							result, err := a.web.Eval(ctx, challenge.Script())
+							return err == nil && string(result) == "true"
+						}) {
+							failed()
+						}
+					} else {
+						a.verifyFor(d, "/aweme/v1/web/im/spotlight/relation/?device_platform=webapp&aid=6383&channel=channel_pc_web&count=1&source=coldup", passed, nil)
 					}
 				default:
 					showErr(err.Error())
@@ -1030,17 +1046,8 @@ func (a *app) playShare(d *dms, s dy.Share) {
 // notifications; reading them marks nothing read.
 func (a *app) openDMs() {
 	a.sheet, a.notes = nil, nil
-	d := &dms{open: -1, loading: true}
-	a.dms = d
-	go func() {
-		chats, err := a.c.Chats()
-		a.post(func() {
-			d.loading, d.chats = false, chats
-			if err != nil {
-				d.msg = err.Error()
-			}
-		})
-	}()
+	a.dms = &dms{open: -1, loading: true, account: a.me.ID}
+	a.refreshDMs(a.dms)
 }
 
 // openNotes shows the notifications, in the place of the comments.
@@ -2495,6 +2502,7 @@ type sheetFeed struct {
 	// answers (loadAuthorProfile), and where the grid is scrolled to.
 	profile *dy.User
 	list    ui.ListState
+	order   worksSort
 
 	// TA的作品's 正在播放 pressed: the video playing is looked for until it
 	// shows (locatePlaying), and how many pages that has fetched.
@@ -2551,6 +2559,9 @@ func (sh *sheet) feed(t sheetTab) *sheetFeed {
 // loading, all there, or failed.
 func (f *sheetFeed) videos() (vs []dy.Video, busy, done bool, msg string) {
 	p := f.page
+	if f.order.hot() {
+		f.order.rank(p, f.items, true)
+	}
 	if p == nil {
 		return f.items, f.busy, f.done, f.msg
 	}
@@ -2651,6 +2662,9 @@ func (a *app) showSheetTab(sh *sheet, t sheetTab) {
 	if t == sheetTabComments {
 		if len(sh.items) == 0 && sh.next != nil {
 			a.moreComments(sh)
+		}
+		if a.signedIn && !a.isTikTok() {
+			a.web.warm()
 		}
 	} else if f := sh.feed(t); len(f.items) == 0 && f.page == nil {
 		a.moreFeed(sh, t)
@@ -3712,7 +3726,7 @@ func (a *app) more(p *page) {
 // fill only opens the visible video. The next item can preload its track data
 // without creating another decoder.
 func (a *app) fill() {
-	if !a.isShortVideo() {
+	if a.quitting || !a.isShortVideo() {
 		return
 	}
 	p := a.cur()
@@ -5054,6 +5068,9 @@ func (a *app) windowAway() bool {
 // awayPlaybackActive reports whether any player is actively playing (or
 // loading its next episode/video) and needs periodic background ticks.
 func (a *app) awayPlaybackActive() bool {
+	if a.quitting {
+		return false
+	}
 	if sp, ok := a.sidePlayback(); ok && !sp.paused {
 		return true
 	}
@@ -5602,6 +5619,99 @@ func (a *app) startDouyinServices() {
 	}()
 }
 
+func (a *app) onMainClose(e *mygo.CloseEvent) {
+	if a.quitting && !a.shutdownDone {
+		// COM can dispatch another WM_CLOSE while we release a player.
+		e.PreventDefault()
+		return
+	}
+	if a.keepInTray() {
+		e.PreventDefault()
+		a.hideToTray()
+		return
+	}
+	a.shutdownBeforeDestroy()
+}
+
+func (a *app) beforeQuit(e *mygo.QuitEvent) {
+	a.shutdownBeforeDestroy()
+	if !a.shutdownDone && !e.SessionEnding {
+		e.PreventDefault()
+	}
+}
+
+// Windows installs this hook to drain players still being opened off the UI thread.
+var shutdownPlayback func()
+
+// OnClose and OnBeforeQuit run while the host window is still usable.
+// OnClosed also covers a direct Destroy, which skips OnClose. All three run
+// on the UI thread and may reenter one another during native calls.
+func (a *app) shutdownBeforeDestroy() {
+	if a.quitting {
+		return
+	}
+	a.quitting = true
+	a.web.closed, a.ttWeb.closed, a.ytWeb.closed, a.guestSigner.closed = true, true, true, true
+	// Persist pending changes before any slow player or WebView teardown (#504).
+	if err := a.flushSettings(); err != nil {
+		log.Printf("settings: flush on close: %v", err)
+	}
+	a.unregisterGlobalKeys()
+	a.destroyTray()
+	a.followAway(false)
+	if a.stopReleases != nil {
+		a.stopReleases()
+	}
+	a.keepWatched()
+	if a.watchTimer != nil {
+		a.watchTimer.Stop()
+		a.watchTimer = nil
+	}
+	a.closeAISubSession()
+	a.preload.close()
+	a.clipPreload.close()
+	a.closeClip()
+	a.closeLiveRoom()
+	for _, p := range a.pages {
+		for _, s := range p.list {
+			a.release(s)
+		}
+	}
+	if a.held != nil {
+		a.release(a.held)
+	}
+	a.mainVideo.hide()
+	a.setPip(false)
+	a.closeSplitWindow()
+	a.hgClose()
+	a.biliClose()
+	a.ytClose()
+	a.rrClose()
+	a.tvClose()
+	a.fqClose()
+	a.liveClose()
+	a.xmClose()
+	a.pluginsClose()
+	a.stopCompanion()
+	if a.win != nil && shutdownPlayback != nil {
+		shutdownPlayback()
+	}
+	a.web.destroy()
+	a.ttWeb.destroy()
+	a.ytWeb.destroy()
+	a.destroyGuestLiveSigner()
+	if a.overseas.bridge != nil {
+		a.overseas.bridge.close()
+	}
+	if a.hub != nil {
+		_ = a.hub.Flush()
+	}
+	if err := a.flushSettings(); err != nil {
+		log.Printf("settings: %v", err)
+	}
+	a.shutdownDone = true
+}
+
 // Run opens the window and blocks until it closes.
 func Run() error {
 	initRuntimePaths()
@@ -5713,6 +5823,9 @@ func Run() error {
 		// mygo.App.Run points SetCrashOutput at PathLogs/crash.log (MyDouyin/logs);
 		// restore Douyin/logs/crash.log so crashes and diagnostics stay together.
 		setCrashLog(logDir())
+		if f := stallFile(); f != "" {
+			go watchMainThread(context.Background(), func(fn func()) { go mygo.RunOnMain(fn) }, f, mainStallAfter)
+		}
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     tl(a.windowTitle()),
 			Hidden:    os.Getenv("DY_LIVE_WRITE") != "",
@@ -5726,21 +5839,18 @@ func Run() error {
 			TitleBarHeight:       topBarHeight,
 			TrafficLightPosition: &mygo.Point{X: 18, Y: 18},
 			BackgroundColor:      onOff(a.orbit.theme == "dark" || a.orbit.theme == "" && mygo.Theme.IsDark(), darkPal.bgHex, lightPal.bgHex),
-			Content:              ui.View(a.view),
+			Content: ui.View(func(c *ui.Context) {
+				if !a.quitting {
+					a.view(c)
+				}
+			}),
 		})
 		// loadSettings ran before the window, when applyThemeSource could not
 		// reach the native parts: without this, Windows' caption buttons are
 		// drawn for the system's appearance, black on a dark page (#57, #59).
 		a.applyThemeSource()
-		stopReleases := a.hgWatchReleases()
-		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
-			a.quitting = true
-			if err := a.flushSettings(); err != nil {
-				log.Printf("settings: flush before quit: %v", err)
-			}
-			a.unregisterGlobalKeys()
-			a.destroyTray()
-		})
+		a.stopReleases = a.hgWatchReleases()
+		mygo.App.OnBeforeQuit(a.beforeQuit)
 		a.quit = mygo.App.Quit
 		a.applyBossKey()
 		a.applyStealthKey()
@@ -5753,12 +5863,7 @@ func Run() error {
 				offUnlock()
 			})
 		}
-		a.win.OnClose(func(e *mygo.CloseEvent) {
-			if a.keepInTray() {
-				e.PreventDefault()
-				a.hideToTray()
-			}
-		})
+		a.win.OnClose(a.onMainClose)
 		// Leaving the window, the user may look for what was watched on the phone.
 		a.win.OnBlur(a.sendWatchedNow)
 		// 切走窗口时 (#220): Windows reports no app going inactive, so the
@@ -5777,59 +5882,7 @@ func Run() error {
 		a.win.OnFocus(a.cameBack)
 		a.followWhileMinimized(a.win)
 		a.win.OnMinimize(func() { a.post(a.minimizedToTray) }) // out of the minimize's own messages
-		a.win.OnClosed(func() {
-			// Flush settings immediately before closing players and WebViews
-			// so a slow teardown hitting stopGrace cannot drop pending changes (#504).
-			if err := a.flushSettings(); err != nil {
-				log.Printf("settings: flush on close: %v", err)
-			}
-			stopReleases()
-			a.hgClose()
-			a.biliClose()
-			a.ytClose()
-			a.rrClose()
-			a.tvClose()
-			a.fqClose()
-			a.liveClose()
-			a.xmClose()
-			a.pluginsClose()
-			a.stopCompanion()
-			a.keepWatched()
-			if a.hub != nil {
-				_ = a.hub.Flush()
-			}
-			a.preload.close()
-			a.clipPreload.close()
-			a.closeLiveRoom()
-			if a.watchTimer != nil {
-				a.watchTimer.Stop()
-				a.watchTimer = nil
-			}
-			a.web.closed = true
-			a.web.destroy()
-			a.ttWeb.closed = true
-			a.ttWeb.destroy()
-			if a.overseas.bridge != nil {
-				a.overseas.bridge.close()
-			}
-			a.ytWeb.closed = true
-			a.ytWeb.destroy()
-			a.guestSigner.closed = true
-			a.destroyGuestLiveSigner()
-			for _, p := range a.pages {
-				for _, s := range p.list {
-					a.release(s)
-				}
-			}
-			a.mainVideo.hide()
-			a.closeAISubSession()
-			a.setPip(false)
-			a.closeSplitWindow()
-			a.destroyTray()
-			if err := a.flushSettings(); err != nil {
-				log.Printf("settings: %v", err)
-			}
-		})
+		a.win.OnClosed(a.shutdownBeforeDestroy)
 		a.win.OnLeaveFullScreen(func() {
 			a.syncAlwaysOnTop()
 		})
@@ -5878,9 +5931,6 @@ func Run() error {
 		cliQueue.attach(a)
 		a.watchUpdates()
 		a.watchPluginUpdates()
-		if f := stallFile(); f != "" {
-			go watchMainThread(context.Background(), func(fn func()) { go mygo.RunOnMain(fn) }, f, mainStallAfter)
-		}
 		mygo.Theme.OnUpdated(func() { a.post(func() {}) })
 		if dir := os.Getenv("DY_SHOT"); dir != "" {
 			go a.selfCheck(dir)

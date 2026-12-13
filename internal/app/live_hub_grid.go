@@ -222,8 +222,24 @@ func (cell *liveCell) suspendForOcclusion() {
 		return
 	}
 	cell.releaseStreamOnly()
-	cell.stopDanmaku()
 	cell.occludedSuspended = true
+	cell.clearBullets()
+}
+
+func (a *app) liveResumeOccludedCell(cell *liveCell) {
+	cell.occludedSuspended = false
+	cell.occludedSince = time.Time{}
+	if !cell.paused {
+		a.liveLoadCellStream(cell.idx, false)
+	}
+	if cell.wsCancel == nil {
+		a.liveConnectCellDanmaku(cell.idx)
+	}
+}
+
+func (cell *liveCell) clearBullets() {
+	cell.dm = dmField{}
+	cell.bullets = nil
 }
 
 func (cell *liveCell) clearRoom() {
@@ -255,8 +271,7 @@ func (cell *liveCell) clearRoom() {
 	cell.pauseSuspended = false
 	cell.occludedSince = time.Time{}
 	cell.occludedSuspended = false
-	cell.dm = dmField{}
-	cell.bullets = nil
+	cell.clearBullets()
 	cell.messages = nil
 	cell.chatList = ui.ListState{}
 	cell.chatDraft = ""
@@ -539,6 +554,10 @@ func (a *app) liveSwapCells(i, j int) {
 	a.liveApplyVolume()
 }
 
+func (l *liveApp) showsDanmaku(cell *liveCell) bool {
+	return l.danmakuOn && cell.danmakuOn
+}
+
 // liveToggleCellDanmaku turns a cell's 弹幕 on or off as its 弹 shows it:
 // on only with the switch for all on too, which turning one on sets.
 func (a *app) liveToggleCellDanmaku(slotIdx int) {
@@ -548,31 +567,21 @@ func (a *app) liveToggleCellDanmaku(slotIdx int) {
 		return
 	}
 	l.focusedSlot = slotIdx
-	if l.danmakuOn && cell.danmakuOn {
+	if l.showsDanmaku(cell) {
 		cell.danmakuOn = false
-		cell.stopDanmaku()
+		cell.clearBullets()
 		return
 	}
-	cell.danmakuOn = true
-	if !l.danmakuOn {
-		a.liveSetAllDanmaku(true)
-		return
-	}
-	a.liveConnectCellDanmaku(slotIdx)
+	cell.danmakuOn, l.danmakuOn = true, true
 }
 
 // liveSetAllDanmaku is 全部弹幕, every cell's danmaku on or off.
 func (a *app) liveSetAllDanmaku(on bool) {
 	l := a.ensureLive()
 	l.danmakuOn = on
-	for i := range l.cells {
-		if !l.cells[i].hasRoom() {
-			continue
-		}
-		if on && l.cells[i].danmakuOn && !l.cells[i].occludedSuspended {
-			a.liveConnectCellDanmaku(i)
-		} else {
-			l.cells[i].stopDanmaku()
+	if !on {
+		for _, cell := range l.cells {
+			cell.clearBullets()
 		}
 	}
 }
@@ -697,12 +706,7 @@ func (a *app) liveToggleSolo(slotIdx int) {
 	// If the newly soloed cell was suspended while occluded+muted, wake it immediately for background audio!
 	cell := l.cells[slotIdx]
 	if cell.hasRoom() && cell.occludedSuspended && !a.liveEffectiveCellMuted(l, slotIdx) {
-		cell.occludedSuspended = false
-		cell.occludedSince = time.Time{}
-		if !cell.paused {
-			a.liveLoadCellStream(slotIdx, false)
-			a.liveConnectCellDanmaku(slotIdx)
-		}
+		a.liveResumeOccludedCell(cell)
 	}
 }
 
@@ -723,12 +727,7 @@ func (a *app) liveToggleCellMute(slotIdx int) {
 	}
 	a.liveApplyVolume()
 	if cell.hasRoom() && cell.occludedSuspended && !a.liveEffectiveCellMuted(l, slotIdx) {
-		cell.occludedSuspended = false
-		cell.occludedSince = time.Time{}
-		if !cell.paused {
-			a.liveLoadCellStream(slotIdx, false)
-			a.liveConnectCellDanmaku(slotIdx)
-		}
+		a.liveResumeOccludedCell(cell)
 	}
 }
 
@@ -763,7 +762,7 @@ func (a *app) liveToggleCellPlay(slotIdx int) {
 			} else {
 				a.liveOpenCellPlanStream(slotIdx, cell.fallbackStage)
 			}
-			if cell.danmakuOn && l.danmakuOn && cell.wsCancel == nil {
+			if cell.wsCancel == nil {
 				a.liveConnectCellDanmaku(slotIdx)
 			}
 			return
@@ -881,8 +880,7 @@ func (a *app) liveOpenRoomInSlot(slotIdx int, platform livepkg.Platform, roomID,
 		cell.activeProto = ""
 		cell.fallbackStage = 0
 		cell.forceFlvFallback = false
-		cell.dm = dmField{}
-		cell.bullets = nil
+		cell.clearBullets()
 		cell.messages = nil
 		cell.chatList = ui.ListState{}
 		cell.chatDraft = ""
@@ -1286,6 +1284,11 @@ func (a *app) liveOpenCellPlanStream(slotIdx int, minStage int) bool {
 	return true
 }
 
+// A maximized video can hide a different room whose chat is still on screen.
+func (a *app) liveChatSelected(slotIdx int) bool {
+	return a.mode == modeLive && a.ml.chatOpen && a.ml.focusedPlaySlot() == slotIdx
+}
+
 func (a *app) liveConnectCellDanmaku(slotIdx int) {
 	l := a.ml
 	svc := l.service()
@@ -1294,7 +1297,7 @@ func (a *app) liveConnectCellDanmaku(slotIdx int) {
 	}
 	cell := l.cells[slotIdx]
 	cell.stopDanmaku()
-	if !cell.hasRoom() || !cell.danmakuOn || !l.danmakuOn || cell.occludedSuspended {
+	if !cell.hasRoom() || l.modeSuspended || (cell.occludedSuspended && !a.liveChatSelected(slotIdx)) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1362,6 +1365,35 @@ func (a *app) liveHandleCellDanmaku(slotIdx int, msg livepkg.DanmakuMsg) {
 	}
 	cell := l.cells[slotIdx]
 	cell.msgSeq++
+	kind := liveChatMessage
+	badge := livePlatformLabel(cell.platform)
+	if msg.SuperChat {
+		kind = liveChatSuperChat
+		badge = "[SC]"
+		if msg.Price > 0 {
+			badge = fmt.Sprintf("[SC ¥%d]", msg.Price)
+		}
+		// The Douyu and Bilibili adapters already prepend this tag.
+		txt = strings.TrimSpace(strings.TrimPrefix(txt, badge))
+	}
+	cell.messages = append(cell.messages, liveChatItem{
+		Key:   cell.msgSeq,
+		Kind:  kind,
+		User:  msg.User,
+		Badge: badge,
+		BadgeColor: uint32(livePlatformColor(cell.platform).R)<<16 |
+			uint32(livePlatformColor(cell.platform).G)<<8 |
+			uint32(livePlatformColor(cell.platform).B),
+		Text:  txt,
+		Color: msg.Color,
+		Price: float64(msg.Price),
+	})
+	if len(cell.messages) > liveMaxCellMessages {
+		cell.messages = cell.messages[len(cell.messages)-liveMaxCellMessages:]
+	}
+	if !l.showsDanmaku(cell) || cell.occludedSuspended {
+		return
+	}
 	if cell.startedAt.IsZero() {
 		cell.startedAt = a.clockNow()
 	}
@@ -1378,6 +1410,15 @@ func (a *app) liveHandleCellDanmaku(slotIdx int, msg livepkg.DanmakuMsg) {
 		Mode:  mode,
 		Seq:   cell.msgSeq,
 	}
+	if msg.SuperChat {
+		if user := strings.TrimSpace(msg.User); user != "" {
+			b.Text = user + "：" + b.Text
+		}
+		b.Text = badge + " " + b.Text
+		if normalizeDanmakuColor(b.Color) == 0 {
+			b.Color = 0xffd43b
+		}
+	}
 	cell.bullets = append(cell.bullets, b)
 	if drop := len(cell.bullets) - liveMaxCellMessages; drop > 0 {
 		for _, old := range cell.bullets[:drop] {
@@ -1390,31 +1431,11 @@ func (a *app) liveHandleCellDanmaku(slotIdx int, msg livepkg.DanmakuMsg) {
 		}
 		cell.dm.prune(at, flightDur)
 	}
-
-	kind := liveChatMessage
-	if msg.SuperChat {
-		kind = liveChatSuperChat
-	}
-	cell.messages = append(cell.messages, liveChatItem{
-		Key:   cell.msgSeq,
-		Kind:  kind,
-		User:  msg.User,
-		Badge: livePlatformLabel(cell.platform),
-		BadgeColor: uint32(livePlatformColor(cell.platform).R)<<16 |
-			uint32(livePlatformColor(cell.platform).G)<<8 |
-			uint32(livePlatformColor(cell.platform).B),
-		Text:  txt,
-		Color: msg.Color,
-		Price: float64(msg.Price),
-	})
-	if len(cell.messages) > liveMaxCellMessages {
-		cell.messages = cell.messages[len(cell.messages)-liveMaxCellMessages:]
-	}
 }
 
 func (a *app) liveCellFly(cell *liveCell, w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
-	if cell == nil || cell.startedAt.IsZero() {
-		return nil, 0
+	if cell == nil || cell.startedAt.IsZero() || a.ml == nil || !a.ml.showsDanmaku(cell) {
+		return nil, -1
 	}
 	t := max(0, a.clockNow().Sub(cell.startedAt)-late)
 	return flyDanmakuBullets(a, &cell.dm, cell.bullets, t, w, h, pt)
@@ -1522,7 +1543,7 @@ func (a *app) liveTick(c *ui.Context) {
 			}
 		}
 
-		// Occluded + muted cell > 8s -> suspend stream & danmaku WebSocket until visible or unmuted!
+		// A hidden, muted stream can sleep even while its chat is selected.
 		occluded := a.liveCellIsOccluded(l, i)
 		effMuted := a.liveEffectiveCellMuted(l, i)
 		if occluded {
@@ -1541,15 +1562,18 @@ func (a *app) liveTick(c *ui.Context) {
 					c.After(wait)
 				}
 			}
-		} else {
-			cell.occludedSince = time.Time{}
 			if cell.occludedSuspended {
-				cell.occludedSuspended = false
-				if !cell.paused {
-					a.liveLoadCellStream(i, false)
+				selected := a.liveChatSelected(i)
+				if selected && cell.wsCancel == nil {
 					a.liveConnectCellDanmaku(i)
+				} else if !selected && cell.wsCancel != nil {
+					cell.stopDanmaku()
 				}
 			}
+		} else if cell.occludedSuspended {
+			a.liveResumeOccludedCell(cell)
+		} else {
+			cell.occludedSince = time.Time{}
 		}
 	}
 }
@@ -1648,8 +1672,18 @@ func (a *app) liveTopBar(c *ui.Context, l *liveApp) {
 	if a.topRightX > 0 {
 		right = max(right, w-a.topRightX+8)
 	}
-	labels := a.topRightX <= 0 || a.topRightX-a.topLeftEnd > 470
-	ui.Row(c.Key("live-topbar")).Height(topBarHeight).Padding(0, right, 0, brandBarLeft()).Gap(8).Clip().
+	reset := l.layout != liveLayout1x1 && (math.Abs(float64(l.colPct-50)) > 0.5 || math.Abs(float64(l.rowPct-50)) > 0.5)
+	// Reserve space for the brand, layouts, danmaku and mute before showing labels.
+	labelWidth := float32(720) + onOff(reset, float32(80), 0) + onOff(l.soloSlot >= 0, float32(90), 0)
+	if uiEnglish.Load() {
+		labelWidth += 120
+	}
+	labels := w-right-brandBarLeft() >= labelWidth
+	layoutPad := onOff(labels, float32(8), 4)
+	if uiEnglish.Load() && !labels {
+		layoutPad = 2
+	}
+	ui.Row(c.Key("live-topbar")).Height(topBarHeight).Padding(0, right, 0, brandBarLeft()).Gap(onOff(labels, float32(8), 4)).Clip().
 		AlignItems(ui.Center).Background(pal.bg).DragWindow().Children(func() {
 		a.topLeft(c, "live-top-left", func() {
 			a.brandSwitcher(c)
@@ -1674,7 +1708,7 @@ func (a *app) liveTopBar(c *ui.Context, l *liveApp) {
 			for _, ly := range allLiveLayouts {
 				mode := ly
 				active := l.layout == mode
-				btn := ui.ButtonBase(c.Key("live-ly:" + string(mode))).Row().Height(24).PaddingX(onOff(labels, float32(8), 6)).Gap(4).Radius(6).
+				btn := ui.ButtonBase(c.Key("live-ly:" + string(mode))).Row().Height(24).PaddingX(layoutPad).Gap(4).Radius(6).
 					AlignItems(ui.Center).FocusRing(false).Label(tl(string(mode))).Tooltip(tl(string(mode) + " · " + mode.description()))
 				switch {
 				case active:
@@ -1695,12 +1729,16 @@ func (a *app) liveTopBar(c *ui.Context, l *liveApp) {
 			}
 		})
 
-		if l.layout != liveLayout1x1 && (math.Abs(float64(l.colPct-50)) > 0.5 || math.Abs(float64(l.rowPct-50)) > 0.5) {
-			rstBtn := ui.ButtonBase(c.Key("live-ratio-reset")).Height(28).PaddingX(9).Radius(7).Center().
+		if reset {
+			rstBtn := ui.ButtonBase(c.Key("live-ratio-reset")).Height(28).PaddingX(onOff(labels, float32(9), 6)).Radius(7).Center().
 				FocusRing(false).Background(pal.pillBg).Border(1, pal.pillBorder).
 				Label(tl("均分比例")).Tooltip(tl("还原分屏比例为 50% (也可双击分隔条)"))
 			rstBtn.Children(func() {
-				ui.Text(c, tl("均分比例")).FontSize(11.5).TextColor(pal.text).SingleLine()
+				if labels {
+					ui.Text(c, tl("均分比例")).FontSize(11.5).TextColor(pal.text).SingleLine()
+				} else {
+					ui.Icon(c, iconRefresh).Size(14, 14).TextColor(pal.text)
+				}
 			})
 			if rstBtn.Clicked() {
 				l.resetSplitRatios()
@@ -1708,13 +1746,14 @@ func (a *app) liveTopBar(c *ui.Context, l *liveApp) {
 		}
 
 		if l.soloSlot >= 0 {
-			soloPill := ui.ButtonBase(c.Key("live-solo-clear")).Row().Height(28).PaddingX(10).Gap(5).Radius(14).
+			soloPill := ui.ButtonBase(c.Key("live-solo-clear")).Row().Height(28).PaddingX(onOff(labels, float32(10), 6)).Gap(5).Radius(14).
 				AlignItems(ui.Center).FocusRing(false).
 				Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.55)).
 				Label(tl("退出独听"))
 			soloPill.Children(func() {
 				ui.Icon(c, iconHeadphones).Size(13, 13).TextColor(pal.accent)
-				ui.Text(c, tl(fmt.Sprintf("独听 #%d", l.soloSlot+1))).FontSize(11.5).FontWeight(700).TextColor(pal.accent).SingleLine()
+				label := onOff(labels, fmt.Sprintf("独听 #%d", l.soloSlot+1), strconv.Itoa(l.soloSlot+1))
+				ui.Text(c, tl(label)).FontSize(11.5).FontWeight(700).TextColor(pal.accent).SingleLine()
 			})
 			if soloPill.Clicked() {
 				l.soloSlot = -1
@@ -1722,8 +1761,23 @@ func (a *app) liveTopBar(c *ui.Context, l *liveApp) {
 			}
 		}
 
-		// Global Mute; 弹幕 and 互动 are in each cell's bar, at its bottom
-		// right, and 分屏 in the brand menu.
+		ui.Row(c.Key("live-dm-controls")).Height(30).Radius(8).AlignItems(ui.Center).Background(vid.bg).Children(func() {
+			var toggle ui.Element
+			if labels {
+				toggle = toggleChip(c.Key("live-dm-all"), "全部弹幕", l.danmakuOn)
+			} else {
+				toggle = ui.ButtonBase(c.Key("live-dm-all")).Size(28, 28).Center().Radius(7).FocusRing(false).
+					Role(ui.RoleSwitch).Checked(l.danmakuOn).Label(tl("全部弹幕")).Tooltip(tl("全部弹幕"))
+				toggle.Background(onOff(l.danmakuOn, pal.accent, vid.bg)).Children(func() {
+					ui.Text(c, tl(onOff(uiEnglish.Load(), "DM", "弹"))).FontSize(12).FontWeight(600).TextColor(white)
+				})
+			}
+			if toggle.Clicked() {
+				a.liveSetAllDanmaku(!l.danmakuOn)
+			}
+			a.danmakuSettingsButton(c, "live-top-dm-set", &l.dmSettingsOpen, nil)
+		})
+
 		gmLbl := onOff(l.globalMuted, "取消全局静音", "全局静音")
 		gmBtn := ui.ButtonBase(c.Key("live-global-mute")).Size(30, 30).Radius(8).Center().FocusRing(false).
 			Background(onOff(l.globalMuted, douyinAccent.Alpha(0.18), pal.pillBg)).
@@ -2014,9 +2068,9 @@ func (a *app) liveCellPane(c *ui.Context, l *liveApp, slotIdx int) {
 			}
 
 			// Flying colored danmaku overlay
-			if l.danmakuOn && cell.danmakuOn && cell.state != livepkg.StateOffline && !cell.paused {
+			if l.showsDanmaku(cell) && cell.state != livepkg.StateOffline && !cell.paused {
 				ui.Box(c.Key(paneKey + "-dm-wrap")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Children(func() {
-					a.danmakuLayer(c, fmt.Sprintf("mylive-dm-%d", slotIdx), true, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+					a.paintDanmakuLayer(c, fmt.Sprintf("mylive-dm-%d", slotIdx), true, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
 						return a.liveCellFly(cell, w, h, late, pt)
 					})
 				})
@@ -2263,7 +2317,7 @@ func (a *app) liveCellBar(c *ui.Context, l *liveApp, slotIdx int, paneKey string
 				l.focusedSlot = slotIdx
 				a.liveToggleCellPlay(slotIdx)
 			}
-			dmOn := l.danmakuOn && cell.danmakuOn
+			dmOn := l.showsDanmaku(cell)
 			if chip(c.Key(paneKey+"-dm-tog"), "弹", dmOn).Label(tl(onOff(dmOn, "关闭本窗弹幕", "开启本窗弹幕"))).
 				Tooltip(tl(onOff(dmOn, "关闭本窗弹幕 (B)", "开启本窗弹幕 (B)"))).Clicked() {
 				a.liveToggleCellDanmaku(slotIdx)
@@ -2359,7 +2413,7 @@ func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 		l.focusedSlot = slotIdx
 		a.liveToggleSolo(slotIdx)
 	}
-	if m.Item(tl("本窗弹幕")).Checked(l.danmakuOn && cell.danmakuOn).Shortcut(0, ui.KeyB).Chosen() {
+	if m.Item(tl("本窗弹幕")).Checked(l.showsDanmaku(cell)).Shortcut(0, ui.KeyB).Chosen() {
 		a.liveToggleCellDanmaku(slotIdx)
 	}
 	if m.Item(tl("全部弹幕")).Checked(l.danmakuOn).Chosen() {

@@ -2413,7 +2413,8 @@ func TestHGPipControlsAndDanmaku(t *testing.T) {
 	if _, ok := pip.Find("进度"); !ok {
 		t.Fatal("progress disappeared between episodes")
 	}
-	if err := pip.Click("倍速：1.0x"); err != nil || a.speedOf(modeHongguo) != 1.25 {
+	click(t, pip, "倍速：1.0x")
+	if err := pip.Click("1.25x"); err != nil || a.speedOf(modeHongguo) != 1.25 {
 		t.Fatalf("红果 speed %g, click: %v", a.speedOf(modeHongguo), err)
 	}
 	pip.Wheel(240, 100, 0, -40)

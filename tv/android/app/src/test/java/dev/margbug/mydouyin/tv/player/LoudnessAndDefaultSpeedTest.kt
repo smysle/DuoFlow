@@ -3,8 +3,11 @@ package dev.margbug.mydouyin.tv.player
 import android.content.ContextWrapper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessingPipeline
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
+import com.google.common.collect.ImmutableList
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
@@ -14,6 +17,8 @@ import java.nio.ByteOrder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(UnstableApi::class)
@@ -68,6 +73,91 @@ class LoudnessAndDefaultSpeedTest {
         prefs = prefs.copy(defaultSpeed = 1.75f)
         open("other")
         assertEquals(1f, playback.rate)
+    }
+
+    @Test
+    fun pipelineCanPollOutputBeforeFirstPcmBuffer() {
+        val pipeline = AudioProcessingPipeline(ImmutableList.of(LoudnessAudioProcessor()))
+        pipeline.configure(AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+        pipeline.flush()
+        assertTrue(pipeline.isOperational)
+        assertFalse(pipeline.output.hasRemaining())
+    }
+
+    @Test
+    fun emptyInputProducesNoOutputAtUnityOrWithGain() {
+        for (gain in listOf(1f, 2f)) {
+            val processor = LoudnessAudioProcessor()
+            processor.targetGain = gain
+            processor.configure(AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+            processor.flush()
+            processor.queueInput(AudioProcessor.EMPTY_BUFFER)
+            assertFalse(processor.output.hasRemaining())
+            processor.queueInput(ByteBuffer.allocateDirect(0))
+            assertFalse(processor.output.hasRemaining())
+        }
+    }
+
+    @Test
+    fun emptyInputPreservesPendingPcm() {
+        for (gain in listOf(1f, 2f)) {
+            val processor = LoudnessAudioProcessor()
+            processor.targetGain = gain
+            processor.configure(AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+            processor.flush()
+            val input = ByteBuffer.allocateDirect(2).order(ByteOrder.nativeOrder())
+            input.putShort(1000).flip()
+            processor.queueInput(input)
+            processor.queueInput(AudioProcessor.EMPTY_BUFFER)
+            val output = processor.output
+            assertEquals(2, output.remaining())
+            assertEquals((1000 * gain).toInt(), output.short.toInt())
+        }
+    }
+
+    @Test
+    fun requeuedOutputConsumesOnlyItsRemainingSamples() {
+        val processor = LoudnessAudioProcessor()
+        processor.configure(AudioFormat(48_000, 1, C.ENCODING_PCM_16BIT))
+        processor.flush()
+        val input = ByteBuffer.allocateDirect(6).order(ByteOrder.nativeOrder())
+        input.putShort(100).putShort(200).putShort(300).flip()
+        processor.queueInput(input)
+        val previous = processor.output
+        previous.position(2)
+        previous.limit(4)
+        processor.queueInput(previous)
+        assertEquals(4, previous.position())
+        assertFalse(previous.hasRemaining())
+        val output = processor.output
+        assertEquals(2, output.remaining())
+        assertEquals(200, output.short.toInt())
+    }
+
+    @Test
+    fun unityConsumesOnlyRemainingPcmAcrossFlushAndReset() {
+        val processor = LoudnessAudioProcessor()
+        fun passThrough(encoding: Int) {
+            processor.configure(AudioFormat(48_000, 1, encoding))
+            processor.flush()
+            assertFalse(processor.isEnded)
+            val input = ByteBuffer.allocateDirect(12).order(ByteOrder.nativeOrder())
+            input.putFloat(0f).putFloat(-0.75f).flip()
+            input.position(4)
+            val expected = ByteBuffer.allocate(4).order(ByteOrder.nativeOrder())
+            expected.putFloat(-0.75f).flip()
+            processor.queueInput(input)
+            assertEquals(8, input.position())
+            assertFalse(input.hasRemaining())
+            assertEquals(expected, processor.output)
+            processor.queueEndOfStream()
+            assertTrue(processor.isEnded)
+        }
+        passThrough(C.ENCODING_PCM_16BIT)
+        passThrough(C.ENCODING_PCM_FLOAT)
+        processor.reset()
+        assertFalse(processor.isActive)
+        passThrough(C.ENCODING_PCM_16BIT)
     }
 
     @Test

@@ -56,6 +56,7 @@ const (
 	biliPageSearch biliPageKind = iota
 	biliPagePlayer
 	biliPageSpace
+	biliPageDynamic
 	biliPageLive
 )
 
@@ -197,6 +198,7 @@ type biliPage struct {
 	userResults *biliUserList
 	video       bili.Video
 	space       *biliSpaceState
+	post        *biliPostState
 	live        bili.LiveRoom
 }
 
@@ -477,8 +479,15 @@ func (a *app) biliRefreshKey() {
 		a.biliRefreshRoot(b)
 	case top.kind == biliPageSearch:
 		a.biliLoadActiveSearchTab(top, true)
+	case top.kind == biliPageDynamic:
+		a.biliLoadComments(top.post.panel.comments, true)
 	case top.kind == biliPageSpace && top.space != nil:
-		a.biliLoadSpaceVideos(top.space, true)
+		if top.space.showPosts {
+			top.space.posts.resetFeed()
+			a.biliLoadPosts(top.space.posts)
+		} else {
+			a.biliLoadSpaceVideos(top.space, true)
+		}
 	}
 }
 

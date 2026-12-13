@@ -3,6 +3,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"image"
 	"io"
@@ -81,6 +82,166 @@ func TestWindowsSourceReaderPlaybackSeeksAndCleansUp(t *testing.T) {
 	l.Close()
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatalf("temporary files after close: %v, error %v", entries, err)
+	}
+}
+
+// Media Foundation can dispatch a close from inside a player call (#177).
+// Its Source Reader file must outlive that call, including any final seek.
+func TestWindowsSourceReaderCloseDuringPlayerCall(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "playing.mp4")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var l *Live
+	runInMTA(func() { l, err = openSourceReaderFile(path, StreamOptions{}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.unlockPinned()
+	l.Close()
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("source removed during active player call: %v", err)
+	}
+	l.unpin()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("source still present after final player call: %v", err)
+	}
+}
+
+func isolatePlayback(t *testing.T) {
+	t.Helper()
+	previous := playback
+	playback = newPlaybackGroup()
+	t.Cleanup(func() {
+		if !ShutdownPlayback(5 * time.Second) {
+			t.Error("media tasks still running")
+		}
+		playback = previous
+	})
+}
+
+func sourceReaderWithAudio(t *testing.T) (*Live, string) {
+	t.Helper()
+	isolatePlayback(t)
+	d, err := openFLVReader(bytes.NewReader(readFLVFixture(t, "avc_aac.flv")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "playing.mp4")
+	if err := os.WriteFile(path, muxFramesToFMP4(t, d), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var l *Live
+	runInMTA(func() { l, err = openSourceReaderFile(path, StreamOptions{}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	if l.split == nil || l.split.mp4 == nil {
+		t.Fatal("fixture has no audio decoder")
+	}
+	return l, path
+}
+
+func TestWindowsSourceReaderWaitsForSubtitles(t *testing.T) {
+	l, path := sourceReaderWithAudio(t)
+	emitted := false
+	err := decodeSubtitlePCM(t.Context(), path, 0, func(time.Duration, []int16) bool {
+		emitted = true
+		l.Close()
+		if ShutdownPlayback(20 * time.Millisecond) {
+			t.Error("shutdown finished while subtitles were decoding")
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("source removed during subtitle decode: %v", err)
+		}
+		return false
+	})
+	if err != nil || !emitted {
+		t.Fatalf("reading subtitle audio: %v, emitted=%v", err, emitted)
+	}
+	if !ShutdownPlayback(5 * time.Second) {
+		t.Fatal("shutdown did not finish after subtitle decoding")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("source still present after subtitle shutdown: %v", err)
+	}
+}
+
+func TestWindowsSourceReaderWaitsForBackgroundAudio(t *testing.T) {
+	l, path := sourceReaderWithAudio(t)
+	a := l.split.mp4.AudioDecoder
+	a.mu.Lock()
+	closed := make(chan struct{})
+	go func() {
+		l.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		a.mu.Unlock()
+		t.Fatal("switching videos waited for the audio thread")
+	}
+	if ShutdownPlayback(20 * time.Millisecond) {
+		t.Error("shutdown finished while the audio decoder was blocked")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("source removed before audio shutdown: %v", err)
+	}
+	a.mu.Unlock()
+	if !ShutdownPlayback(5 * time.Second) {
+		t.Fatal("shutdown did not finish after the audio decoder returned")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("source still present after audio shutdown: %v", err)
+	}
+}
+
+func TestWindowsShutdownClosesUnclaimedPlayerAndCancelsOpen(t *testing.T) {
+	isolatePlayback(t)
+	path, err := filepath.Abs("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenVideoWithOptions(t.Context(), path, StreamOptions{LoudnessNorm: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.SetMuted(false)
+	l.Play()
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := OpenVideo(ctx, srv.URL+"/hang.mp4", nil)
+		result <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !ShutdownPlayback(2*time.Second) || l.Player() != nil {
+		t.Fatal("shutdown left a player or an open request alive")
+	}
+	if err := <-result; err == nil || ctx.Err() != nil {
+		t.Fatalf("open was not canceled by shutdown: %v (caller: %v)", err, ctx.Err())
+	}
+	if _, err := OpenVideo(ctx, path, nil); err != context.Canceled {
+		t.Fatalf("new open after shutdown: %v", err)
 	}
 }
 

@@ -332,10 +332,15 @@ func TestLiveRoomShareThroughWeb(t *testing.T) {
 		t.Fatalf("empty live WebRID PageURL = %q", got)
 	}
 
+	receipt := func(body pb) string {
+		b, _ := json.Marshal(map[string]imSendReply{"receipt": {HTTP: 200, Body: body}})
+		return string(b)
+	}
 	w := &fakeWeb{
 		replies: []string{
-			`{"ok":true,"dry":true,"reply":"演练：发送已拦下"}`,
-			`{"ok":true,"dry":false,"reply":"OK"}`,
+			`{"dry":true,"reply":"演练：发送已拦下"}`,
+			receipt(pb(nil).bytes(6, pb(nil).bytes(100, pb(nil).uint(1, 123)))),
+			receipt(pb(nil).bytes(6, pb(nil).bytes(100, pb(nil).uint(3, 3).str(6, `{"status_code":8610}`)))),
 		},
 		cookies: []Cookie{{Name: "sessionid", Value: "s"}},
 	}
@@ -387,5 +392,8 @@ func TestLiveRoomShareThroughWeb(t *testing.T) {
 	}
 	if got := c.cookies().cookie; got != "sessionid=s" {
 		t.Fatalf("cookies after ShareTo = %q", got)
+	}
+	if err := c.ShareTo(room, Sharee{ID: "u1", Name: "甲"}, false); err == nil || !strings.Contains(err.Error(), "私信发送受限（8610）") {
+		t.Fatalf("restricted share = %v", err)
 	}
 }

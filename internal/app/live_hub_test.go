@@ -516,25 +516,161 @@ func TestLiveHubDanmakuIgnoresVideoClear(t *testing.T) {
 	env := newMyLiveTestEnv(t)
 	a := env.a
 	a.now = nil
-	a.clear = true
+	a.clear, a.dmOff = true, true
 	a.switchMode(modeLive)
 	env.settle()
 	cell := a.ml.cells[0]
 	cell.platform, cell.roomID, cell.state = livepkg.PlatformBili, "6", livepkg.StateLive
-	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "直播弹幕", Color: 0xff00ff, Mode: 5})
+	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "直播弹幕", Color: 0xff00ff, Mode: dmModeScroll})
 	env.tt.Advance(time.Second)
-	for _, on := range []bool{true, false} {
-		cell.danmakuOn = on
-		env.tt.Frame()
-		img := env.tt.Image()
+	countMagenta := func(img *image.RGBA) int {
 		pixels := 0
 		for i := 0; i < len(img.Pix); i += 4 {
 			if img.Pix[i] > 180 && img.Pix[i+1] < 90 && img.Pix[i+2] > 180 {
 				pixels++
 			}
 		}
-		if !a.clear || (pixels > 20) != on {
-			t.Fatalf("clear=%v danmaku=%v magenta pixels=%d", a.clear, on, pixels)
+		return pixels
+	}
+	for _, on := range []bool{true, false} {
+		if !on {
+			env.tt.Key(0, ui.KeyB)
+		}
+		env.tt.Frame()
+		pixels := countMagenta(env.tt.Image())
+		if !a.clear || !a.dmOff || (pixels > 20) != on {
+			t.Fatalf("clear=%v dmOff=%v danmaku=%v stage=%d", a.clear, a.dmOff, on, pixels)
+		}
+	}
+
+	env.tt.Key(0, ui.KeyB)
+	a.liveTogglePip(0)
+	pt := newPipTester(a, 480, 270)
+	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "小窗弹幕", Color: 0xff00ff, Mode: dmModeScroll})
+	pt.Advance(time.Second)
+	for _, on := range []bool{true, false} {
+		if !on {
+			a.liveToggleCellDanmaku(0)
+		}
+		pt.Frame()
+		pipPixels := countMagenta(pt.Image())
+		if !a.clear || !a.dmOff || (pipPixels > 20) != on {
+			t.Fatalf("clear=%v dmOff=%v danmaku=%v pip=%d", a.clear, a.dmOff, on, pipPixels)
+		}
+	}
+}
+
+func TestMyLiveDanmakuSwitchesKeepChat(t *testing.T) {
+	for _, toggle := range []string{"本窗弹幕", "全部弹幕"} {
+		t.Run(toggle, func(t *testing.T) {
+			env := newMyLiveTestEnv(t)
+			a, tt := env.a, env.tt
+			env.backend.dmFeeds["douyu:550"] = []livepkg.DanmakuMsg{{Text: "开场"}}
+			a.switchMode(modeLive)
+			a.liveOpenRoomInSlot(0, livepkg.PlatformDouyu, "550", "", "", "", "")
+			a.liveChatFor(0)
+			env.settle()
+			cell := a.ml.cells[0]
+			sp, ok := a.liveSidePlayback()
+			if !ok || sp.dmFly == nil || !tt.HasText("开场") {
+				t.Fatal("missing initial feed or side playback")
+			}
+			switchDM := func() {
+				t.Helper()
+				if toggle == "本窗弹幕" {
+					tt.Key(0, ui.KeyB)
+				} else if err := tt.Click(toggle); err != nil {
+					t.Fatal(err)
+				}
+				env.settle()
+			}
+			switchDM()
+			if !tt.HasText("弹幕已连接") || env.backend.activeDanmakuCount(cell.platform, cell.roomID) != 1 {
+				t.Fatalf("chat disconnected with overlay off, status=%q", cell.wsStatusTxt)
+			}
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{User: "水友", Text: "精彩团战"})
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{User: "舰长", Text: "[SC] 加油", SuperChat: true})
+			env.advance(time.Second)
+			for _, text := range []string{"精彩团战", "[SC]", "加油"} {
+				if !tt.HasText(text) {
+					t.Fatalf("chat missing %q in %q", text, tt.Texts())
+				}
+			}
+			if flying, _ := sp.dmFly(640, 360, 0, dmPointer{}); len(flying) != 0 || len(cell.bullets) != 0 {
+				t.Fatalf("overlay off, flying=%v queued=%v", flying, cell.bullets)
+			}
+			switchDM()
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "新消息"})
+			env.advance(time.Second)
+			flying, _ := sp.dmFly(640, 360, 0, dmPointer{})
+			if len(flying) != 1 || flying[0].bullet.Text != "新消息" || len(cell.messages) != 4 {
+				t.Fatalf("after reopening, flying=%v chat=%v", flying, cell.messages)
+			}
+		})
+	}
+}
+
+func TestMyLiveSuperChatOverlay(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a := env.a
+	a.now = nil
+	a.switchMode(modeLive)
+	a.liveOpenRoomInSlot(0, livepkg.PlatformBili, "6", "", "", "", "")
+	a.liveChatFor(0)
+	env.settle()
+	cell := a.ml.cells[0]
+	for i, tc := range []struct {
+		msg   livepkg.DanmakuMsg
+		want  string
+		color uint32
+	}{
+		{livepkg.DanmakuMsg{SuperChat: true, User: "舰长", Price: 50, Text: "[SC ¥50] 干杯", Color: 0xffffff}, "[SC ¥50] 舰长：干杯", 0xffd43b},
+		{livepkg.DanmakuMsg{SuperChat: true, User: "水友", Text: "[SC] 漂亮", Color: 0xfbbf24}, "[SC] 水友：漂亮", 0xfbbf24},
+		{livepkg.DanmakuMsg{SuperChat: true, Text: "精彩"}, "[SC] 精彩", 0xffd43b},
+	} {
+		a.liveHandleCellDanmaku(0, tc.msg)
+		if len(cell.bullets) != i+1 || cell.bullets[i].Text != tc.want || cell.bullets[i].Color != tc.color {
+			t.Fatalf("want %q in #%06x, got %+v", tc.want, tc.color, cell.bullets)
+		}
+	}
+	env.tt.Advance(2500 * time.Millisecond)
+	env.settle()
+	if !env.tt.HasText("SC ¥50") || !env.tt.HasText("干杯") {
+		t.Fatalf("SC card missing amount or body in %q", env.tt.Texts())
+	}
+	shot(t, env.tt, "live-sc.png")
+}
+
+func TestMyLiveTopDanmakuSettings(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.tt.SetSize(minWinW, minWinH)
+	env.a.switchMode(modeLive)
+	env.a.liveSetLayout(liveLayout1x2)
+	env.a.ml.setSplitRatios(0.6, 0.5)
+	env.a.ml.soloSlot = 1
+	env.settle()
+	defer setUILang(langChinese)
+	for _, lang := range []string{langEnglish, langChinese} {
+		setUILang(lang)
+		env.settle()
+		shot(t, env.tt, "live-narrow-"+lang+".png")
+		pop, ok := env.tt.Find(tl("弹出副窗"))
+		sidebar, found := env.tt.Find(tl("收起订阅栏"))
+		if !ok || !found || pop.X+pop.W > sidebar.X {
+			t.Fatalf("%s toolbar overlap: popout=%v sidebar=%v", lang, pop, sidebar)
+		}
+		if err := env.tt.Click(tl("全部弹幕")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.tt.Click("弹幕设置"); err != nil {
+		t.Fatal(err)
+	}
+	env.advance(300 * time.Millisecond)
+	shot(t, env.tt, "live-settings.png")
+	for _, label := range []string{"弹幕字号", "弹幕不透明度", "弹幕显示区域", "弹幕速度"} {
+		if r, ok := env.tt.Find(label); !ok || r.Y < 0 || r.Y+r.H > minWinH {
+			t.Fatalf("missing or clipped %q at %v", label, r)
 		}
 	}
 }
@@ -846,6 +982,40 @@ func TestMyLiveHEVCToH264AndHLSStreamFallback(t *testing.T) {
 				firstVP.isClosed(), cell.activeURL, cell.fallbackStage, cell.title)
 		}
 	})
+}
+
+func TestMyLiveChatWhileOtherRoomMaximized(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a, tt := env.a, env.tt
+	a.switchMode(modeLive)
+	a.liveSetAllDanmaku(false)
+	env.backend.dmFeeds["douyu:2"] = []livepkg.DanmakuMsg{{Text: "第二路互动"}}
+	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "1", "", "", "", "")
+	a.liveOpenRoomInSlot(1, livepkg.PlatformDouyu, "2", "", "", "", "")
+	env.settle()
+	a.liveToggleMaximize(0)
+	a.liveChatFor(0)
+	env.settle()
+	cell := a.ml.cells[1]
+	if !cell.wsOnline || len(cell.messages) != 1 || len(cell.bullets) != 0 {
+		t.Fatal("opening a room with screen danmaku off should still receive chat")
+	}
+	env.advance(liveOccludeGrace + time.Second)
+	if cell.wsOnline || cell.pl.vp != nil {
+		t.Fatal("hidden, muted room did not suspend")
+	}
+	if err := tt.Click("互动切到画面 2"); err != nil {
+		t.Fatal(err)
+	}
+	env.settle()
+	if !cell.wsOnline || cell.pl.vp != nil || !tt.HasText("第二路互动") || len(cell.messages) != 2 {
+		t.Fatal("selecting a suspended room should resume only chat")
+	}
+	a.liveToggleMaximize(0)
+	env.settle()
+	if cell.pl.vp == nil || !cell.wsOnline || len(cell.messages) != 2 || len(cell.bullets) != 0 {
+		t.Fatal("restoring the grid should keep chat connected without replaying messages")
+	}
 }
 
 func TestMyLivePauseAndOcclusionBandwidthSuspend(t *testing.T) {

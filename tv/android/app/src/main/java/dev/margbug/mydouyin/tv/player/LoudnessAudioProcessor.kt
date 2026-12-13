@@ -21,8 +21,19 @@ internal class LoudnessAudioProcessor : BaseAudioProcessor() {
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
+        // Media3 polls with EMPTY_BUFFER, which is also the initial output buffer.
+        if (!inputBuffer.hasRemaining()) return
+
         val gain = targetGain
-        val output = replaceOutputBuffer(inputBuffer.remaining())
+        val position = inputBuffer.position()
+        val limit = inputBuffer.limit()
+        var output = replaceOutputBuffer(limit - position)
+        if (output === inputBuffer) {
+            // Reusing our own previous output cleared its range. Restore it and force a distinct buffer.
+            inputBuffer.limit(limit)
+            inputBuffer.position(position)
+            output = replaceOutputBuffer(inputBuffer.capacity() + 1)
+        }
         when {
             abs(gain - 1f) < 0.01f -> output.put(inputBuffer)
             inputAudioFormat.encoding == C.ENCODING_PCM_16BIT -> {

@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -232,6 +234,40 @@ func ids(items []Item) string {
 		s = append(s, it.ID)
 	}
 	return strings.Join(s, " ")
+}
+
+func TestLogRecoversCorruptHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.json")
+	bad := make([]byte, 4096)
+	if err := os.WriteFile(path, bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := os.ReadFile(path + ".corrupt")
+	if err != nil || !bytes.Equal(backup, bad) {
+		t.Fatalf("backup: %d bytes, %v", len(backup), err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("damaged file still at original path: %v", err)
+	}
+	l.Record(Item{Source: Douyin, ID: "new", Progress: time.Minute})
+	l.RecordSearch("history", Douyin)
+	if err := l.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it, ok := again.Get(Douyin, "new"); !ok || it.Progress != time.Minute {
+		t.Fatalf("missing watch after restart: %+v", it)
+	}
+	if q := again.Searches(0); len(q) != 1 || q[0].Text != "history" {
+		t.Fatalf("missing search after restart: %+v", q)
+	}
 }
 
 func TestLogPersists(t *testing.T) {

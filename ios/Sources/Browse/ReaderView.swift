@@ -784,6 +784,7 @@ public struct ReaderView: View {
     private let onOpenSettings: (() -> Void)?
     public let onToast: ((String) -> Void)?
     private let onClose: () -> Void
+    private let defaultOrientation: DuoOrientationPreference
 
     @Environment(\.duoHasRootCoordinateSpace) private var hasRootCoordinateSpace
     @Environment(\.scenePhase) private var scenePhase
@@ -844,7 +845,8 @@ public struct ReaderView: View {
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onToast: ((String) -> Void)? = nil,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         self.book = book
         self.initialItemId = initialItemId
@@ -856,6 +858,7 @@ public struct ReaderView: View {
         self.onOpenSettings = onOpenSettings
         self.onToast = onToast
         self.onClose = onClose
+        self.defaultOrientation = defaultOrientation
         let saved = Self.loadSavedPreferences()
         _preferences = State(initialValue: saved.readerPreferences)
         _useScrollModeInFolded = State(initialValue: saved.useScrollModeInFolded)
@@ -863,6 +866,10 @@ public struct ReaderView: View {
 
     private var metrics: DuoLayoutMetrics {
         postureStore.effectiveMetrics
+    }
+
+    private var effectiveDefaultOrientation: DuoOrientationPreference {
+        defaultOrientation.effectiveBaseOrientation(for: postureStore.metrics)
     }
 
     private var canUseSpreadMode: Bool {
@@ -1066,6 +1073,7 @@ public struct ReaderView: View {
         .duoChromePreferences(
             DuoChromePreferences(
                 prefersHomeIndicatorAutoHidden: !showMenu,
+                orientation: effectiveDefaultOrientation,
                 statusBarStyle: (!preferences.darkPaper && !showMenu && !(error != nil && chapter != nil))
                     ? .darkContent
                     : .lightContent

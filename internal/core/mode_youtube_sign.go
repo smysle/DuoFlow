@@ -19,6 +19,7 @@ import (
 
 	"github.com/MoeForge/moejs"
 
+	"douyin/internal/companion"
 	"douyin/internal/yt"
 )
 
@@ -40,8 +41,17 @@ func errNoYTSigner() *Error {
 // prepare gives ws's SABR URL with its n solved and a poToken for its video.
 func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []byte, error) {
 	if o := s.e.companion(); o != nil {
-		r, err := o.YTPrepare(ctx, YTPrepare{VideoID: ws.VideoID, ServerABRURL: ws.ServerABRURL, PlayerJSURL: ws.PlayerJSURL})
+		req := YTPrepare{VideoID: ws.VideoID, ServerABRURL: ws.ServerABRURL, PlayerJSURL: ws.PlayerJSURL}
+		if ws.BgChallenge != nil {
+			req.BgChallenge, req.YTCfgRaw = (*companion.YTBgChallenge)(ws.BgChallenge), ws.YTCfgRaw
+		}
+		r, err := o.YTPrepare(ctx, req)
 		if err == nil {
+			if ws.BgChallenge != nil {
+				s.local.mu.Lock()
+				s.local.bgCh, s.local.bgCfg = ws.BgChallenge, ws.YTCfgRaw
+				s.local.mu.Unlock()
+			}
 			u := r.SolvedURL
 			if u == "" {
 				u = ws.ServerABRURL
@@ -58,7 +68,7 @@ func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []
 	return "", nil, errNoYTSigner()
 }
 
-// mintPo mints a fresh poToken for videoID (SABR asks again as one expires).
+// mintPo renews the video's proof after SABR rejects it (status 3).
 func (s *ytSigner) mintPo(ctx context.Context, videoID string) ([]byte, error) {
 	if o := s.e.companion(); o != nil {
 		r, err := o.YTPrepare(ctx, YTPrepare{VideoID: videoID})
@@ -159,7 +169,7 @@ func (w *ytLocalSigner) prepare(ctx context.Context, ws *yt.WatchSession) (strin
 		q.Set("n", n)
 		u.RawQuery = q.Encode()
 	}
-	tok, err := w.mintPoLocked(ctx, ws.VideoID)
+	tok, err := w.mintPoLocked(ctx, ws.VideoID, false)
 	if err != nil {
 		return "", nil, fmt.Errorf("生成播放凭据失败：%w", err)
 	}
@@ -171,7 +181,9 @@ func (w *ytLocalSigner) mintPo(ctx context.Context, videoID string) ([]byte, err
 	defer cancel()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.mintPoLocked(ctx, videoID)
+	// The server rejected this minter's proof before its advertised expiry.
+	w.minterExp = time.Time{}
+	return w.mintPoLocked(ctx, videoID, true)
 }
 
 // trim releases the compiled player runtime and cached BotGuard state without
@@ -188,10 +200,10 @@ func (w *ytLocalSigner) trim() {
 	w.minterExp = time.Time{}
 }
 
-func (w *ytLocalSigner) mintPoLocked(ctx context.Context, videoID string) ([]byte, error) {
+func (w *ytLocalSigner) mintPoLocked(ctx context.Context, videoID string, refresh bool) ([]byte, error) {
 	var err error
-	for range 2 {
-		if err = w.attestLocked(ctx); err != nil {
+	for attempt := range 2 {
+		if err = w.attestLocked(ctx, refresh && attempt == 0); err != nil {
 			return nil, err
 		}
 		var tok []byte
@@ -323,9 +335,14 @@ return function(nVal) {
 
 // attestLocked readies window.__ytMintPo unless its token is still good:
 // BotGuard's snapshot in the page, its integrity token from YouTube in Go.
-func (w *ytLocalSigner) attestLocked(ctx context.Context) error {
+func (w *ytLocalSigner) attestLocked(ctx context.Context, refresh bool) error {
 	if time.Now().Before(w.minterExp) {
 		return nil
+	}
+	if refresh || w.bgCh == nil {
+		if hs, err := w.svc.HomeSigning(ctx); err == nil && hs.BgChallenge != nil {
+			w.bgCh, w.bgCfg = hs.BgChallenge, hs.YTCfgRaw
+		}
 	}
 	ch := w.bgCh
 	if ch == nil {
@@ -411,7 +428,9 @@ return Promise.resolve(getMinter(bytesOf(atob(b64)))).then(function(mintCb) {
 	if ttl > 10*time.Minute {
 		ttl -= 10 * time.Minute
 	}
-	w.minterExp = time.Now().Add(ttl)
+	if w.bgCh != nil {
+		w.minterExp = time.Now().Add(ttl)
+	}
 	return nil
 }
 

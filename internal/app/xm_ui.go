@@ -515,7 +515,7 @@ func xmAlbumCols(listW, inset float32) int {
 
 func (a *app) xmListW(c *ui.Context) float32 {
 	w, _ := a.roomSize(c)
-	return max(320, w-contentLeft)
+	return max(320, w-a.pageLeft())
 }
 
 func xmDurationClock(sec int) string {
@@ -2575,7 +2575,7 @@ func (a *app) xmView(c *ui.Context) {
 
 		ui.Column(c.Key("xm-shell")).Fill().Children(func() {
 			a.xmTopBar(c, x)
-			ui.Column(c.Key("xm-main-body")).Grow(1).MinHeight(0).PaddingStart(contentLeft).Children(func() {
+			ui.Column(c.Key("xm-main-body")).Grow(1).MinHeight(0).PaddingStart(a.pageLeft()).Children(func() {
 				if top := x.top(); top != nil {
 					switch top.kind {
 					case xmPageSearch:
@@ -3622,7 +3622,7 @@ func (a *app) xmPlayerBar(c *ui.Context, x *xmApp) {
 
 	ui.Column(c.Key("xm-player-bar-wrap")).ZIndex(40).Background(pal.raised).Children(func() {
 		ui.Box(c).Height(1).Background(pal.cardBorder)
-		ui.Row(c.Key("xm-player-bar")).Height(xmPlayerBarH).Padding(0, 18, 0, contentLeft+16).Gap(onOff[float32](compact, 10, 16)).
+		ui.Row(c.Key("xm-player-bar")).Height(xmPlayerBarH).Padding(0, 18, 0, a.pageLeft()+16).Gap(onOff[float32](compact, 10, 16)).
 			AlignItems(ui.Center).Children(func() {
 			infoBtn := ui.ButtonBase(c.Key("xm-bar-album")).Row().Gap(11).Padding(6, 8).Radius(10).
 				Width(onOff[float32](compact, 200, 268)).Shrink(1).MinWidth(140).
@@ -3766,7 +3766,7 @@ func (a *app) xmSideDrawer(c *ui.Context, x *xmApp) {
 	if x.player.active {
 		bottomOffset = xmPlayerBarH
 	}
-	drawerW := min(float32(420), max(300, winW-contentLeft-24))
+	drawerW := min(float32(420), max(300, winW-a.pageLeft()-24))
 
 	ui.Box(c.Key("xm-drawer-backdrop")).Absolute().Top(topBarHeight).Left(0).Right(0).Bottom(bottomOffset).ZIndex(48).
 		Background(ui.RGBA(0, 0, 0, 0.22)).

@@ -5193,4 +5193,309 @@ final class AppRoutingAndStateTests: XCTestCase {
             XCTFail("Expected .shortFeed destination to preserve paginated cards after disliking initial card")
         }
     }
+
+    func testPlayerLandscapeOrientationStateHonorsAllDefaultOrientationsAndBackBehavior() {
+        // 1. Default `.automatic`
+        do {
+            var state = PlayerLandscapeOrientationState()
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+            XCTAssertEqual(state.desiredOrientation(isFolded: false, defaultOrientation: .automatic), .automatic)
+            XCTAssertFalse(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: false, defaultOrientation: .automatic))
+            XCTAssertTrue(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: true, defaultOrientation: .automatic))
+            XCTAssertFalse(state.shouldExitLandscapeOnBack(isFolded: false, isCurrentlyLandscape: true, defaultOrientation: .automatic))
+
+            state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .automatic)
+            XCTAssertTrue(state.isForcedLandscape)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .landscape)
+            XCTAssertTrue(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: false, defaultOrientation: .automatic))
+
+            state.exitLandscape(isCurrentlyLandscape: true, deviceOrientation: .portrait, defaultOrientation: .automatic)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertTrue(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .portrait)
+
+            state.reconcile(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .automatic)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+
+            // Non-landscape clip when not currently landscape (even with device held sideways) clears force without stranding `wantsPortraitExit`.
+            state = PlayerLandscapeOrientationState(isForcedLandscape: true, wantsPortraitExit: false)
+            state.handleClipBecameNonLandscape(isCurrentlyLandscape: false, deviceOrientation: .landscapeLeft, defaultOrientation: .automatic)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+        }
+
+        // 2. Default `.portrait`
+        do {
+            var state = PlayerLandscapeOrientationState()
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+            XCTAssertEqual(state.desiredOrientation(isFolded: false, defaultOrientation: .portrait), .portrait)
+            XCTAssertFalse(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: false, defaultOrientation: .portrait))
+
+            // Manual toggle enters forced landscape, and Back/toggle exits directly to `.portrait` default without setting `wantsPortraitExit`.
+            state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .portrait)
+            XCTAssertTrue(state.isForcedLandscape)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .landscape)
+            XCTAssertTrue(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: true, defaultOrientation: .portrait))
+
+            state.toggleLandscape(isCurrentlyLandscape: true, deviceOrientation: .portrait, defaultOrientation: .portrait)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+
+            // Exiting landscape while physically held sideways still leaves `wantsPortraitExit == false` under `.portrait`.
+            state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .landscapeLeft, defaultOrientation: .portrait)
+            XCTAssertTrue(state.isForcedLandscape)
+            state.exitLandscape(isCurrentlyLandscape: true, deviceOrientation: .landscapeLeft, defaultOrientation: .portrait)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+
+            // Reconciling once portrait keeps `wantsPortraitExit == false` and `.portrait` default.
+            state.reconcile(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .portrait)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+
+            // Non-landscape clip cancels forced landscape directly back to `.portrait` default without stranding `wantsPortraitExit`.
+            state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .portrait)
+            state.handleClipBecameNonLandscape(isCurrentlyLandscape: true, deviceOrientation: .landscapeLeft, defaultOrientation: .portrait)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+        }
+
+        // 3. Default `.landscape`
+        do {
+            var state = PlayerLandscapeOrientationState()
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .landscape)
+            XCTAssertEqual(state.desiredOrientation(isFolded: false, defaultOrientation: .landscape), .landscape)
+
+            // When naturally in landscape under `.landscape` default, Back closes the player directly.
+            XCTAssertFalse(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: true, defaultOrientation: .landscape))
+
+            // Explicitly exiting landscape sets `wantsPortraitExit` so player switches to portrait.
+            state.toggleLandscape(isCurrentlyLandscape: true, deviceOrientation: .portrait, defaultOrientation: .landscape)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertTrue(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .portrait)
+            XCTAssertFalse(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: false, defaultOrientation: .landscape))
+
+            // Reconcile must NOT clear `wantsPortraitExit` under `.landscape` default (prevents snapping back to landscape).
+            for orientation in [UIDeviceOrientation.portrait, .faceUp, .faceDown, .unknown, .landscapeLeft] {
+                state.reconcile(isCurrentlyLandscape: false, deviceOrientation: orientation, defaultOrientation: .landscape)
+                XCTAssertTrue(state.wantsPortraitExit, "Expected reconcile(\(orientation.rawValue)) to keep portrait exit under .landscape default")
+                XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .portrait)
+            }
+
+            // Toggling landscape again from portrait re-enters forced landscape, where Back exits back to portrait.
+            state.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .landscape)
+            XCTAssertTrue(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .landscape)
+            XCTAssertTrue(state.shouldExitLandscapeOnBack(isFolded: true, isCurrentlyLandscape: true, defaultOrientation: .landscape))
+
+            // Non-landscape clip only clears manual force, preserving `.landscape` default.
+            state.handleClipBecameNonLandscape(isCurrentlyLandscape: true, deviceOrientation: .landscapeLeft, defaultOrientation: .landscape)
+            XCTAssertFalse(state.isForcedLandscape)
+            XCTAssertFalse(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .landscape)
+
+            // `exitLandscape` under `.landscape` default holds portrait even if window has not rotated to landscape yet.
+            state.exitLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .landscape)
+            XCTAssertTrue(state.wantsPortraitExit)
+            XCTAssertEqual(state.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .portrait)
+        }
+    }
+
+    func testResetForNextDouyinShortCardRestoresEntryOrientationPerCard() {
+        // Under `.automatic`, manual landscape on card 1 rotates back to portrait on card 2, then reconciles to `.automatic`.
+        var autoState = PlayerLandscapeOrientationState()
+        autoState.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .automatic)
+        XCTAssertEqual(autoState.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .landscape)
+        autoState.resetForNextDouyinShortCard(isCurrentlyLandscape: true, defaultOrientation: .automatic)
+        XCTAssertFalse(autoState.isForcedLandscape)
+        XCTAssertTrue(autoState.wantsPortraitExit)
+        XCTAssertEqual(autoState.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .portrait)
+        autoState.reconcile(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .automatic)
+        XCTAssertFalse(autoState.wantsPortraitExit)
+        XCTAssertEqual(autoState.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+
+        // Under `.automatic`, manual landscape when not yet rotated (`isCurrentlyLandscape == false`)
+        // clears force without stranding `wantsPortraitExit`.
+        var autoNotYetLandscape = PlayerLandscapeOrientationState(isForcedLandscape: true, wantsPortraitExit: false)
+        autoNotYetLandscape.resetForNextDouyinShortCard(isCurrentlyLandscape: false, defaultOrientation: .automatic)
+        XCTAssertFalse(autoNotYetLandscape.isForcedLandscape)
+        XCTAssertFalse(autoNotYetLandscape.wantsPortraitExit)
+        XCTAssertEqual(autoNotYetLandscape.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+
+        // Under `.automatic`, manual portrait exit against physical landscape clears back to `.automatic` on the next card.
+        var autoExitState = PlayerLandscapeOrientationState(isForcedLandscape: false, wantsPortraitExit: true)
+        autoExitState.resetForNextDouyinShortCard(isCurrentlyLandscape: false, defaultOrientation: .automatic)
+        XCTAssertFalse(autoExitState.wantsPortraitExit)
+        XCTAssertEqual(autoExitState.desiredOrientation(isFolded: true, defaultOrientation: .automatic), .automatic)
+
+        // Under `.portrait`, manual landscape on card 1 resets immediately to `.portrait` default on card 2.
+        var portraitState = PlayerLandscapeOrientationState()
+        portraitState.toggleLandscape(isCurrentlyLandscape: false, deviceOrientation: .portrait, defaultOrientation: .portrait)
+        XCTAssertEqual(portraitState.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .landscape)
+        portraitState.resetForNextDouyinShortCard(isCurrentlyLandscape: true, defaultOrientation: .portrait)
+        XCTAssertFalse(portraitState.isForcedLandscape)
+        XCTAssertFalse(portraitState.wantsPortraitExit)
+        XCTAssertEqual(portraitState.desiredOrientation(isFolded: true, defaultOrientation: .portrait), .portrait)
+
+        // Under `.landscape`, manual portrait exit on card 1 restores `.landscape` entry orientation on card 2.
+        var landscapeState = PlayerLandscapeOrientationState()
+        landscapeState.toggleLandscape(isCurrentlyLandscape: true, deviceOrientation: .portrait, defaultOrientation: .landscape)
+        XCTAssertTrue(landscapeState.wantsPortraitExit)
+        XCTAssertEqual(landscapeState.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .portrait)
+        landscapeState.resetForNextDouyinShortCard(isCurrentlyLandscape: false, defaultOrientation: .landscape)
+        XCTAssertFalse(landscapeState.isForcedLandscape)
+        XCTAssertFalse(landscapeState.wantsPortraitExit)
+        XCTAssertEqual(landscapeState.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .landscape)
+
+        // Under `.landscape`, forced landscape clears `isForcedLandscape` and keeps `wantsPortraitExit == false` (desired remains `.landscape`).
+        var landscapeForcedState = PlayerLandscapeOrientationState(isForcedLandscape: true, wantsPortraitExit: false)
+        landscapeForcedState.resetForNextDouyinShortCard(isCurrentlyLandscape: true, defaultOrientation: .landscape)
+        XCTAssertFalse(landscapeForcedState.isForcedLandscape)
+        XCTAssertFalse(landscapeForcedState.wantsPortraitExit)
+        XCTAssertEqual(landscapeForcedState.desiredOrientation(isFolded: true, defaultOrientation: .landscape), .landscape)
+
+        // Target-card eligibility: standalone Douyin cards reset even when leaving a Douyin Mix session,
+        // while Douyin live rooms, Mix / multi-episode cards, and non-Douyin sources do not.
+        let standaloneDouyin = MediaCard(source: .douyin, id: "7380001", title: "抖音短视频", totalEpisodes: 0)
+        let singleEpisodeDouyin = MediaCard(source: .douyin, id: "7380002", title: "抖音单集", totalEpisodes: 1)
+        let liveDouyinCard = MediaCard(source: .douyin, id: "live:7380004", title: "抖音直播", totalEpisodes: 0, isLive: true)
+        let douyinMix = MediaCard(source: .douyin, id: "mix:9981", title: "抖音合集", totalEpisodes: 12)
+        let douyinMultiEp = MediaCard(source: .douyin, id: "7380003", title: "抖音多集", totalEpisodes: 4)
+        let hongguoCard = MediaCard(source: .hongguo, id: "hg1", title: "红果短剧", totalEpisodes: 1)
+        let tiktokCard = MediaCard(source: .tiktok, id: "tt1", title: "TikTok", totalEpisodes: 0)
+
+        XCTAssertTrue(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: standaloneDouyin))
+        XCTAssertTrue(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: singleEpisodeDouyin))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: liveDouyinCard))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: douyinMix))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: douyinMultiEp))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: hongguoCard))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: tiktokCard))
+        XCTAssertFalse(ShortFeedStage.shouldResetDouyinShortCardOrientation(for: nil))
+    }
+
+    func testShortFeedStageResolvedNonLandscapeClipIgnoresTransientLoadingFrames() {
+        // Transient loading frame with `session == nil` and `.zero` natural size must stay false even if fallback aspect is vertical.
+        XCTAssertFalse(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: false,
+                isLoading: true,
+                activeVideoAspect: 9.0 / 16.0
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: false,
+                isLoading: false,
+                activeVideoAspect: 9.0 / 16.0
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: true,
+                isLoading: true,
+                activeVideoAspect: 9.0 / 16.0
+            )
+        )
+
+        // Once playback session is loaded (`hasSession && !isLoading`) with non-landscape aspect, resolves to true.
+        XCTAssertTrue(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: true,
+                isLoading: false,
+                activeVideoAspect: 9.0 / 16.0
+            )
+        )
+        XCTAssertTrue(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: true,
+                isLoading: false,
+                activeVideoAspect: 1.0
+            )
+        )
+
+        // Measured non-zero vertical `videoNaturalSize` also resolves to true.
+        XCTAssertTrue(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: CGSize(width: 720, height: 1280),
+                hasSession: true,
+                isLoading: true,
+                activeVideoAspect: 720.0 / 1280.0
+            )
+        )
+
+        // Resolved 16:9 horizontal clips always remain false.
+        XCTAssertFalse(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: CGSize(width: 1920, height: 1080),
+                hasSession: true,
+                isLoading: false,
+                activeVideoAspect: 16.0 / 9.0
+            )
+        )
+        XCTAssertFalse(
+            ShortFeedStage.isResolvedNonLandscapeClip(
+                videoNaturalSize: .zero,
+                hasSession: true,
+                isLoading: false,
+                activeVideoAspect: 16.0 / 9.0
+            )
+        )
+    }
+
+    @MainActor
+    func testAppStorePreferredOrientationPersistenceAndDestinationChromeOwnership() throws {
+        let suiteName = "com.duoflow.tests.orientation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh store defaults to `.automatic`.
+        let initialStore = AppStore(userDefaults: defaults)
+        XCTAssertEqual(initialStore.preferredOrientation, .automatic)
+
+        // Setting `.landscape` persists and reloads cleanly across store instances.
+        initialStore.setPreferredOrientation(.landscape)
+        XCTAssertEqual(initialStore.preferredOrientation, .landscape)
+        XCTAssertEqual(AppStore(userDefaults: defaults).preferredOrientation, .landscape)
+
+        // Re-setting the same value is a safe no-op.
+        initialStore.setPreferredOrientation(.landscape)
+        XCTAssertEqual(initialStore.preferredOrientation, .landscape)
+
+        // Switching to `.portrait` and back to `.automatic` persists each change.
+        initialStore.setPreferredOrientation(.portrait)
+        XCTAssertEqual(initialStore.preferredOrientation, .portrait)
+        XCTAssertEqual(AppStore(userDefaults: defaults).preferredOrientation, .portrait)
+
+        initialStore.setPreferredOrientation(.automatic)
+        XCTAssertEqual(initialStore.preferredOrientation, .automatic)
+        XCTAssertEqual(AppStore(userDefaults: defaults).preferredOrientation, .automatic)
+
+        // Unrecognized persisted value falls back safely to `.automatic`.
+        defaults.set("invalid_orientation_value", forKey: "duoflow.ios.preferredOrientation")
+        XCTAssertEqual(AppStore(userDefaults: defaults).preferredOrientation, .automatic)
+
+        // Fullscreen player/reader destinations own their own chrome preferences; browse/detail/creator delegate to root.
+        let card = MediaCard(source: .bili, id: "BV1orient", title: "测试视频")
+        let req = PlayRequest(source: .bili, id: "BV1orient")
+        XCTAssertFalse(AppDestination.browse.ownsChromePreferences)
+        XCTAssertFalse(AppDestination.detail(card).ownsChromePreferences)
+        XCTAssertFalse(AppDestination.creator(card).ownsChromePreferences)
+        XCTAssertTrue(AppDestination.shortFeed(cards: [card], startIndex: 0, initialRequest: nil, startAtSec: nil).ownsChromePreferences)
+        XCTAssertTrue(AppDestination.longPlayer(card: card, initialRequest: req, queue: [], startAtSec: nil).ownsChromePreferences)
+        XCTAssertTrue(AppDestination.audioPlayer(card: card, initialRequest: req, startAtSec: nil).ownsChromePreferences)
+        XCTAssertTrue(AppDestination.reader(book: card, initialItemId: "ch1").ownsChromePreferences)
+    }
 }

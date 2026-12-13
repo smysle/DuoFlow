@@ -50,8 +50,7 @@ func TestDMFavoritesPaging(t *testing.T) {
 	}
 }
 
-// The real client, with no WebView. Both the storage hosts and the IM
-// endpoint terminate in the test transport, including the lost first ack.
+// Uploads use HTTP. The final send goes through the signed-in page.
 func TestDMNativeAttachments(t *testing.T) {
 	var kinds []uint64
 	var ids []string
@@ -96,56 +95,59 @@ func TestDMNativeAttachments(t *testing.T) {
 				t.Fatal("missing file encryption at finish")
 			}
 			reply = `{"code":2000,"data":{"uploadid":"u","key":"item"}}`
-		case "/v1/message/send":
-			raw, _ := io.ReadAll(r.Body)
-			get := func(b []byte, n int) field {
-				fs, _ := fields(b)
-				for _, f := range fs {
-					if f.n == n {
-						return f
-					}
-				}
-				t.Fatalf("missing field %d", n)
-				return field{}
-			}
-			msg := get(get(raw, 8).raw, 100).raw
-			if string(get(msg, 1).raw) != "group" || get(msg, 2).v != 2 {
-				t.Fatal("wrong recipient")
-			}
-			kind := get(msg, 6).v
-			kinds = append(kinds, kind)
-			ids = append(ids, string(get(msg, 8).raw))
-			var body map[string]any
-			if json.Unmarshal(get(msg, 4).raw, &body) != nil {
-				t.Fatal("invalid content")
-			}
-			switch kind {
-			case 27:
-				if body["resource_url"] == nil || body["cover_width"] != float64(80) {
-					t.Fatal("missing image metadata")
-				}
-			case 30:
-				if body["poster"] == nil || body["video"] == nil || len(body["check_pics"].([]any)) != 1 {
-					t.Fatal("missing video cover")
-				}
-			case 150:
-				if body["name"] != "file.pdf" || body["uri"] != "result" {
-					t.Fatal("missing file metadata")
-				}
-			case 5:
-				if body["aweType"] != float64(501) {
-					t.Fatal("wrong sticker type")
-				}
-			}
-			if len(ids) == 1 {
-				return nil, errors.New("lost ack")
-			}
-			reply = string(pb(nil).bytes(6, pb(nil).bytes(100, pb(nil).uint(1, 123))))
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	})}
+	c.configDir = t.TempDir()
+	w := &imTestWeb{send: func(raw []byte) (imSendReply, error) {
+		get := func(b []byte, n int) field {
+			fs, _ := fields(b)
+			for _, f := range fs {
+				if f.n == n {
+					return f
+				}
+			}
+			t.Fatalf("missing field %d", n)
+			return field{}
+		}
+		msg := get(get(raw, 8).raw, 100).raw
+		if string(get(msg, 1).raw) != "group" || get(msg, 2).v != 2 {
+			t.Fatal("wrong recipient")
+		}
+		kind := get(msg, 6).v
+		kinds = append(kinds, kind)
+		ids = append(ids, string(get(msg, 8).raw))
+		var body map[string]any
+		if json.Unmarshal(get(msg, 4).raw, &body) != nil {
+			t.Fatal("invalid content")
+		}
+		switch kind {
+		case 27:
+			if body["resource_url"] == nil || body["cover_width"] != float64(80) {
+				t.Fatal("missing image metadata")
+			}
+		case 30:
+			if body["poster"] == nil || body["video"] == nil || len(body["check_pics"].([]any)) != 1 {
+				t.Fatal("missing video cover")
+			}
+		case 150:
+			if body["name"] != "file.pdf" || body["uri"] != "result" {
+				t.Fatal("missing file metadata")
+			}
+		case 5:
+			if body["aweType"] != float64(501) {
+				t.Fatal("wrong sticker type")
+			}
+		}
+		if len(ids) == 1 {
+			return imSendReply{}, errors.New("lost ack")
+		}
+		return imSendReply{HTTP: 200, Body: pb(nil).bytes(6, pb(nil).bytes(100, pb(nil).uint(1, 123)))}, nil
+	}}
+	w.cookies = []Cookie{{Name: "sessionid", Value: "test"}}
+	c.SetWeb(w)
 	img, err := DMFile("", []byte("image"))
 	if err != nil {
 		t.Fatal(err)

@@ -11,9 +11,84 @@ import (
 	"time"
 )
 
+func TestYTPlayableMixCards(t *testing.T) {
+	var doc any
+	if err := json.Unmarshal([]byte(`[
+		{"videoRenderer":{"videoId":"M7lc1UVf-VE","title":"Song"}},
+		{"lockupViewModel":{
+			"contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","contentId":"RDmix",
+			"rendererContext":{"commandContext":{"onTap":{"innertubeCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RDmix"}}}}},
+			"metadata":{"lockupMetadataViewModel":{"title":{"content":"My Mix"}}},
+			"contentImage":{"collectionThumbnailViewModel":{"primaryThumbnail":{"thumbnailViewModel":{
+				"image":{"sources":[{"url":"https://example.org/mix.jpg"}]},
+				"overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"50+ 首曲目"}}]}}]
+			}}}}
+		}},
+		{"radioRenderer":{"title":"Radio","playlistId":"RD1","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE"}}}},
+		{"compactRadioRenderer":{"title":"Compact","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RD2"}}}},
+		{"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_PLAYLIST","metadata":{"tileMetadataRenderer":{"title":"TV Mix"}},"onSelectCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RD3"}}}},
+		{"playlistRenderer":{"title":"List","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"PL1"}}}},
+		{"compactPlaylistRenderer":{"title":"Another track","navigationEndpoint":{"watchEndpoint":{"videoId":"LXb3EKWsInQ","playlistId":"PL1"}}}},
+		{"compactPlaylistRenderer":{"title":"Invalid","navigationEndpoint":{"watchEndpoint":{"videoId":"bad","playlistId":"PL2"}}}},
+		{"lockupViewModel":{"contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","contentId":"PL123456789","metadata":{"lockupMetadataViewModel":{"title":"Browse only"}},"rendererContext":{"commandContext":{"onTap":{"innertubeCommand":{"browseEndpoint":{"browseId":"VLPL123456789"}}}}}}}
+	]`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := collectVideosAndContinuation(doc)
+	want := []string{"", "RDmix", "RD1", "RD2", "RD3", "PL1"}
+	if len(items) != len(want)+1 || items[len(want)].ID != "LXb3EKWsInQ" || items[len(want)].PlaylistID != "PL1" {
+		t.Fatalf("playable cards = %+v", items)
+	}
+	for i, list := range want {
+		v := items[i]
+		if v.ID != "M7lc1UVf-VE" || v.PlaylistID != list || v.IsMix != strings.HasPrefix(list, "RD") {
+			t.Fatalf("card %d = %+v", i, v)
+		}
+	}
+	if v := items[1]; v.Title != "My Mix" || v.Cover != "https://example.org/mix.jpg" || v.PlaylistBadge != "50+ 首曲目" || v.DurationText != "" {
+		t.Fatalf("mix metadata = %+v", v)
+	}
+}
+
+func TestYTWatchDetailInPlaylist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/youtubei/v1/next" || body["videoId"] != "M7lc1UVf-VE" || body["playlistId"] != "RDmix" {
+			t.Errorf("unexpected next request path=%s video=%v list=%v err=%v", r.URL.Path, body["videoId"], body["playlistId"], err)
+		}
+		if r.Header.Get("Authorization") != "" {
+			_, _ = w.Write([]byte(`{"contents":{"singleColumnWatchNextResults":{"playlist":{"playlist":{"title":"Personal Mix"}},"pivot":[
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"First"}},"onSelectCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RDmix"}}}},
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"Personal next"}},"onSelectCommand":{"watchEndpoint":{"videoId":"abcdefghijk","playlistId":"RDmix"}}}},
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"Recommendation"}},"onSelectCommand":{"watchEndpoint":{"videoId":"LXb3EKWsInQ","playlistId":"RDother"}}}}
+			]}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"contents":{"twoColumnWatchNextResults":{"playlist":{"playlist":{"title":"Daily Mix","contents":[
+			{"playlistPanelVideoRenderer":{"videoId":"M7lc1UVf-VE","title":{"simpleText":"First"},"selected":true}},
+			{"playlistPanelVideoRenderer":{"videoId":"abcdefghijk","title":"Deleted","isPlayable":false}},
+			{"playlistPanelVideoRenderer":{"videoId":"LXb3EKWsInQ","title":{"runs":[{"text":"Next"}]},"shortBylineText":{"runs":[{"text":"Artist"}]},"thumbnail":{"thumbnails":[{"url":"//example.org/song.jpg"}]},"lengthText":{"simpleText":"3:04"}}}
+		]}}}}}`))
+	}))
+	defer srv.Close()
+	c := New(Config{ProfileDir: t.TempDir(), HTTPClient: srv.Client(), BaseURL: srv.URL})
+	d, err := c.WatchDetailInPlaylist(context.Background(), "M7lc1UVf-VE", "", "RDmix")
+	if err != nil || d.Playlist.Title != "Daily Mix" || len(d.Playlist.Items) != 2 || len(d.Related) != 0 {
+		t.Fatalf("playlist = %+v, err = %v", d, err)
+	}
+	if v := d.Playlist.Items[1]; v.ID != "LXb3EKWsInQ" || v.PlaylistID != "RDmix" || v.Title != "Next" || v.Author != "Artist" || v.Cover != "https://example.org/song.jpg" || v.DurationSec != 184 {
+		t.Fatalf("second track = %+v", v)
+	}
+	c.session.OAuth = &oauthToken{AccessToken: "test", ExpiresAt: time.Now().Add(time.Hour)}
+	d, err = c.WatchDetailInPlaylist(context.Background(), "M7lc1UVf-VE", "", "RDmix")
+	if err != nil || d.Playlist.Title != "Personal Mix" || len(d.Playlist.Items) != 2 || d.Playlist.Items[1].ID != "abcdefghijk" {
+		t.Fatalf("signed-in playlist = %+v, err = %v", d.Playlist, err)
+	}
+}
+
 func TestExtractVideoID(t *testing.T) {
 	cases := map[string]string{
-		"M7lc1UVf-VE":                                 "M7lc1UVf-VE",
+		"M7lc1UVf-VE": "M7lc1UVf-VE",
 		"https://www.youtube.com/watch?v=LXb3EKWsInQ": "LXb3EKWsInQ",
 		"https://youtu.be/dQw4w9WgXcQ?t=42":           "dQw4w9WgXcQ",
 		"https://www.youtube.com/shorts/abcdefghijk":  "abcdefghijk",

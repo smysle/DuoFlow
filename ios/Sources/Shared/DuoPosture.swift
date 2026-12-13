@@ -271,10 +271,29 @@ public struct DuoLayoutMetrics: Equatable, Sendable {
 // MARK: - Stage Chrome & Orientation Preferences
 
 /// Desired interface orientation for the active stage.
-public enum DuoOrientationPreference: String, Equatable, Hashable, Sendable {
+public enum DuoOrientationPreference: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case automatic
     case portrait
     case landscape
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .automatic: return "自动"
+        case .portrait: return "默认竖屏"
+        case .landscape: return "默认横屏"
+        }
+    }
+
+    /// Resolves the base orientation for the active posture: hardware foldables stay `.automatic`
+    /// while unfolded or tabletop so hinge layouts never lock against the physical crease.
+    public func effectiveBaseOrientation(for metrics: DuoLayoutMetrics) -> DuoOrientationPreference {
+        if metrics.isFoldableHardware && metrics.posture != .folded {
+            return .automatic
+        }
+        return self
+    }
 }
 
 /// Desired status-bar foreground style for the active stage.
@@ -339,6 +358,7 @@ public extension View {
 @MainActor
 public final class DuoPostureStore: ObservableObject {
     @Published public private(set) var metrics: DuoLayoutMetrics
+    @Published public private(set) var hasLiveMetrics: Bool = false
     /// Optional developer/simulator override so Folded / Unfolded / Tabletop can also be previewed interactively.
     @Published public var simulatedPostureOverride: DuoPosture?
 
@@ -370,6 +390,9 @@ public final class DuoPostureStore: ObservableObject {
     }
 
     public func update(_ newMetrics: DuoLayoutMetrics) {
+        if !hasLiveMetrics {
+            hasLiveMetrics = true
+        }
         if metrics != newMetrics {
             metrics = newMetrics
         }

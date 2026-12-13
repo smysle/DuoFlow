@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.ComponentCallbacks2
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
@@ -225,6 +226,42 @@ const val READER_TOUCH_FONT_MAX = 36
 const val READER_TOUCH_FONT_DEFAULT = 18
 
 internal const val PREF_THEME_MODE = "themeMode"
+internal const val PREF_TOUCH_ORIENTATION = "touchOrientation"
+internal const val PREF_TV_PLAYER_CLOCK = "tvPlayerClock"
+
+enum class TouchScreenOrientation(val id: String, val label: String) {
+    AUTO("auto", "自动"),
+    PORTRAIT("portrait", "默认竖屏"),
+    LANDSCAPE("landscape", "默认横屏");
+
+    fun baseActivityOrientation(): Int = when (this) {
+        AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
+    companion object {
+        fun fromId(id: String?): TouchScreenOrientation = entries.firstOrNull { it.id == id } ?: AUTO
+        fun next(cur: TouchScreenOrientation): TouchScreenOrientation = entries[(cur.ordinal + 1) % entries.size]
+    }
+}
+
+enum class TvPlayerClockMode(val id: String, val label: String) {
+    OFF("off", "不显示"),
+    WITH_CONTROLS("controls", "按确认键显示"),
+    ALWAYS("always", "始终显示");
+
+    companion object {
+        fun fromId(id: String?): TvPlayerClockMode = entries.firstOrNull { it.id == id } ?: WITH_CONTROLS
+        fun next(cur: TvPlayerClockMode): TvPlayerClockMode = entries[(cur.ordinal + 1) % entries.size]
+    }
+}
+
+internal fun loadTouchOrientation(prefs: SharedPreferences): TouchScreenOrientation =
+    TouchScreenOrientation.fromId(prefs.getString(PREF_TOUCH_ORIENTATION, null))
+
+internal fun loadTvPlayerClockMode(prefs: SharedPreferences): TvPlayerClockMode =
+    TvPlayerClockMode.fromId(prefs.getString(PREF_TV_PLAYER_CLOCK, null))
 
 internal fun loadThemeMode(prefs: SharedPreferences): AppThemeMode =
     AppThemeMode.fromId(prefs.getString(PREF_THEME_MODE, null))
@@ -722,6 +759,26 @@ class AppViewModel internal constructor(
     fun cycleThemeMode() {
         chooseThemeMode(AppThemeMode.next(themeMode))
     }
+
+    var touchOrientation by mutableStateOf(loadTouchOrientation(modePreferences))
+        private set
+
+    fun chooseTouchOrientation(orientation: TouchScreenOrientation) {
+        modePreferences.edit().putString(PREF_TOUCH_ORIENTATION, orientation.id).apply()
+        touchOrientation = orientation
+    }
+
+    fun cycleTouchOrientation() = chooseTouchOrientation(TouchScreenOrientation.next(touchOrientation))
+
+    var tvPlayerClockMode by mutableStateOf(loadTvPlayerClockMode(modePreferences))
+        private set
+
+    fun chooseTvPlayerClockMode(mode: TvPlayerClockMode) {
+        modePreferences.edit().putString(PREF_TV_PLAYER_CLOCK, mode.id).apply()
+        tvPlayerClockMode = mode
+    }
+
+    fun cycleTvPlayerClockMode() = chooseTvPlayerClockMode(TvPlayerClockMode.next(tvPlayerClockMode))
 
     var modes by mutableStateOf(Mode.entries.map { ModeInfo(it) })
         private set

@@ -159,30 +159,22 @@ func renderRadioProceduralCover(c *ui.Context, key string, card plugin.CatalogCa
 }
 
 const (
-	pluginMaxContentW = 1500
-	pluginPosterMinW  = 164
-	pluginPosterGap   = 18
+	pluginPosterMinW = 164
+	pluginPosterGap  = 18
 )
 
 func pluginPageInset(winW float32) float32 {
-	avail := winW - contentLeft
-	if avail > pluginMaxContentW+40 {
-		return (avail - pluginMaxContentW) / 2
-	}
-	return 16
+	return biliPageInset(winW)
 }
 
-func pluginPosterCols(winW, inset float32) int {
-	inner := max(360, winW-contentLeft-inset*2-barGutter)
-	return max(3, min(7, int((inner+pluginPosterGap)/(pluginPosterMinW+pluginPosterGap))))
-}
-
-func pluginPosterCardWidth(winW, inset float32, cols int) float32 {
-	inner := max(360, winW-contentLeft-inset*2-barGutter)
-	if cols <= 0 {
-		cols = 4
-	}
-	return max(120, (inner-pluginPosterGap*float32(cols-1))/float32(cols))
+func (a *app) pluginPosterLayout(c *ui.Context) (inset float32, cols int, cardW float32) {
+	w, _ := a.roomSize(c)
+	avail := w - a.pageLeft()
+	inset = pageMargin(avail)
+	inner := max(360, avail-inset*2-barGutter)
+	cols = max(3, min(7, int((inner+pluginPosterGap)/(pluginPosterMinW+pluginPosterGap))))
+	cardW = max(120, (inner-pluginPosterGap*float32(cols-1))/float32(cols))
+	return inset, cols, cardW
 }
 
 func (a *app) pluginView(c *ui.Context) {
@@ -731,10 +723,7 @@ func (a *app) pluginPosterCard(
 }
 
 func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	prefix := "pl-" + p.id
 
 	a.registerBackToTopScroll(&p.homeScroll)
@@ -838,10 +827,7 @@ func (a *app) pluginContinueWatchingRail(c *ui.Context, p *pluginApp, entries []
 }
 
 func (a *app) pluginCatalogView(c *ui.Context, p *pluginApp) {
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	prefix := "pl-" + p.id
 	fgs := p.catalogFilterGroups()
 
@@ -890,10 +876,7 @@ func (a *app) pluginCatalogView(c *ui.Context, p *pluginApp) {
 }
 
 func (a *app) pluginShortDramaView(c *ui.Context, p *pluginApp) {
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	prefix := "pl-" + p.id
 
 	a.registerBackToTopScroll(&p.shortScroll)
@@ -944,10 +927,7 @@ func (a *app) pluginShortDramaView(c *ui.Context, p *pluginApp) {
 }
 
 func (a *app) pluginCalendarView(c *ui.Context, p *pluginApp) {
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	prefix := "pl-" + p.id
 
 	a.registerBackToTopScroll(&p.calScroll)
@@ -1021,10 +1001,7 @@ func (a *app) pluginCalendarView(c *ui.Context, p *pluginApp) {
 }
 
 func (a *app) pluginAISearchView(c *ui.Context, p *pluginApp) {
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	prefix := "pl-" + p.id
 
 	a.registerBackToTopScroll(&p.ai.scroll)
@@ -1119,10 +1096,7 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 	if pg == nil || pg.search == nil {
 		return
 	}
-	winW, _ := a.roomSize(c)
-	inset := pluginPageInset(winW)
-	cols := pluginPosterCols(winW, inset)
-	cardW := pluginPosterCardWidth(winW, inset, cols)
+	inset, cols, cardW := a.pluginPosterLayout(c)
 	l := pg.search
 	prefix := "pl-" + p.id
 	hasAI := p.hasCap(plugin.CapAISearch)

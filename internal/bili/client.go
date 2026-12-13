@@ -1690,7 +1690,11 @@ func decodeDanmakuSegment(resp *http.Response) ([]Danmaku, error) {
 // Comments fetches read-only video comments via /x/v2/reply/wbi/main.
 // sortMode: 3 = hot (default), 2 = latest.
 func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMode int) (CommentPage, error) {
-	if aid <= 0 {
+	return c.CommentsByType(ctx, 1, aid, offset, sortMode)
+}
+
+func (c *Client) CommentsByType(ctx context.Context, commentType int, oid int64, offset string, sortMode int) (CommentPage, error) {
+	if commentType <= 0 || oid <= 0 {
 		return CommentPage{}, nil
 	}
 	if sortMode != 2 && sortMode != 3 {
@@ -1700,8 +1704,8 @@ func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMod
 		Offset string `json:"offset"`
 	}{Offset: offset})
 	params := map[string]string{
-		"type":           "1",
-		"oid":            strconv.FormatInt(aid, 10),
+		"type":           itoa(commentType),
+		"oid":            strconv.FormatInt(oid, 10),
 		"mode":           itoa(sortMode),
 		"pagination_str": string(pagObj),
 		"plat":           "1",
@@ -1750,15 +1754,19 @@ func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMod
 
 // Replies fetches sub-replies under a root comment via /x/v2/reply/reply.
 func (c *Client) Replies(ctx context.Context, aid, rootRPID int64, page int) (CommentPage, error) {
-	if aid <= 0 || rootRPID <= 0 {
+	return c.RepliesByType(ctx, 1, aid, rootRPID, page)
+}
+
+func (c *Client) RepliesByType(ctx context.Context, commentType int, oid, rootRPID int64, page int) (CommentPage, error) {
+	if commentType <= 0 || oid <= 0 || rootRPID <= 0 {
 		return CommentPage{}, nil
 	}
 	if page < 1 {
 		page = 1
 	}
 	params := map[string]string{
-		"type": "1",
-		"oid":  strconv.FormatInt(aid, 10),
+		"type": itoa(commentType),
+		"oid":  strconv.FormatInt(oid, 10),
 		"root": strconv.FormatInt(rootRPID, 10),
 		"pn":   itoa(page),
 		"ps":   "20",

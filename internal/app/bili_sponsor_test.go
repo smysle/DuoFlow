@@ -110,6 +110,7 @@ func TestBiliSponsorSkipsMutesOffersAndMovesOn(t *testing.T) {
 		t.Fatalf("a sponsor the user went into was skipped: %v", vp.seeks)
 	}
 
+	a.autoNext = true
 	a.sponsor.setPolicy("outro", sponsorAuto)
 	tick(585 * time.Second)
 	waitUntil(t, a, tt, "part 2 plays", func() bool { return bp.partIdx == 1 })

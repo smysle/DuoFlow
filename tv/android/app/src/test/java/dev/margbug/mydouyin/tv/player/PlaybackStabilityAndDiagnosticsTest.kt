@@ -211,6 +211,34 @@ class PlaybackStabilityAndDiagnosticsTest {
         assertTrue(report.contains("codec_recovery ERROR_CODE_DECODING_FAILED @31234ms"))
     }
 
+    @Test fun playerErrorsKeepTheCodeAndReportNestedCausesOnOneLine() {
+        val pb = vm.playback
+        val code = PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+        val prefix = "ERROR_CODE_FAILED_RUNTIME_CHECK (1004)"
+        pb.handlePlayerError(PlaybackException("runtime", null, code))
+        val cause = IllegalStateException("audio\r\n  sink", IllegalArgumentException("src == this"))
+        pb.handlePlayerError(PlaybackException("runtime", cause, code))
+        val records = pb.diagnostics.report(RuntimeEnvironment.getApplication()).lines().takeLast(2)
+        assertEquals(listOf(prefix, "$prefix: IllegalStateException: audio sink <- IllegalArgumentException: src == this"),
+            records.map { it.substringAfter("  ") })
+    }
+
+    @Test fun causeSummaryStopsAtCyclesAndThreeLevelsAndRedactsLongMessages() {
+        val a = IllegalStateException("https://example.org/video Cookie: hidden")
+        val b = IllegalArgumentException()
+        a.initCause(b)
+        b.initCause(a)
+        val pb = vm.playback
+        val code = PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+        pb.handlePlayerError(PlaybackException(null, a, code))
+        val deep = RuntimeException("x".repeat(500), RuntimeException("second", RuntimeException("third", RuntimeException("fourth"))))
+        pb.handlePlayerError(PlaybackException(null, deep, code))
+        val (cycle, chain) = pb.diagnostics.report(RuntimeEnvironment.getApplication()).lines().takeLast(2)
+        assertTrue(cycle.endsWith("(1004): IllegalStateException: [链接已隐藏] [已隐藏] <- IllegalArgumentException"))
+        assertTrue(chain.length < 400)
+        assertTrue(chain.endsWith(" <- RuntimeException: second <- RuntimeException: third"))
+    }
+
     @Test fun freezeNeedsContinuousPlaybackWithNoRenderedFrames() {
         val tracker = VodFreezeTracker()
         repeat(12) { assertFalse(tracker.observe(it * 1000L, it * 1000L, it)) }

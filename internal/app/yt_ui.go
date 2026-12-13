@@ -268,7 +268,7 @@ func (a *app) ytNeedLoginCard(c *ui.Context, y *ytApp, title, desc string) {
 
 func (a *app) ytHomeView(c *ui.Context, y *ytApp) {
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("yt-home-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 		title := onOff(y.signedIn, "为你推荐", "精选发现")
 		sub := onOff(y.signedIn, "基于你的 YouTube 账号推荐", "登录 YouTube 账号可同步个性化首页与订阅")
@@ -293,7 +293,7 @@ func (a *app) ytHomeView(c *ui.Context, y *ytApp) {
 
 func (a *app) ytExploreView(c *ui.Context, y *ytApp) {
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("yt-explore-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.ScrollHorizontal(c.Key("yt-explore-pills")).Grow(1).Height(38).Gap(8).AlignItems(ui.Center).Children(func() {
 			for i, ch := range yt.ExploreChannels {
@@ -326,7 +326,7 @@ func (a *app) ytSubsView(c *ui.Context, y *ytApp) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("yt-subs-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("订阅更新")).FontSize(17).FontWeight(700).TextColor(pal.strong)
 		ui.Text(c, tl("你订阅频道的最新投稿")).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
@@ -343,7 +343,7 @@ func (a *app) ytSubsView(c *ui.Context, y *ytApp) {
 
 func (a *app) ytLiveView(c *ui.Context, y *ytApp) {
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("yt-live-bar")).Height(48).Padding(4, inset+barGutter, 4, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl("YouTube 直播")).FontSize(17).FontWeight(700).TextColor(pal.strong)
 		ui.Text(c, tl("全球正在进行的实时直播（原生 HLS 播放）")).FontSize(12.5).TextColor(pal.faint).Grow(1).SingleLine()
@@ -364,7 +364,7 @@ func (a *app) ytMineView(c *ui.Context, y *ytApp) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	tabs := []string{"观看历史", "稍后观看", "赞过的视频"}
 	ui.Column(c.Key("yt-mine-head-wrap")).FillWidth().Children(func() {
 		ui.Row(c.Key("yt-mine-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(22).AlignItems(ui.Center).Children(func() {
@@ -396,7 +396,7 @@ func (a *app) ytMineView(c *ui.Context, y *ytApp) {
 
 func (a *app) ytSearchView(c *ui.Context, y *ytApp, p *ytPage) {
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("yt-search-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl(fmt.Sprintf("「%s」的搜索结果", p.query))).FontSize(15).FontWeight(600).TextColor(pal.strong).Grow(1).SingleLine()
 		a.ytRefreshBtn(c, "yt-search-refresh", p.results.loading && len(p.results.items) == 0, func() {
@@ -422,7 +422,7 @@ func (a *app) ytChannelView(c *ui.Context, y *ytApp, p *ytPage) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 
 	ui.Column(c.Key("yt-ch-head")).Padding(8, inset+barGutter, 10, inset).Gap(12).Children(func() {
 		if st.info.Banner != "" && y.img != nil {
@@ -482,8 +482,8 @@ func (a *app) ytVideoGrid(c *ui.Context, y *ytApp, key string, l *ytVideoList, e
 		return
 	}
 	w, _ := a.roomSize(c)
-	inset := biliPageInset(w)
-	inner := max(480, w-contentLeft-inset*2-barGutter)
+	inset := pageMargin(w - a.pageLeft())
+	inner := max(480, w-a.pageLeft()-inset*2-barGutter)
 	cols := max(3, min(5, int((inner+20)/(260+20))))
 	nCardRows := 0
 	if len(l.items) > 0 {
@@ -529,7 +529,7 @@ func (a *app) ytVideoGrid(c *ui.Context, y *ytApp, key string, l *ytVideoList, e
 			for j := range cols {
 				idx := start + j
 				if idx < len(l.items) {
-					a.ytVideoCard(c.Key(fmt.Sprintf("%d:%s", idx, l.items[idx].ID)), y, l.items[idx]).Grow(1).Basis(0).MinWidth(0)
+					a.ytVideoCard(c.Key(fmt.Sprintf("%d:%s", idx, l.items[idx].CardKey())), y, l.items[idx]).Grow(1).Basis(0).MinWidth(0)
 				} else {
 					ui.Box(c).Grow(1).Basis(0).MinWidth(0)
 				}
@@ -558,13 +558,13 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 				if mainBtn.Hovered() {
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
 				}
-				if v.IsLive {
+				if v.PlaylistID != "" || v.IsLive || v.IsShort {
+					label := onOff(v.IsLive, "LIVE", "Shorts")
+					if v.PlaylistID != "" {
+						label = "合辑"
+					}
 					ui.Box(c).Absolute().Right(6).Bottom(6).Padding(2, 6).Radius(4).Background(youtubeAccent).Children(func() {
-						ui.Text(c, "LIVE").FontSize(10.5).FontWeight(700).TextColor(white).SingleLine()
-					})
-				} else if v.IsShort {
-					ui.Box(c).Absolute().Right(6).Bottom(6).Padding(2, 6).Radius(4).Background(youtubeAccent).Children(func() {
-						ui.Text(c, "Shorts").FontSize(10.5).FontWeight(700).TextColor(white).SingleLine()
+						ui.Text(c, tl(label)).FontSize(10.5).FontWeight(700).TextColor(white).SingleLine()
 					})
 				} else if v.DurationText != "" {
 					ui.Box(c).Absolute().Right(6).Bottom(6).Padding(2, 6).Radius(4).Background(ui.RGBA(0, 0, 0, 0.78)).Children(func() {
@@ -603,6 +603,9 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 					ui.Text(c, tl(v.Author)).FontSize(12).FontWeight(500).TextColor(chColor).SingleLine()
 				}
 				metaParts := []string{}
+				if badge := v.PlaylistBadge; badge != "" && badge != "合辑" && !strings.EqualFold(badge, "Mix") {
+					metaParts = append(metaParts, badge)
+				}
 				if v.ViewText != "" {
 					metaParts = append(metaParts, v.ViewText)
 				}

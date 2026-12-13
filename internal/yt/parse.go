@@ -1,6 +1,7 @@
 package yt
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -412,17 +413,49 @@ func parseLegacyVideoRenderer(m map[string]any) (Video, bool) {
 	return v, true
 }
 
+// A playlist's contentId identifies the list. Only its watch endpoint can
+// supply a playable video, even when the contentId happens to be 11 bytes.
+func cardTarget(contentType, contentID string, watch any) (Video, bool) {
+	id := asString(getPath(watch, "videoId"))
+	list := asString(getPath(watch, "playlistId"))
+	if strings.Contains(contentType, "PLAYLIST") || strings.Contains(contentType, "RADIO") || list != "" {
+		list = cmp.Or(list, contentID)
+		mix := strings.HasPrefix(list, "RD") || strings.Contains(contentType, "RADIO")
+		return Video{ID: id, PlaylistID: list, IsMix: mix}, list != "" && videoIDRe.MatchString(id)
+	}
+	if contentType != "" && !strings.Contains(contentType, "VIDEO") && !strings.Contains(contentType, "PODCAST") {
+		return Video{}, false
+	}
+	if !videoIDRe.MatchString(id) {
+		id = contentID
+	}
+	return Video{ID: id}, videoIDRe.MatchString(id)
+}
+
+func parseLegacyPlaylist(m map[string]any, radio bool) (Video, bool) {
+	watch := getPath(m, "navigationEndpoint", "watchEndpoint")
+	v, ok := cardTarget("PLAYLIST", asString(m["playlistId"]), watch)
+	v.Title = textOf(m["title"])
+	if !ok || v.Title == "" {
+		return Video{}, false
+	}
+	v.IsMix = radio || v.IsMix
+	v.Author = cmp.Or(textOf(m["shortBylineText"]), textOf(m["longBylineText"]), textOf(m["subtitle"]))
+	v.PlaylistBadge = cmp.Or(textOf(m["videoCountText"]), textOf(m["videoCountShortText"]), asString(m["videoCount"]))
+	cover := bestThumbnail(m["thumbnail"])
+	if thumbs := asSlice(m["thumbnails"]); cover == "" && len(thumbs) > 0 {
+		cover = bestThumbnail(thumbs[0])
+	}
+	v.Cover = normalizeThumb(v.ID, cover)
+	return v, true
+}
+
 // parseLockupViewModel parses YouTube's 2025-2026 lockupViewModel nodes used
 // across topic channels, home feeds, and related sidebars.
 func parseLockupViewModel(m map[string]any) (Video, bool) {
-	if ct := asString(m["contentType"]); ct != "" && !strings.Contains(ct, "VIDEO") && !strings.Contains(ct, "PODCAST") {
-		return Video{}, false
-	}
-	id := asString(m["contentId"])
-	if !videoIDRe.MatchString(id) {
-		id = asString(getPath(m, "rendererContext", "commandContext", "onTap", "innertubeCommand", "watchEndpoint", "videoId"))
-	}
-	if !videoIDRe.MatchString(id) {
+	watch := getPath(m, "rendererContext", "commandContext", "onTap", "innertubeCommand", "watchEndpoint")
+	v, ok := cardTarget(asString(m["contentType"]), asString(m["contentId"]), watch)
+	if !ok {
 		return Video{}, false
 	}
 	md := asMap(getPath(m, "metadata", "lockupMetadataViewModel"))
@@ -430,27 +463,23 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 	if title == "" {
 		return Video{}, false
 	}
-	v := Video{
-		ID:    id,
-		Title: title,
-		Cover: normalizeThumb(id, bestThumbnail(getPath(m, "contentImage", "thumbnailViewModel", "image"))),
+	v.Title = title
+	image := m["contentImage"]
+	thumb := getPath(image, "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel")
+	if thumb == nil {
+		thumb = getPath(image, "thumbnailViewModel")
 	}
-	// Duration / Live overlay inside thumbnailViewModel.overlays
-	for _, ov := range asSlice(getPath(m, "contentImage", "thumbnailViewModel", "overlays")) {
-		for _, badge := range asSlice(getPath(ov, "thumbnailBottomOverlayViewModel", "badges")) {
-			tb := asMap(getPath(badge, "thumbnailBadgeViewModel"))
-			if tb == nil {
-				continue
-			}
-			txt := asString(tb["text"])
-			style := asString(tb["badgeStyle"])
-			if strings.Contains(style, "LIVE") || strings.EqualFold(txt, "LIVE") || txt == "直播" {
-				v.IsLive = true
-			}
-			if txt != "" && v.DurationText == "" {
-				v.DurationText = txt
-			}
+	v.Cover = normalizeThumb(v.ID, bestThumbnail(thumb))
+	for _, tb := range findAll(image, "thumbnailBadgeViewModel") {
+		txt := textOf(tb["text"])
+		if v.PlaylistID != "" {
+			v.PlaylistBadge = cmp.Or(v.PlaylistBadge, txt)
+			continue
 		}
+		if strings.Contains(asString(tb["badgeStyle"]), "LIVE") || strings.EqualFold(txt, "LIVE") || txt == "直播" {
+			v.IsLive = true
+		}
+		v.DurationText = cmp.Or(v.DurationText, txt)
 	}
 	v.DurationSec = parseDurationText(v.DurationText)
 
@@ -506,17 +535,28 @@ func parseShortsLockup(m map[string]any) (Video, bool) {
 	}, true
 }
 
+// TV puts the queue alongside unrelated suggestions in the pivot shelves.
+func parseTVPlaylist(doc map[string]any, playlistID string) Playlist {
+	results := getPath(doc, "contents", "singleColumnWatchNextResults")
+	list := Playlist{Title: textOf(getPath(results, "playlist", "playlist", "title"))}
+	for _, tile := range findAll(getPath(results, "pivot"), "tileRenderer") {
+		if asString(getPath(tile, "onSelectCommand", "watchEndpoint", "playlistId")) != playlistID {
+			continue
+		}
+		if v, ok := parseTileRenderer(tile); ok {
+			v.IsMix = false
+			list.Items = append(list.Items, v)
+		}
+	}
+	return list
+}
+
 // parseTileRenderer parses YouTube TVHTML5 tileRenderer video items returned
 // by authenticated OAuth2 TVHTML5 browse feeds (Home, Subscriptions, History, WL, Liked).
 func parseTileRenderer(m map[string]any) (Video, bool) {
-	if ct := asString(m["contentType"]); ct != "" && !strings.Contains(ct, "VIDEO") {
-		return Video{}, false
-	}
-	id := asString(getPath(m, "onSelectCommand", "watchEndpoint", "videoId"))
-	if !videoIDRe.MatchString(id) {
-		id = asString(m["contentId"])
-	}
-	if !videoIDRe.MatchString(id) {
+	watch := getPath(m, "onSelectCommand", "watchEndpoint")
+	v, ok := cardTarget(asString(m["contentType"]), asString(m["contentId"]), watch)
+	if !ok {
 		return Video{}, false
 	}
 	md := asMap(getPath(m, "metadata", "tileMetadataRenderer"))
@@ -525,11 +565,8 @@ func parseTileRenderer(m map[string]any) (Video, bool) {
 		return Video{}, false
 	}
 	hdr := asMap(getPath(m, "header", "tileHeaderRenderer"))
-	v := Video{
-		ID:    id,
-		Title: title,
-		Cover: normalizeThumb(id, bestThumbnail(getPath(hdr, "thumbnail"))),
-	}
+	v.Title = title
+	v.Cover = normalizeThumb(v.ID, bestThumbnail(getPath(hdr, "thumbnail")))
 	for _, ov := range asSlice(getPath(hdr, "thumbnailOverlays")) {
 		ts := asMap(ov)
 		if ts == nil {
@@ -582,6 +619,12 @@ func collectVideosAndContinuation(root any) ([]Video, string) {
 	var videos []Video
 	seen := map[string]bool{}
 	var cont string
+	add := func(v Video, ok bool) {
+		if key := v.CardKey(); ok && !seen[key] {
+			seen[key] = true
+			videos = append(videos, v)
+		}
+	}
 
 	var walk func(node any)
 	walk = func(node any) {
@@ -589,29 +632,22 @@ func collectVideosAndContinuation(root any) ([]Video, string) {
 		case map[string]any:
 			for _, key := range []string{"videoRenderer", "compactVideoRenderer", "gridVideoRenderer", "playlistVideoRenderer"} {
 				if vm := asMap(x[key]); vm != nil {
-					if v, ok := parseLegacyVideoRenderer(vm); ok && !seen[v.ID] {
-						seen[v.ID] = true
-						videos = append(videos, v)
-					}
+					add(parseLegacyVideoRenderer(vm))
+				}
+			}
+			for _, key := range []string{"radioRenderer", "compactRadioRenderer", "playlistRenderer", "compactPlaylistRenderer"} {
+				if pm := asMap(x[key]); pm != nil {
+					add(parseLegacyPlaylist(pm, key == "radioRenderer" || key == "compactRadioRenderer"))
 				}
 			}
 			if lm := asMap(x["lockupViewModel"]); lm != nil {
-				if v, ok := parseLockupViewModel(lm); ok && !seen[v.ID] {
-					seen[v.ID] = true
-					videos = append(videos, v)
-				}
+				add(parseLockupViewModel(lm))
 			}
 			if sm := asMap(x["shortsLockupViewModel"]); sm != nil {
-				if v, ok := parseShortsLockup(sm); ok && !seen[v.ID] {
-					seen[v.ID] = true
-					videos = append(videos, v)
-				}
+				add(parseShortsLockup(sm))
 			}
 			if tm := asMap(x["tileRenderer"]); tm != nil {
-				if v, ok := parseTileRenderer(tm); ok && !seen[v.ID] {
-					seen[v.ID] = true
-					videos = append(videos, v)
-				}
+				add(parseTileRenderer(tm))
 			}
 			if cont == "" {
 				if tok := asString(getPath(x, "continuationItemRenderer", "continuationEndpoint", "continuationCommand", "token")); tok != "" {
@@ -867,6 +903,21 @@ func parseWatchInitialData(initData map[string]any, detail *VideoDetail) {
 		}
 	}
 	findDetail(initData)
+
+	if panel := asMap(getPath(initData, "contents", "twoColumnWatchNextResults", "playlist", "playlist")); panel != nil {
+		list := cmp.Or(detail.PlaylistID, asString(panel["playlistId"]))
+		detail.Playlist.Title = textOf(panel["title"])
+		for _, item := range asSlice(panel["contents"]) {
+			r := asMap(getPath(item, "playlistPanelVideoRenderer"))
+			if r["isPlayable"] == false || r["unplayableText"] != nil {
+				continue
+			}
+			if v, ok := parseLegacyVideoRenderer(r); ok {
+				v.PlaylistID = list
+				detail.Playlist.Items = append(detail.Playlist.Items, v)
+			}
+		}
+	}
 
 	// Related videos from twoColumnWatchNextResults.secondaryResults.
 	secRes := getPath(initData, "contents", "twoColumnWatchNextResults", "secondaryResults")

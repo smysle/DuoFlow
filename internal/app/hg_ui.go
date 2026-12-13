@@ -1489,7 +1489,7 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 		return
 	}
 	w, _ := a.roomSize(c)
-	inner := max(320, w-contentLeft-24-barGutter-16)
+	inner := max(320, w-a.pageLeft()-24-barGutter-16)
 	cardW, gap, rowGap := float32(180), float32(16), float32(22)
 	if a.hgDenseGrid {
 		cardW, gap, rowGap = 120, 10, 14

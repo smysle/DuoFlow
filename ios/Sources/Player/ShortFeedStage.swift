@@ -25,6 +25,7 @@ public struct ShortFeedStage: View {
     public let canDislikeDouyin: Bool
     public let onRefreshDouyinRecommend: (@MainActor () async -> [MediaCard]?)?
     public let onDislikeDouyinCard: (@MainActor (MediaCard) async -> Bool)?
+    public let defaultOrientation: DuoOrientationPreference
 
     private enum SideTab: String, CaseIterable, Identifiable {
         case comments = "评论"
@@ -119,7 +120,8 @@ public struct ShortFeedStage: View {
         onOpenSettings: (() -> Void)? = nil,
         canDislikeDouyin: Bool = true,
         onRefreshDouyinRecommend: (@MainActor () async -> [MediaCard]?)? = nil,
-        onDislikeDouyinCard: (@MainActor (MediaCard) async -> Bool)? = nil
+        onDislikeDouyinCard: (@MainActor (MediaCard) async -> Bool)? = nil,
+        defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         self.cards = cards
         self.startIndex = startIndex
@@ -139,6 +141,7 @@ public struct ShortFeedStage: View {
         self.canDislikeDouyin = canDislikeDouyin
         self.onRefreshDouyinRecommend = onRefreshDouyinRecommend
         self.onDislikeDouyinCard = onDislikeDouyinCard
+        self.defaultOrientation = defaultOrientation
         let clamped = cards.isEmpty ? 0 : min(max(startIndex, 0), cards.count - 1)
         _feedCards = State(initialValue: cards)
         _currentIndex = State(initialValue: clamped)
@@ -201,6 +204,10 @@ public struct ShortFeedStage: View {
         controller.session?.isLive ?? currentCard?.isLive ?? false
     }
 
+    private var effectiveDefaultOrientation: DuoOrientationPreference {
+        defaultOrientation.effectiveBaseOrientation(for: postureStore.metrics)
+    }
+
     public var body: some View {
         let metrics = postureStore.effectiveMetrics
         let baseSplitShowsSecondary = DuoSplitGeometry.resolve(
@@ -212,12 +219,21 @@ public struct ShortFeedStage: View {
         let isFoldedLandscape = metrics.posture == .folded
             && metrics.containerSize.width > metrics.containerSize.height
             && metrics.containerSize.height > 0
-        let isHorizontalClip = activeVideoAspect > 1.1
+        let isResolvedNonLandscapeClip = Self.isResolvedNonLandscapeClip(
+            videoNaturalSize: controller.videoNaturalSize,
+            hasSession: controller.session != nil,
+            isLoading: controller.isLoading,
+            activeVideoAspect: activeVideoAspect
+        )
         let canToggleFullCinema = baseSplitShowsSecondary && !metrics.isTabletop
         let effectiveShowHUD = hud.showHUD || controller.errorMessage != nil
         let isEdgeToEdge = isFolded || (canToggleFullCinema && isFullCinema)
         let hideSystemChrome = (canToggleFullCinema && isFullCinema) || (isFolded && !effectiveShowHUD)
-        let desiredOrientation = landscapeOrientation.desiredOrientation(isFolded: isFolded)
+        let resolvedDefaultOrientation = effectiveDefaultOrientation
+        let desiredOrientation = landscapeOrientation.desiredOrientation(
+            isFolded: isFolded,
+            defaultOrientation: resolvedDefaultOrientation
+        )
 
         ZStack {
             DuoTheme.canvasBackground(oledBlack: effectiveSettings.oledBlack)
@@ -272,6 +288,7 @@ public struct ShortFeedStage: View {
         }
         .observePlayerLandscapeOrientation(
             isFoldedLandscape: isFoldedLandscape,
+            defaultOrientation: resolvedDefaultOrientation,
             state: $landscapeOrientation
         )
         .onChange(of: isFolded) { _, folded in
@@ -279,11 +296,12 @@ public struct ShortFeedStage: View {
                 landscapeOrientation.reset()
             }
         }
-        .onChange(of: isHorizontalClip) { _, horizontal in
-            if !horizontal {
+        .onChange(of: isResolvedNonLandscapeClip) { _, isNonLandscape in
+            if isNonLandscape {
                 landscapeOrientation.handleClipBecameNonLandscape(
                     isCurrentlyLandscape: isFoldedLandscape,
-                    deviceOrientation: UIDevice.current.orientation
+                    deviceOrientation: UIDevice.current.orientation,
+                    defaultOrientation: effectiveDefaultOrientation
                 )
             }
         }
@@ -326,6 +344,9 @@ public struct ShortFeedStage: View {
                     currentIndex = clamped
                 }
             }
+            wireControllerCallbacks()
+        }
+        .onChange(of: defaultOrientation) { _, _ in
             wireControllerCallbacks()
         }
         .onChange(of: settings) { _, newValue in
@@ -557,7 +578,7 @@ public struct ShortFeedStage: View {
                 if showTopChrome {
                     VStack {
                         HStack(spacing: isCompactTopBar ? 2 : 4) {
-                            closeCircleButton
+                            closeCircleButton(isFolded: isFolded, isFoldedLandscape: isFoldedLandscape)
                             indexCounterPill
                             Spacer(minLength: 4)
                             if danmakuSupported {
@@ -631,7 +652,12 @@ public struct ShortFeedStage: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(isFullCinema ? "退出全屏并显示侧栏" : "全屏播放")
                                 }
-                            } else if isFolded && (landscapeOrientation.isForcedLandscape || isFoldedLandscape || activeVideoAspect > 1.1) {
+                            } else if isFolded && (
+                                landscapeOrientation.isForcedLandscape
+                                || isFoldedLandscape
+                                || activeVideoAspect > 1.1
+                                || (effectiveDefaultOrientation == .landscape && landscapeOrientation.wantsPortraitExit)
+                            ) {
                                 let inLandscape = landscapeOrientation.isForcedLandscape || isFoldedLandscape
                                 if isCompactTopBar {
                                     PlayerCircleIconButton(
@@ -1048,9 +1074,47 @@ public struct ShortFeedStage: View {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
             landscapeOrientation.toggleLandscape(
                 isCurrentlyLandscape: isCurrentlyLandscape,
-                deviceOrientation: UIDevice.current.orientation
+                deviceOrientation: UIDevice.current.orientation,
+                defaultOrientation: effectiveDefaultOrientation
             )
         }
+    }
+
+    private var isCurrentFoldedLandscape: Bool {
+        let metrics = postureStore.effectiveMetrics
+        return metrics.posture == .folded
+            && metrics.containerSize.width > metrics.containerSize.height
+            && metrics.containerSize.height > 0
+    }
+
+    /// True only once the active item's aspect ratio has resolved (natural video track measured
+    /// or playback session loaded) and is non-landscape, preventing transient `session == nil`
+    /// loading frames during episode/quality/route switches from exiting forced landscape.
+    nonisolated public static func isResolvedNonLandscapeClip(
+        videoNaturalSize: CGSize,
+        hasSession: Bool,
+        isLoading: Bool,
+        activeVideoAspect: CGFloat
+    ) -> Bool {
+        let hasResolvedAspect = (videoNaturalSize.width > 0 && videoNaturalSize.height > 0)
+            || (hasSession && !isLoading)
+        return hasResolvedAspect && activeVideoAspect <= 1.1
+    }
+
+    /// True when switching onto `card` should reset per-card manual orientation overrides
+    /// back to the entry orientation (standalone Douyin short cards only; live streams,
+    /// collections, and multi-episode dramas preserve orientation).
+    nonisolated public static func shouldResetDouyinShortCardOrientation(for card: MediaCard?) -> Bool {
+        guard let card else { return false }
+        return card.source == .douyin && !card.isLive && !card.isCollection && card.totalEpisodes <= 1
+    }
+
+    private func resetDouyinShortCardOrientationIfNeeded() {
+        guard Self.shouldResetDouyinShortCardOrientation(for: currentCard) else { return }
+        landscapeOrientation.resetForNextDouyinShortCard(
+            isCurrentlyLandscape: isCurrentFoldedLandscape,
+            defaultOrientation: effectiveDefaultOrientation
+        )
     }
 
     // MARK: - Unfolded Side Panel
@@ -2333,6 +2397,7 @@ public struct ShortFeedStage: View {
             feedCards = transition.cards
             currentIndex = transition.nextIndex
             feedReloadNonce &+= 1
+            resetDouyinShortCardOrientationIfNeeded()
         }
         if let toast = transition.toast {
             controller.showToast(toast)
@@ -2374,7 +2439,9 @@ public struct ShortFeedStage: View {
             } else {
                 feedCards = transition.remainingCards
                 currentIndex = transition.nextIndex
-                if !transition.removedActiveCard {
+                if transition.removedActiveCard {
+                    resetDouyinShortCardOrientationIfNeeded()
+                } else {
                     triggerPaginationIfNeeded()
                 }
             }
@@ -2422,13 +2489,30 @@ public struct ShortFeedStage: View {
 
     // MARK: - Helpers & Reusable Chrome
 
-    private var closeCircleButton: some View {
+    private func closeCircleButton(isFolded: Bool, isFoldedLandscape: Bool) -> some View {
         PlayerCircleIconButton(
             systemName: "chevron.backward",
             font: .subheadline.weight(.bold),
-            accessibilityLabel: "返回",
-            action: onClose
-        )
+            accessibilityLabel: "返回"
+        ) {
+            let resolvedDefaultOrientation = effectiveDefaultOrientation
+            if landscapeOrientation.shouldExitLandscapeOnBack(
+                isFolded: isFolded,
+                isCurrentlyLandscape: isFoldedLandscape,
+                defaultOrientation: resolvedDefaultOrientation
+            ) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    landscapeOrientation.exitLandscape(
+                        isCurrentlyLandscape: isFoldedLandscape,
+                        deviceOrientation: UIDevice.current.orientation,
+                        defaultOrientation: resolvedDefaultOrientation
+                    )
+                }
+                scheduleHUDAutoHide()
+            } else {
+                onClose()
+            }
+        }
     }
 
     private var indexCounterPill: some View {
@@ -2539,6 +2623,7 @@ public struct ShortFeedStage: View {
             feedCards = filtered
             currentIndex = min(max(startIndex, 0), filtered.count - 1)
             paginationExhausted = false
+            resetDouyinShortCardOrientationIfNeeded()
         } else if filtered.count > feedCards.count {
             let existing = Set(feedCards.map(Self.sourceScopedKey(for:)))
             let extra = filtered.filter { !existing.contains(Self.sourceScopedKey(for: $0)) }
@@ -2614,6 +2699,7 @@ public struct ShortFeedStage: View {
         if forceReload || feedCards[idx].uniqueKey == previousKey {
             feedReloadNonce &+= 1
         }
+        resetDouyinShortCardOrientationIfNeeded()
     }
 
     private func advanceToNextSeason(_ nextSeason: MediaCard) {

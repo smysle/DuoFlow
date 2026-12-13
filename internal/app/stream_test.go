@@ -1,13 +1,57 @@
 package app
 
 import (
+	"image"
+	"image/color"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"douyin/internal/media"
 	"github.com/egoist/mygo/ui"
 )
+
+type streamFrames struct{ n int }
+
+func (d *streamFrames) Next() (ui.VideoFrame, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: uint8(d.n), A: 255})
+	d.n++
+	return ui.VideoFrame{Image: img, Duration: 500 * time.Millisecond}, nil
+}
+func (d *streamFrames) Rewind() error { d.n = 0; return nil }
+func (d *streamFrames) Seek(at time.Duration) (time.Duration, error) {
+	d.n = int(at / (time.Second / 2))
+	return time.Duration(d.n) * (time.Second / 2), nil
+}
+
+func TestStreamSourceReaderWithReducedMotion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vp, err := media.NewSourcePlayer(&streamFrames{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vp.Close()
+		vp.SetMuted(false)
+		vp.Play()
+		p := &streamPlayer{engine: vp}
+		tt := ui.NewTesterWith(func(c *ui.Context) {
+			video(c, p).Fill()
+		}, 4, 4, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}, Now: time.Unix(1, 0)})
+		tt.Frame()
+		for i := 1; i <= 52; i++ {
+			synctest.Wait()
+			tt.Advance(500 * time.Millisecond)
+			if err := p.Err(); err != nil {
+				t.Fatalf("position=%v pictures=%d: %v", vp.Position(), vp.PictureCount(), err)
+			}
+			if vp.Muted() || vp.Position() != time.Duration(i)*time.Second/2 || vp.PictureCount() != uint64(i+1) || tt.Image().RGBAAt(2, 2).R != uint8(i) {
+				t.Fatalf("tick %d: position=%v pictures=%d pixel=%v", i, vp.Position(), vp.PictureCount(), tt.Image().RGBAAt(2, 2))
+			}
+		}
+	})
+}
 
 func TestStreamPlayerDrawsAndLoops(t *testing.T) {
 	if testing.Short() {
