@@ -1239,6 +1239,29 @@ internal struct PlayerCommentsPanel: View {
     let source: CoreMode
     var accent: Color = DuoTheme.accent
 
+    @State private var searchText = ""
+
+    private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var commentSearch: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+            TextField("搜索已加载的评论和回复", text: $searchText)
+                .foregroundStyle(DuoTheme.textPrimary)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .accessibilityLabel("清除搜索")
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(DuoTheme.textSecondary)
+        .padding(10)
+        .background(DuoTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 14)
+    }
+
     var body: some View {
         Group {
             if controller.comments.isEmpty && controller.isLoadingComments {
@@ -1264,95 +1287,46 @@ internal struct PlayerCommentsPanel: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(controller.comments) { item in
-                            HStack(alignment: .top, spacing: 10) {
-                                if !item.avatar.isEmpty {
-                                    CoverAsyncImage(
-                                        urlString: item.avatar,
-                                        source: source,
-                                        loader: imageLoader,
-                                        contentMode: .fill
-                                    )
-                                    .frame(width: 32, height: 32)
-                                    .clipShape(Circle())
-                                } else {
-                                    Circle()
-                                        .fill(DuoTheme.surfaceElevated)
-                                        .frame(width: 32, height: 32)
-                                        .overlay(
-                                            Text(String(item.author.prefix(1)))
-                                                .font(.caption.bold())
-                                                .foregroundStyle(DuoTheme.textSecondary)
-                                        )
-                                }
+                let matches = controller.comments.filter { controller.commentMatches($0, query: query) }
+                VStack(spacing: 0) {
+                    commentSearch
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if matches.isEmpty {
+                                Text("已加载的评论和回复中没有匹配项")
+                                    .font(.footnote)
+                                    .foregroundStyle(DuoTheme.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical)
+                            }
+                            ForEach(matches) { item in
+                                commentCard(item)
+                            }
 
-                                VStack(alignment: .leading, spacing: 4) {
+                            if controller.commentsHasMore {
+                                Button {
+                                    Task { await controller.loadComments(reset: false) }
+                                } label: {
                                     HStack {
-                                        Text(item.author.isEmpty ? "匿名用户" : item.author)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(DuoTheme.textSecondary)
-                                        Spacer()
-                                        if !item.timeText.isEmpty {
-                                            Text(item.timeText)
-                                                .font(.caption2)
-                                                .foregroundStyle(DuoTheme.textTertiary)
+                                        if controller.isLoadingComments {
+                                            ProgressView().tint(.white)
                                         }
+                                        Text(controller.isLoadingComments ? "加载中…" : "加载更多评论")
                                     }
-
-                                    Text(item.text)
-                                        .font(.subheadline)
-                                        .foregroundStyle(DuoTheme.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-
-                                    HStack(spacing: 14) {
-                                        if item.likeCount > 0 {
-                                            Label(DuoFormatters.count(item.likeCount), systemImage: "hand.thumbsup")
-                                                .font(.caption2)
-                                                .foregroundStyle(DuoTheme.textTertiary)
-                                        }
-                                        if item.replyCount > 0 {
-                                            Label("\(item.replyCount) 回复", systemImage: "arrowshape.turn.up.left")
-                                                .font(.caption2)
-                                                .foregroundStyle(DuoTheme.textTertiary)
-                                        }
-                                    }
+                                    .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                                .padding(.top, 4)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(DuoTheme.surfaceElevated.opacity(0.75))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .stroke(DuoTheme.stroke, lineWidth: 1)
-                                    )
-                            )
                         }
-
-                        if controller.commentsHasMore {
-                            Button {
-                                Task { await controller.loadComments(reset: false) }
-                            } label: {
-                                HStack {
-                                    if controller.isLoadingComments {
-                                        ProgressView().tint(.white)
-                                    }
-                                    Text(controller.isLoadingComments ? "加载中…" : "加载更多评论")
-                                }
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
-                            .padding(.top, 4)
-                        }
+                        .padding(14)
                     }
-                    .padding(14)
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
         }
         .task(id: "\(controller.session?.sessionId ?? "")|\(controller.session?.commentTargetId ?? "")") {
+            searchText = ""
             guard controller.session != nil,
                   controller.comments.isEmpty,
                   controller.commentsHasMore,
@@ -1361,6 +1335,126 @@ internal struct PlayerCommentsPanel: View {
                 return
             }
             await controller.loadComments(reset: false)
+        }
+    }
+
+    private func commentCard(_ item: Comment) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if !item.avatar.isEmpty {
+                CoverAsyncImage(
+                    urlString: item.avatar,
+                    source: source,
+                    loader: imageLoader,
+                    contentMode: .fill
+                )
+                .frame(width: 32, height: 32)
+                .clipShape(Circle())
+            } else {
+                Circle()
+                    .fill(DuoTheme.surfaceElevated)
+                    .frame(width: 32, height: 32)
+                    .overlay(
+                        Text(String(item.author.prefix(1)))
+                            .font(.caption.bold())
+                            .foregroundStyle(DuoTheme.textSecondary)
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(item.author.isEmpty ? "匿名用户" : item.author)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    Spacer()
+                    if !item.timeText.isEmpty {
+                        Text(item.timeText)
+                            .font(.caption2)
+                            .foregroundStyle(DuoTheme.textTertiary)
+                    }
+                }
+
+                Text(item.text)
+                    .font(.subheadline)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 14) {
+                    if item.likeCount > 0 {
+                        Label(DuoFormatters.count(item.likeCount), systemImage: "hand.thumbsup")
+                            .font(.caption2)
+                            .foregroundStyle(DuoTheme.textTertiary)
+                    }
+                    if !item.location.isEmpty {
+                        Text(item.location).font(.caption2).foregroundStyle(DuoTheme.textTertiary)
+                    }
+                }
+                replies(for: item)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(DuoTheme.surfaceElevated.opacity(0.75))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(DuoTheme.stroke, lineWidth: 1)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func replies(for item: Comment) -> some View {
+        let thread = controller.replyThreads[item.id]
+        let replies = thread?.items ?? item.replies
+        let searching = !query.isEmpty
+        let count = max(item.replyCount, Int64(replies.count))
+        if count > 0 && !searching {
+            if !replies.isEmpty || controller.canFetchReplies(for: item) {
+                Button {
+                    Task { await controller.toggleReplies(for: item) }
+                } label: {
+                    Label(thread?.expanded == true ? "收起回复" : "展开 \(count) 条回复",
+                          systemImage: thread?.expanded == true ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(accent)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("\(count) 条回复").font(.caption2).foregroundStyle(DuoTheme.textTertiary)
+            }
+        }
+        if thread?.expanded == true || searching {
+            ForEach(replies.filter { $0.matches(query) }) { reply in
+                let recipient = reply.replyTo.isEmpty ? "" : " 回复 " + reply.replyTo
+                VStack(alignment: .leading, spacing: 3) {
+                    Text((reply.author.isEmpty ? "匿名用户" : reply.author) + recipient)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DuoTheme.textSecondary)
+                    Text(reply.text)
+                        .font(.footnote)
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 10)
+                .padding(.vertical, 4)
+                .overlay(alignment: .leading) { Rectangle().fill(DuoTheme.stroke).frame(width: 2) }
+            }
+            if let thread, !searching {
+                if thread.isLoading {
+                    ProgressView().controlSize(.small)
+                } else if thread.hasMore {
+                    Button(thread.failed ? "加载失败，重试" : "加载更多回复") {
+                        Task { await controller.loadMoreReplies(for: item) }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(accent)
+                    .padding(.vertical, 5)
+                } else if thread.items.isEmpty {
+                    Text("暂无可见回复").font(.caption).foregroundStyle(DuoTheme.textSecondary)
+                }
+            }
         }
     }
 }

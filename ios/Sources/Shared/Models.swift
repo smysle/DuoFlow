@@ -30,13 +30,14 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     public static let tiktok = CoreMode("tiktok")
     public static let live = CoreMode("live")
     public static let fanqie = CoreMode("fanqie")
+    public static let weread = CoreMode("weread")
     public static let ximalaya = CoreMode("ximalaya")
     public static let radio = CoreMode("radio")
     public static let dongpian = CoreMode("dongpian")
 
     public static let allBuiltins: [CoreMode] = [
         .tvbox, .bili, .hongguo, .renren, .youtube,
-        .douyin, .tiktok, .live, .fanqie, .ximalaya, .dongpian,
+        .douyin, .tiktok, .live, .fanqie, .ximalaya, .weread, .dongpian,
     ]
 
     public var fallbackLabel: String {
@@ -50,6 +51,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
         case "tiktok": return "TikTok"
         case "live": return "聚合直播"
         case "fanqie": return "番茄小说"
+        case "weread": return "微信读书"
         case "ximalaya": return "喜马拉雅"
         case "radio": return "网络电台"
         case "dongpian": return "懂片帝"
@@ -75,7 +77,7 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     }
 
     public var isReaderMode: Bool {
-        id == "fanqie"
+        self == .fanqie || self == .weread
     }
 
     public var isBuiltinMode: Bool {
@@ -1055,13 +1057,20 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
     public var timeText: String
     public var likeCount: Int64
     public var replyCount: Int64
+    public var replyTo: String = ""
+    public var location: String = ""
+    public var replies: [Comment] = []
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || [text, author, replyTo].contains { $0.localizedCaseInsensitiveContains(query) }
+    }
 
     public init(id: String, author: String = "", avatar: String = "", text: String = "", timeText: String = "", likeCount: Int64 = 0, replyCount: Int64 = 0) {
         self.id = id; self.author = author; self.avatar = avatar; self.text = text
         self.timeText = timeText; self.likeCount = likeCount; self.replyCount = replyCount
     }
 
-    enum CodingKeys: String, CodingKey { case id, author, avatar, text, timeText, likeCount, replyCount }
+    enum CodingKeys: String, CodingKey { case id, author, avatar, text, timeText, likeCount, replyCount, replyTo, location, replies }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
@@ -1071,6 +1080,9 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
         timeText = try c.decodeIfPresent(String.self, forKey: .timeText) ?? ""
         likeCount = try c.decodeIfPresent(Int64.self, forKey: .likeCount) ?? 0
         replyCount = try c.decodeIfPresent(Int64.self, forKey: .replyCount) ?? 0
+        replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo) ?? ""
+        location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""
+        replies = try c.decodeIfPresent([Comment].self, forKey: .replies) ?? []
     }
 }
 
@@ -1994,7 +2006,7 @@ public enum DuoPlaybackLimits {
     public static let danmakuOpacity: ClosedRange<Double> = 0.2...1.0
     public static let danmakuArea: ClosedRange<Double> = 0.2...1.0
     public static let subtitleSize: ClosedRange<Double> = 0.7...1.8
-    public static let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    public static let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
 
     public static func normalizeDefaultSpeed(_ value: Double) -> Double {
         playbackSpeeds.first(where: { abs($0 - value) < 0.001 }) ?? 1.0
@@ -2068,7 +2080,14 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     public var proxyUrl: String
     public var tvboxUseProxy: Bool
     public var skipLive: Bool
-    public var hideDouyinPicks: Bool
+    public var hiddenDouyinChannels: [String]
+    public var hideDouyinPicks: Bool {
+        get { hiddenDouyinChannels.contains("picks") }
+        set {
+            if newValue && !hideDouyinPicks { hiddenDouyinChannels.append("picks") }
+            if !newValue { hiddenDouyinChannels.removeAll { $0 == "picks" } }
+        }
+    }
     public var autoNext: Bool
     public var danmaku: Bool
     public var danmakuDensity: Double
@@ -2119,7 +2138,8 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     ) {
         self.theme = theme; self.oledBlack = oledBlack; self.shortVideoScale = shortVideoScale
         self.proxyUrl = proxyUrl; self.tvboxUseProxy = tvboxUseProxy
-        self.skipLive = skipLive; self.hideDouyinPicks = hideDouyinPicks
+        self.skipLive = skipLive
+        self.hiddenDouyinChannels = hideDouyinPicks ? ["picks"] : []
         self.autoNext = autoNext; self.danmaku = danmaku
         self.danmakuDensity = danmakuDensity; self.danmakuSize = danmakuSize
         self.danmakuOpacity = danmakuOpacity; self.danmakuArea = danmakuArea
@@ -2133,7 +2153,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hideDouyinPicks, autoNext, danmaku
+        case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hiddenDouyinChannels, autoNext, danmaku
         case danmakuDensity, danmakuSize, danmakuOpacity, danmakuArea, danmakuBlock
         case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro, loudnessNorm, defaultSpeed
         case tiktokRegion, defaultMode, preferredQuality, hiddenModes, newModesDisabled, knownModes
@@ -2147,7 +2167,14 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         proxyUrl = try c.decodeIfPresent(String.self, forKey: .proxyUrl) ?? ""
         tvboxUseProxy = try c.decodeIfPresent(Bool.self, forKey: .tvboxUseProxy) ?? false
         skipLive = try c.decodeIfPresent(Bool.self, forKey: .skipLive) ?? false
-        hideDouyinPicks = try c.decodeIfPresent(Bool.self, forKey: .hideDouyinPicks) ?? false
+        if let channels = try c.decodeIfPresent([String].self, forKey: .hiddenDouyinChannels) {
+            hiddenDouyinChannels = channels
+        } else {
+            enum LegacyKey: String, CodingKey { case hideDouyinPicks }
+            let legacy = try decoder.container(keyedBy: LegacyKey.self)
+            let hidden = try legacy.decodeIfPresent(Bool.self, forKey: .hideDouyinPicks) ?? false
+            hiddenDouyinChannels = hidden ? ["picks"] : []
+        }
         autoNext = try c.decodeIfPresent(Bool.self, forKey: .autoNext) ?? true
         danmaku = try c.decodeIfPresent(Bool.self, forKey: .danmaku) ?? true
         danmakuDensity = try c.decodeIfPresent(Double.self, forKey: .danmakuDensity) ?? 1.0
@@ -2587,6 +2614,7 @@ public enum CoreEvent: Equatable, Sendable {
     case remoteKey(key: String)
     case companionHandoff(CompanionHandoffPayload)
     case companionStatus(paired: Bool, online: Bool, peerName: String)
+    case downloadUpdated(jobId: String, title: String, status: String)
     case authUpdated(mode: CoreMode, signedIn: Bool, account: String)
     case toast(message: String, level: String = "info")
     case unknown(type: String)
@@ -2633,6 +2661,10 @@ public enum CoreEvent: Equatable, Sendable {
             let online = (p["online"] == .bool(true))
             let peerName = p["peerName"]?.stringValue ?? ""
             return .companionStatus(paired: paired, online: online, peerName: peerName)
+        case "download.updated":
+            guard let jobId = p["jobId"]?.stringValue, !jobId.isEmpty,
+                  let status = p["status"]?.stringValue else { return .unknown(type: raw.type) }
+            return .downloadUpdated(jobId: jobId, title: p["title"]?.stringValue ?? "", status: status)
         case "auth.updated":
             let mode = CoreMode(p["mode"]?.stringValue ?? "")
             let signedIn = (p["signedIn"] == .bool(true))

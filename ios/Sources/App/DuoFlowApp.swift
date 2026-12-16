@@ -713,7 +713,7 @@ private struct RootContentView: View {
                 postureStore: store.postureStore,
                 oledBlack: store.settings.oledBlack,
                 onOpenTOC: {
-                    store.feedCache.invalidate(mode: .fanqie)
+                    store.feedCache.invalidate(mode: book.source)
                     store.openTOCFromReader(book: book)
                 },
                 onOpenLogin: { mode in
@@ -724,7 +724,7 @@ private struct RootContentView: View {
                 },
                 onToast: { store.showToast($0) },
                 onClose: {
-                    store.feedCache.invalidate(mode: .fanqie)
+                    store.feedCache.invalidate(mode: book.source)
                     store.closeStage()
                 },
                 defaultOrientation: store.preferredOrientation

@@ -111,6 +111,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage
     func detail(card: MediaCard) async throws -> Detail
     func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage
+    func commentReplies(mode: CoreMode, id: String, replyId: String, cursor: String) async throws -> CommentPage
 
     // Search
     func search(query: String, mode: CoreMode?, cursor: String) async throws -> SearchResponse
@@ -140,8 +141,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func liveGroups() async throws -> [LiveGroup]
 
     // Fanqie Reader
-    func readChapter(bookId: String, itemId: String) async throws -> ReadChapter
-    func saveReadProgress(_ progress: ReadProgress) async throws
+    func readChapter(mode: CoreMode, bookId: String, itemId: String) async throws -> ReadChapter
+    func saveReadProgress(_ progress: ReadProgress, mode: CoreMode) async throws
 
     // Hongguo Cloud Sync & Reservations
     func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws

@@ -54,6 +54,7 @@ public enum DuoTheme {
         case "dongpian": return "#6366F1"
         case "live": return "#10B981"
         case "fanqie": return "#FA541C"
+        case "weread": return "#38BDF8"
         case "ximalaya": return "#F86442"
         case "radio": return "#0EA5E9"
         default: return "#FE2C55"

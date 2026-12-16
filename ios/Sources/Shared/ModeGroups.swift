@@ -40,7 +40,7 @@ public enum ModeGroup: String, CaseIterable, Identifiable, Sendable {
         case .videoCommunity: return [.bili, .youtube]
         case .vodDrama: return [.renren, .tvbox, .dongpian]
         case .liveHub: return [.live]
-        case .readListen: return [.fanqie, .ximalaya]
+        case .readListen: return [.fanqie, .ximalaya, .weread]
         }
     }
 
@@ -103,6 +103,7 @@ public enum ModeGroup: String, CaseIterable, Identifiable, Sendable {
         case "dongpian": return "movieclapper.fill"
         case "live": return "antenna.radiowaves.left.and.right"
         case "fanqie": return "book.fill"
+        case "weread": return "books.vertical.fill"
         case "ximalaya": return "headphones"
         case "radio": return "radio.fill"
         default: return "puzzlepiece.extension.fill"

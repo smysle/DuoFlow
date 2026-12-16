@@ -99,7 +99,7 @@ public final class PlaybackMiniBarState: ObservableObject {
 /// shared across all iPhone Duo postures (Folded / Unfolded / Tabletop) so geometry changes never reset playback.
 @MainActor
 public final class PlaybackController: ObservableObject {
-    public static let availableVideoSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    public static let availableVideoSpeeds = DuoPlaybackLimits.playbackSpeeds.map(Float.init)
     public static let availableAudioSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
     private static let progressReportIntervalSec: Double = 15.0
     private static let maxCommentsCount: Int = 500
@@ -141,6 +141,17 @@ public final class PlaybackController: ObservableObject {
     @Published public var subtitleCues: [SubtitleCue] = []
     @Published public var selectedSubtitleTrack: SubtitleTrack?
     @Published public private(set) var subtitleErrorMessage: String?
+    struct ReplyThread {
+        var items: [Comment]
+        var nextCursor = ""
+        var hasMore = true
+        var requestID: UUID?
+        var isLoading: Bool { requestID != nil }
+        var failed = false
+        var expanded = false
+    }
+
+    @Published private(set) var replyThreads: [String: ReplyThread] = [:]
     @Published public var comments: [Comment] = []
     @Published public var commentsHasMore: Bool = false
     @Published public var isLoadingComments: Bool = false
@@ -540,14 +551,6 @@ public final class PlaybackController: ObservableObject {
         Float(DuoPlaybackLimits.normalizeDefaultSpeed(settings.defaultSpeed))
     }
 
-    private var isCurrentSessionAudioOnly: Bool {
-        isAudioBackgroundActive
-            || (currentCard?.isRadioCard == true)
-            || (currentCard?.source.isAudioMode(modeInfos: modeInfos) == true)
-            || (session?.source.isAudioMode(modeInfos: modeInfos) == true)
-            || (currentCard?.isAudioFile == true)
-    }
-
     private var isLiveSession: Bool {
         session?.isLive ?? currentCard?.isLive ?? false
     }
@@ -561,8 +564,7 @@ public final class PlaybackController: ObservableObject {
                 isBoosted2x = false
             }
         } else if let manual = manualSpeedOverride {
-            let maxRate: Float = isCurrentSessionAudioOnly ? 3.0 : 2.0
-            let clamped = min(max(manual, 0.5), maxRate)
+            let clamped = min(max(manual, 0.5), 3.0)
             if abs(clamped - manual) > 0.001 {
                 manualSpeedOverride = clamped
             }
@@ -802,6 +804,7 @@ public final class PlaybackController: ObservableObject {
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
         subtitleAutoSelectAttemptedSessionId = nil
+        replyThreads = [:]
         comments = []
         commentsCursor = ""
         commentsHasMore = true
@@ -1059,6 +1062,7 @@ public final class PlaybackController: ObservableObject {
         selectedSubtitleTrack = nil
         subtitleErrorMessage = nil
         subtitleAutoSelectAttemptedSessionId = nil
+        replyThreads = [:]
         comments = []
         commentsCursor = ""
         commentsHasMore = false
@@ -1248,8 +1252,7 @@ public final class PlaybackController: ObservableObject {
 
     public func setRate(_ rate: Float) {
         guard !isLiveSession, rate.isFinite else { return }
-        let maxRate: Float = isCurrentSessionAudioOnly ? 3.0 : 2.0
-        let clamped = min(max(rate, 0.5), maxRate)
+        let clamped = min(max(rate, 0.5), 3.0)
         manualSpeedOverride = clamped
         playbackRate = clamped
         applyEffectiveRate(startPlaying: false)
@@ -1420,6 +1423,64 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
+    func commentMatches(_ comment: Comment, query: String) -> Bool {
+        if comment.matches(query) { return true }
+        let replies = replyThreads[comment.id]?.items ?? comment.replies
+        return replies.contains { $0.matches(query) }
+    }
+
+    func canFetchReplies(for comment: Comment) -> Bool {
+        guard let source = session?.source, !comment.id.isEmpty else { return false }
+        return [CoreMode.douyin, .bili, .hongguo, .renren, .youtube].contains(source)
+    }
+
+    func toggleReplies(for comment: Comment) async {
+        guard comments.contains(where: { $0.id == comment.id }) else { return }
+        var thread = replyThreads[comment.id] ?? ReplyThread(
+            items: comment.replies,
+            hasMore: canFetchReplies(for: comment) && comment.replyCount > Int64(comment.replies.count)
+        )
+        thread.expanded.toggle()
+        replyThreads[comment.id] = thread
+        if thread.expanded && thread.items.isEmpty {
+            await loadMoreReplies(for: comment)
+        }
+    }
+
+    func loadMoreReplies(for comment: Comment) async {
+        guard let current = session, var thread = replyThreads[comment.id],
+              thread.hasMore, !thread.isLoading else { return }
+        let generation = playGeneration
+        let cursor = thread.nextCursor
+        let requestID = UUID()
+        thread.requestID = requestID
+        thread.failed = false
+        replyThreads[comment.id] = thread
+        let result: CommentPage?
+        do {
+            result = try await client.commentReplies(
+                mode: current.source, id: current.commentTargetId, replyId: comment.id, cursor: cursor
+            )
+        } catch {
+            result = nil
+        }
+        guard generation == playGeneration, session?.sessionId == current.sessionId,
+              session?.commentTargetId == current.commentTargetId,
+              var updated = replyThreads[comment.id], updated.requestID == requestID else { return }
+        updated.requestID = nil
+        if let page = result {
+            var ids = Set(updated.items.map(\.id))
+            let remaining = max(0, Self.maxCommentsCount - updated.items.count)
+            updated.items += page.items.filter { ids.insert($0.id).inserted }.prefix(remaining)
+            updated.nextCursor = page.nextCursor
+            updated.hasMore = page.hasMore && !page.nextCursor.isEmpty && page.nextCursor != cursor
+                && updated.items.count < Self.maxCommentsCount
+        } else {
+            updated.failed = true
+        }
+        replyThreads[comment.id] = updated
+    }
+
     public func loadComments(reset: Bool = false) async {
         guard let currentSession = session else { return }
         if !reset {
@@ -1432,6 +1493,7 @@ public final class PlaybackController: ObservableObject {
         } else {
             commentsTask?.cancel()
             commentsTask = nil
+            replyThreads = [:]
             comments = []
             commentsCursor = ""
             commentsHasMore = true
@@ -1465,8 +1527,8 @@ public final class PlaybackController: ObservableObject {
                 else {
                     return
                 }
-                let existingIds = Set(self.comments.map(\.id))
-                let fresh = page.items.filter { !existingIds.contains($0.id) }
+                var existingIds = Set(self.comments.map(\.id))
+                let fresh = page.items.filter { existingIds.insert($0.id).inserted }
                 let remaining = max(0, Self.maxCommentsCount - self.comments.count)
                 if remaining > 0 {
                     self.comments.append(contentsOf: fresh.prefix(remaining))

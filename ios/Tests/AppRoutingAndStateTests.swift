@@ -157,6 +157,11 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     private var _asyncPlayHandler: (@Sendable (PlayRequest) async throws -> PlaySession)?
     private var _feedHandler: (@Sendable (CoreMode, String, String, [String: String]) throws -> FeedPage)?
     private var _asyncFeedHandler: (@Sendable (CoreMode, String, String, [String: String]) async throws -> FeedPage)?
+    private var _replyHandler: (@Sendable (CoreMode, String, String, String) throws -> CommentPage)?
+    var replyHandler: (@Sendable (CoreMode, String, String, String) throws -> CommentPage)? {
+        get { stateLock.withLock { _replyHandler } }
+        set { stateLock.withLock { _replyHandler = newValue } }
+    }
     private var _commentsHandler: (@Sendable (CoreMode, String, String) throws -> CommentPage)?
     private var _interactHandler: (@Sendable (InteractRequest) throws -> PlayActions)?
     private var _asyncInteractHandler: (@Sendable (InteractRequest) async throws -> PlayActions)?
@@ -231,6 +236,10 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         return FeedPage()
     }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
+    func commentReplies(mode: CoreMode, id: String, replyId: String, cursor: String) async throws -> CommentPage {
+        let handler = stateLock.withLock { _replyHandler }
+        return try handler?(mode, id, replyId, cursor) ?? CommentPage()
+    }
     func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage {
         let handler = stateLock.withLock { _commentsHandler }
         if let handler {
@@ -286,8 +295,8 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func activateTVBoxSource(id: String) async throws {}
     func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
     func liveGroups() async throws -> [LiveGroup] { [] }
-    func readChapter(bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
-    func saveReadProgress(_ progress: ReadProgress) async throws {}
+    func readChapter(mode: CoreMode, bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
+    func saveReadProgress(_ progress: ReadProgress, mode: CoreMode) async throws {}
     func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws {}
     func syncHongguo() async throws {}
     func authStatus() async throws -> AuthStatus { AuthStatus() }
@@ -591,6 +600,12 @@ final class AppRoutingAndStateTests: XCTestCase {
         // Fanqie novel -> .detail
         let novel = MediaCard(source: .fanqie, id: "book-720001", title: "四季")
         XCTAssertEqual(AppStore.resolveCardDestination(novel, queue: [novel], modeInfos: []), .detail(novel))
+
+        let book = MediaCard(source: .weread, id: "wx-1", title: "四季")
+        let infos = [ModeInfo(id: .weread, group: "read_listen")]
+        XCTAssertTrue(book.source.isReaderMode)
+        XCTAssertFalse(book.source.isAudioMode(modeInfos: infos))
+        XCTAssertEqual(AppStore.resolveCardDestination(book, queue: [book], modeInfos: infos), .detail(book))
 
         // Live room -> .longPlayer with nil startAtSec
         let liveRoom = MediaCard(source: .live, id: "room-888", title: "游戏直播", isLive: true)
@@ -3744,6 +3759,65 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertNil(controller.splitAudioPlayer)
         XCTAssertFalse(controller.player.isMuted)
         XCTAssertEqual(controller.player.volume, 1.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testRepliesMergePreviewPagesSearchAndClearOnReset() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+        let client = StubCoreClient(session: PlaySession(
+            sessionId: "s-comments", source: .douyin, id: "mix:7001",
+            streamUrl: listener.url("comments.mp4"), streamType: "progressive",
+            routes: [RouteRef(id: "collection", name: "合集", active: true)],
+            episodes: [Episode(index: 0, id: "aweme-101", title: "第一集"),
+                       Episode(index: 1, id: "aweme-102", title: "第二集")],
+            currentEpisodeIndex: 0
+        ))
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        await controller.play(
+            card: MediaCard(source: .douyin, id: "mix:7001", title: "合集"),
+            request: PlayRequest(source: .douyin, id: "mix:7001", routeId: "collection"),
+            settings: CoreSettings(defaultSpeed: 2.5), autoPlay: false
+        )
+        XCTAssertEqual(controller.playbackRate, 2.5)
+        controller.setRate(3)
+        XCTAssertEqual(controller.playbackRate, 3)
+        let preview = Comment(id: "r1", author: "Bob", text: "预览")
+        client.commentsHandler = { _, _, _ in
+            var parent = Comment(id: "c1", author: "Alice", text: "第一条", replyCount: 3)
+            parent.replies = [preview]
+            return CommentPage(items: [parent, parent])
+        }
+        await controller.loadComments(reset: true)
+        let parent = try XCTUnwrap(controller.comments.first)
+        XCTAssertEqual(controller.comments.count, 1)
+        XCTAssertTrue(controller.commentMatches(parent, query: "bob"))
+        XCTAssertFalse(controller.commentMatches(parent, query: "更多"))
+        await controller.toggleReplies(for: parent)
+        XCTAssertEqual(controller.replyThreads["c1"]?.items, [preview])
+        client.replyHandler = { _, _, _, _ in throw URLError(.timedOut) }
+        await controller.loadMoreReplies(for: parent)
+        XCTAssertEqual(controller.replyThreads["c1"]?.failed, true)
+
+        let requests = RecordedValuesBox<String>()
+        client.replyHandler = { mode, target, reply, cursor in
+            requests.append([mode.id, target, reply, cursor].joined(separator: "/"))
+            let next = Comment(id: cursor.isEmpty ? "r2" : "r3", text: "更多回复")
+            return CommentPage(items: [preview, next, next], nextCursor: "page2", hasMore: true)
+        }
+        await controller.loadMoreReplies(for: parent)
+        await controller.loadMoreReplies(for: parent)
+        await controller.loadMoreReplies(for: parent)
+        XCTAssertEqual(requests.all, ["douyin/aweme-101/c1/", "douyin/aweme-101/c1/page2"])
+        XCTAssertEqual(controller.replyThreads["c1"]?.items.map(\.id), ["r1", "r2", "r3"])
+        XCTAssertEqual(controller.replyThreads["c1"]?.hasMore, false)
+        await controller.toggleReplies(for: parent)
+        XCTAssertEqual(controller.replyThreads["c1"]?.expanded, false)
+        XCTAssertTrue(controller.commentMatches(parent, query: "更多"))
+        await controller.loadComments(reset: true)
+        XCTAssertTrue(controller.replyThreads.isEmpty)
+        XCTAssertFalse(controller.commentMatches(parent, query: "更多"))
     }
 
     @MainActor

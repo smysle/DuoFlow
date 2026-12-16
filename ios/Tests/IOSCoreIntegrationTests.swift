@@ -5,7 +5,8 @@ final class IOSCoreIntegrationTests: XCTestCase {
     func testEmbeddedGoCoreStartsServesAPIsAndSuspendsResumes() async throws {
         let suiteName = "com.smysle.duoflow.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        let tempRoot = FileManager.default.temporaryDirectory
+        let support = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let tempRoot = support
             .appendingPathComponent("duoflow-ios-test-\(UUID().uuidString)", isDirectory: true)
         let dataDir = tempRoot.appendingPathComponent("data", isDirectory: true)
         let cacheDir = tempRoot.appendingPathComponent("cache", isDirectory: true)
@@ -42,6 +43,15 @@ final class IOSCoreIntegrationTests: XCTestCase {
         let settings = try await client.settings()
         XCTAssertFalse(settings.theme.isEmpty)
         XCTAssertGreaterThan(settings.danmakuOpacity, 0)
+
+        var edited = settings
+        edited.hideDouyinPicks = true
+        edited.defaultSpeed = 2.5
+        let saved = try await client.saveSettings(edited)
+        XCTAssertTrue(saved.hideDouyinPicks)
+        XCTAssertEqual(saved.defaultSpeed, 2.5)
+        let restored = try await client.saveSettings(settings)
+        XCTAssertEqual(restored.hideDouyinPicks, settings.hideDouyinPicks)
 
         // Auth status returns mode entries and keeps omitted needsLogin as nil.
         let auth = try await client.authStatus()

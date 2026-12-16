@@ -15,6 +15,30 @@ final class ContractDecodingTests: XCTestCase {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    func testPicksTogglePreservesOtherHiddenChannels() throws {
+        var settings = try JSONDecoder().decode(CoreSettings.self, from: Data(#"{"hiddenDouyinChannels":["live","picks"]}"#.utf8))
+        settings.hideDouyinPicks = false
+        XCTAssertEqual(settings.hiddenDouyinChannels, ["live"])
+        settings.hideDouyinPicks = true
+        settings.hideDouyinPicks = true
+        XCTAssertEqual(settings.hiddenDouyinChannels, ["live", "picks"])
+    }
+
+    func testReaderAndReplyRequestsUseTheSelectedSource() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderAndReplyProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let api = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "test"), session: session)
+        for mode in [CoreMode.fanqie, .weread] {
+            let chapter = try await api.readChapter(mode: mode, bookId: "bk", itemId: "123")
+            XCTAssertEqual(chapter.title, mode.id)
+            try await api.saveReadProgress(ReadProgress(bookId: "bk", itemId: "123", paragraph: 5), mode: mode)
+        }
+        let page = try await api.commentReplies(mode: .bili, id: "BV1", replyId: "thread", cursor: "2")
+        XCTAssertEqual(page.items.first?.text, "已回复")
+    }
+
     func testContractFixturesDecodeCleanly() throws {
         let fixtures = try loadFixtures()
 
@@ -59,7 +83,12 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(detail.routes.isEmpty)
 
         let comments = try decodeFixture(CommentPage.self, key: "commentPage", from: fixtures)
-        XCTAssertFalse(comments.items.isEmpty)
+        let comment = try XCTUnwrap(comments.items.first)
+        XCTAssertEqual(comment.location, "广东")
+        XCTAssertEqual(comment.replies.first?.replyTo, "观众")
+        XCTAssertEqual(comment.replies.first?.text, "谢谢")
+        let event = try JSONSerialization.data(withJSONObject: XCTUnwrap(fixtures["eventDownloadUpdated"]))
+        XCTAssertEqual(CoreEvent.parse(event), .downloadUpdated(jobId: "dl-2", title: "短视频", status: "downloading"))
 
         _ = try decodeFixture(PlayRequest.self, key: "playRequest", from: fixtures)
         let session = try decodeFixture(PlaySession.self, key: "playSession", from: fixtures)
@@ -92,20 +121,20 @@ final class ContractDecodingTests: XCTestCase {
         // Expanded tvboxSources contract: sites, disks, lives (with fromSub), engineUrl, filterAds.
         let tvSources = try decodeFixture(TvboxSources.self, key: "tvboxSources", from: fixtures)
         XCTAssertEqual(tvSources.activeSubId, "sub-1")
-        XCTAssertEqual(tvSources.engineUrl, "http://192.168.1.10:43220/engine")
+        XCTAssertEqual(tvSources.engineUrl, "http://192.168.1.10:43221")
         XCTAssertTrue(tvSources.filterAds)
         XCTAssertEqual(tvSources.skippedType3, ["爬虫站"])
         XCTAssertEqual(tvSources.subscriptions.count, 1)
         XCTAssertEqual(tvSources.sites.count, 1)
-        XCTAssertEqual(tvSources.sites[0].key, "site-1")
-        XCTAssertEqual(tvSources.sites[0].name, "主片库")
-        XCTAssertEqual(tvSources.sites[0].type, "CMS")
+        XCTAssertEqual(tvSources.sites[0].key, "csp_Douban")
+        XCTAssertEqual(tvSources.sites[0].name, "豆瓣")
+        XCTAssertEqual(tvSources.sites[0].type, "3")
         XCTAssertTrue(tvSources.sites[0].searchable)
         XCTAssertTrue(tvSources.sites[0].active)
         XCTAssertEqual(tvSources.disks.count, 1)
         XCTAssertEqual(tvSources.disks[0].kind, "webdav")
         XCTAssertEqual(tvSources.disks[0].username, "admin")
-        XCTAssertEqual(tvSources.disks[0].rootPath, "/")
+        XCTAssertEqual(tvSources.disks[0].rootPath, "/影视")
         XCTAssertEqual(tvSources.lives.count, 1)
         XCTAssertEqual(tvSources.lives[0].id, "live-1")
         XCTAssertTrue(tvSources.lives[0].fromSub)
@@ -129,7 +158,7 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertTrue(settings.hideDouyinPicks)
         XCTAssertEqual(settings.shortVideoScale, .fitCenter)
         XCTAssertTrue(settings.loudnessNorm)
-        XCTAssertEqual(settings.defaultSpeed, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(settings.defaultSpeed, 2.5, accuracy: 0.0001)
         XCTAssertTrue(settings.hiddenModes.contains(.tiktok))
         XCTAssertEqual(settings.danmakuBlock, ["剧透"])
 
@@ -394,7 +423,8 @@ final class ContractDecodingTests: XCTestCase {
         }
         XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(0), 1.0, accuracy: 0.0001)
         XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(-1), 1.0, accuracy: 0.0001)
-        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(3.0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(3.0), 3.0, accuracy: 0.0001)
+        XCTAssertEqual(DuoPlaybackLimits.normalizeDefaultSpeed(3.5), 1.0, accuracy: 0.0001)
 
         // 0.3.7 unknown VideoScaleMode string falls back safely to .fitCenter.
         let unknownScaleSettings = try decoder.decode(
@@ -513,7 +543,8 @@ final class ContractDecodingTests: XCTestCase {
         let settingsData = try encoder.encode(originalSettings)
         let rawSettings = try XCTUnwrap(JSONSerialization.jsonObject(with: settingsData) as? [String: Any])
         XCTAssertEqual(rawSettings["tvboxUseProxy"] as? Bool, true)
-        XCTAssertEqual(rawSettings["hideDouyinPicks"] as? Bool, true)
+        XCTAssertEqual(rawSettings["hiddenDouyinChannels"] as? [String], ["picks"])
+        XCTAssertNil(rawSettings["hideDouyinPicks"])
         XCTAssertEqual(rawSettings["shortVideoScale"] as? String, "fit_top")
         XCTAssertEqual(rawSettings["loudnessNorm"] as? Bool, false)
         XCTAssertEqual(rawSettings["defaultSpeed"] as? Double, 1.5)
@@ -1128,4 +1159,36 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(MediaCard(source: .douyin, id: "dyn:1", title: "动态").isDouyinDislikeEligible)
         XCTAssertFalse(MediaCard(source: .douyin, id: "dy-radio", extra: ["contentKind": .string("radio")]).isDouyinDislikeEligible)
     }
+}
+
+private final class ReaderAndReplyProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let result: String
+        switch (request.httpMethod, url.path) {
+        case ("GET", "/api/v1/fanqie/chapter"), ("GET", "/api/v1/weread/chapter"):
+            XCTAssertEqual(query, [URLQueryItem(name: "book", value: "bk"), URLQueryItem(name: "item", value: "123")])
+            let mode = url.deletingLastPathComponent().lastPathComponent
+            result = #"{"bookId":"bk","itemId":"123","title":"\#(mode)"}"#
+        case ("POST", "/api/v1/fanqie/progress"), ("POST", "/api/v1/weread/progress"):
+            result = #"{"ok":true}"#
+        case ("GET", "/api/v1/modes/bili/comments"):
+            XCTAssertEqual(query, [URLQueryItem(name: "id", value: "BV1"), URLQueryItem(name: "replyId", value: "thread"),
+                                   URLQueryItem(name: "cursor", value: "2")])
+            result = #"{"items":[{"id":"reply","text":"已回复"}]}"#
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(result.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -254,6 +254,14 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         )
     }
 
+    public func commentReplies(mode: CoreMode, id: String, replyId: String, cursor: String) async throws -> CommentPage {
+        try await requestJSON(
+            method: "GET",
+            segments: ["modes", mode.id, "comments"],
+            queryItems: [("id", id), ("replyId", replyId), ("cursor", cursor)]
+        )
+    }
+
     // MARK: - Search
 
     public func search(query: String, mode: CoreMode?, cursor: String = "") async throws -> SearchResponse {
@@ -479,21 +487,29 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         return response.groups
     }
 
-    // MARK: - Fanqie Reader
+    // MARK: - 阅读器
 
-    public func readChapter(bookId: String, itemId: String = "") async throws -> ReadChapter {
-        try await requestJSON(
-            method: "GET",
-            segments: ["fanqie", "chapter"],
-            queryItems: [
-                ("book", bookId),
-                ("item", itemId),
-            ]
-        )
+    public func readChapter(mode: CoreMode = .fanqie, bookId: String, itemId: String = "") async throws -> ReadChapter {
+        let query = [("book", bookId), ("item", itemId)]
+        switch mode {
+        case .weread:
+            return try await requestJSON(method: "GET", segments: ["weread", "chapter"], queryItems: query)
+        case .fanqie:
+            return try await requestJSON(method: "GET", segments: ["fanqie", "chapter"], queryItems: query)
+        default:
+            throw URLError(.unsupportedURL)
+        }
     }
 
-    public func saveReadProgress(_ progress: ReadProgress) async throws {
-        try await requestVoid(method: "POST", segments: ["fanqie", "progress"], body: progress)
+    public func saveReadProgress(_ progress: ReadProgress, mode: CoreMode = .fanqie) async throws {
+        switch mode {
+        case .weread:
+            try await requestVoid(method: "POST", segments: ["weread", "progress"], body: progress)
+        case .fanqie:
+            try await requestVoid(method: "POST", segments: ["fanqie", "progress"], body: progress)
+        default:
+            throw URLError(.unsupportedURL)
+        }
     }
 
     // MARK: - Hongguo Cloud Sync & Reservations

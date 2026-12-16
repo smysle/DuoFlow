@@ -929,7 +929,7 @@ public struct ReaderView: View {
     }
 
     private var accentColor: Color {
-        DuoTheme.accentColor(for: .fanqie)
+        DuoTheme.accentColor(for: book.source)
     }
 
     private var pagesReadyForCurrentChapter: Bool {
@@ -1794,7 +1794,7 @@ public struct ReaderView: View {
             HStack(spacing: 10) {
                 if let onOpenLogin {
                     Button("前往登录") {
-                        onOpenLogin(.fanqie)
+                        onOpenLogin(book.source)
                     }
                     .buttonStyle(paperPillStyle(active: true))
                 }
@@ -2187,7 +2187,7 @@ public struct ReaderView: View {
                 onRetry: {
                     Task { await loadChapter(itemId: retryItemId, atEnd: retryAtEnd) }
                 },
-                onOpenLogin: onOpenLogin.map { cb in { cb(.fanqie) } },
+                onOpenLogin: onOpenLogin.map { cb in { cb(book.source) } },
                 onOpenSettings: onOpenSettings
             )
             Button("返回") {
@@ -2219,7 +2219,7 @@ public struct ReaderView: View {
                     onRetry: {
                         Task { await loadChapter(itemId: retryItemId, atEnd: retryAtEnd) }
                     },
-                    onOpenLogin: onOpenLogin.map { cb in { cb(.fanqie) } },
+                    onOpenLogin: onOpenLogin.map { cb in { cb(book.source) } },
                     onOpenSettings: onOpenSettings
                 )
                 Button("继续阅读当前章") {
@@ -2794,7 +2794,7 @@ public struct ReaderView: View {
         error = nil
 
         do {
-            let fetched = try await client.readChapter(bookId: book.id, itemId: itemId)
+            let fetched = try await client.readChapter(mode: book.source, bookId: book.id, itemId: itemId)
             guard gen == loadGeneration, !Task.isCancelled else { return }
             await applyLoadedChapter(fetched, atEnd: atEnd, generation: gen)
         } catch is CancellationError {
@@ -2865,7 +2865,7 @@ public struct ReaderView: View {
                 }
             }
             guard !Task.isCancelled else { return }
-            if let nextChapter = try? await client.readChapter(bookId: bookId, itemId: nextId),
+            if let nextChapter = try? await client.readChapter(mode: book.source, bookId: bookId, itemId: nextId),
                !Task.isCancelled,
                pGen == prefetchGeneration,
                generation == loadGeneration
@@ -2914,7 +2914,7 @@ public struct ReaderView: View {
                 }
             }
             do {
-                let fetched = try await client.readChapter(bookId: bookId, itemId: targetId)
+                let fetched = try await client.readChapter(mode: book.source, bookId: bookId, itemId: targetId)
                 guard !Task.isCancelled, appendGen == scrollAppendGeneration, gen == loadGeneration else { return }
                 if !scrollChapters.contains(where: { $0.itemId == fetched.itemId }) {
                     scrollChapters.append(fetched)
@@ -2940,7 +2940,7 @@ public struct ReaderView: View {
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
-            _ = try? await client.saveReadProgress(progress)
+            _ = try? await client.saveReadProgress(progress, mode: book.source)
         }
     }
 
@@ -2953,7 +2953,7 @@ public struct ReaderView: View {
             itemId: ch.itemId,
             paragraph: currentParagraph
         )
-        _ = try? await client.saveReadProgress(progress)
+        _ = try? await client.saveReadProgress(progress, mode: book.source)
     }
 
     private func flushSaveProgressDetached() {
@@ -2967,7 +2967,7 @@ public struct ReaderView: View {
         )
         let apiClient = client
         Task {
-            _ = try? await apiClient.saveReadProgress(progress)
+            _ = try? await apiClient.saveReadProgress(progress, mode: book.source)
         }
     }
 
