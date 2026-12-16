@@ -1416,6 +1416,7 @@ public struct ProgressReport: Codable, Equatable, Sendable {
     public var source: CoreMode
     public var id: String
     public var episodeIndex: Int
+    public var episodeId: String?
     public var ref: Int64
     public var positionSec: Int
     public var durationSec: Int
@@ -1425,16 +1426,17 @@ public struct ProgressReport: Codable, Equatable, Sendable {
 
     public init(
         sessionId: String, source: CoreMode, id: String, episodeIndex: Int,
-        ref: Int64, positionSec: Int, durationSec: Int, finished: Bool,
+        episodeId: String? = nil, ref: Int64, positionSec: Int, durationSec: Int, finished: Bool,
         flush: Bool = false, card: MediaCard
     ) {
         self.sessionId = sessionId; self.source = source; self.id = id
+        self.episodeId = episodeId
         self.episodeIndex = episodeIndex; self.ref = ref; self.positionSec = positionSec
         self.durationSec = durationSec; self.finished = finished; self.flush = flush; self.card = card
     }
 
     enum CodingKeys: String, CodingKey {
-        case sessionId, source, id, episodeIndex, ref, positionSec, durationSec, finished, flush, card
+        case sessionId, source, id, episodeIndex, episodeId, ref, positionSec, durationSec, finished, flush, card
     }
 
     public init(from decoder: Decoder) throws {
@@ -1443,6 +1445,7 @@ public struct ProgressReport: Codable, Equatable, Sendable {
         source = try c.decode(CoreMode.self, forKey: .source)
         id = try c.decode(String.self, forKey: .id)
         episodeIndex = try c.decodeIfPresent(Int.self, forKey: .episodeIndex) ?? 0
+        episodeId = try c.decodeIfPresent(String.self, forKey: .episodeId)
         ref = try c.decodeIfPresent(Int64.self, forKey: .ref) ?? 0
         positionSec = try c.decodeIfPresent(Int.self, forKey: .positionSec) ?? 0
         durationSec = try c.decodeIfPresent(Int.self, forKey: .durationSec) ?? 0

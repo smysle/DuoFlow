@@ -1455,10 +1455,10 @@ internal struct PlayerCommentsPanel: View {
                     Image(systemName: "bubble.left.and.bubble.right")
                         .font(.title2)
                         .foregroundStyle(DuoTheme.textTertiary)
-                    Text("暂无评论")
+                    Text(controller.commentPageFailed ? "评论加载失败" : "暂无评论")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textSecondary)
-                    Button("刷新评论") {
+                    Button(controller.commentPageFailed ? "重新加载" : "刷新评论") {
                         Task { await controller.loadComments(reset: true) }
                     }
                     .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
@@ -1490,11 +1490,13 @@ internal struct PlayerCommentsPanel: View {
                                         if controller.isLoadingComments {
                                             ProgressView().tint(.white)
                                         }
-                                        Text(controller.isLoadingComments ? "加载中…" : "加载更多评论")
+                                        Text(controller.isLoadingComments ? "加载中…" :
+                                             (controller.commentPageFailed ? "加载失败，点此重试" : "加载更多评论"))
                                     }
                                     .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                                .disabled(controller.isLoadingComments)
                                 .padding(.top, 4)
                             }
                         }

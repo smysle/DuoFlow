@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 import MediaPlayer
@@ -282,7 +283,8 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func closePlay(sessionId: String) async throws {
         recordClosedSession(sessionId)
     }
-    func reportProgress(_ report: ProgressReport) async throws {}
+    let progressReports = RecordedValuesBox<ProgressReport>()
+    func reportProgress(_ report: ProgressReport) async throws { progressReports.append(report) }
     func interact(_ request: InteractRequest) async throws -> PlayActions {
         let (asyncHandler, syncHandler) = stateLock.withLock { (_asyncInteractHandler, _interactHandler) }
         if let asyncHandler {
@@ -3838,11 +3840,16 @@ final class AppRoutingAndStateTests: XCTestCase {
         let episodes = (0..<111).map { Episode(index: $0, id: "ep-\($0)", title: "第 \($0 + 1) 集") }
         let grid = PlayerEpisodeGrid(episodes: episodes, currentEpisodeIndex: 41, accent: DuoTheme.accent, numbered: true) { _ in }
         try await capturePanel(ScrollView { grid.padding() }.background(DuoTheme.surface), title: "分组选集")
-        client.commentsHandler = { mode, _, _ in
+        client.commentsHandler = { mode, _, cursor in
+            if !cursor.isEmpty { throw URLError(.timedOut) }
             var main = Comment(id: "root", author: "小帆", text: "第三分钟那段镜头是怎么拍的？", timeText: "昨天", likeCount: 42, replyCount: 1)
             main.replies = [Comment(id: "reply", author: "岛屿", text: "片尾有拍摄花絮。")]
             var page = CommentPage(items: [main, Comment(id: "c2", author: "松林", text: "这一段配乐也很好听。", likeCount: 8)])
-            page.total = 2
+            if mode == .bili {
+                page.hasMore = true
+                page.nextCursor = "next"
+            }
+            page.total = mode == .bili ? 3 : 2
             page.canPost = mode == .bili
             return page
         }
@@ -3856,6 +3863,12 @@ final class AppRoutingAndStateTests: XCTestCase {
             if source == .bili { controller.replyRecipient = .init(parent: root.id, child: nil, name: root.author) }
             try await capturePanel(PlayerCommentsPanel(controller: controller, imageLoader: loader, source: source)
                 .padding(.vertical).background(DuoTheme.surface), title: source.fallbackLabel + "评论")
+            if source == .bili {
+                await controller.loadComments()
+                XCTAssertTrue(controller.commentPageFailed)
+                try await capturePanel(PlayerCommentsPanel(controller: controller, imageLoader: loader, source: source)
+                    .padding(.vertical).background(DuoTheme.surface), title: "评论翻页重试", height: 720)
+            }
         }
         client.downloadFixtures = try JSONDecoder().decode([DownloadItem].self, from: Data("""
         [
@@ -5728,5 +5741,141 @@ final class AppRoutingAndStateTests: XCTestCase {
         XCTAssertTrue(AppDestination.longPlayer(card: card, initialRequest: req, queue: [], startAtSec: nil).ownsChromePreferences)
         XCTAssertTrue(AppDestination.audioPlayer(card: card, initialRequest: req, startAtSec: nil).ownsChromePreferences)
         XCTAssertTrue(AppDestination.reader(book: card, initialItemId: "ch1").ownsChromePreferences)
+    }
+}
+
+extension AppRoutingAndStateTests {
+    @MainActor
+    private func checkPendingPlayback(disconnect: Bool, resume: Bool) async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+        let url = listener.url("pending.mp4")
+        let client = StubCoreClient()
+        let gate = AsyncGate()
+        client.asyncPlayHandler = { _ in
+            await gate.markEnteredAndWait()
+            return PlaySession(sessionId: "pending", source: .douyin, id: "x", streamUrl: url)
+        }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        let request = Task { @MainActor in
+            await controller.play(card: MediaCard(source: .douyin, id: "x"),
+                                  request: PlayRequest(source: .douyin, id: "x"), settings: CoreSettings())
+        }
+        await gate.waitForEntry()
+        XCTAssertTrue(controller.isLoading && controller.showsPauseControl)
+        if disconnect {
+            NotificationCenter.default.post(
+                name: AVAudioSession.routeChangeNotification, object: nil,
+                userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue]
+            )
+            for _ in 0..<100 where controller.showsPauseControl {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        } else {
+            controller.togglePlayPause()
+        }
+        XCTAssertFalse(controller.showsPauseControl)
+        if resume { controller.togglePlayPause() }
+        gate.open()
+        await request.value
+        XCTAssertEqual(controller.session?.id, "x")
+        XCTAssertEqual(controller.showsPauseControl, resume)
+        XCTAssertEqual(controller.player.rate, resume ? 1 : 0)
+        XCTAssertEqual(client.playCallCount, 1)
+    }
+
+    @MainActor
+    func testDeviceDisconnectWhileResolvingPlayback() async throws {
+        try await checkPendingPlayback(disconnect: true, resume: false)
+    }
+
+    @MainActor
+    func testPauseAndResumeWhileResolvingPlayback() async throws {
+        try await checkPendingPlayback(disconnect: false, resume: false)
+        try await checkPendingPlayback(disconnect: false, resume: true)
+    }
+
+    @MainActor
+    func testRetryCommentsAfterPageTimeout() async {
+        let client = StubCoreClient(session: PlaySession(source: .bili, id: "BV1"))
+        client.commentsHandler = { _, _, _ in
+            CommentPage(items: [Comment(id: "a")], nextCursor: "next", hasMore: true)
+        }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        controller.session = client.nextPlaySession
+        await controller.loadComments(reset: true)
+        client.commentsHandler = { _, _, _ in throw URLError(.timedOut) }
+        await controller.loadComments()
+        XCTAssertTrue(controller.commentPageFailed)
+        XCTAssertTrue(controller.commentsHasMore)
+        XCTAssertEqual(controller.comments.map(\.id), ["a"])
+        client.commentsHandler = { _, _, cursor in
+            XCTAssertEqual(cursor, "next")
+            return CommentPage(items: [Comment(id: "a"), Comment(id: "b")])
+        }
+        await controller.loadComments()
+        XCTAssertFalse(controller.commentPageFailed)
+        XCTAssertFalse(controller.commentsHasMore)
+        XCTAssertEqual(controller.comments.map(\.id), ["a", "b"])
+    }
+
+    @MainActor
+    func testHongguoProgressSendsCurrentEpisodeID() async throws {
+        let client = StubCoreClient()
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        controller.session = PlaySession(
+            sessionId: "hg", source: .hongguo, id: "843", durationSec: 90,
+            episodes: [Episode(index: 0, id: "one"), Episode(index: 1, id: "two")], currentEpisodeIndex: 1
+        )
+        controller.currentTimeSec = 43
+        await controller.pauseForBackgroundSuspend()?.value
+        let report = try XCTUnwrap(client.progressReports.last)
+        let data = try JSONEncoder().encode(report)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "红果进度请求"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertEqual(payload["episodeId"] as? String, "two")
+        XCTAssertEqual(report.positionSec, 43)
+        XCTAssertEqual(report.episodeIndex, 1)
+        XCTAssertTrue(report.flush)
+        XCTAssertEqual(report.card.totalEpisodes, 2)
+    }
+
+    @MainActor
+    func testHongguoCollectionSurvivesPreparedEpisode() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+        let url = listener.url("next.mp4")
+        let client = StubCoreClient()
+        client.playHandler = { req in
+            PlaySession(sessionId: req.id + req.episodeId, source: .hongguo, id: req.id,
+                        streamUrl: url, currentEpisodeIndex: req.episodeIndex,
+                        actions: PlayActions(canCollect: true, collected: req.episodeIndex == 2))
+        }
+        client.interactHandler = { request in
+            PlayActions(canCollect: true, collected: request.on)
+        }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        func play(_ req: PlayRequest) async {
+            await controller.play(card: MediaCard(source: .hongguo, id: req.id),
+                                  request: req, settings: CoreSettings(), autoPlay: false)
+        }
+        await play(PlayRequest(source: .hongguo, id: "series"))
+        for index in 1...2 {
+            let next = PlayRequest(source: .hongguo, id: "series", episodeIndex: index, episodeId: "e\(index)")
+            controller.prepareNext(next)
+            try await Task.sleep(for: .milliseconds(580))
+            await controller.toggleInteraction(.collect)
+            await play(next)
+            XCTAssertEqual(controller.session?.actions.collected, index == 1)
+            XCTAssertEqual(client.playCallCount, index + 1)
+        }
+        await controller.toggleInteraction(.collect)
+        await play(PlayRequest(source: .hongguo, id: "other"))
+        XCTAssertEqual(controller.session?.actions.collected, false)
     }
 }

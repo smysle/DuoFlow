@@ -172,12 +172,14 @@ public final class PlaybackController: ObservableObject {
         let replies: [String: ReplyThread]
         let cursor: String
         let hasMore: Bool
+        let failed: Bool
         let total: Int64
     }
     private var otherDiscussion: Discussion?
     private var discussionGeneration = UUID()
     @Published public var commentsHasMore: Bool = false
     @Published public var isLoadingComments: Bool = false
+    @Published private(set) var commentPageFailed = false
     @Published public var transientToast: String?
 
     // Supplemental stage state.
@@ -230,7 +232,7 @@ public final class PlaybackController: ObservableObject {
 
     /// True when transport UI should render a Pause icon (actively playing OR buffering with play intent).
     public var showsPauseControl: Bool {
-        isPlaying || (shouldAutoPlayWhenReady && (isBuffering || pendingSeekSec != nil))
+        isPlaying || (shouldAutoPlayWhenReady && (isLoading || isBuffering || pendingSeekSec != nil))
     }
 
     /// True when iOS Automatic Inline PiP can start on backgrounding, eliminating the Auto-PiP suspend race.
@@ -338,6 +340,8 @@ public final class PlaybackController: ObservableObject {
     private var warmRequest: PlayRequest?
     private var warmSession: PlaySession?
     private var warmPlayer: AVPlayer?
+    // 只在同一部短剧连续播放时保留已确认的追剧操作，避免预热快照覆盖它。
+    private var hongguoCollectionOverride: Bool?
     @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
     private var isRestoringFromPiP: Bool = false
 
@@ -893,6 +897,9 @@ public final class PlaybackController: ObservableObject {
 
         session = nil
         resetDiscussion()
+        if request.source != .hongguo || lastRequest?.source != .hongguo || lastRequest?.id != request.id {
+            hongguoCollectionOverride = nil
+        }
         currentCard = card
         lastRequest = request
         currentSettings = settings
@@ -967,7 +974,6 @@ public final class PlaybackController: ObservableObject {
                 request: request,
                 settings: settings,
                 startAtSec: startAtSec,
-                autoPlay: autoPlay,
                 generation: generation,
                 isFailoverAttempt: !resetRetryCount,
                 preparedItem: prepared == nil ? nil : player.currentItem
@@ -978,7 +984,7 @@ public final class PlaybackController: ObservableObject {
                     request: nextFallbackReq,
                     settings: settings,
                     startAtSec: nil,
-                    autoPlay: autoPlay,
+                    autoPlay: shouldAutoPlayWhenReady,
                     resetRetryCount: false
                 )
             }
@@ -998,7 +1004,7 @@ public final class PlaybackController: ObservableObject {
                     request: nextFallbackReq,
                     settings: settings,
                     startAtSec: nil,
-                    autoPlay: autoPlay,
+                    autoPlay: shouldAutoPlayWhenReady,
                     resetRetryCount: false
                 )
                 return
@@ -1145,6 +1151,7 @@ public final class PlaybackController: ObservableObject {
         resetDiscussion()
         currentCard = nil
         lastRequest = nil
+        hongguoCollectionOverride = nil
         syncPlaybackRate(isLive: false)
         applyAudioVolume()
         setMiniBarSession(isAudioActive: false, card: nil, request: nil)
@@ -1220,6 +1227,14 @@ public final class PlaybackController: ObservableObject {
     }
 
     public func togglePlayPause() {
+        // 解析期间没有可暂停的播放项，仍须保留最后一次操作。
+        wasPlayingBeforeInterruption = false
+        if isLoading && session == nil {
+            shouldAutoPlayWhenReady.toggle()
+            isBuffering = shouldAutoPlayWhenReady
+            updateNowPlayingInfo()
+            return
+        }
         let wantsToPause = isPlaying
             || player.timeControlStatus == .playing
             || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -1542,7 +1557,13 @@ public final class PlaybackController: ObservableObject {
 
         do {
             let updated = try await client.interact(request)
-            if session?.sessionId == currentSession.sessionId {
+            if currentSession.source == .hongguo, action == .collect,
+               lastRequest?.source == .hongguo, lastRequest?.id == currentSession.id {
+                hongguoCollectionOverride = updated.collected
+                if session?.source == .hongguo, session?.id == currentSession.id {
+                    session?.actions.collected = updated.collected
+                }
+            } else if session?.sessionId == currentSession.sessionId {
                 session?.actions = updated
             }
             onDidInteract?(currentSession.source, action, resolvedAuthorId, updated.followed)
@@ -1565,6 +1586,7 @@ public final class PlaybackController: ObservableObject {
     private func resetDiscussion() {
         episodeDiscussion = false
         otherDiscussion = nil
+        commentPageFailed = false
         discussionGeneration = UUID()
         pendingLikes = []
         submittingComment = false
@@ -1585,7 +1607,7 @@ public final class PlaybackController: ObservableObject {
                 var thread = value
                 thread.requestID = nil
                 return thread
-            }, cursor: commentsCursor, hasMore: commentsHasMore, total: commentTotal
+            }, cursor: commentsCursor, hasMore: commentsHasMore, failed: commentPageFailed, total: commentTotal
         )
         episodeDiscussion = episode
         isLoadingComments = false
@@ -1593,6 +1615,7 @@ public final class PlaybackController: ObservableObject {
         replyThreads = saved?.replies ?? [:]
         commentsCursor = saved?.cursor ?? ""
         commentsHasMore = saved?.hasMore ?? true
+        commentPageFailed = saved?.failed ?? false
         commentTotal = saved?.total ?? 0
         if saved == nil { await loadComments(reset: true) }
     }
@@ -1751,6 +1774,7 @@ public final class PlaybackController: ObservableObject {
         commentsRequestID &+= 1
         let requestID = commentsRequestID
         isLoadingComments = true
+        commentPageFailed = false
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1792,7 +1816,8 @@ public final class PlaybackController: ObservableObject {
                 else {
                     return
                 }
-                self.commentsHasMore = false
+                // 网络失败不代表已经到达末页，保留当前游标及之前的评论。
+                self.commentPageFailed = true
             }
         }
         commentsTask = task
@@ -2150,7 +2175,6 @@ public final class PlaybackController: ObservableObject {
         request: PlayRequest,
         settings: CoreSettings,
         startAtSec: Double?,
-        autoPlay: Bool,
         generation: UInt64,
         isFailoverAttempt: Bool,
         preparedItem: AVPlayerItem?
@@ -2192,7 +2216,11 @@ public final class PlaybackController: ObservableObject {
         if let leaked = activeCoreSessionIdBox.set(resolved.sessionId), leaked != resolved.sessionId {
             closeCoreSession(leaked)
         }
-        session = resolved
+        var incoming = resolved
+        if resolved.source == .hongguo, resolved.id == request.id, let hongguoCollectionOverride {
+            incoming.actions.collected = hongguoCollectionOverride
+        }
+        session = incoming
         episodeDiscussion = resolved.hongguoEpisode != nil
         durationSec = Double(max(0, resolved.durationSec))
 
@@ -2253,7 +2281,9 @@ public final class PlaybackController: ObservableObject {
             setMiniBarSession(isAudioActive: true, card: card, request: request)
         }
 
-        configureAudioSession(isAudioMode: isAudioMode)
+        if shouldAutoPlayWhenReady {
+            configureAudioSession(isAudioMode: isAudioMode)
+        }
 
         var startSec: Double = 0
         if !resolved.isLive {
@@ -2268,7 +2298,6 @@ public final class PlaybackController: ObservableObject {
             for: resolved,
             streamURL: streamURL,
             startSec: startSec,
-            autoPlay: autoPlay,
             generation: generation,
             preparedItem: preparedItem
         )
@@ -2311,7 +2340,6 @@ public final class PlaybackController: ObservableObject {
         for resolved: PlaySession,
         streamURL: URL,
         startSec: Double,
-        autoPlay: Bool,
         generation: UInt64,
         preparedItem: AVPlayerItem? = nil
     ) {
@@ -2329,7 +2357,7 @@ public final class PlaybackController: ObservableObject {
 
         currentTimeSec = startSec
         pendingSeekSec = startSec > 0 ? startSec : nil
-        shouldAutoPlayWhenReady = autoPlay
+        // 请求在途时用户可能已暂停或断开耳机，不能恢复发起请求时的意图。
         hasRenderedFirstFrame = false
         endedFired = false
 
@@ -2349,14 +2377,14 @@ public final class PlaybackController: ObservableObject {
         audioPlayer?.defaultRate = rate
         // When `pendingSeekSec` is set, defer playback start until `.readyToPlay` completes the seek
         // so the stream does not flash 0:00 before jumping to the resume point.
-        if autoPlay && pendingSeekSec == nil {
+        if shouldAutoPlayWhenReady && pendingSeekSec == nil {
             player.play()
             if player.rate > 0 && abs(player.rate - rate) > 0.001 {
                 player.rate = rate
             }
             isPlaying = (player.timeControlStatus == .playing)
             isBuffering = (player.timeControlStatus != .playing)
-        } else if !autoPlay {
+        } else if !shouldAutoPlayWhenReady {
             player.pause()
             audioPlayer?.pause()
             isPlaying = false
@@ -2787,6 +2815,7 @@ public final class PlaybackController: ObservableObject {
                 let wasActive = self.isPlaying
                     || self.player.timeControlStatus != .paused
                     || (self.audioPlayer?.timeControlStatus ?? .paused) != .paused
+                self.wasPlayingBeforeInterruption = false
                 self.shouldAutoPlayWhenReady = false
                 if self.retryTask != nil {
                     self.needsReloadOnResume = true
@@ -3438,7 +3467,6 @@ public final class PlaybackController: ObservableObject {
                             for: currentSession,
                             streamURL: streamURL,
                             startSec: resumeSec ?? 0,
-                            autoPlay: targetAutoPlay,
                             generation: generation
                         )
                     } else {
@@ -3697,6 +3725,7 @@ public final class PlaybackController: ObservableObject {
             source: currentSession.source,
             id: currentSession.id,
             episodeIndex: epIndex,
+            episodeId: currentSession.hongguoEpisode?.id,
             ref: epRef,
             positionSec: pos,
             durationSec: dur,
