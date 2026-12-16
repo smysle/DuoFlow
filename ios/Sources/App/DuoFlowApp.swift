@@ -730,6 +730,7 @@ private struct RootContentView: View {
                     store.feedCache.invalidate(mode: book.source)
                     store.closeStage()
                 },
+                onNarrationActivity: { store.narrationActivityChanged($0) },
                 defaultOrientation: store.preferredOrientation
             )
             .id("reader-\(store.destinationTransitionID)-\(book.id)")

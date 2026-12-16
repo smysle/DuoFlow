@@ -47,6 +47,19 @@ final class ContractDecodingTests: XCTestCase {
         }
     }
 
+    func testNarrationEndpoints() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderAndReplyProtocol.self]
+        let client = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:8123", token: "test"),
+                                session: URLSession(configuration: config))
+        let tones = try await client.fanqieAudioTones(book: "bk")
+        XCTAssertEqual(tones.defaultToneId, 80)
+        let chapter = try await client.fanqieAudioPlay(book: "bk", item: "i1", tone: 80)
+        XCTAssertEqual(chapter.sessionId, "s1")
+        let stream = try await client.fanqieAudioStream(CoreFanqieAudioStreamRequest(bookId: "bk", itemId: "i1", toneId: 80))
+        XCTAssertEqual(stream.segments.first?.paraIndex, 5)
+    }
+
     func testCommunityEndpoints() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ReaderAndReplyProtocol.self]
@@ -1208,6 +1221,14 @@ private final class ReaderAndReplyProtocol: URLProtocol, @unchecked Sendable {
         let result: String
         let job = #"{"jobId":"dl-1","source":"hongguo","title":"剧集","subtitle":"","author":"","status":"completed","fileUrl":"http://127.0.0.1:8123/api/v1/downloads/dl-1/file","error":"","bytesDone":8,"bytesTotal":8,"progress":1}"#
         switch (request.httpMethod, url.path) {
+        case ("GET", "/api/v1/fanqie/audio/tones"):
+            XCTAssertEqual(query.first?.value, "bk")
+            result = #"{"defaultToneId":80}"#
+        case ("GET", "/api/v1/fanqie/audio/play"):
+            XCTAssertEqual(query.compactMap(\.value), ["bk", "i1", "80"])
+            result = #"{"sessionId":"s1"}"#
+        case ("POST", "/api/v1/fanqie/audio/stream"):
+            result = #"{"segments":[{"paraIndex":5,"hasParaIndex":true}]}"#
         case ("GET", "/api/v1/downloads"):
             result = #"{"items":[\#(job)]}"#
         case ("POST", "/api/v1/downloads"), ("POST", "/api/v1/downloads/dl-1/cancel"), ("POST", "/api/v1/downloads/dl-1/retry"):

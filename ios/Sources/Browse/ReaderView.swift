@@ -791,6 +791,11 @@ public struct ReaderView: View {
 
     @State private var preferences: ReaderPreferences
     @State private var useScrollModeInFolded: Bool
+    private let onNarrationActivity: (Bool) -> Void
+    @State private var continuingNarration = false
+    @StateObject private var narration: FanqieAudioPlayer
+    @State private var spokenItemID: String?
+    @State private var spokenIndex: Int?
     @State private var chapter: ReadChapter?
     @State private var prefetchedNext: ReadChapter?
     @State private var isPrefetchingNext: Bool = false
@@ -846,11 +851,16 @@ public struct ReaderView: View {
         onOpenSettings: (() -> Void)? = nil,
         onToast: ((String) -> Void)? = nil,
         onClose: @escaping () -> Void,
+        onNarrationActivity: @escaping (Bool) -> Void = { _ in },
         defaultOrientation: DuoOrientationPreference = .automatic
     ) {
         self.book = book
+        self.onNarrationActivity = onNarrationActivity
         self.initialItemId = initialItemId
         self.client = client
+        _narration = StateObject(wrappedValue: FanqieAudioPlayer(
+            backend: book.source == .fanqie ? client as? any FanqieAudioBackend : nil
+        ))
         _postureStore = ObservedObject(wrappedValue: postureStore)
         self.oledBlack = oledBlack
         self.onOpenTOC = onOpenTOC
@@ -1090,7 +1100,16 @@ public struct ReaderView: View {
         .task(id: "\(book.id)|\(initialItemId)") {
             await loadChapter(itemId: initialItemId, atEnd: false)
         }
+        .onChange(of: continuingNarration || (narration.isActive && !narration.isPaused)) { _, active in
+            onNarrationActivity(active)
+        }
+        .onChange(of: chapter?.itemId) { _, current in
+            if let spokenItemID, current != spokenItemID { stopNarration() }
+        }
         .onDisappear {
+            stopNarration()
+            continuingNarration = false
+            onNarrationActivity(false)
             prefetchTask?.cancel()
             prefetchTask = nil
             prefetchGeneration &+= 1
@@ -1548,6 +1567,7 @@ public struct ReaderView: View {
                                             .foregroundStyle(inkColor)
                                             .lineSpacing(preferences.lineSpacing)
                                             .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(spokenHighlight(item: ch.itemId, index: idx))
                                             .background(
                                                 GeometryReader { rowGeo in
                                                     let frame = rowGeo.frame(in: .named("readerScroll"))
@@ -1672,6 +1692,11 @@ public struct ReaderView: View {
                         proxy.scrollTo("p::\(chapter.itemId)::\(currentParagraph)", anchor: .top)
                     }
                 }
+                .onChange(of: spokenIndex) { _, index in
+                    if let index, let id = spokenItemID, id == self.chapter?.itemId {
+                        proxy.scrollTo("p::\(id)::\(index)", anchor: .top)
+                    }
+                }
                 .onChange(of: chapterAppliedGeneration) { _, _ in
                     scrollBox.progressRatio = 0
                     if let currentCh = self.chapter {
@@ -1733,13 +1758,14 @@ public struct ReaderView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 8)
 
-                    case .paragraph(_, _, let text, let indented):
+                    case .paragraph(let index, _, let text, let indented):
                         Text((indented ? "\u{3000}\u{3000}" : "") + text)
                             .font(.system(size: preferences.fontSize))
                             .foregroundStyle(inkColor)
                             .lineSpacing(preferences.lineSpacing)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(spokenHighlight(item: chapter.itemId, index: index))
 
                     case .chapterEnd(let hasNext):
                         if !suppressChapterEnd {
@@ -1858,6 +1884,107 @@ public struct ReaderView: View {
 
     // MARK: - Reader Menu Overlay
 
+    private func spokenHighlight(item: String, index: Int) -> Color {
+        spokenItemID == item && spokenIndex == index ? accentColor.opacity(0.22) : .clear
+    }
+
+    private func stopNarration() {
+        narration.onChapterFinished = nil
+        narration.onParagraphChanged = nil
+        narration.onNotice = nil
+        if spokenItemID != nil { narration.stop() }
+        spokenItemID = nil
+        spokenIndex = nil
+    }
+
+    private func startNarration(_ ch: ReadChapter, at index: Int) {
+        guard ch.itemId == chapter?.itemId, !ch.paragraphs.isEmpty, !isClosing else { return }
+        spokenItemID = ch.itemId
+        narration.onNotice = onToast
+        narration.onParagraphChanged = { index in
+            guard ch.itemId == chapter?.itemId, ch.paragraphs.indices.contains(index) else { return }
+            spokenIndex = index
+            currentParagraph = index
+            currentParagraphCharOffset = 0
+            if !isContinuousScrollActive, pagesChapterId == ch.itemId, !pages.isEmpty {
+                let page = BookSpreadPaginator.pageIndex(forParagraph: index, charOffset: 0, in: pages)
+                currentPageIndex = isSpreadMode ? (page / 2) * 2 : page
+            }
+            scheduleDebouncedSave()
+        }
+        narration.onChapterFinished = {
+            guard ch.itemId == chapter?.itemId else { return }
+            stopNarration()
+            guard !ch.nextId.isEmpty, ch.nextId != ch.itemId, !isClosing else { return }
+            continuingNarration = true
+            chapterTurnTask?.cancel()
+            chapterTurnTask = Task {
+                defer { continuingNarration = false }
+                await loadChapter(itemId: ch.nextId, atEnd: false)
+                guard !Task.isCancelled, let next = chapter, next.itemId == ch.nextId else { return }
+                startNarration(next, at: 0)
+            }
+        }
+        narration.start(bookId: book.id, itemId: ch.itemId, paragraphs: ch.paragraphs, fromParagraph: index)
+    }
+
+    private func narrationControls(_ ch: ReadChapter) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Button {
+                    if narration.isPaused { narration.resume() }
+                    else if narration.isActive { narration.pause(); return }
+                    else { startNarration(ch, at: currentParagraph) }
+                    showMenu = false
+                } label: {
+                    Label(narration.isLoading ? "加载中" : narration.isPaused ? "继续" : narration.isActive ? "暂停" : "朗读",
+                          systemImage: narration.isPlaying ? "pause.fill" : "headphones")
+                }
+                .disabled(narration.isLoading || isLoading)
+                .buttonStyle(DuoPillButtonStyle(active: narration.isPlaying, accent: accentColor, compact: true))
+                if narration.isActive {
+                    Button { narration.stepParagraph(-1) } label: { Image(systemName: "backward.end.fill") }
+                        .accessibilityLabel("上一段")
+                    Button { narration.stepParagraph(1) } label: { Image(systemName: "forward.end.fill") }
+                        .accessibilityLabel("下一段")
+                    Button { stopNarration() } label: { Image(systemName: "stop.fill") }
+                        .accessibilityLabel("结束朗读")
+                }
+                Spacer(minLength: 0)
+                Menu {
+                    if book.source == .fanqie {
+                        Picker("语音来源", selection: Binding(get: { narration.provider }, set: narration.setProvider)) {
+                            Text("官方朗读").tag(FanqieTTSProvider.official)
+                            Text("系统离线语音").tag(FanqieTTSProvider.system)
+                        }
+                        Toggle("优先逐句合成", isOn: Binding(get: { narration.preferStreamTTS }, set: narration.setPreferStreamTTS))
+                        Menu("官方音色") {
+                            ForEach(narration.availableTones, id: \.id) { tone in
+                                Button { narration.selectTone(tone.id) } label: {
+                                    if tone.id == narration.toneId { Label(tone.displayLabel, systemImage: "checkmark") }
+                                    else { Text(tone.displayLabel) }
+                                }
+                            }
+                        }
+                    }
+                    Picker("语速", selection: Binding(get: { narration.speed }, set: narration.setSpeed)) {
+                        ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { rate in
+                            Text(FanqieAudioPlayer.formatSpeed(rate)).tag(rate)
+                        }
+                    }
+                } label: {
+                    Label(FanqieAudioPlayer.formatSpeed(narration.speed), systemImage: "waveform")
+                }.accessibilityLabel("音色与语速")
+            }
+            if narration.isActive {
+                Text(narration.bannerText).font(.caption).foregroundStyle(DuoTheme.textSecondary)
+            }
+        }
+        .task(id: book.id) {
+            if book.source == .fanqie { await narration.loadTones(bookId: book.id).value }
+        }
+    }
+
     private func readerMenuOverlay(viewportSize: CGSize) -> some View {
         let isShortViewport = viewportSize.height < 460
         let maxSheetHeight = max(160, min(viewportSize.height - 88, viewportSize.height * 0.68))
@@ -1952,6 +2079,9 @@ public struct ReaderView: View {
 
                 // Bottom Settings Sheet (bounded & scrollable on short landscape viewports)
                 let controlsCard = VStack(alignment: .leading, spacing: isShortViewport ? 10 : 16) {
+                    if let ch = chapter, !ch.paragraphs.isEmpty {
+                        narrationControls(ch)
+                    }
                     // Chapter Prev / Next
                     HStack(spacing: 12) {
                         Button {

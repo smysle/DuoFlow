@@ -254,6 +254,20 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         )
     }
 
+    func fanqieAudioTones(book: String) async throws -> CoreFanqieAudioTones {
+        try await requestJSON(method: "GET", segments: ["fanqie", "audio", "tones"], queryItems: [("book", book)])
+    }
+
+    func fanqieAudioPlay(book: String, item: String, tone: Int64) async throws -> CoreFanqieAudioPlay {
+        var items = [("book", book), ("item", item)]
+        if tone > 0 { items.append(("tone", String(tone))) }
+        return try await requestJSON(method: "GET", segments: ["fanqie", "audio", "play"], queryItems: items)
+    }
+
+    func fanqieAudioStream(_ request: CoreFanqieAudioStreamRequest) async throws -> CoreFanqieAudioStream {
+        try await requestJSON(method: "POST", segments: ["fanqie", "audio", "stream"], body: request)
+    }
+
     public func downloads() async throws -> [DownloadItem] {
         struct ListResponse: Decodable { let items: [DownloadItem] }
         let response: ListResponse = try await requestJSON(method: "GET", segments: ["downloads"])

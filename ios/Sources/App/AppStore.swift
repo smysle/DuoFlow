@@ -132,6 +132,13 @@ public final class AppStore: ObservableObject {
     private var lastConfirmedSettings: CoreSettings = CoreSettings()
     private var isCoreSuspended = false
     private var isInBackground = false
+    private var narrationActive = false
+
+    func narrationActivityChanged(_ active: Bool) {
+        guard narrationActive != active else { return }
+        narrationActive = active
+        if !active && isInBackground { suspendIfStillBackgrounded() }
+    }
     private let userDefaults: UserDefaults
     private var hasBootstrapped = false
     private let hasSavedLastMode: Bool
@@ -1498,7 +1505,7 @@ public final class AppStore: ObservableObject {
             endDeferredSuspendBgTask()
             return
         }
-        if playbackController?.hasActiveBackgroundKeepAlive == true {
+        if narrationActive || playbackController?.hasActiveBackgroundKeepAlive == true {
             endDeferredSuspendBgTask()
             return
         }
@@ -1511,7 +1518,7 @@ public final class AppStore: ObservableObject {
             isInBackground = true
             playbackController?.discardPrepared()
             guard bootState == .ready, !isCoreSuspended else { return }
-            if playbackController?.hasActiveBackgroundKeepAlive == true {
+            if narrationActive || playbackController?.hasActiveBackgroundKeepAlive == true {
                 return
             }
             if playbackController?.isAutoPiPEligible == true {
