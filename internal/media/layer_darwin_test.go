@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -74,6 +76,9 @@ func TestLayerReleasesPixelsAndNativeObjects(t *testing.T) {
 	}
 	if live.Seeking() || live.Position() < 200*time.Millisecond {
 		t.Fatal("seek without pixel output did not resume")
+	}
+	if sample := live.SampleFrame(); sample == nil || sample.Rect.Dx() != 160 || sample.Rect.Dy() != 90 {
+		t.Fatal("auto crop could not sample the playing native layer")
 	}
 	for _, paused := range []bool{false, true} {
 		if paused {

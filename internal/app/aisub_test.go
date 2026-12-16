@@ -254,6 +254,58 @@ func TestAISubPlayerMenuRedirectAndBilingualOverlay(t *testing.T) {
 	}
 }
 
+func TestAISubRecognitionProgressOnlyWhileBehind(t *testing.T) {
+	t.Parallel()
+	const recognizing = "AI 字幕识别中…"
+	const warning = "字幕翻译暂不可用，请检查翻译服务设置"
+	for _, tc := range []struct {
+		name     string
+		ahead    time.Duration
+		duration time.Duration
+		live     bool
+		clear    bool
+		hasCue   bool
+		detail   string
+		want     string
+	}{
+		{name: "recognition behind", ahead: 9 * time.Second, duration: time.Minute, want: recognizing},
+		{name: "unknown duration", ahead: 9 * time.Second, want: recognizing},
+		{name: "buffered dialogue pause", ahead: 20 * time.Second, duration: time.Minute},
+		{name: "small timing difference", ahead: 9500 * time.Millisecond, duration: time.Minute},
+		{name: "video ended", ahead: 9 * time.Second, duration: 10 * time.Second},
+		{name: "live delay", ahead: 9 * time.Second, live: true},
+		{name: "clear mode", ahead: 9 * time.Second, clear: true},
+		{name: "warning takes priority", ahead: 9 * time.Second, detail: warning, want: warning},
+		{name: "active cue takes priority", ahead: 9 * time.Second, hasCue: true, want: "Recognized words"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &fakeAISubEngine{
+				status: aisub.Status{Kind: aisub.StatusRunning, AheadTo: tc.ahead, Detail: tc.detail},
+				cue:    aisub.Cue{Start: 9 * time.Second, End: 11 * time.Second, Text: "Recognized words"},
+				hasCue: tc.hasCue,
+			}
+			a := &app{clear: tc.clear}
+			a.aiSub.cfg = aisub.Config{BaseURL: "http://localhost:8080/v1", Model: "whisper-1"}
+			a.aiSub.engine, a.aiSub.manualOn = eng, true
+			t.Cleanup(a.closeAISubSession)
+			src := aisub.StreamSource{Key: "progress-test", Duration: tc.duration, Live: tc.live}
+			tt := ui.NewTester(func(c *ui.Context) {
+				a.syncAndDrawAISubtitle(c, "progress", src, 10*time.Second, false, false, 0, 720)
+			}, 960, 720)
+			tt.Frame()
+			if got := tt.HasText(recognizing); got != (tc.want == recognizing) {
+				t.Fatalf("recognition progress visible=%v, want %v; texts=%q", got, tc.want == recognizing, tt.Texts())
+			}
+			if tc.want != "" && !tt.HasText(tc.want) {
+				t.Fatalf("missing %q; texts=%q", tc.want, tt.Texts())
+			}
+		})
+	}
+	if got := english(recognizing); got != "Recognizing AI subtitles…" {
+		t.Fatalf("missing recognition progress translation: %q", got)
+	}
+}
+
 func TestAISubWarningVisibleWithActiveCueAndVerticalOffset(t *testing.T) {
 	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")

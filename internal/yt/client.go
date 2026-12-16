@@ -60,6 +60,8 @@ type Client struct {
 	transCache      map[string]string
 	transCooldown   [3]time.Time
 	owners          map[string]owner // by author name, see FillOwners
+	accounts        []SavedAccount   // the logins kept, see accounts.go
+	activeID        string           // the saved account the session is
 
 	nowFn func() time.Time
 }
@@ -93,6 +95,7 @@ func New(cfg Config) *Client {
 		c.mediaHTTP = &http.Client{Transport: tr}
 	}
 	c.loadSavedSession()
+	c.loadSavedAccounts()
 	return c
 }
 
@@ -545,11 +548,33 @@ func playability(player map[string]any) string {
 	return asString(getPath(player, "playabilityStatus", "status"))
 }
 
+// wantsSignIn reports whether this playability status is YouTube's bot check:
+// LOGIN_REQUIRED outright, or the same challenge returned as UNPLAYABLE ("The
+// page needs to be reloaded." is what a bot-checked signed-in session gets),
+// which happens on flagged IPs even with valid credentials. Treating only
+// LOGIN_REQUIRED as a sign-in wall hides the verify button and skips the
+// web-cookies retry exactly when they would help.
+func wantsSignIn(player map[string]any) bool {
+	switch playability(player) {
+	case "LOGIN_REQUIRED":
+		return true
+	case "UNPLAYABLE":
+		reason := strings.ToLower(asString(getPath(player, "playabilityStatus", "reason")))
+		return strings.Contains(reason, "not a bot") ||
+			strings.Contains(reason, "not a robot") ||
+			strings.Contains(reason, "needs to be reloaded") ||
+			strings.Contains(reason, "机器人") ||
+			strings.Contains(reason, "重新加载") ||
+			strings.Contains(reason, "重新整理")
+	}
+	return false
+}
+
 // loadWatchPage gets the watch page as the anonymous visitor, and again
 // with the web sign-in when YouTube wants one and there is one.
 func (c *Client) loadWatchPage(ctx context.Context, path string) (watchPage, error) {
 	wp, err := c.readWatchPage(ctx, path, "")
-	if err != nil || playability(wp.player) != "LOGIN_REQUIRED" || c.cfg.WebCookies == nil {
+	if err != nil || !wantsSignIn(wp.player) || c.cfg.WebCookies == nil {
 		return wp, err
 	}
 	cookie := c.cfg.WebCookies()
@@ -591,7 +616,7 @@ func populateWatchFromPlayer(sess *WatchSession, playerResp map[string]any) {
 			reason = status
 		}
 		sess.PlayabilityErr = reason
-		sess.NeedSignIn = status == "LOGIN_REQUIRED"
+		sess.NeedSignIn = wantsSignIn(playerResp)
 	}
 
 	vd := asMap(playerResp["videoDetails"])
@@ -1111,7 +1136,29 @@ func (c *Client) AddToWatchLater(ctx context.Context, videoID string) error {
 	return err
 }
 
+// RemoveFromWatchLater takes videoID off 稍后观看 (#758).
+func (c *Client) RemoveFromWatchLater(ctx context.Context, videoID string) error {
+	if !c.HasSession() {
+		return ErrNeedLogin
+	}
+	_, err := c.postAuthInnerTube(ctx, "browse/edit_playlist", map[string]any{
+		"playlistId": "WL",
+		"actions": []map[string]any{
+			{"removedVideoId": videoID, "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID"},
+		},
+	})
+	return err
+}
+
+// Logout signs the active account out and forgets it; another saved
+// account, if any, takes its place.
 func (c *Client) Logout() error {
+	c.mu.RLock()
+	id := c.activeID
+	c.mu.RUnlock()
+	if id != "" {
+		return c.RemoveAccount(id)
+	}
 	c.mu.Lock()
 	c.replaceSessionLocked(persistedSession{})
 	c.mu.Unlock()

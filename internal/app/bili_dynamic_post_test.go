@@ -49,6 +49,103 @@ func (s *biliPostService) LikeCommentByType(_ context.Context, kind int, oid, rp
 	return nil
 }
 
+type articlePostService struct {
+	*biliPostService
+	ready  chan struct{}
+	failed atomic.Bool
+}
+
+func (s *articlePostService) PostBody(ctx context.Context, ref bili.PostRef) (bili.PostBody, error) {
+	if ref.OpusID != "81" {
+		s.failed.Store(true)
+		return bili.PostBody{}, fmt.Errorf("unavailable")
+	}
+	select {
+	case <-ctx.Done():
+		return bili.PostBody{}, ctx.Err()
+	case <-s.ready:
+	}
+	return bili.PostBody{Title: "原作全文", Images: []string{"https://i0.hdslb.com/1.jpg", "https://i0.hdslb.com/2.jpg"}, Blocks: []bili.PostBlock{
+		{Kind: "heading", Runs: []bili.PostRun{{Text: "第一节"}}},
+		{Kind: "image", Ratio: 4},
+		{Kind: "quote", Runs: []bili.PostRun{{Text: "图片之间的引用"}}},
+		{Kind: "image", Ratio: 4, ImageIndex: 1},
+		{Kind: "paragraph", Runs: []bili.PostRun{{Text: "全文结尾"}}},
+	}}, nil
+}
+
+func TestBiliDynamicArticleView(t *testing.T) {
+	img, err := solidPNG(color.RGBA{R: 37, G: 159, B: 173, A: 255})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &articlePostService{biliPostService: &biliPostService{stubBiliService: &stubBiliService{loggedIn: true, fetchImageFn: func(string) ([]byte, error) { return img, nil }}}, ready: make(chan struct{})}
+	a, tt, _ := newBiliTestApp(t, svc)
+	tt.SetSize(1120, 960)
+	a.switchMode(modeBili)
+	post := &bili.DynamicPost{ID: "80", Kind: "forward", ForwardText: "转发语", OrigAuthor: bili.Author{Name: "原作作者"}, OrigText: "短摘要", CommentType: 17, CommentOID: 80, BodyRef: bili.PostRef{OpusID: "81"}}
+	a.biliOpenDynamicPost(bili.Video{Dynamic: post, Owner: bili.Author{Name: "转发者"}})
+	waitUntil(t, a, tt, "preview and comments", func() bool { return tt.HasText("短摘要") && tt.HasText("文字评论 80") })
+	close(svc.ready)
+	waitUntil(t, a, tt, "article", func() bool { return tt.HasText("全文结尾") })
+	for _, text := range []string{"转发语", "原作作者", "原作全文", "第一节", "图片之间的引用", "文字评论 80"} {
+		if !tt.HasText(text) {
+			t.Fatalf("missing %s: %q", text, tt.Texts())
+		}
+	}
+	first, ok := tt.Access("查看原图 1")
+	second, ok2 := tt.Access("查看原图 2")
+	if tt.HasText("短摘要") || !ok || !ok2 || first.Bounds.H <= 0 || first.Bounds.Y+first.Bounds.H >= second.Bounds.Y {
+		t.Fatalf("article gallery: %v %v", first.Bounds, second.Bounds)
+	}
+	if err := tt.Click("查看原图 2"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.picViewer.open || a.picViewer.idx != 1 || len(a.picViewer.pics) != 2 || a.picViewer.pics[1].Origin != "https://i0.hdslb.com/2.jpg" {
+		t.Fatal("wrong inline photo")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	a.biliOpenDynamicPost(bili.Video{Dynamic: &bili.DynamicPost{ID: "82", Kind: "article", Text: "仍可阅读的摘要", BodyRef: bili.PostRef{OpusID: "82"}}})
+	waitUntil(t, a, tt, "failed detail keeps summary", func() bool { return svc.failed.Load() && tt.HasText("仍可阅读的摘要") })
+}
+
+func TestBiliDynamicLargePicture(t *testing.T) {
+	const original = "https://i0.hdslb.com/bfs/new_dyn/post.jpg"
+	large := pngBytes(3508, 5796)
+	fit, err := solidPNG(color.RGBA{R: 37, G: 159, B: 173, A: 255})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &biliPostService{stubBiliService: &stubBiliService{fetchImageFn: func(u string) ([]byte, error) {
+		switch u {
+		case original:
+			return large, nil
+		case original + "@3840w_3840h.jpg":
+			return fit, nil
+		}
+		return nil, fmt.Errorf("unexpected image %s", u)
+	}}}
+	a, tt, _ := newBiliTestApp(t, svc)
+	tt.SetSize(1120, 850)
+	a.switchMode(modeBili)
+	a.biliOpenDynamicPost(bili.Video{Dynamic: &bili.DynamicPost{ID: "31", Kind: "draw", Text: "分享图片", Pictures: []string{original}}})
+	tt.Frame()
+	waitUntil(t, a, tt, "large photo", func() bool {
+		pic, ok := tt.Access("查看原图 1")
+		pixel := tt.Image().RGBAAt(int(pic.Bounds.X+15), int(pic.Bounds.Y+15))
+		return ok && pixel.R < 70 && pixel.G > 130 && pixel.B > 140
+	})
+	if err := tt.Click("查看原图 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.picViewer.open || a.picViewer.pics[0].Origin != original {
+		t.Fatal("preview lost the original download URL")
+	}
+}
+
 func TestBiliDynamicPostView(t *testing.T) {
 	const body = "第一行完整正文\n第二行保留换行"
 	pics := []string{"https://i0.hdslb.com/a.jpg", "https://i0.hdslb.com/b.jpg"}

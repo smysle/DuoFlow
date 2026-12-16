@@ -176,13 +176,22 @@ func TestMyLivePipVolume(t *testing.T) {
 	a.switchMode(modeLive)
 	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "1001", "", "", "", "")
 	env.settle()
-	a.liveTogglePip(0)
+	a.volumeStepPct = 1
 	a.liveSetCellVolume(a.ml, 0, 0.5)
+	env.tt.Key(ui.Shift, ui.KeyMinus)
+	if v := a.ml.cells[0].volume; v != .49 {
+		t.Fatalf("volume down in grid = %g", v)
+	}
+	a.liveTogglePip(0)
 	pt := newPipTester(a, 480, 270)
 	pt.Move(240, 100)
 	pt.Frame()
 	if _, ok := pt.Find("倍速：1.0x"); ok {
 		t.Fatal("speed control on MyLive")
+	}
+	pt.Key(ui.Shift, ui.KeyEqual)
+	if v := a.ml.cells[0].volume; v != .5 || a.volume != 1 {
+		t.Fatalf("volume up in PiP: cell %g, main %g", v, a.volume)
 	}
 	pt.HoldModifiers(ui.Alt)
 	pt.Wheel(240, 100, 0, 40)
@@ -266,9 +275,10 @@ func TestPipWheelAndKeys(t *testing.T) {
 		t.Fatalf("Alt+wheel: index %d, volume %g", p.idx, a.volume)
 	}
 	a.setVolume(0.5, false)
+	a.volumeStepPct = 3
 	pt.Key(ui.Shift, ui.KeyEqual)
 	pt.Frame()
-	if a.volume < 0.55 {
+	if a.volume != .53 {
 		t.Fatalf("⇧= in 小窗 left the volume at %v", a.volume)
 	}
 }

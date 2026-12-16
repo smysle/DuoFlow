@@ -14,18 +14,27 @@ import (
 
 // Model an error event after a successful open. Seek makes ui.VideoPlayer
 // expose the failure through Err, just as mygo's Media Engine callback does.
-type rejectedVideo struct{ reenteringDecoder }
-
-func (*rejectedVideo) Seek(time.Duration) (time.Duration, error) {
-	return 0, errors.New("video: Media Foundation could not play the video (error 4, 0xc00d5212)")
+type rejectedVideo struct {
+	reenteringDecoder
+	hr string
 }
 
+func (v *rejectedVideo) Seek(time.Duration) (time.Duration, error) {
+	return 0, errors.New("video: Media Foundation could not play the video (error 4, " + v.hr + ")")
+}
+
+// 0xc00d5212: a codec Media Engine rejected. 0xc00d0035: a system proxy kept
+// it from the loopback proxy (#772).
 func TestWindowsSourceReaderLateRejection(t *testing.T) {
-	for _, action := range []string{"play", "cancel", "fail"} {
-		t.Run(action, func(t *testing.T) {
+	for _, tc := range []struct{ hr, action string }{
+		{"0xc00d5212", "play"}, {"0xc00d5212", "cancel"}, {"0xc00d5212", "fail"},
+		{"0xc00d0035", "play"},
+	} {
+		action := tc.action
+		t.Run(tc.hr+"/"+action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				isolatePlayback(t)
-				vp, err := ui.NewVideoPlayer(&rejectedVideo{})
+				vp, err := ui.NewVideoPlayer(&rejectedVideo{hr: tc.hr})
 				if err != nil {
 					t.Fatal(err)
 				}

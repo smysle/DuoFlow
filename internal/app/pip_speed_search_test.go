@@ -62,9 +62,15 @@ func TestSearchClear(t *testing.T) {
 				t.Fatal("clear button in empty search field")
 			}
 			click(t, tt, "搜索")
+			tt.Compose("meishi", 6)
+			tt.Key(0, ui.KeyEnter)
 			tt.Type("美食")
-			a.sugs, a.sugFor = []string{"美食做法家常菜"}, "美食"
+			// A repeated suggestion must not make the rows share input state.
+			a.sugs, a.sugFor = []string{"美食做法家常菜", "美食做法家常菜"}, "美食"
 			tt.Frame()
+			if caret, ok := tt.TextCaret(); !ok || caret.H <= 0 || a.query != "美食" || !tt.HasText("美食做法家常菜") {
+				t.Fatalf("IME commit: query=%q caret=%+v active=%v", a.query, caret, ok)
+			}
 			input, hasInput := tt.Find("搜索")
 			clear, hasClear := tt.Find("清空搜索")
 			goBtn, hasGo := tt.Find("搜索按钮")

@@ -78,19 +78,12 @@ func (s *HistoryStore) MergeCloudHistory(items []CloudProgress) int {
 			if p.Duration > 0 {
 				entry.Duration = p.Duration
 			}
-			entry.EpisodeID = p.EpisodeID
-			entry.EpisodeIndex = p.EpisodeIndex
-			entry.Position = p.Position
+			entry.MarkCloudProgress(p.EpisodeIndex, p.Position, p.Duration)
+			entry.SetEpisodeProgress(p.EpisodeID, p.EpisodeIndex, p.Position)
 			if !p.UpdatedAt.IsZero() {
 				entry.UpdatedAt = p.UpdatedAt
 			} else if entry.UpdatedAt.IsZero() {
 				entry.UpdatedAt = s.now()
-			}
-			if entry.Positions == nil {
-				entry.Positions = map[string]time.Duration{}
-			}
-			if p.EpisodeID != "" {
-				entry.Positions[p.EpisodeID] = p.Position
 			}
 			delete(s.hidden, id)
 			s.entries[id] = entry
@@ -127,10 +120,123 @@ type WatchEntry struct {
 	Position     time.Duration `json:"position,omitempty"`
 	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
 	Favorited    bool          `json:"favorited,omitempty"`
+	FavoritedAt  time.Time     `json:"favorited_at,omitzero"`
 	// Finished is set when EpisodeID, the series' last episode, played to
 	// its end; recording another episode clears it.
 	Finished  bool                     `json:"finished,omitempty"`
 	Positions map[string]time.Duration `json:"positions,omitempty"`
+	// Done is the episodes, by index, this device saw played through
+	// (PlayedThrough), nil while it has recorded none of its own (#745).
+	Done map[int]bool `json:"done"`
+	// WatchedThrough is the episode up to which all count as watched, from a
+	// record without Done: the account's, or one from before Done.
+	WatchedThrough int `json:"watched_through,omitempty"`
+	// Watched is the episodes opened, as recorded before Done, read only:
+	// one whose end cleared its resume position was played through.
+	Watched map[int]bool `json:"watched,omitempty"`
+}
+
+// EpisodeTail is how near its end an episode counts as played through, as
+// Bilibili's 番剧 count theirs. A short drama's episode runs a minute or two
+// with no credits to skip, so one left earlier was left midway (#745).
+const EpisodeTail = 5 * time.Second
+
+// PlayedThrough reports whether pos, into an episode dur long, is within
+// EpisodeTail of its end.
+func PlayedThrough(pos, dur time.Duration) bool {
+	return dur > 0 && pos >= dur-EpisodeTail
+}
+
+// SetEpisodeProgress keeps the actual position in the series summary, but
+// only unfinished playback needs a resume point after switching episodes.
+func (e *WatchEntry) SetEpisodeProgress(id string, index int, pos time.Duration) {
+	e.EpisodeID, e.EpisodeIndex, e.Position = id, index, pos
+	if id == "" {
+		return
+	}
+	if PlayedThrough(pos, e.Duration) {
+		delete(e.Positions, id)
+		return
+	}
+	if e.Positions == nil {
+		e.Positions = map[string]time.Duration{}
+	}
+	e.Positions[id] = pos
+}
+
+// ResumePosition also handles older saved positions and account records without an episode ID.
+func (e WatchEntry) ResumePosition(ep Episode) time.Duration {
+	pos := e.Positions[ep.ID]
+	if ep.ID != "" && e.EpisodeID == ep.ID || e.EpisodeID == "" && ep.Index > 0 && ep.Index == e.EpisodeIndex {
+		if PlayedThrough(e.Position, e.Duration) {
+			return 0
+		}
+		pos = e.Position
+	}
+	if PlayedThrough(pos, ep.Duration) {
+		return 0
+	}
+	return pos
+}
+
+// recordLocally starts e's own record of the episodes played through,
+// keeping what a record from before it knew: the episodes before the one it
+// was at, and that one if it played through.
+func (e *WatchEntry) recordLocally() {
+	if e.Done != nil {
+		return
+	}
+	e.Done = map[int]bool{}
+	if e.Watched == nil && e.EpisodeIndex > 0 {
+		e.WatchedThrough = max(e.WatchedThrough, e.EpisodeIndex-1)
+		if e.Finished || PlayedThrough(e.Position, e.Duration) {
+			e.Done[e.EpisodeIndex] = true
+		}
+	}
+}
+
+// MarkCloudProgress takes in the account's record that the series is at
+// episode index, pos into its dur. The account keeps only that, so without a
+// record of its own e counts the episodes before it as watched, and it too
+// once played through; with one, only it once played through.
+func (e *WatchEntry) MarkCloudProgress(index int, pos, dur time.Duration) {
+	if index <= 0 {
+		return
+	}
+	done := PlayedThrough(pos, dur)
+	if e.Done == nil && e.Watched == nil {
+		through := index - 1
+		if done {
+			through = index
+		}
+		e.WatchedThrough = max(e.WatchedThrough, e.EpisodeIndex-1, through)
+		return
+	}
+	if done {
+		if e.Done == nil {
+			e.Done = map[int]bool{}
+		}
+		e.Done[index] = true
+	}
+}
+
+// HasWatched reports whether the episode id, number index, played through:
+// opened and left midway, it is not watched (#745).
+func (e WatchEntry) HasWatched(id string, index int) bool {
+	if index <= 0 {
+		return false
+	}
+	if e.Done[index] || index <= e.WatchedThrough {
+		return true
+	}
+	if e.Watched[index] {
+		_, resumes := e.Positions[id]
+		return id != "" && !resumes
+	}
+	if e.Done == nil && e.Watched == nil {
+		return index < e.EpisodeIndex || index == e.EpisodeIndex && (e.Finished || PlayedThrough(e.Position, e.Duration))
+	}
+	return false
 }
 
 type historyFile struct {
@@ -180,8 +286,11 @@ func NewHistoryStore(path string) (*HistoryStore, error) {
 		if e.SeriesID == "" {
 			continue
 		}
-		if e.Positions == nil {
-			e.Positions = map[string]time.Duration{}
+		if e.Favorited && e.FavoritedAt.IsZero() {
+			e.FavoritedAt = e.UpdatedAt // Older files only stored the last activity.
+		}
+		if e.Positions == nil && e.Position > 0 {
+			e.SetEpisodeProgress(e.EpisodeID, e.EpisodeIndex, e.Position)
 		}
 		s.entries[e.SeriesID] = e
 	}
@@ -219,6 +328,7 @@ func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.
 	entry := s.entries[series.ID]
 	entry.SeriesID = series.ID
 	mergeSeriesMeta(&entry, series)
+	entry.recordLocally()
 	if ep.Duration > 0 {
 		entry.Duration = ep.Duration
 	} else if entry.EpisodeID != ep.ID {
@@ -227,17 +337,18 @@ func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.
 	if entry.EpisodeID != ep.ID {
 		entry.Finished = false
 	}
-	entry.EpisodeID = ep.ID
-	entry.EpisodeIndex = ep.Index
-	entry.Position = pos
+	if ep.Index > 0 && entry.Watched[ep.Index] {
+		if _, resumes := entry.Positions[ep.ID]; !resumes && ep.ID != "" {
+			entry.Done[ep.Index] = true
+		}
+		delete(entry.Watched, ep.Index)
+	}
+	if ep.Index > 0 && PlayedThrough(pos, entry.Duration) {
+		entry.Done[ep.Index] = true
+	}
+	entry.SetEpisodeProgress(ep.ID, ep.Index, pos)
 	entry.UpdatedAt = s.now()
 	delete(s.hidden, series.ID)
-	if entry.Positions == nil {
-		entry.Positions = map[string]time.Duration{}
-	}
-	if ep.ID != "" {
-		entry.Positions[ep.ID] = pos
-	}
 	s.entries[series.ID] = entry
 	s.pruneLocked()
 	if async {
@@ -248,26 +359,29 @@ func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.
 	return nil
 }
 
-func (s *HistoryStore) ClearEpisodePosition(seriesID, episodeID string) error {
-	if !s.clearEpisodePositionMemory(seriesID, episodeID, false, false) {
+// FinishEpisode records ep played to its end: watched, its resume position
+// cleared.
+func (s *HistoryStore) FinishEpisode(seriesID string, ep Episode) error {
+	if !s.finishEpisodeMemory(seriesID, ep, false, false) {
 		return nil
 	}
 	return s.flushOnce()
 }
 
-// ClearEpisodePositionAsync clears an episode's saved resume position in memory
-// immediately and schedules a coalesced background flush to disk.
-func (s *HistoryStore) ClearEpisodePositionAsync(seriesID, episodeID string) {
-	s.clearEpisodePositionMemory(seriesID, episodeID, false, true)
+// FinishEpisodeAsync is FinishEpisode in memory at once, written to disk by
+// a coalesced background flush.
+func (s *HistoryStore) FinishEpisodeAsync(seriesID string, ep Episode) {
+	s.finishEpisodeMemory(seriesID, ep, false, true)
 }
 
-// FinishSeriesAsync is ClearEpisodePositionAsync for the series' last
-// episode played to its end: the entry is marked Finished as well.
-func (s *HistoryStore) FinishSeriesAsync(seriesID, episodeID string) {
-	s.clearEpisodePositionMemory(seriesID, episodeID, true, true)
+// FinishSeriesAsync is FinishEpisodeAsync for the series' last episode: the
+// entry is marked Finished as well.
+func (s *HistoryStore) FinishSeriesAsync(seriesID string, ep Episode) {
+	s.finishEpisodeMemory(seriesID, ep, true, true)
 }
 
-func (s *HistoryStore) clearEpisodePositionMemory(seriesID, episodeID string, finish, async bool) bool {
+func (s *HistoryStore) finishEpisodeMemory(seriesID string, ep Episode, finish, async bool) bool {
+	episodeID := ep.ID
 	if seriesID == "" || episodeID == "" {
 		return false
 	}
@@ -280,6 +394,11 @@ func (s *HistoryStore) clearEpisodePositionMemory(seriesID, episodeID string, fi
 		return false
 	}
 	changed := false
+	if ep.Index > 0 && !entry.Done[ep.Index] {
+		entry.recordLocally()
+		entry.Done[ep.Index] = true
+		changed = true
+	}
 	if _, has := entry.Positions[episodeID]; has {
 		delete(entry.Positions, episodeID)
 		changed = true
@@ -314,8 +433,13 @@ func (s *HistoryStore) ToggleFavorite(series Series) (bool, error) {
 	entry.SeriesID = series.ID
 	mergeSeriesMeta(&entry, series)
 	entry.Favorited = !entry.Favorited
-	if !hasWatchHistory(entry) || entry.UpdatedAt.IsZero() {
-		entry.UpdatedAt = s.now()
+	if entry.Favorited {
+		entry.FavoritedAt = s.now()
+		if !hasWatchHistory(entry) || entry.UpdatedAt.IsZero() {
+			entry.UpdatedAt = entry.FavoritedAt
+		}
+	} else {
+		entry.FavoritedAt = time.Time{}
 	}
 
 	if !entry.Favorited && !hasWatchHistory(entry) {
@@ -363,7 +487,12 @@ func (s *HistoryStore) Favorites() []WatchEntry {
 			out = append(out, cloneWatchEntry(entry))
 		}
 	}
-	sortEntriesNewestFirst(out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FavoritedAt.Equal(out[j].FavoritedAt) {
+			return out[i].SeriesID < out[j].SeriesID
+		}
+		return out[i].FavoritedAt.After(out[j].FavoritedAt)
+	})
 	return out
 }
 
@@ -451,6 +580,7 @@ func clearEntryProgress(entry WatchEntry) WatchEntry {
 	entry.Duration = 0
 	entry.Position = 0
 	entry.Finished = false
+	entry.Done, entry.Watched, entry.WatchedThrough = nil, nil, 0
 	entry.Positions = map[string]time.Duration{}
 	return entry
 }
@@ -598,6 +728,8 @@ func hasWatchHistory(entry WatchEntry) bool {
 
 func cloneWatchEntry(entry WatchEntry) WatchEntry {
 	cp := entry
+	cp.Done = maps.Clone(entry.Done)
+	cp.Watched = maps.Clone(entry.Watched)
 	if len(entry.Positions) > 0 {
 		cp.Positions = make(map[string]time.Duration, len(entry.Positions))
 		for k, v := range entry.Positions {

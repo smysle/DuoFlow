@@ -6,16 +6,16 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// maxWatched and maxSearches bound what the log keeps, newest first.
 const (
 	maxWatched  = 2000
-	maxSearches = 60
+	maxSearches = 60 // per source on disk and per dropdown when shared
 )
 
 // Query is one search typed into the app, and the mode it was typed in.
@@ -199,7 +199,7 @@ func (l *Log) RecordSearch(q string, source Source) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, old := range l.searches {
-		if strings.EqualFold(old.Text, q) {
+		if old.Source == source && strings.EqualFold(old.Text, q) {
 			l.searches = append(l.searches[:i], l.searches[i+1:]...)
 			break
 		}
@@ -209,8 +209,15 @@ func (l *Log) RecordSearch(q string, source Source) {
 	l.searches = append(l.searches, Query{})
 	copy(l.searches[i+1:], l.searches[i:])
 	l.searches[i] = query
-	if len(l.searches) > maxSearches {
-		l.searches = l.searches[:maxSearches]
+	count := 0
+	for i, entry := range l.searches {
+		if entry.Source == source {
+			count++
+			if count > maxSearches {
+				l.searches = append(l.searches[:i], l.searches[i+1:]...)
+				break
+			}
+		}
 	}
 	l.scheduleLocked()
 }
@@ -293,9 +300,25 @@ func (l *Log) Visible(items []Item) []Item {
 	return out
 }
 
-// ForgetSearch drops q from the recent searches; ForgetSearch("") drops them
-// all.
+// SearchHistory is a view over the log. Isolation applies equally to reads,
+// deletion and clearing, even for a term typed in more than one mode.
+type SearchHistory struct {
+	Log      *Log
+	Source   Source
+	Isolated map[Source]bool
+}
+
+func (h SearchHistory) includes(src Source) bool {
+	return src == h.Source || !h.Isolated[h.Source] && !h.Isolated[src]
+}
+
 func (l *Log) ForgetSearch(q string) {
+	SearchHistory{Log: l}.ForgetSearch(q)
+}
+
+// ForgetSearch drops q, or the whole visible group when q is empty.
+func (h SearchHistory) ForgetSearch(q string) {
+	l := h.Log
 	if l == nil {
 		return
 	}
@@ -304,7 +327,7 @@ func (l *Log) ForgetSearch(q string) {
 	defer l.mu.Unlock()
 	kept := l.searches[:0]
 	for _, s := range l.searches {
-		if q != "" && !strings.EqualFold(s.Text, q) {
+		if !h.includes(s.Source) || q != "" && !strings.EqualFold(s.Text, q) {
 			kept = append(kept, s)
 		}
 	}
@@ -314,15 +337,31 @@ func (l *Log) ForgetSearch(q string) {
 
 // Searches is the recent searches, newest first.
 func (l *Log) Searches(limit int) []Query {
+	return SearchHistory{Log: l}.Searches(limit)
+}
+
+// Searches folds shared duplicates only after filtering, newest spelling first.
+func (h SearchHistory) Searches(limit int) []Query {
+	l := h.Log
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if limit > 0 && limit < len(l.searches) {
-		return append([]Query(nil), l.searches[:limit]...)
+	if limit <= 0 || limit > maxSearches {
+		limit = maxSearches
 	}
-	return append([]Query(nil), l.searches...)
+	var out []Query
+	for _, q := range l.searches {
+		if !h.includes(q.Source) || slices.ContainsFunc(out, func(prev Query) bool { return strings.EqualFold(prev.Text, q.Text) }) {
+			continue
+		}
+		out = append(out, q)
+		if len(out) == limit {
+			break
+		}
+	}
+	return out
 }
 
 // Flush writes anything still owed to disk.

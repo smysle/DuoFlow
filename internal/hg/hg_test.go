@@ -545,6 +545,13 @@ func TestClassifyError(t *testing.T) {
 			wantInstall: true,
 		},
 		{
+			name:        "source reader missing hevc codec",
+			err:         errors.New("media: set RGB32 output failed (0xc00d5212)"),
+			wantKind:    ErrKindCodecUnsupported,
+			wantRetry:   true,
+			wantInstall: true,
+		},
+		{
 			// The paid extension sideloaded without a purchase (#84).
 			name:        "mf hevc extension unlicensed",
 			err:         errors.New("video: Media Foundation could not play the video (error 4, 0xc00db3b3)"),
@@ -671,8 +678,8 @@ func TestHistoryStorePersistenceFavoritesAndPruning(t *testing.T) {
 		t.Fatalf("Positions = %v, want e1=45s e2=90s", got.Positions)
 	}
 
-	if err := store.ClearEpisodePosition("s1", "e2"); err != nil {
-		t.Fatalf("ClearEpisodePosition error = %v", err)
+	if err := store.FinishEpisode("s1", ep2); err != nil {
+		t.Fatalf("FinishEpisode error = %v", err)
 	}
 	got, _ = store.Get("s1")
 	if got.Position != 0 {
@@ -1381,7 +1388,7 @@ func TestHistoryFinishedSeries(t *testing.T) {
 	if err := store.RecordProgress(s, last, 50*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	store.FinishSeriesAsync("s1", "e2")
+	store.FinishSeriesAsync("s1", last)
 	if err := store.Flush(); err != nil {
 		t.Fatal(err)
 	}

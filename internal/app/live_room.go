@@ -8,18 +8,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/dy"
 )
 
 type liveRoomView struct {
+	liveWebPage
 	room      *dy.Live
-	view      *mygo.WebView
-	webIdle   *time.Timer
-	webGen    int
-	webBusy   int
 	cancel    context.CancelFunc
 	started   time.Time
 	signedIn  bool
@@ -82,10 +78,11 @@ func (a *app) syncLiveRoom(p *page) {
 	p.list[p.idx].clearDanmaku()
 	ctx, cancel := context.WithCancel(context.Background())
 	chat := &liveRoomView{room: room, cancel: cancel, started: time.Now(), signedIn: a.signedIn, status: "正在连接直播消息…"}
+	chat.liveWebPage = liveWebPage{webRID: room.WebRID, alive: func() bool { return a.liveChat == chat }}
 	a.liveChat = chat
 	if chat.signedIn {
 		chat.send = func(text string) (dy.LiveMessage, error) {
-			eval, done, err := a.liveWritePage(ctx, chat, false)
+			eval, done, err := a.liveWritePage(ctx, &chat.liveWebPage, false)
 			if err != nil {
 				return dy.LiveMessage{}, err
 			}
@@ -93,7 +90,7 @@ func (a *app) syncLiveRoom(p *page) {
 			return dy.SendLiveComment(ctx, eval, *room, text)
 		}
 		chat.gifts.load = func() ([]dy.LiveGift, error) {
-			eval, done, err := a.liveWritePage(ctx, chat, true)
+			eval, done, err := a.liveWritePage(ctx, &chat.liveWebPage, true)
 			if err != nil {
 				return nil, err
 			}
@@ -101,7 +98,7 @@ func (a *app) syncLiveRoom(p *page) {
 			return dy.ReadLiveGifts(ctx, eval, *room)
 		}
 		chat.gifts.send = func(gift dy.LiveGift) error {
-			eval, done, err := a.liveWritePage(ctx, chat, true)
+			eval, done, err := a.liveWritePage(ctx, &chat.liveWebPage, true)
 			if err != nil {
 				return err
 			}
@@ -217,7 +214,7 @@ func (a *app) addLiveMessages(chat *liveRoomView, s *slot, messages []dy.LiveMes
 			continue
 		}
 		chat.messages = append(chat.messages, msg)
-		if msg.GiftCount == 0 && !a.paused && !a.dmOff && !a.clear && len(s.danmaku) < 64 {
+		if msg.GiftCount == 0 && !a.paused && a.dmShows(a.shortMode()) && len(s.danmaku) < 64 {
 			d := dy.Danmaku{At: at, Text: msg.Text}
 			if n := len(s.danmaku); n != 0 && s.danmaku[n-1].At >= d.At {
 				d.At = s.danmaku[n-1].At + time.Millisecond

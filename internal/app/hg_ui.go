@@ -10,6 +10,7 @@ import (
 
 	"douyin/internal/fq"
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 )
 
 // hgView renders the full MyHongguo experience: left floating glass dock,
@@ -29,6 +30,7 @@ func (a *app) hgView(c *ui.Context) {
 			ui.Row(c.Key("hg-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.hgPlayerView(c, h, h.top())
 			})
+			a.hgDock(c, h, winH) // at the left edge (#890)
 			return
 		}
 		a.hgDock(c, h, winH)
@@ -77,6 +79,9 @@ func (a *app) hgView(c *ui.Context) {
 		})
 		a.renderDockBackToTop(c)
 	})
+	if hp := h.player; hp != nil && hp.reservation != nil {
+		a.hgReservationDialog(c, hp)
+	}
 	a.hgShareDialog(c, h)
 }
 
@@ -171,6 +176,7 @@ func (a *app) hgTopBar(c *ui.Context, h *hgApp) {
 			if a.query != "" {
 				if iconButton(c.Key("hg-search-clear"), iconClose, 12, pal.muted, "清空搜索").Clicked() {
 					a.query = ""
+					a.cancelSuggestions()
 					h.sugs, h.sugFor = nil, ""
 				}
 			}
@@ -232,14 +238,15 @@ func (a *app) hgSearchList(c *ui.Context) {
 			break
 		}
 	}
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Hongguo)
+	hasRecent := len(history.Searches(1)) > 0
 	if len(h.hot.Guesses) == 0 && board == nil && !hasRecent {
 		return
 	}
 
 	ui.Column(c.Key("hg-hot-list")).Absolute().Top(52).Left(left).Width(width).Padding(10, 8).Gap(6).Radius(12).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
-		a.hubRecentRows(c, func(w string) {
+		a.hubRecentRows(c, history, func(w string) {
 			a.query = w
 			a.hgSearch(w)
 		})
@@ -516,6 +523,9 @@ func (a *app) hgRankRow(c *ui.Context, h *hgApp, idx int, it hg.RankItem) {
 	ui.Box(c).Padding(4, 24+barGutter, 4, 24).Children(func() {
 		b := ui.ButtonBase(c.Key(fmt.Sprintf("rank-row:%d", idx))).Row().FillWidth().Padding(10, 14).Gap(14).Radius(12).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title))
+		if !isActor {
+			a.coverMenu(b, h.img, it.CoverURL, platformHongguo, title, it.SeriesID)
+		}
 		bg := pal.raised
 		if b.Hovered() {
 			bg = pal.hover
@@ -705,45 +715,26 @@ type hgTrackVersion struct {
 	fqSignedIn     bool
 }
 
-type hgWaterfallSlabKey struct {
-	version     hgTrackVersion
-	tab         int
-	filter      int
-	cols        int
-	colW        int
-	dense       bool
-	expandedRev uint64
-	count       int
-}
-
-type hgWaterfallSlab struct {
-	buckets [][]int
-}
-
 // hgTrackCache holds 追剧's merged lists, each split under its pills and folded
 // into multi-season series groups (#509).
 type hgTrackCache struct {
 	initialized         bool
 	watch, reservations hgTrackVersion
-	favs, recent        [3][]hgTrackEntry
-	favGroups           [3][]hgSeasonGroup[hgTrackEntry]
+	favs                [4][]hgTrackEntry
+	recent              [3][]hgTrackEntry
+	favGroups           [4][]hgSeasonGroup[hgTrackEntry]
 	recentGroups        [3][]hgSeasonGroup[hgTrackEntry]
 	favHasFanqie        bool
 	favSourceCounts     [3]int
 	resv                [3][]hgReservation
 	resvGroups          [3][]hgSeasonGroup[hgReservation]
 	unread              int
-	trackWFKey          hgWaterfallSlabKey
-	trackWFSlabs        []hgWaterfallSlab
-	resWFKey            hgWaterfallSlabKey
-	resWFSlabs          []hgWaterfallSlab
 }
 
-// hgSplitPills draws 全部 / A / B pills, names, each with its count of split;
-// it returns the pill now picked, picked or the one just clicked.
-func hgSplitPills[T any](a *app, c *ui.Context, key string, names [3]string, split [3][]T, picked int) int {
-	for i, name := range names {
-		if a.hgPill(c, fmt.Sprintf("%s:%d", key, i), fmt.Sprintf("%s (%d)", name, len(split[i])), i == picked) {
+// hgSplitPills draws the available filters with their counts.
+func hgSplitPills[T any](a *app, c *ui.Context, key string, names []string, split [][]T, picked int) int {
+	for i, items := range split {
+		if a.hgPill(c, fmt.Sprintf("%s:%d", key, i), fmt.Sprintf("%s (%d)", names[i], len(items)), i == picked) {
 			picked = i
 		}
 	}
@@ -776,13 +767,6 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			allFavs[i].EpisodeCount = max(e.EpisodeCount, s.LatestEpisodes)
 			allFavs[i].update = s.badge()
 		}
-		// Grouping uses the first member as its open target. Prefer an updated season.
-		slices.SortStableFunc(allFavs, func(x, y hgTrackEntry) int {
-			if (x.update == "") == (y.update == "") {
-				return 0
-			}
-			return onOff(x.update != "", -1, 1)
-		})
 		var counts [3]int
 		counts[hgFavSourceAll] = len(allFavs)
 		for _, e := range allFavs {
@@ -800,10 +784,21 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			watch.fqSourceFilter = hgFavSourceAll
 		}
 		filteredFavs := hgFilterFavoritesBySource(allFavs, h.trackSourceFilter)
-		cache.favs, cache.recent = hgSplitWatched(filteredFavs), hgSplitWatched(hgMergedHistory(h))
-		for i := range 3 {
-			cache.favGroups[i] = hgGroupTrackEntries(cache.favs[i])
-			cache.recentGroups[i] = hgGroupTrackEntries(cache.recent[i])
+		watched := hgSplitWatched(filteredFavs)
+		copy(cache.favs[:], watched[:])
+		var updated []hgTrackEntry
+		for _, e := range filteredFavs {
+			if e.update != "" {
+				updated = append(updated, e)
+			}
+		}
+		cache.favs[hgTrackUpdated] = updated
+		for i, entries := range cache.favs {
+			cache.favGroups[i] = hgGroupTrackEntries(entries)
+		}
+		cache.recent = hgSplitWatched(hgMergedHistory(h))
+		for i, entries := range cache.recent {
+			cache.recentGroups[i] = hgGroupTrackEntries(entries)
 		}
 		cache.watch = watch
 	}
@@ -893,12 +888,15 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		return
 	}
 
-	split := cache.favs
-	groupSplit := cache.favGroups
+	split := cache.favs[:]
+	groupSplit := cache.favGroups[:]
 	emptyText := "还没有追剧收藏，在剧集详情页点击「追剧」即可加入"
 	if tab == 1 {
-		split = cache.recent
-		groupSplit = cache.recentGroups
+		if h.trackFilter == hgTrackUpdated {
+			h.trackFilter = 0
+		}
+		split = cache.recent[:]
+		groupSplit = cache.recentGroups[:]
 		emptyText = "暂无观看历史"
 	}
 	showSource := tab == 0 && cache.favHasFanqie
@@ -933,7 +931,9 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			}
 		})
 	}
-	if len(split[0]) > 0 {
+	if h.trackFilter == hgTrackUpdated && len(split[0]) > 0 {
+		emptyText = "暂无追剧更新"
+	} else if len(split[0]) > 0 {
 		emptyText = onOff(h.trackFilter == 1, "没有未看完的剧集", "还没有看完的剧集")
 	} else if au.signedIn && (au.favLoading || au.histLoading) {
 		emptyText = "正在同步红果账号…"
@@ -1031,6 +1031,7 @@ func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title
 			title = hgFirstNonEmpty(title, "未命名剧集")
 			openBtn := ui.ButtonBase(c.Key(key + "-open:" + s.ID)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(14).
 				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title)).Disabled(!openable)
+			a.coverMenu(openBtn, h.img, s.CoverURL, platformHongguo, title, s.ID)
 			openBtn.Children(func() {
 				ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 					if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
@@ -1129,6 +1130,36 @@ func (a *app) hgInfoDrawerBody(c *ui.Context, h *hgApp, hp *hgPlayer) {
 	})
 }
 
+func (a *app) hgReservationButton(c *ui.Context, key string, s hg.Series, season string) {
+	localRes := a.hgLocalReserved(s.ID)
+	cloudRes := a.hgCloudReserved(s.ID)
+	reserved := localRes || cloudRes
+	busy := a.hg.auth.reserveBusy[s.ID]
+	label := "预约上线提醒"
+	switch {
+	case busy:
+		label = "预约中…"
+	case localRes:
+		label = "已预约"
+	case cloudRes:
+		label = "已预约 · 开启本机提醒"
+	}
+	rb := ui.ButtonBase(c.Key(key)).Height(38).PaddingX(20).Gap(8).Radius(10).
+		AlignItems(ui.Center).FocusRing(false).Label(tl(label)).Disabled(busy)
+	if reserved {
+		rb.Background(pal.accent.Alpha(0.12)).Border(1, pal.accent.Alpha(0.4))
+	} else {
+		rb.Background(onOff(rb.Hovered(), pal.accent.Alpha(0.9), pal.accent))
+	}
+	rb.Children(func() {
+		ui.Icon(c, onOff(reserved, iconCheck, iconBell)).Size(14, 14).TextColor(onOff(reserved, pal.accent, white))
+		ui.Text(c, tl(label)).FontSize(13.5).FontWeight(700).TextColor(onOff(reserved, pal.accent, white)).SingleLine()
+	})
+	if rb.Clicked() {
+		a.hgToggleReservation(s, season)
+	}
+}
+
 func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 	s := p.series
 	var (
@@ -1141,7 +1172,7 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 	}
 	fav = hgIsFavorited(h, p.seriesID)
 
-	ui.Scroll(c.Key("hg-detail-scroll:"+p.seriesID)).Grow(1).Padding(8, 24+barGutter, 28, 24).Gap(20).Children(func() {
+	ui.Scroll(c.Key("hg-detail-scroll:"+p.seriesID)).TrackScroll(&p.detailScroll.ScrollState).Grow(1).Padding(8, 24+barGutter, 28, 24).Gap(20).Children(func() {
 		if p.err.Kind != hg.ErrKindNone {
 			a.hgErrorBanner(c, "detail:"+p.seriesID, p.err, func() {
 				a.hgLoadDetail(p)
@@ -1214,33 +1245,7 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 				// Primary CTA + Favorite toggle
 				ui.Row(c.Key("hg-detail-actions")).Wrap().Gap(10).Margin(6, 0, 0, 0).AlignItems(ui.Center).Children(func() {
 					if s.IsUpcoming() && len(p.episodes) == 0 {
-						localRes := a.hgLocalReserved(p.seriesID)
-						cloudRes := a.hgCloudReserved(p.seriesID)
-						reserved := localRes || cloudRes
-						busy := h.auth.reserveBusy[p.seriesID]
-						label := "预约上线提醒"
-						switch {
-						case busy:
-							label = "预约中…"
-						case localRes:
-							label = "已预约"
-						case cloudRes:
-							label = "已预约 · 开启本机提醒"
-						}
-						rb := ui.ButtonBase(c.Key("hg-detail-reserve")).Height(38).PaddingX(20).Gap(8).Radius(10).
-							AlignItems(ui.Center).FocusRing(false).Label(tl(label)).Disabled(busy)
-						if reserved {
-							rb.Background(pal.accent.Alpha(0.12)).Border(1, pal.accent.Alpha(0.4))
-						} else {
-							rb.Background(onOff(rb.Hovered(), pal.accent.Alpha(0.9), pal.accent))
-						}
-						rb.Children(func() {
-							ui.Icon(c, onOff(reserved, iconCheck, iconBell)).Size(14, 14).TextColor(onOff(reserved, pal.accent, white))
-							ui.Text(c, tl(label)).FontSize(13.5).FontWeight(700).TextColor(onOff(reserved, pal.accent, white)).SingleLine()
-						})
-						if rb.Clicked() {
-							a.hgToggleReservation(p.series, hgCurrentSeason(p.seasons, p.seriesID))
-						}
+						a.hgReservationButton(c, "hg-detail-reserve", s, hgCurrentSeason(p.seasons, p.seriesID))
 					} else {
 						resumeIdx := 0
 						playLabel := "开始播放"
@@ -1280,6 +1285,9 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 					}
 					hgFollowCount(c, p.series.FollowCount, 13.5, pal.muted)
 					a.hgShareButton(c, "hg-detail-share", s, 0)
+					if s.CoverURL != "" && watchQuiet(c, "hg-detail-cover", iconImage, "下载封面").Clicked() {
+						a.downloadCover(s.CoverURL, platformHongguo, s.Title, s.ID, h.img.fetch)
+					}
 
 					if !(s.IsUpcoming() && len(p.episodes) == 0) {
 						a.hgDetailDownloadButtons(c, p)
@@ -1388,7 +1396,7 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 						if num <= 0 {
 							num = i + 1
 						}
-						watched := hasHist && ((histEntry.EpisodeID != "" && histEntry.EpisodeID == ep.ID) || (histEntry.EpisodeIndex > 0 && histEntry.EpisodeIndex == num))
+						watched := hasHist && histEntry.HasWatched(ep.ID, num)
 						epLabel := fmt.Sprintf("第%d集", num)
 						btnLabel := epLabel
 						epSaving, epSaved := false, false
@@ -1509,11 +1517,19 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 	}
 	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("hg-grid:"+key), &l.list, totalRows, func(row int) {
-		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
-			onMore()
-		}
 		if row == nCardRows {
-			ui.Column(c.Key("hg-grid-foot")).Padding(16, 24, 32, 24).AlignItems(ui.Center).Children(func() {
+			// Load by the foot's distance from the window, not by rows: a
+			// Discover page is ~6 cards, less than a row, and its pages come
+			// one after another, so counting rows chained a dozen (#904).
+			foot := ui.Column(c.Key("hg-grid-foot"))
+			near := foot.InViewMargin(autoLoadMargin)
+			if l.footRows != nCardRows {
+				l.footRows = nCardRows
+				c.Invalidate() // decide once the new rows are laid out
+			} else if near && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
+				onMore()
+			}
+			foot.Padding(16, 24, 32, 24).AlignItems(ui.Center).Children(func() {
 				if l.err.Kind != hg.ErrKindNone {
 					a.hgErrorBanner(c, key, l.err, onRetry)
 					return
@@ -1565,6 +1581,7 @@ func (h *hgApp) showsGrid() bool {
 func (a *app) hgSeriesCard(c *ui.Context, h *hgApp, s hg.Series) ui.Element {
 	dense := a.hgDenseGrid
 	b := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(onOff(dense, float32(5), 7)).FocusRing(false).Label(tl(s.Title))
+	a.coverMenu(b, h.img, s.CoverURL, platformHongguo, s.Title, s.ID)
 	played := false
 	b.Children(func() {
 		cover := ui.Box(c).AspectRatio(3.0/4.0).Radius(10).Clip().Background(pal.well).

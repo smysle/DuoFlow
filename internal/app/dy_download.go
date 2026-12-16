@@ -111,9 +111,8 @@ func (a *app) openDownloadsList() {
 }
 
 // playDownloadedFile plays a completed downloaded video inside MyDouyin's
-// built-in player (#479). Bilibili downloads (or any file with local danmaku /
-// subtitle sidecars) open in the Bili 16:9 player with automatic local sidecar
-// loading; other vertical videos open in the built-in local video player.
+// built-in player (#479): Bilibili's in the Bili 16:9 player, the others in
+// Douyin's, each with the bullet comments and subtitles saved beside it.
 func (a *app) playDownloadedFile(j *dyDownloadJob) {
 	if j == nil || j.Album {
 		return
@@ -122,7 +121,7 @@ func (a *app) playDownloadedFile(j *dyDownloadJob) {
 		a.toast = "本地文件不存在，可能已被移动或删除"
 		return
 	}
-	if j.Platform == platformBili || onDiskFile(videoSidecarBase(j.Dst)+".xml") || onDiskFile(videoSidecarBase(j.Dst)+".ass") || len(loadLocalSubtitleSidecars(j.Dst)) > 0 {
+	if j.Platform == platformBili {
 		a.biliPlayDownloadedJob(j)
 		return
 	}
@@ -141,7 +140,7 @@ func (a *app) playLocalDownloadedVideo(dst, title, author string) {
 		a.yt.downloadsOpen = false
 	}
 	if !a.isShortVideo() {
-		a.switchMode(modeDouyin)
+		a.switchMainMode(modeDouyin)
 	}
 	info, _ := os.Stat(dst)
 	var size int64
@@ -172,6 +171,7 @@ func (a *app) downloadSidecarOpts() downloadSidecarOpts {
 	return downloadSidecarOpts{
 		SaveCover:      a.dl.saveCover,
 		SaveDanmakuSub: a.dl.saveDanmakuSub,
+		SaveSubs:       a.subPanel.dlSubs,
 		DanmakuFormat:  normalizeDanmakuFormat(a.dl.danmakuFormat),
 	}
 }
@@ -484,13 +484,21 @@ func (a *app) runDownload(j *dyDownloadJob) {
 // downloadAll is 下载全部 of 我的 from (喜欢 or 收藏): every post of it
 // not in Downloads yet saved, one after another.
 func (a *app) downloadAll(from string) {
-	d := &a.dl
-	d.open = true
 	p := a.mine[from]
-	if d.batch != nil || p == nil || p.restart == nil {
+	if p == nil || p.restart == nil {
+		a.dl.open = true
 		return
 	}
-	d.batch = &dyBatch{platform: onOff(a.isTikTok(), platformTikTok, platformDouyin), from: from, next: p.restart()}
+	a.startDownloadBatch(from, p.restart())
+}
+
+func (a *app) startDownloadBatch(from string, next dy.Pager[dy.Video]) {
+	d := &a.dl
+	d.open = true
+	if d.batch != nil {
+		return
+	}
+	d.batch = &dyBatch{platform: onOff(a.isTikTok(), platformTikTok, platformDouyin), from: from, next: next}
 	d.note, d.fails = "", 0
 	a.pumpBatch()
 }
@@ -692,7 +700,7 @@ func saveDySidecars(ctx context.Context, client dyClient, v dy.Video, dst string
 			})
 		}
 	}
-	if !opts.SaveDanmakuSub || ctx.Err() != nil {
+	if !opts.SaveDanmakuSub && !opts.SaveSubs || ctx.Err() != nil {
 		return
 	}
 	if len(v.Subtitles) > 0 {
@@ -731,7 +739,7 @@ func saveDySidecars(ctx context.Context, client dyClient, v dy.Video, dst string
 			writeSRTSidecar(dst, lang, cues)
 		}
 	}
-	if client.danmaku != nil && v.ID != "" && v.Duration > 0 && ctx.Err() == nil {
+	if opts.SaveDanmakuSub && client.danmaku != nil && v.ID != "" && v.Duration > 0 && ctx.Err() == nil {
 		dms, err := client.danmaku(v.ID, v.Duration, 0, v.Duration)
 		if err != nil {
 			log.Printf("douyin: danmaku fetch %s: %v", v.ID, err)

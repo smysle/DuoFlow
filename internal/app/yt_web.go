@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,9 +26,7 @@ import (
 const (
 	// ytWebOriginURL is where the hidden page is, for BotGuard: a page of
 	// another origin gets YouTube's GenerateIT answering an empty
-	// integrityToken (#191). The page is ytWebPageHTML served there by the
-	// WebView itself, never fetched, as the WebView only takes the system's
-	// proxy and not the one set in the app.
+	// integrityToken (#191). LoadHTML serves the page locally at this origin.
 	ytWebOriginURL    = "https://www.youtube.com/robots.txt"
 	ytWebPageHTML     = "<!doctype html><title>YouTube</title>"
 	ytWebIdleInYT     = 15 * time.Minute
@@ -37,6 +34,8 @@ const (
 	ytJSCacheMaxFiles = 4
 	ytSigningCacheTTL = 24 * time.Hour
 )
+
+var ytWebReadyTimeout = 15 * time.Second
 
 type ytSigningPage interface {
 	EvalContext(context.Context, string) (any, error)
@@ -237,21 +236,28 @@ func (w *ytWeb) open() error {
 	if w.v != nil {
 		return nil
 	}
-	if w.a == nil || w.a.win == nil {
+	if w.a == nil {
 		return errors.New("窗口还没打开")
 	}
-	pageOpts := mygo.PageOptions{}
-	if runtime.GOOS == "darwin" {
-		pageOpts.UserAgentSuffix = safariUA
-	}
-	v, err := w.a.win.NewWebView(mygo.WebViewOptions{Page: pageOpts})
+	pageOpts, err := w.a.overseas.pageOptions()
 	if err != nil {
-		return err
+		log.Printf("youtube: signing with default session: %v", err)
+	}
+	w.v, err = newYTSigningView(w.a.win, pageOpts)
+	return err
+}
+
+var newYTSigningView = func(win *mygo.Window, pageOpts mygo.PageOptions) (*ytSigningView, error) {
+	if win == nil {
+		return nil, errors.New("窗口还没打开")
+	}
+	v, err := win.NewWebView(mygo.WebViewOptions{Page: pageOpts})
+	if err != nil {
+		return nil, err
 	}
 	v.Page().SetAudioMuted(true)
 	v.Page().LoadHTML(ytWebPageHTML, ytWebOriginURL)
-	w.v = &ytSigningView{Page: func() ytSigningPage { return v.Page() }, Destroy: v.Destroy}
-	return nil
+	return &ytSigningView{Page: func() ytSigningPage { return v.Page() }, Destroy: v.Destroy}, nil
 }
 
 func (w *ytWeb) inYouTube() bool {
@@ -314,6 +320,9 @@ func (w *ytWeb) use() func() {
 }
 
 func (w *ytWeb) ensurePage(ctx context.Context) (ytSigningPage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var p ytSigningPage
 	var err error
 	w.a.call(func() {
@@ -343,34 +352,33 @@ func (w *ytWeb) ensurePage(ctx context.Context) (ytSigningPage, error) {
 		return p, nil
 	}
 
-	start := time.Now()
+	readyCtx, cancel := context.WithTimeout(ctx, ytWebReadyTimeout)
+	defer cancel()
 	for {
 		// A new WebView's about:blank is already complete: wait for
 		// ytWebPageHTML to commit, or the signer and BotGuard land in a
 		// window it replaces.
+		st, evalErr := p.EvalContext(readyCtx, `return (location.origin === "https://www.youtube.com" && document.readyState === "complete") ? "ready" : "wait"`)
 		w.opMu.Lock()
-		if w.lastPage == p && w.pageReady {
-			w.opMu.Unlock()
-			return p, nil
+		if w.lastPage == p && evalErr == nil && st == "ready" {
+			w.pageReady = true
 		}
-		st, evalErr := p.EvalContext(ctx, `return (location.origin === "https://www.youtube.com" && document.readyState === "complete") ? "ready" : "wait"`)
-		if evalErr == nil && st == "ready" {
-			if w.lastPage == p {
-				w.pageReady = true
-			}
-			w.opMu.Unlock()
-			return p, nil
-		}
-		if time.Since(start) > 4*time.Second {
-			// Signing on a page of another origin would only end in an
-			// empty integrityToken.
-			w.opMu.Unlock()
-			return nil, errors.New("YouTube 后台签名环境初始化超时")
-		}
+		ready = w.lastPage == p && w.pageReady
 		w.opMu.Unlock()
+		if ready {
+			return p, nil
+		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-readyCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			w.a.call(func() {
+				if w.v != nil && w.v.Page() == p {
+					w.destroy()
+				}
+			})
+			return nil, errors.New("YouTube 后台签名环境初始化超时")
 		case <-time.After(40 * time.Millisecond):
 		}
 	}

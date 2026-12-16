@@ -20,6 +20,10 @@ const BackupSchema = "yourown-live-backup-v1"
 var DefaultGroups = []string{"全部", "LOL", "王者", "户外", "娱乐", "综合"}
 
 type Channel struct {
+	Programme, Artwork string `json:"-"`
+	// FromAccount marks a room a signed-in platform account follows, shown
+	// beside the subscriptions but never saved with them.
+	FromAccount  bool     `json:"-"`
 	ID           string   `json:"id"`
 	Platform     Platform `json:"platform"`
 	RoomID       string   `json:"roomId"`

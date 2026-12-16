@@ -167,17 +167,33 @@ func initPortablePaths() portablePaths {
 	st.cacheRoot = filepath.Join(st.dataDir, "cache")
 	userData := filepath.Join(st.dataDir, "userdata")
 	logsDir := filepath.Join(st.dataDir, "logs")
-	st.webviewDir = filepath.Join(st.dataDir, "WebView2")
+	st.webviewDir = redirectedWebViewDir(st.cacheRoot)
 
+	copyPortableWebViewDir(filepath.Join(st.dataDir, "WebView2"), st.webviewDir)
 	runPendingPortableMigration(st, userData)
 
-	applyRedirectedPaths(st.configRoot, st.cacheRoot, userData, logsDir, st.webviewDir)
+	applyRedirectedPaths(st.configRoot, st.cacheRoot, userData, logsDir)
 
 	portableState.Store(&st)
 	return st
 }
 
-func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir, webviewDir string) {
+// Match mygo's default WebView2 folder under the redirected LOCALAPPDATA.
+func redirectedWebViewDir(cacheRoot string) string {
+	name := strings.TrimSpace(mygo.App.Name())
+	if name == "" {
+		name = "MyDouyin"
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < ' ' || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	return filepath.Join(cacheRoot, name, "WebView2")
+}
+
+func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir string) {
 	for _, d := range []string{
 		filepath.Join(configRoot, "Douyin"),
 		filepath.Join(cacheRoot, "Douyin"),
@@ -199,9 +215,8 @@ func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir, webviewDir s
 		_ = os.Setenv("XDG_CONFIG_HOME", configRoot)
 		_ = os.Setenv("XDG_CACHE_HOME", cacheRoot)
 	}
-	if webviewDir != "" && strings.TrimSpace(os.Getenv("WEBVIEW2_USER_DATA_FOLDER")) == "" {
-		_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", webviewDir)
-	}
+	// A global folder overrides both the default and proxied WebView2 stores.
+	_ = os.Unsetenv("WEBVIEW2_USER_DATA_FOLDER")
 }
 
 // isDevBuild reports whether the current binary is a debug/development build
@@ -249,9 +264,10 @@ func initDevProfilePaths() devProfilePaths {
 		cacheRoot:  cacheRoot,
 		userData:   filepath.Join(configRoot, "userdata"),
 		logsDir:    filepath.Join(configRoot, "logs"),
-		webviewDir: filepath.Join(cacheRoot, "WebView2"),
+		webviewDir: redirectedWebViewDir(cacheRoot),
 	}
-	applyRedirectedPaths(st.configRoot, st.cacheRoot, st.userData, st.logsDir, st.webviewDir)
+	copyPortableWebViewDir(filepath.Join(cacheRoot, "WebView2"), st.webviewDir)
+	applyRedirectedPaths(st.configRoot, st.cacheRoot, st.userData, st.logsDir)
 	devProfileState.Store(&st)
 	return st
 }
@@ -694,7 +710,7 @@ func copyDirNonDestructive(src, dst string, skip func(rel, fullSrc string, isDir
 }
 
 func detectSourceWebViewDir(st portablePaths, userDataDir string) string {
-	targetWV := filepath.Join(st.dataDir, "WebView2")
+	targetWV := redirectedWebViewDir(filepath.Join(st.dataDir, "cache"))
 	var candidates []string
 	add := func(dir string) {
 		dir = strings.TrimSpace(dir)

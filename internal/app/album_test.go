@@ -276,6 +276,16 @@ func TestAlbumAutoNext(t *testing.T) {
 	if a.cur().idx != 1 || !fm.shut {
 		t.Fatalf("list at %d, music closed %v", a.cur().idx, fm.shut)
 	}
+	a.lastNav = time.Time{}
+	tt.Key(0, ui.KeyUp)
+	run(a, tt, albumDwell/2)
+	if p := a.cur(); p.idx != 0 || p.list[0].clock.idx != 0 {
+		t.Fatalf("after ↑: post %d, picture %d, want first picture of first post", p.idx, p.list[0].clock.idx)
+	}
+	run(a, tt, albumDwell)
+	if p := a.cur(); p.idx != 0 || p.list[0].clock.idx != 1 {
+		t.Fatalf("after another dwell: post %d, picture %d, want second picture of first post", p.idx, p.list[0].clock.idx)
+	}
 }
 
 // A silent post plays as long and is as watched: its comments fetched a

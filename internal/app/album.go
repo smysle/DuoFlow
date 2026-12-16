@@ -26,9 +26,8 @@ const (
 	albumSegmentMax = 20               // up to this many pictures the progress is a bar each; more, one scrubber and a count
 	albumMusicWait  = 8 * time.Second
 
-	// The pictures, up to 3000 px, keep a cache of their own: one 2400 px
-	// picture decodes to 12–23 MB, which in a.img's 12 MB budget would evict
-	// every cover each frame.
+	// A 2400 px picture decodes to 12–23 MB. Keep albums in their own
+	// cache so paging through them doesn't evict the feed's covers.
 	photoEdge   = 2400
 	photoKeep   = 6
 	photoBudget = 96 << 20
@@ -316,6 +315,7 @@ func (a *app) tickAlbum(s *slot, now time.Time) time.Duration {
 		s.clock.show(i+1, now)
 	case a.autoNext && a.hasAutoNext(p) && p.list[p.idx] == s:
 		s.clock.stop(now) // once: the step comes after this frame
+		s.clock.show(0, now) // keep watched time, but start fresh on return
 		a.advanceAfterFrame(p, s)
 		return 0
 	case n > 1:

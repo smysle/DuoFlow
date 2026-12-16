@@ -43,40 +43,68 @@ func (e subtitleEngine) Start(ctx context.Context, cfg Config, src StreamSource,
 	return newSession(ctx, cfg, src, e.openAudio, e.freeHTTP, e.retryDelay, onUpdate), nil
 }
 
-func (e subtitleEngine) TestConfig(ctx context.Context, cfg Config) (string, error) {
+func (e subtitleEngine) TestConfig(ctx context.Context, cfg Config) (message string, err error) {
 	cfg = cfg.Normalized()
 	if err := cfg.Validate(); err != nil {
 		return "", err
 	}
-	client := configuredClient(nil)
-	var models struct{ Data []json.RawMessage }
-	err := endpointRequest(ctx, client, "语音识别", http.MethodGet, cfg.BaseURL, "models", cfg.APIKey, "", nil, &models)
-	var status endpointStatus
-	if (err == nil && models.Data == nil) || errors.Is(err, errEndpointJSON) || (errors.As(err, &status) && (status == 404 || status == 405)) {
-		_, err = transcribe(ctx, client, cfg, make([]int16, media.SubtitleSampleRate/2))
+	if cfg.LocalASR || cfg.TranslateMode == TranslateLocal {
+		cfg.workers = &localWorkers{}
+		defer cfg.workers.speech.close()
+		defer cfg.workers.translation.close()
+		defer func() {
+			if err == nil {
+				message += cfg.deviceSummary()
+			}
+		}()
 	}
-	if err != nil {
+	client := configuredClient(nil)
+	if err := testASR(ctx, client, cfg); err != nil {
 		return "", err
 	}
+	probeText, probeSource := "Hello.", "en"
+	if languageCode(cfg.TargetLang) == "en" {
+		probeText, probeSource = "Bonjour.", "fr"
+	}
 	switch cfg.TranslateMode {
+	case TranslateLocal:
+		if _, err := translateLocal(ctx, cfg, []string{probeText}); err != nil {
+			return "", err
+		}
+		return "语音识别和本地翻译可用", nil
 	case TranslateLLM:
 		if _, err := translateLLM(ctx, client, cfg, nil, []string{"Hello."}); err != nil {
 			return "", err
 		}
 		return "语音识别和 AI 翻译接口连接成功", nil
 	case TranslateFree:
-		probeText, probeSource := "Hello.", "en"
-		if languageCode(cfg.TargetLang) == "en" {
-			probeText, probeSource = "Bonjour.", "fr"
-		}
 		res, err := newFreeTranslator(e.freeHTTP, 4*time.Second).TranslateSubtitlesFrom(ctx, []yt.SubtitleCue{{Text: probeText}}, probeSource, cfg.TargetLang)
 		if err != nil || len(res) == 0 || strings.TrimSpace(res[0].Translated) == "" {
 			return "", errors.New("语音识别可用，但内置免费翻译连接失败，请检查海外代理或改用自定义 AI 翻译")
 		}
 		return "语音识别和免费翻译连接成功", nil
 	default:
+		if cfg.LocalASR {
+			return "本地语音识别可用", nil
+		}
 		return "语音识别接口连接成功", nil
 	}
+}
+
+func testASR(ctx context.Context, client *http.Client, cfg Config) error {
+	if !cfg.LocalASR {
+		var models struct{ Data []json.RawMessage }
+		err := endpointRequest(ctx, client, "语音识别", http.MethodGet, cfg.BaseURL, "models", cfg.APIKey, "", nil, &models)
+		var status endpointStatus
+		if err == nil && models.Data != nil {
+			return nil
+		}
+		if err != nil && !errors.Is(err, errEndpointJSON) && !(errors.As(err, &status) && (status == 404 || status == 405)) {
+			return err
+		}
+	}
+	_, err := transcribe(ctx, client, cfg, make([]int16, media.SubtitleSampleRate/2))
+	return err
 }
 
 var systemClient = &http.Client{Transport: netproxy.NewTransport(func(req *http.Request) (*url.URL, error) {

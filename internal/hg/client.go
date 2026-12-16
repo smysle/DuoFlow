@@ -46,6 +46,7 @@ type Client struct {
 	mu  sync.RWMutex
 	cfg Config
 	clientRuntime
+	account         *AccountService
 	commentOrigin   string
 	commentDeviceID string
 	commentIID      string
@@ -53,6 +54,12 @@ type Client struct {
 	// contentTypes maps episode and series ids to their content type, as
 	// listings saw it, so playback can ask for a PUGC video under 1001.
 	contentTypes map[string]int
+	nextEpisode  map[string]string
+
+	// Waiting prefetches can consume the preceding request's batch or cancel.
+	playbackGate chan struct{}
+	batch        playbackBatch
+	recovery     playbackRecovery
 	// fallbackBase is the playback fallback's API origin; tests point it
 	// at a local server.
 	fallbackBase string
@@ -82,7 +89,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{cfg: cfg, clientRuntime: rt, commentOrigin: defaultCommentOrigin}, nil
+	return &Client{cfg: cfg, clientRuntime: rt, commentOrigin: defaultCommentOrigin, playbackGate: make(chan struct{}, 1)}, nil
 }
 
 func (c *Client) noteContentType(id string, contentType int) {
@@ -455,17 +462,6 @@ func guestCookieAllowed(value string) bool {
 		strings.Contains(value, "ttreq=")
 }
 
-func (c *Client) Discover(ctx context.Context, channel, cursor string) (Page[Series], error) {
-	page, err := c.sdkClient().Discover(ctx, sdk.DiscoverOptions{
-		Channel: channel,
-		Cursor:  cursor,
-	})
-	if err != nil {
-		return Page[Series]{}, err
-	}
-	return mapSummaryPage(page), nil
-}
-
 type SearchFilter string
 
 const (
@@ -693,6 +689,7 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, 
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Index < out[j].Index
 	})
+	c.rememberEpisodes(out)
 	return out, nil
 }
 
@@ -824,8 +821,8 @@ const maxLocalBudgetWithRemote = 10 * time.Second
 
 // ResolvePlayback resolves episodeID through the unified local playback route
 // table (hgsign + signed PlaybackConfig), refreshes the signed remote config
-// once on gateway empty-200 failure, and falls back to the optional remote
-// signer SDK when configured.
+// once on gateway failure, and renews the guest once if every route returned
+// an empty 200. The optional remote signer remains the last fallback.
 func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playback, error) {
 	if strings.TrimSpace(episodeID) == "" {
 		return Playback{}, errors.New("hg: empty episode ID")
@@ -834,8 +831,13 @@ func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playbac
 		return Playback{}, err
 	}
 
+	select {
+	case c.playbackGate <- struct{}{}:
+	case <-ctx.Done():
+		return Playback{}, ctx.Err()
+	}
 	c.mu.RLock()
-	remoteSC := c.remoteSDK
+	localSC, remoteSC := c.sdk, c.remoteSDK
 	cfgStore := c.playbackCfg
 	fallbackBase := c.fallbackBase
 	cfgURL := strings.TrimSpace(c.cfg.PlaybackConfigURL)
@@ -860,15 +862,20 @@ func (c *Client) ResolvePlayback(ctx context.Context, episodeID string) (Playbac
 
 	cfg := cfgStore.Current()
 	pb, err := c.resolveLocalPlayback(localCtx, episodeID, ct, cfg)
-	if err != nil && localCtx.Err() == nil {
-		var gwErr *PlaybackGatewayError
-		if errors.As(err, &gwErr) && (fallbackBase == "" || cfgURL != "") && cfgStore != nil {
-			if newCfg, changed := cfgStore.RefreshOnFailure(localCtx); changed {
-				c.routeHealth.reset()
-				pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, newCfg)
-			}
+	var gateway *PlaybackGatewayError
+	if errors.As(err, &gateway) && localCtx.Err() == nil && (fallbackBase == "" || cfgURL != "") && cfgStore != nil {
+		if newCfg, changed := cfgStore.RefreshOnFailure(localCtx); changed {
+			c.routeHealth.reset()
+			cfg = newCfg
+			pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, cfg)
 		}
 	}
+	if errors.As(err, &gateway) && localCtx.Err() == nil && c.recoverPlaybackDevice(localCtx, localSC, gateway) {
+		c.batch = playbackBatch{}
+		c.routeHealth.reset()
+		pb, err = c.resolveLocalPlayback(localCtx, episodeID, ct, cfg)
+	}
+	<-c.playbackGate
 	if localCancel != nil {
 		localCancel()
 	}
@@ -941,6 +948,13 @@ func (c *Client) ListDanmaku(ctx context.Context, seriesID, episodeID string, st
 }
 
 func (c *Client) ResetDevice(ctx context.Context) error {
+	select {
+	case c.playbackGate <- struct{}{}:
+		defer func() { <-c.playbackGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	c.batch = playbackBatch{}
 	c.routeHealth.reset()
 	localSC, remoteSC := c.playbackClients()
 	err := localSC.ResetDevice(ctx)

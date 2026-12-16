@@ -62,6 +62,9 @@ type Core struct {
 	plugins     *plugin.Registry
 	ownsPlugins bool
 
+	marketMu sync.Mutex
+	market   []plugin.MarketItem // the last market fetched, for installs by id
+
 	modesMu     sync.Mutex
 	modes       map[Mode]*lazyMode
 	pluginModes map[Mode]plugin.Manifest
@@ -89,18 +92,37 @@ type Core struct {
 	comp      *companionState
 	hidden    *hiddenStore
 	update    tvUpdater
+	downloads *downloads
 
 	mu       sync.Mutex
 	sessions []*PlayScope // newest last; the oldest beyond keepSessions are released
+
+	diagMu       sync.RWMutex
+	diagSnapshot DiagnosticsSnapshot
 }
 
 // keepSessions is how many play sessions keep their streams: the one
 // playing, the one before (a quick back), and one preloaded.
 const keepSessions = 3
 
+// maxKeepSessions returns the session retention budget for the current OS.
+// The iOS and Android phone apps keep 4 sessions so [prev, current, next1,
+// next2] coexist during 3-slot warm preloading without evicting one another.
+func maxKeepSessions() int {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return 4
+	}
+	return keepSessions
+}
+
+// maxMultiLiveSessions is how many live sessions a KeepLive play keeps
+// pulling at once: the iOS app's 1+2 and 2x2 live grids.
+const maxMultiLiveSessions = 4
+
 // Start starts a core over dataDir and cacheDir. It points the process's
 // config, cache and temp directories there, as the packages find their
-// files through os.UserConfigDir (Douyin's and TikTok's cookies).
+// files through os.UserConfigDir (Douyin's and TikTok's cookies). iOS is
+// the exception: see checkIOSDataDir.
 func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if dataDir == "" || cacheDir == "" {
 		return nil, errors.New("core: dataDir and cacheDir are required")
@@ -112,7 +134,11 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	}
 	// An update APK has served its purpose once the core starts again (#304).
 	_ = os.RemoveAll(filepath.Join(cacheDir, "update"))
-	if runtime.GOOS != "ios" {
+	if runtime.GOOS == "ios" {
+		if err := checkIOSDataDir(dataDir); err != nil {
+			return nil, err
+		}
+	} else {
 		for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
 			os.Setenv(k, v)
 		}
@@ -181,6 +207,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	c.syncPluginModes()
 	c.env.settings.updateAllModes(c.allModes())
 	registerEnvCore(c.env, c)
+	c.downloads = openDownloads(c)
 	if err := c.listen(); err != nil {
 		c.Stop()
 		return nil, err
@@ -292,6 +319,7 @@ func (c *Core) Suspend() {
 		_ = remote.Close()
 	}
 	media.SuspendLoopback()
+	closeDefaultIdleConnections()
 	closePluginCoreDirectIdleConnections()
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
@@ -325,6 +353,7 @@ func (c *Core) Resume() (Info, error) {
 	}
 	liveInvalidated := c.pendingLiveInvalidated || proxyLiveInvalidated
 	media.DropIdleConnections()
+	closeDefaultIdleConnections()
 	closePluginCoreDirectIdleConnections()
 
 	prevAPIAddr := c.apiAddr
@@ -542,6 +571,12 @@ func (c *Core) Info() Info {
 	return info
 }
 
+func closeDefaultIdleConnections() {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 // Plugins returns the core's dynamic plugin registry.
 func (c *Core) Plugins() *plugin.Registry { return c.plugins }
 
@@ -588,6 +623,9 @@ func (c *Core) Stop() {
 		if ln != nil {
 			_ = ln.Close()
 		}
+	}
+	if c.downloads != nil {
+		c.downloads.close()
 	}
 	c.mu.Lock()
 	sessions := c.sessions
@@ -762,6 +800,7 @@ func (c *Core) Trim(level int) {
 	}
 	c.profileMu.RUnlock()
 	media.TrimCaches()
+	closeDefaultIdleConnections()
 	closePluginCoreDirectIdleConnections()
 	if c.plugins != nil {
 		c.plugins.Trim()
@@ -869,15 +908,30 @@ func (e *env) loadedPeerMode(m Mode) adapter {
 
 // addSession keeps s and releases the sessions it pushes out. When s is a live
 // session, older live sessions are released immediately so background FLV/TS/SABR
-// live pullers never stack up across channel switches (#468).
-func (c *Core) addSession(s *PlayScope) {
+// live pullers never stack up across channel switches (#468). A keepLive live
+// session joins a live grid instead: the older live sessions stay, up to
+// maxMultiLiveSessions with s, and do not count against keepSessions.
+func (c *Core) addSession(s *PlayScope, keepLive bool) {
 	c.mu.Lock()
 	var drop []*PlayScope
-	if s.isLive() {
-		kept := make([]*PlayScope, 0, len(c.sessions))
+	live := s.isLive()
+	grid := live && keepLive
+	if live {
+		older := 0 // older live sessions s keeps beside it
+		if grid {
+			older = maxMultiLiveSessions - 1
+		}
+		lives := 0
 		for _, old := range c.sessions {
 			if old.isLive() {
+				lives++
+			}
+		}
+		kept := make([]*PlayScope, 0, len(c.sessions))
+		for _, old := range c.sessions { // oldest first
+			if lives > older && old.isLive() {
 				drop = append(drop, old)
+				lives--
 			} else {
 				kept = append(kept, old)
 			}
@@ -885,7 +939,7 @@ func (c *Core) addSession(s *PlayScope) {
 		c.sessions = kept
 	}
 	c.sessions = append(c.sessions, s)
-	if n := len(c.sessions) - keepSessions; n > 0 {
+	if n := len(c.sessions) - maxKeepSessions(); n > 0 && !grid {
 		drop = append(drop, c.sessions[:n]...)
 		c.sessions = append([]*PlayScope(nil), c.sessions[n:]...)
 	}
@@ -893,6 +947,27 @@ func (c *Core) addSession(s *PlayScope) {
 	for _, old := range drop {
 		old.release()
 	}
+}
+
+// DuoFlow 将配置、用户数据和插件保存在 Application Support 下。
+// 先解析符号链接，避免将 /var 和 /private/var 误判为不同路径。
+func checkIOSDataDir(dataDir string) error {
+	root, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(root, dir); err != nil || !filepath.IsLocal(rel) {
+		return errors.New("core: iOS data directory must be under Application Support")
+	}
+	return nil
 }
 
 // closeSession removes and releases the play session with id (#468).

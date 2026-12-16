@@ -626,7 +626,7 @@ func TestHGMultiSeasonTrackAndOrbitRefreshFrom281To319(t *testing.T) {
 	if err := a.hg.hist.RecordProgress(s3, hg.Episode{ID: "s3-ep-1000", Index: 1000, Duration: 90 * time.Second}, 90*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	a.hg.hist.FinishSeriesAsync(s3.ID, "s3-ep-1000")
+	a.hg.hist.FinishSeriesAsync(s3.ID, hg.Episode{ID: "s3-ep-1000", Index: 1000})
 	if n := a.hg.hist.MergeCloudHistory([]hg.CloudProgress{{
 		Series:       s4,
 		EpisodeID:    ep281.ID,

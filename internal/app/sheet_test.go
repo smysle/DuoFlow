@@ -576,6 +576,51 @@ func TestSubLineKeepsLikes(t *testing.T) {
 	}
 }
 
+func TestCommentPagesKeepFirstOccurrence(t *testing.T) {
+	c, asked := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("cursor") {
+		case "0":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"},{"cid":"a"}],"cursor":2,"has_more":1}`)
+		case "2":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"}],"cursor":3,"has_more":1}`)
+		case "3":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"},{"cid":"b"}],"cursor":3,"has_more":1}`)
+		default:
+			t.Errorf("unexpected cursor %q", r.URL.Query().Get("cursor"))
+		}
+	})
+	a := &app{c: c, posted: make(chan func(), 8)}
+	s := &slot{v: dy.Video{ID: "123"}}
+	a.prefetchComments(s)
+	sh := a.videoSheet(s)
+	a.moreComments(sh) // Opening during prefetch must not ask twice.
+	drain(t, a, func() bool { return !sh.fetching })
+	if len(sh.items) != 1 {
+		t.Fatalf("first page: %d rows, want one", len(sh.items))
+	}
+	sh.items[0].Liked = true
+	a.moreComments(sh)
+	drain(t, a, func() bool { return !sh.fetching })
+	a.moreComments(sh)
+	drain(t, a, func() bool { return !sh.fetching })
+	if !sh.done || len(asked()) != 3 || len(sh.items) != 2 || !sh.items[0].Liked || sh.items[1].ID != "b" {
+		t.Fatalf("after overlap and stalled cursor: done=%v requests=%d rows=%+v", sh.done, len(asked()), sh.items)
+	}
+}
+
+func TestReplyPageOverlapsPublishedReply(t *testing.T) {
+	a := &app{sheet: &sheet{}, posted: make(chan func(), 8)}
+	th := &thread{open: true, items: []dy.Comment{{ID: "mine", Text: "local"}}, next: func() ([]dy.Comment, error) {
+		return []dy.Comment{{ID: "mine"}, {ID: "b"}, {ID: "b"}, {Text: "one"}, {Text: "two"}}, nil
+	}}
+	a.moreReplies(th)
+	a.moreReplies(th)
+	drain(t, a, func() bool { return !th.fetching })
+	if len(th.items) != 4 || th.items[0].Text != "local" || th.items[1].ID != "b" || th.items[3].Text != "two" {
+		t.Fatalf("replies after publishing: %+v", th.items)
+	}
+}
+
 func TestCommentListLoadsMoreOnScroll(t *testing.T) {
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
 	sh := &sheet{

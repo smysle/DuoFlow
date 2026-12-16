@@ -77,6 +77,9 @@ func openMusic(ctx context.Context, url string, opts StreamOptions, start, end t
 		// Pause after AVPlayerItem reaches ReadyToPlay (it stayed muted during load).
 		l.Pause()
 	}
+	// openAsset muted the load; paused now, the music sounds once played, as
+	// on Linux and Windows.
+	l.SetMuted(false)
 	if loop {
 		if dur := l.Duration(); dur > 0 {
 			if m.start >= dur {

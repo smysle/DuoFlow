@@ -27,12 +27,12 @@ func openWithReaderFallback(ctx context.Context, source, proxyURL string, releas
 		return l, err
 	}
 	open := func(ctx context.Context) (*Live, error) {
-		log.Print("Media Engine rejected video, trying Source Reader")
+		log.Print("Media Engine could not play the video, trying Source Reader")
 		return openSourceReaderStream(ctx, source, opts)
 	}
 	if err == nil {
 		l.fallback = &readerFallback{open: open}
-	} else if ctx.Err() == nil && sourceReaderRejection(err) {
+	} else if ctx.Err() == nil && readerRecovers(err) {
 		return open(ctx)
 	}
 	return l, err
@@ -57,7 +57,7 @@ func (r *readerFallback) close() {
 }
 
 func (l *Live) retryReader(old *ui.VideoPlayer, cause error) bool {
-	if !sourceReaderRejection(cause) {
+	if !readerRecovers(cause) {
 		return false
 	}
 	l.mu.Lock()
@@ -67,6 +67,11 @@ func (l *Live) retryReader(old *ui.VideoPlayer, cause error) bool {
 		return false
 	}
 	if r.cancel == nil {
+		// Sync logs a failure only when nothing retries it.
+		if route := l.diagRoute; route != nil {
+			l.diagRoute = nil
+			defer route.logMFPlaybackFailure(cause.Error()) // after l.mu
+		}
 		// The opening context expires as soon as OpenVideo returns. Live.Close
 		// owns this operation, including shutdown while the download runs.
 		ctx, cancel := context.WithCancel(context.Background())
@@ -100,7 +105,7 @@ func (l *Live) retryReader(old *ui.VideoPlayer, cause error) bool {
 	l.vp, l.split, l.fallback = vp, reader.split, nil
 	reader.vp, reader.split = nil, nil
 	l.afterPins = append(l.afterPins, func() {
-		old.Close()
+		closeWindowsPlayer(old)
 		if split != nil {
 			split.close()
 		}
@@ -294,6 +299,29 @@ func openSourceReaderFile(path string, opts StreamOptions) (*Live, error) {
 		sound = &mp4Sound{AudioDecoder: a, first: first[:n]}
 	}
 	vp, err := NewSourcePlayer(dec)
+	if sourceReaderRejection(err) {
+		// Keep the native HRESULT for codec repair if the file isn't a
+		// supported HEVC track or software decoding also rejects it.
+		soft, fallbackErr := openHEVCMP4(path)
+		if fallbackErr == nil {
+			dec.soft = soft
+			vp, fallbackErr = NewSourcePlayer(dec)
+			if fallbackErr == nil {
+				vp.stream = func(stop <-chan struct{}, frames chan<- sourceFrame) {
+					dec.mu.Lock()
+					defer dec.mu.Unlock()
+					if !dec.closed {
+						soft.stream(stop, frames)
+					}
+				}
+				log.Print("Source Reader: using built-in HEVC decoder")
+				err = nil
+			}
+		}
+		if fallbackErr != nil {
+			VideoDiagf("software HEVC fallback: %v", fallbackErr)
+		}
+	}
 	if err != nil {
 		dec.Close()
 		if sound != nil {

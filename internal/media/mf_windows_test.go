@@ -10,13 +10,73 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/ui"
 )
+
+type endedWindowsPlayer struct{ windowsPlayer }
+
+func (endedWindowsPlayer) Err() error  { return nil }
+func (endedWindowsPlayer) Ended() bool { return true }
+
+func TestWindowsLiveFrameEnded(t *testing.T) {
+	for _, tc := range []struct {
+		vod, loop bool
+		want      error
+	}{
+		{false, false, io.ErrUnexpectedEOF},
+		{true, false, io.EOF},
+		{false, true, nil},
+	} {
+		l := &Live{vp: endedWindowsPlayer{}, vod: tc.vod, loop: tc.loop}
+		if _, err := l.Frame(); err != tc.want {
+			t.Errorf("vod=%v loop=%v: Frame error = %v, want %v", tc.vod, tc.loop, err, tc.want)
+		}
+	}
+}
+
+// A large fast-start index must not turn a preloaded Douyin clip into a
+// muxed MF player, which stops delivering pictures on boost and release.
+func TestWindowsBoostAfterPreload(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg required to generate a fast-start MP4")
+	}
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-f", "ffmetadata", "-i", "pipe:0", "-map_metadata", "2",
+		"-t", "3", "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", filepath.Join(dir, "clip.mp4"))
+	cmd.Stdin = strings.NewReader(";FFMETADATA1\ncomment=" + strings.Repeat("x", vodHeadCacheSize) + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg: %v: %s", err, out)
+	}
+	cdn := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer cdn.Close()
+	warm := PreloadStream(t.Context(), cdn.URL+"/clip.mp4", StreamOptions{SplitMP4Audio: true})
+	defer warm.Close()
+	<-warm.done
+	if warm.err != nil {
+		t.Fatal(warm.err)
+	}
+	if n, _ := localProxy.routeOf(warm.proxyURL).progress(); n != vodHeadCacheSize {
+		t.Fatalf("background preload read %d bytes, want %d", n, vodHeadCacheSize)
+	}
+	l, err := warm.OpenContext(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if l.split == nil || l.split.mp4 == nil {
+		t.Fatal("preloaded MP4 handed both tracks to Media Foundation")
+	}
+}
 
 func TestWindowsMFOpenAndDecodeSilentMP4(t *testing.T) {
 	t.Parallel()
@@ -200,6 +260,55 @@ func TestWindowsSourceReaderWaitsForBackgroundAudio(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("source still present after audio shutdown: %v", err)
+	}
+}
+
+type shutdownProbe struct {
+	windowsPlayer
+	apartment chan uint32
+}
+
+func (p shutdownProbe) Close() {
+	// S_FALSE means this worker already entered the MTA before Close.
+	hr, _, _ := procCoInitializeEx.Call(0, 0)
+	if hr == 0 || hr == 1 {
+		procCoUninitialize.Call()
+	}
+	p.apartment <- uint32(hr)
+}
+
+func TestWindowsReaderLeavesCOMBeforeShutdownNotification(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	probe := shutdownProbe{apartment: make(chan uint32, 2)}
+	probe.Close()
+	if hr := <-probe.apartment; hr != 0 {
+		t.Skipf("thread already has a COM apartment (%#x)", hr)
+	}
+	v := &VideoDecoder{onClose: probe.Close}
+	v.Close()
+	v.Close()
+	if len(probe.apartment) != 1 || <-probe.apartment != 0 {
+		t.Fatal("reader must signal shutdown once, after leaving COM")
+	}
+}
+
+func TestWindowsShutdownReleasesPlayerInCOM(t *testing.T) {
+	isolatePlayback(t)
+	probe := shutdownProbe{apartment: make(chan uint32, 2)}
+	l, err := trackLive(&Live{vp: probe}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ShutdownPlayback(5 * time.Second) {
+		t.Fatal("shutdown timed out")
+	}
+	l.Close()
+	if n := len(probe.apartment); n != 1 {
+		t.Fatalf("player closed %d times", n)
+	}
+	if hr := <-probe.apartment; hr != 1 {
+		t.Fatalf("CoInitializeEx during release = %#x, want S_FALSE", hr)
 	}
 }
 

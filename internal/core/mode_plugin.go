@@ -1622,16 +1622,57 @@ func (p *pluginMode) Auth(ctx context.Context) AuthState {
 	}
 	m := p.manifest()
 	canImport := len(m.Capabilities) == 0 || m.HasCapability(plugin.CapCookieAuth)
+	canQR := m.HasCapability(plugin.CapQRLogin)
+	if _, ok := p.inst.(plugin.QRAuthenticator); !ok {
+		canQR = false
+	}
 	return AuthState{
 		SignedIn:  signedIn,
 		Account:   account,
-		CanQR:     false,
+		CanQR:     canQR,
 		CanImport: canImport,
 	}
 }
 
-func (p *pluginMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported(p.label() + "不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+func (p *pluginMode) QRStart(ctx context.Context) (QRStart, error) {
+	qa, ok := p.inst.(plugin.QRAuthenticator)
+	if !ok || !p.manifest().HasCapability(plugin.CapQRLogin) {
+		return QRStart{}, ErrUnsupported(p.label() + "不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+	}
+	s, err := qa.QRSessionStart(ctx)
+	if err != nil {
+		return QRStart{}, err
+	}
+	return QRStart{
+		SessionID:       s.SessionID,
+		QRURL:           s.QRURL,
+		ExpiresInSec:    s.ExpiresInSec,
+		PollIntervalSec: s.PollIntervalSec,
+		Hint:            adaptFirst(s.Hint, "打开"+p.label()+" App 扫码登录"),
+	}, nil
+}
+
+func (p *pluginMode) QRPoll(ctx context.Context, sessionID string) (QRPoll, error) {
+	qa, ok := p.inst.(plugin.QRAuthenticator)
+	if !ok || !p.manifest().HasCapability(plugin.CapQRLogin) {
+		return QRPoll{}, ErrUnsupported(p.label() + "不支持扫码登录")
+	}
+	r, err := qa.QRSessionPoll(ctx, sessionID)
+	if err != nil {
+		return QRPoll{}, err
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Status)) {
+	case QRConfirmed:
+		return QRPoll{Status: QRConfirmed, Account: r.Account, Message: r.Message}, nil
+	case QRScanned:
+		return QRPoll{Status: QRScanned, Message: adaptFirst(r.Message, "已扫码，请在手机上确认")}, nil
+	case QRExpired:
+		return QRPoll{Status: QRExpired, Message: adaptFirst(r.Message, "二维码已过期，请刷新")}, nil
+	case QRFailed:
+		return QRPoll{Status: QRFailed, Message: adaptFirst(r.Message, "扫码登录失败")}, nil
+	default:
+		return QRPoll{Status: QRWaiting, Message: adaptFirst(r.Message, "等待扫码…")}, nil
+	}
 }
 
 func (p *pluginMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
@@ -1800,15 +1841,23 @@ func (c *Core) installPlugin(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, errBadRequest(err.Error())
 	}
+	info, err := c.installBundle(bundle)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "plugin": info}, nil
+}
+
+func (c *Core) installBundle(bundle plugin.Bundle) (PluginInfo, error) {
 	c.profileMu.Lock()
 	defer c.profileMu.Unlock()
 	m, err := c.plugins.Install(bundle)
 	if err != nil {
-		return nil, errBadRequest(err.Error())
+		return PluginInfo{}, errBadRequest(err.Error())
 	}
 	c.syncPluginModes()
 	c.env.settings.updateAllModes(c.allModes())
-	return map[string]any{"ok": true, "plugin": toPluginInfo(m)}, nil
+	return toPluginInfo(m), nil
 }
 
 // removePlugin serves DELETE /api/v1/plugins/{id}.
@@ -1822,17 +1871,13 @@ func (c *Core) removePlugin(r *http.Request) (any, error) {
 	}
 	c.profileMu.Lock()
 	defer c.profileMu.Unlock()
-	m, ok := c.plugins.Manifest(id)
-	if !ok {
+	if _, ok := c.plugins.Manifest(id); !ok {
 		return nil, errNotFound("未知插件：" + id)
-	}
-	if m.Builtin {
-		return nil, errBadRequest("内置插件不能卸载")
 	}
 	if l := c.lazyModeOf(Mode(id)); l != nil {
 		l.reset()
 	}
-	if err := c.plugins.Remove(id); err != nil {
+	if err := c.plugins.Uninstall(id); err != nil {
 		return nil, errBadRequest(err.Error())
 	}
 	c.syncPluginModes()

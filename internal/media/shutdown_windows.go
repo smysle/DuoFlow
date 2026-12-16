@@ -56,19 +56,6 @@ func (g *playbackGroup) opening(parent context.Context) (context.Context, func()
 	}
 }
 
-func trackLive(l *Live, err error) (*Live, error) {
-	if err != nil {
-		return nil, err
-	}
-	l.group = playback
-	if !l.group.add(l, func() { l.Close() }) {
-		l.group = nil
-		l.Close()
-		return nil, context.Canceled
-	}
-	return l, nil
-}
-
 func ShutdownPlayback(timeout time.Duration) bool {
 	g := playback
 	g.mu.Lock()
@@ -77,7 +64,8 @@ func ShutdownPlayback(timeout time.Duration) bool {
 	g.mu.Unlock()
 	if active != nil {
 		for _, stop := range active {
-			go stop()
+			// The player can unregister before its stop callback unwinds.
+			g.jobs.Go(stop)
 		}
 		go func() {
 			g.jobs.Wait()

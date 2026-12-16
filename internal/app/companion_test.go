@@ -374,3 +374,51 @@ func TestCompanionExportIncludesProtectedTikTokCookies(t *testing.T) {
 		t.Fatalf("companion export created plaintext TikTok/cookies.json on disk: stat err = %v", err)
 	}
 }
+
+// Every Douyin account kept on the desktop goes with its export, each with
+// its own session's login, so a phone synced from it can switch between
+// them (#787). An account whose login ended stays behind.
+func TestCompanionExportIncludesEveryDouyinAccount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	root, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := dy.Accounts{Current: "", List: []dy.Account{
+		{Session: "", SecUID: "sec-a", Name: "Alice"},
+		{Session: "acc-2", SecUID: "sec-b", Name: "Bob", Avatar: "https://p.example/b.jpg"},
+		{Session: "acc-3", SecUID: "sec-c", Name: "Gone"},
+	}}
+	raw, _ := json.Marshal(accounts)
+	if err := os.MkdirAll(filepath.Join(root, "Douyin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Douyin", "accounts.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := douyinAccountCookies
+	douyinAccountCookies = func(session string) ([]dy.Cookie, error) {
+		if session == "acc-3" {
+			return []dy.Cookie{{Name: "ttwid", Value: "x"}}, nil
+		}
+		return []dy.Cookie{{Name: "sessionid", Value: "sess-" + session}}, nil
+	}
+	t.Cleanup(func() { douyinAccountCookies = old })
+
+	exp, err := companionExport(context.Background(), []string{companion.PartSessions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logins []dy.SavedLogin
+	for _, f := range exp.Files {
+		if f.Path == "Douyin/"+dy.LoginsFile {
+			logins = dy.ParseLogins(f.Data)
+		}
+	}
+	if len(logins) != 2 || logins[0].SecUID != "sec-a" || dy.SessionOf(logins[0].Cookies) != "sess-" ||
+		logins[1].Name != "Bob" || logins[1].Avatar != "https://p.example/b.jpg" || dy.SessionOf(logins[1].Cookies) != "sess-acc-2" {
+		t.Fatalf("exported logins %+v", logins)
+	}
+}

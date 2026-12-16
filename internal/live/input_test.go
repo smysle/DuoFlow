@@ -336,3 +336,42 @@ func TestParseInputStreamerKeywordsAreNotBareRoomIDs(t *testing.T) {
 		t.Fatalf("ParseInput(hy:dank1ng) = %+v, want Huya dank1ng", cmd)
 	}
 }
+
+func TestParseInputTwitch(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantPlat Platform
+		wantRoom string
+	}{
+		{"https://www.twitch.tv/Shroud", PlatformTwitch, "shroud"},
+		{"twitch.tv/xqc/videos", PlatformTwitch, "xqc"},
+		{"https://m.twitch.tv/pokimane", PlatformTwitch, "pokimane"},
+		{"https://www.twitch.tv/popout/kai_cenat/chat?popout=", PlatformTwitch, "kai_cenat"},
+		{"https://player.twitch.tv/?channel=Esl_CSGO&parent=x", PlatformTwitch, "esl_csgo"},
+		{"快来看 https://www.twitch.tv/lirik 直播", PlatformTwitch, "lirik"},
+		{"twitch:Shroud", PlatformTwitch, "shroud"},
+		{"tw summit1g", PlatformTwitch, "summit1g"},
+		// Site pages and clips are no channel: they stay web pages.
+		{"https://www.twitch.tv/directory/category/just-chatting", PlatformWeb, ""},
+		{"https://www.twitch.tv/videos/2345678901", PlatformWeb, ""},
+		{"https://clips.twitch.tv/FunnyClipSlug", PlatformWeb, ""},
+		{"https://www.twitch.tv/", PlatformWeb, ""},
+	}
+	for _, tc := range cases {
+		p := ParseInput(tc.raw, "")
+		if !p.OK || p.Platform != tc.wantPlat {
+			t.Errorf("ParseInput(%q) = %+v, want %s", tc.raw, p, tc.wantPlat)
+			continue
+		}
+		if tc.wantPlat == PlatformTwitch && (p.RoomID != tc.wantRoom || p.URL != "https://www.twitch.tv/"+tc.wantRoom) {
+			t.Errorf("ParseInput(%q) room %q url %q, want %q", tc.raw, p.RoomID, p.URL, tc.wantRoom)
+		}
+	}
+	if !IsDirectLinkOrCommand("twitch:shroud") || !IsLivePlatform(PlatformTwitch) {
+		t.Error("twitch: commands and the platform are live")
+	}
+	// A plain name stays a keyword: search finds the channel (its exact login first).
+	if p := ParseInput("shroud", ""); p.OK {
+		t.Errorf("plain keyword parsed as %+v", p)
+	}
+}

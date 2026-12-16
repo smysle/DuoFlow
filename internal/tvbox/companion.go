@@ -43,16 +43,16 @@ const (
 	companionExitWait       = 2500 * time.Millisecond
 	companionCancelWait     = 2 * time.Second
 	companionHealthWait     = 5 * time.Second
-	spiderPendingMaxRetries = 2
+	spiderPendingMaxRetries = 2 // non-home catalog calls
+	spiderPendingRetryDelay = 2 * time.Second
 	maxCompanionZipBytes    = 1 << 30
 	maxCompanionUnpacked    = 2 << 30
 	companionLogLines       = 20
 )
 
 var (
-	companionReadyRe        = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
-	engineSourceVersionRe   = regexp.MustCompile(`(?i)\bxiugou-tv\s+v([0-9]+(?:\.[0-9]+)*)\b`)
-	spiderPendingRetryDelay = 2 * time.Second
+	companionReadyRe      = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
+	engineSourceVersionRe = regexp.MustCompile(`(?i)\bxiugou-tv\s+v([0-9]+(?:\.[0-9]+)*)\b`)
 )
 
 // engineManifestURL lists the official engine package of each platform, so
@@ -84,9 +84,10 @@ type companion struct {
 	status      CompanionStatus
 	detected    bool
 	proc        *companionProc
-	starting    chan struct{} // closed when the in-flight launch finishes
-	installing  chan struct{} // closed when the engine directory is replaced
-	extHealthy  bool          // external server answered /health
+	starting    chan struct{}  // closed when the in-flight launch finishes
+	installing  chan struct{}  // closed when the engine directory is replaced
+	extHealthy  bool           // external server answered /health
+	android     *androidSpider // optional fallback over the TV's authenticated native bridge
 
 	idleTimeout  time.Duration
 	readyTimeout time.Duration
@@ -120,6 +121,10 @@ type companionHealth struct {
 func (c *Client) companion() *companion {
 	c.compOnce.Do(func() {
 		tr := &http.Transport{
+			// A switched-off desktop drops the SYN. Without a bound a call
+			// waits out the OS connect timeout before the TV's own engine
+			// can take it (#812).
+			DialContext:         (&net.Dialer{Timeout: companionHealthWait, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns:        16,
 			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     60 * time.Second,
@@ -196,7 +201,7 @@ func (c *Client) companionReady() bool {
 	if !m.detected {
 		m.detectLocked()
 	}
-	return m.status.Installed && (m.externalURL != "" || m.status.JavaPath != "")
+	return m.android != nil || m.status.Installed && (m.externalURL != "" || m.status.JavaPath != "")
 }
 
 // CompanionStatus returns the current status of the standalone T3 engine.
@@ -880,8 +885,18 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 	if !c.companionReady() {
 		return nil, ErrUnsupportedType3
 	}
-	base, release, err := c.companion().acquire(ctx)
+	m := c.companion()
+	m.mu.Lock()
+	android, external := m.android, m.externalURL
+	m.mu.Unlock()
+	if android != nil && (external == "" || !android.online()) {
+		return android.call(ctx, site, method, fields)
+	}
+	base, release, err := m.acquire(ctx)
 	if err != nil {
+		if android != nil && ctx.Err() == nil {
+			return android.call(ctx, site, method, fields)
+		}
 		return nil, err
 	}
 	defer release()
@@ -895,7 +910,7 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 		// dex2jar + verification repair, and boot unidbg native helpers.
 		timeout = companionInitTimeout
 	}
-	if method == "playerContent" && timeout < 45*time.Second {
+	if (method == "detailContent" || method == "playerContent") && timeout < 45*time.Second {
 		// Netdisk spiders (e.g. Quark/UC/Baidu) may pop a 30s QR login dialog
 		// via /ui/events while waiting for the user to scan.
 		timeout = 45 * time.Second
@@ -903,25 +918,21 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 	st := c.CompanionStatus()
 	localEngine := st.EngineDir != ""
 
-	for attempt := 0; attempt <= spiderPendingMaxRetries; attempt++ {
+	deadline := time.Now().Add(timeout)
+	delay := spiderPendingRetryDelay
+	for attempt := 0; ; attempt++ {
 		attemptTimeout := timeout
 		if dl, ok := ctx.Deadline(); ok {
 			rem := time.Until(dl)
 			if rem <= 0 {
-				return nil, ctx.Err()
+				return nil, context.DeadlineExceeded
 			}
 			if rem < attemptTimeout {
 				attemptTimeout = max(rem, time.Second)
 			}
 		}
 		rpcID := newRPCID()
-		body := map[string]string{
-			"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
-			"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(attemptTimeout.Milliseconds(), 10),
-		}
-		for k, v := range fields {
-			body[k] = v
-		}
+		body := spiderParams(site, method, fields, rpcID, attemptTimeout)
 		payload, _ := json.Marshal(body)
 		cctx, cancel := context.WithTimeout(ctx, attemptTimeout+5*time.Second)
 		data, err := c.companionPost(cctx, base+"/spider/call", payload)
@@ -931,32 +942,72 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 				go c.cancelSpider(base, rpcID)
 				return nil, ctx.Err()
 			}
+			if android != nil && base == external {
+				// A desktop can disappear after its cached health check. Only
+				// retry transport failures, never a spider's own error reply.
+				m.mu.Lock()
+				if m.externalURL == base {
+					m.extHealthy = false
+					m.detectLocked()
+				}
+				m.mu.Unlock()
+				return android.call(ctx, site, method, fields)
+			}
 			return nil, fmt.Errorf("tvbox: %s 的 T3 调用失败：%w", site.Name, err)
 		}
 		var rep spiderReply
 		if err := json.Unmarshal(data, &rep); err != nil {
 			return nil, fmt.Errorf("tvbox: %s 的 T3 引擎返回了无效 JSON：%w", site.Name, err)
 		}
-		if rep.Code.v != 0 {
-			if attempt < spiderPendingMaxRetries && isPendingSpiderInit(method, rep) && waitForSpiderRetry(ctx, spiderPendingRetryDelay) {
-				continue
+		if rep.Code.v == 0 {
+			return rep.payload(site)
+		}
+		if !isPendingSpiderInit(method, rep) || (method != "homeContent" && attempt >= spiderPendingMaxRetries) {
+			return nil, spiderError(site, method, rep, localEngine, st.PackageVersion)
+		}
+		if method == "homeContent" && attempt == 0 {
+			// The JVM can serve RPCs before the catalog is ready (__host_pending__).
+			// Allow one normal call budget for readiness, within the cold-start deadline.
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(ctx, min(time.Until(deadline), companionCallTimeout))
+			defer stop()
+		}
+		if !waitForSpiderRetry(ctx, delay) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			return nil, spiderError(site, method, rep, localEngine, st.PackageVersion)
 		}
-		out := bytes.TrimSpace(rep.Data)
-		if len(out) > 0 && out[0] == '"' {
-			var s string
-			if err := json.Unmarshal(out, &s); err != nil {
-				return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
-			}
-			out = bytes.TrimSpace([]byte(s))
+		if method == "homeContent" {
+			delay = min(delay*2, 8*time.Second)
 		}
-		if len(out) == 0 || string(out) == "null" {
-			out = []byte("{}")
-		}
-		return out, nil
 	}
-	return nil, fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：站点组件尚未就绪，请稍后重试", site.Name, method)
+}
+
+func spiderParams(site Site, method string, fields map[string]string, rpcID string, timeout time.Duration) map[string]string {
+	body := map[string]string{
+		"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
+		"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(timeout.Milliseconds(), 10),
+	}
+	for k, v := range fields {
+		body[k] = v
+	}
+	return body
+}
+
+func (rep spiderReply) payload(site Site) ([]byte, error) {
+	out := bytes.TrimSpace(rep.Data)
+	if len(out) > 0 && out[0] == '"' {
+		var s string
+		if err := json.Unmarshal(out, &s); err != nil {
+			return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
+		}
+		out = bytes.TrimSpace([]byte(s))
+	}
+	if len(out) == 0 || string(out) == "null" {
+		out = []byte("{}")
+	}
+	return out, nil
 }
 
 func isPendingSpiderInit(method string, rep spiderReply) bool {
@@ -973,9 +1024,6 @@ func isPendingSpiderInit(method string, rep spiderReply) bool {
 // returning false without sleeping when the caller's deadline cannot fit both
 // the pause and another call.
 func waitForSpiderRetry(ctx context.Context, delay time.Duration) bool {
-	if delay <= 0 {
-		return ctx.Err() == nil
-	}
 	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= delay+time.Second {
 		return false
 	}

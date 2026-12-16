@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	biliMineTabHistory    = 0
-	biliMineTabFavorites  = 1
-	biliMineTabWatchLater = 2
+	biliMineTabHistory = iota
+	biliMineTabFavorites
+	biliMineTabCollections
+	biliMineTabWatchLater
 
 	biliSearchTabVideo = 0
 	biliSearchTabPGC   = 1
@@ -81,7 +82,19 @@ func (d *biliDynamicState) filter(all bool, mid int64) bool {
 	}
 	d.all, d.mid = all, mid
 	d.resetFeed()
+	d.markViewed()
 	return true
+}
+
+// markViewed clears the update dot of the UP on show, as the web does on a
+// click (#780). A portal answer landing while the UP is shown, as after 刷新,
+// can predate the visit.
+func (d *biliDynamicState) markViewed() {
+	for i := range d.ups {
+		if d.ups[i].MID == d.mid {
+			d.ups[i].Updated = false
+		}
+	}
 }
 
 func (d *biliDynamicState) resetFeed() {
@@ -123,7 +136,7 @@ func (h *biliHistoryState) reset() {
 }
 
 type biliMineState struct {
-	tab int // 0=history, 1=favorites, 2=watch later
+	tab int
 
 	history *biliHistoryState
 
@@ -135,6 +148,13 @@ type biliMineState struct {
 	activeFolderID int64
 	favLists       map[int64]*biliVideoList
 	favBatch       biliFavBatchState
+
+	collections        []biliMineCollection
+	collectionsLoaded  bool
+	collectionsLoading bool
+	collectionsErr     string
+	collectionsGen     int
+	activeCollection   *biliMineCollection
 
 	watchLater        []bili.Video
 	watchLaterLoaded  bool
@@ -170,6 +190,12 @@ func (m *biliMineState) resetAll() {
 	m.activeFolderID = 0
 	m.favLists = map[int64]*biliVideoList{}
 	m.resetFavBatch()
+	m.collections = nil
+	m.collectionsLoaded = false
+	m.collectionsLoading = false
+	m.collectionsErr = ""
+	m.collectionsGen++
+	m.activeCollection = nil
 	m.watchLater = nil
 	m.watchLaterLoaded = false
 	m.watchLaterLoading = false
@@ -292,6 +318,7 @@ func (a *app) biliLoadDynamicUps(d *biliDynamicState) {
 			d.upsLoading, d.upsLoaded = false, true
 			if err == nil {
 				d.ups = ups
+				d.markViewed()
 			}
 		})
 	}()
@@ -432,6 +459,10 @@ func (a *app) biliEnsureMineLoaded() {
 			if !fl.loaded && !fl.loading && fl.err == "" {
 				a.biliLoadFavFolderVideos(m.activeFolderID, false)
 			}
+		}
+	case biliMineTabCollections:
+		if !m.collectionsLoaded && m.collectionsErr == "" {
+			a.biliLoadMineCollections()
 		}
 	case biliMineTabWatchLater:
 		if !m.watchLaterLoaded && !m.watchLaterLoading && m.watchLaterErr == "" {
@@ -684,7 +715,7 @@ func (a *app) biliRemoveWatchLater(aid int64) {
 
 func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 	if !b.signedIn {
-		a.biliLoginRequiredCard(c, "mine", "登录同步我的 B 站空间", "扫码登录后可查看历史记录、收藏夹与稍后再看队列")
+		a.biliLoginRequiredCard(c, "mine", "登录同步我的 B 站空间", "扫码登录后可查看历史记录、收藏夹、合集与订阅及稍后再看队列")
 		return
 	}
 	if b.mine == nil {
@@ -696,25 +727,18 @@ func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 	winW, _ := a.roomSize(c)
 	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Column(c.Key("bili-mine-header")).Padding(8, inset+barGutter, 0, inset).Children(func() {
-		ui.Row(c.Key("bili-mine-bar")).Height(42).Gap(24).AlignItems(ui.Center).Children(func() {
-			if a.biliUnderlineTab(c, "bmine-hist", "历史记录", m.tab == biliMineTabHistory) {
-				if m.tab != biliMineTabHistory {
+		ui.Row(c.Key("bili-mine-bar")).Height(42).Gap(onOff(uiEnglish.Load(), float32(12), 24)).AlignItems(ui.Center).Children(func() {
+			tab := func(key, label string, target int) {
+				if a.biliUnderlineTab(c, key, label, m.tab == target) && m.tab != target {
 					m.resetFavBatch()
+					m.tab = target
+					a.biliEnsureMineLoaded()
 				}
-				m.tab = biliMineTabHistory
-				a.biliEnsureMineLoaded()
 			}
-			if a.biliUnderlineTab(c, "bmine-fav", "收藏夹", m.tab == biliMineTabFavorites) {
-				m.tab = biliMineTabFavorites
-				a.biliEnsureMineLoaded()
-			}
-			if a.biliUnderlineTab(c, "bmine-wl", "稍后再看", m.tab == biliMineTabWatchLater) {
-				if m.tab != biliMineTabWatchLater {
-					m.resetFavBatch()
-				}
-				m.tab = biliMineTabWatchLater
-				a.biliEnsureMineLoaded()
-			}
+			tab("bmine-hist", "历史记录", biliMineTabHistory)
+			tab("bmine-fav", "收藏夹", biliMineTabFavorites)
+			tab("bmine-collections", "合集与订阅", biliMineTabCollections)
+			tab("bmine-wl", "稍后再看", biliMineTabWatchLater)
 			if a.biliUnderlineTab(c, "bmine-pgc", "我的追番", false) { // lives on 番剧, which it opens (#301)
 				a.biliOpenPGCFollows()
 			}
@@ -739,6 +763,8 @@ func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 						} else {
 							a.biliLoadMineFolders()
 						}
+					case biliMineTabCollections:
+						a.biliLoadMineCollections()
 					case biliMineTabWatchLater:
 						a.biliLoadWatchLater()
 					}
@@ -751,6 +777,8 @@ func (a *app) biliMineView(c *ui.Context, b *biliApp) {
 	switch m.tab {
 	case biliMineTabFavorites:
 		a.biliMineFavoritesBody(c, b, m)
+	case biliMineTabCollections:
+		a.biliMineCollectionsBody(c, b, m)
 	case biliMineTabWatchLater:
 		a.biliMineWatchLaterBody(c, b, m)
 	default:
@@ -817,7 +845,7 @@ func (a *app) biliHistoryCard(c *ui.Context, b *biliApp, i int, it bili.HistoryI
 		progText += " · " + when
 	}
 	if a.biliWideCardView(c, b, biliWideCard{
-		key: fmt.Sprintf("bhist:%d:%s", i, v.BVID), title: v.Title, cover: v.Cover, dur: v.Duration, spec: spec,
+		key: fmt.Sprintf("bhist:%d:%s", i, v.BVID), video: v, spec: spec,
 		mark: func() {
 			if v.Duration <= 0 || it.Progress == 0 {
 				return
@@ -972,7 +1000,7 @@ func (a *app) biliMineWatchLaterBody(c *ui.Context, b *biliApp, m *biliMineState
 		biliWideRow(c, inset, cols, spec, row, nItems, func(i int) {
 			v := m.watchLater[i]
 			if a.biliWideCardView(c, b, biliWideCard{
-				key: "bwl:" + v.BVID, title: v.Title, cover: v.Cover, dur: v.Duration, spec: spec,
+				key: "bwl:" + v.BVID, video: v, spec: spec,
 				foot: func() {
 					biliUPLine(c, v.Owner.Name, "")
 					biliStatLine(c, v.Stat.View, v.Stat.Danmaku, v.Stat.Like)

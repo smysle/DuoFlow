@@ -168,6 +168,7 @@ type LoudnessProcessor struct {
 	peakHold       int     // remaining hold frames before peakEnv releases
 	peakHoldFrames int     // hold duration in frames for sampleRate
 	peakReleaseMul float64 // per-frame decay multiplier for peakEnv
+	boost          float64 // BoostInterleaved's gain at the end of the last block; 0 before one
 }
 
 func NewLoudnessProcessor() *LoudnessProcessor {
@@ -192,6 +193,40 @@ func (p *LoudnessProcessor) Reset(sampleRate float64, channels int, meta Loudnes
 	p.peakEnv, p.peakHold = 0, 0
 	p.peakHoldFrames = max(1, int(math.Round(sampleRate*loudnessPeakHold)))
 	p.peakReleaseMul = math.Exp(-1 / (sampleRate * loudnessPeakRelease))
+	p.boost = 0
+}
+
+// BoostInterleaved multiplies frames frames of interleaved PCM in place by
+// boost, up to MaxVolumeGain, its gain moving there from the last block's
+// across this one, under the levelling's peak limiter: the volume above 1
+// that AVPlayer's own cannot give (#778). It does no levelling.
+func (p *LoudnessProcessor) BoostInterleaved(pcm []float32, frames, channels int, boost float64) {
+	if channels <= 0 {
+		return
+	}
+	frames = min(frames, len(pcm)/channels)
+	boost = clamp(boost, 0, MaxVolumeGain)
+	if frames <= 0 || math.IsNaN(boost) {
+		return
+	}
+	from := p.boost
+	if from == 0 {
+		from = boost
+	}
+	step := (boost - from) / float64(frames)
+	for i := range frames {
+		base := i * channels
+		var rawPeak float64
+		for c := range channels {
+			rawPeak = max(rawPeak, math.Abs(finitePCM(pcm[base+c])))
+		}
+		g := p.frameGain(rawPeak, from+step*float64(i+1), false)
+		for c := range channels {
+			k := base + c
+			pcm[k] = float32(softLimit(finitePCM(pcm[k]) * g))
+		}
+	}
+	p.boost = boost
 }
 
 // CurrentGain is the linear gain applied at the end of the last block.

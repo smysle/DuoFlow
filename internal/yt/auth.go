@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -58,17 +59,23 @@ func (c *Client) loadSavedSession() {
 	}
 }
 
+// saveSession writes the session and, with it as the active one, the saved accounts.
 func (c *Client) saveSession() error {
+	// Take the snapshot in disk-write order, including when logout removes the file.
+	c.sessionSaveMu.Lock()
+	defer c.sessionSaveMu.Unlock()
+	c.mu.Lock()
+	c.rememberLocked()
+	s := c.session
+	accs := savedAccountsFile{Active: c.activeID, Accounts: slices.Clone(c.accounts)}
+	c.mu.Unlock()
+	if err := c.saveAccounts(accs); err != nil {
+		return err
+	}
 	path := c.sessionPath()
 	if path == "" {
 		return nil
 	}
-	// Take the snapshot in disk-write order, including when logout removes the file.
-	c.sessionSaveMu.Lock()
-	defer c.sessionSaveMu.Unlock()
-	c.mu.RLock()
-	s := c.session
-	c.mu.RUnlock()
 	if !hasOAuthSession(s.OAuth) {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err

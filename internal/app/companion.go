@@ -20,6 +20,7 @@ import (
 	"douyin/internal/fq"
 	"douyin/internal/hub"
 	"douyin/internal/tiktok"
+	"douyin/internal/tvbox"
 	"douyin/internal/yt"
 )
 
@@ -257,6 +258,7 @@ var companionFiles = map[string][]string{
 }
 
 const (
+	companionTVBoxStatePath    = "Douyin/tvbox/tvbox-state.json"
 	companionFanqieSessionPath = "Douyin/fanqie/fanqie-session.json"
 	companionTikTokCookiesPath = "TikTok/cookies.json"
 )
@@ -296,6 +298,16 @@ func companionExportWithPlugins(_ context.Context, parts []string, extraPluginID
 		if err != nil {
 			return // not signed in there, or never set up
 		}
+		if rel == companionTVBoxStatePath {
+			state, extra, err := tvbox.PortableState(filepath.Join(root, "Douyin", "tvbox"), b)
+			if err != nil {
+				return
+			}
+			b = state
+			for _, f := range extra {
+				out.Files = append(out.Files, companion.File{Path: "Douyin/tvbox/" + f.Path, Data: f.Data})
+			}
+		}
 		seenPath[rel] = true
 		out.Files = append(out.Files, companion.File{Path: rel, Data: b})
 	}
@@ -322,6 +334,9 @@ func companionExportWithPlugins(_ context.Context, parts []string, extraPluginID
 						out.Files = append(out.Files, companion.File{Path: companionFanqieSessionPath, Data: encoded})
 					}
 				}
+			}
+			if raw := douyinLoginsExport(root); raw != nil {
+				out.Files = append(out.Files, companion.File{Path: "Douyin/" + dy.LoginsFile, Data: raw})
 			}
 			if raw, err := tiktok.ExportPersistedCookiesJSON(); err == nil && len(raw) > 0 {
 				out.Files = append(out.Files, companion.File{Path: companionTikTokCookiesPath, Data: raw})
@@ -390,7 +405,8 @@ func (a *app) companionWebEval(ctx context.Context, req companion.WebEvalRequest
 			return out, err
 		}
 		for _, k := range cs {
-			out.Cookies = append(out.Cookies, companion.WebCookie{Name: k.Name, Value: k.Value, Domain: k.Domain, Path: k.Path})
+			out.Cookies = append(out.Cookies, companion.WebCookie{Name: k.Name, Value: k.Value, Domain: k.Domain, Path: k.Path,
+				Expires: k.Expires, Secure: k.Secure, HTTPOnly: k.HTTPOnly})
 		}
 		out.Value = []byte("null")
 	default:

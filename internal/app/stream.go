@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"strings"
 	"time"
 
 	"douyin/internal/media"
@@ -50,18 +51,25 @@ type streamPlayer struct {
 	lastUpdate, waitFrom time.Time
 	lastPos              time.Duration
 	hasPos               bool
-	room                 bool // Douyin live room with automatic reconnection
+	room                 bool // live stream with picture and end monitoring
 	lastPictures         uint64
+	lastPictureAt        time.Time
+	pictureMoving        bool
+	preloadReady         bool
 	// MYDOUYIN_VIDEO_DIAG: whether the picture was ready, and when the
 	// position last moved on.
 	diagReady bool
 	diagMoved time.Time
 
 	// Upstream byte progress while waiting for a picture (#408).
-	// progressFn overrides live.BytesProgress in unit tests.
-	progressFn func() (int64, time.Time)
 	lastBytes  int64
 	lastByteAt time.Time
+
+	// Test overrides for the live stream's route.
+	progressFn  func() (int64, time.Time)
+	unreachedFn func() bool
+	delayBufFn  func() bool
+	stallDiagFn func(reason string) (string, string)
 }
 
 // diagStall is the shortest stall MYDOUYIN_VIDEO_DIAG logs: a few frames.
@@ -84,19 +92,31 @@ const (
 )
 
 const livePictureTimeout = 5 * time.Second
+const liveLoopbackUnreachedTimeout = 6 * time.Second
 
 var errLivePictureStalled = errors.New("media: live picture stopped advancing for 5 s")
+
+type stallHintError struct {
+	msg   string
+	cause error
+}
+
+func (e *stallHintError) Error() string { return e.msg }
+func (e *stallHintError) Unwrap() error { return e.cause }
 
 func newStreamPlayer(live *media.Live, loop bool) (*streamPlayer, error) {
 	if vp := streamEngineFor(live); vp != nil {
 		live.SetLoop(loop) // through live, which a cancel may be closing
-		return &streamPlayer{live: live, engine: vp, loop: loop}, nil
+		// Bili and TV share this constructor with on-demand video. Only
+		// the Windows and Linux engine backends expose the stream type.
+		source, ok := any(live).(interface{ IsLiveStream() bool })
+		return &streamPlayer{live: live, engine: vp, loop: loop, room: ok && source.IsLiveStream()}, nil
 	}
 	f, err := live.Next()
 	if err != nil {
 		return nil, err
 	}
-	return &streamPlayer{live: live, bitmap: ui.NewBitmap(f.Image), loop: loop, width: f.Image.Bounds().Dx(), height: f.Image.Bounds().Dy()}, nil
+	return &streamPlayer{live: live, bitmap: ui.NewBitmap(f.Image), lastPictures: 1, loop: loop, width: f.Image.Bounds().Dx(), height: f.Image.Bounds().Dy()}, nil
 }
 
 // newNativePlayer is for media.OpenNative: AVPlayerLayer draws the first
@@ -206,6 +226,7 @@ func (p *streamPlayer) update() {
 		return
 	}
 	if f.Image != nil {
+		p.lastPictures++
 		if p.bitmap == nil {
 			p.bitmap = ui.NewBitmap(f.Image)
 		} else {
@@ -225,8 +246,8 @@ func (p *streamPlayer) update() {
 		}
 	} else {
 		p.noteByteProgress(now)
-		if p.noPictureWait(now) > noPictureFor {
-			p.err = errNoPicture
+		if wait := p.noPictureWait(now); p.err == nil && wait > noPictureFor {
+			p.failWithStall(errNoPicture, wait, p.bitmap != nil, false, p.live.Position(), p.lastPictures)
 		}
 	}
 }
@@ -247,6 +268,13 @@ func (p *streamPlayer) audioOnlyAdvancing() bool {
 // learns both only as it draws the player, so watch runs as video does.
 func (p *streamPlayer) watch(c *ui.Context) {
 	e, now := p.engine, c.Now()
+	if p.room && !p.paused && e.Ended() {
+		if p.err == nil {
+			p.err = io.ErrUnexpectedEOF
+			c.After(0)
+		}
+		return
+	}
 	// MyGo holds a muted video still while it is out of sight or the
 	// desktop asks for less motion, so only one with sound must move on.
 	ready, buffering, playing, pos := e.Ready(), e.Buffering(), e.Playing(), e.Position()
@@ -306,28 +334,81 @@ func (p *streamPlayer) watchState(now time.Time, ready, buffering, mustAdvance b
 	p.lastPos, p.hasPos = pos, true
 	newPicture := pictures != p.lastPictures
 	p.lastPictures = pictures
+	if newPicture {
+		p.lastPictureAt = now
+	}
+	// An advancing audio clock alone does not give a background download
+	// permission to compete with a frozen picture.
+	p.pictureMoving = ready && !buffering && !p.paused && pictures > 0 && now.Sub(p.lastPictureAt) < seekBufferDelay
 	playing := ready && (advancing || newPicture || !buffering && !mustAdvance)
 	if !p.room && !ready && advancing && pos > 0 {
 		// Audio-only streams never deliver a video frame so ready stays false (#437).
 		playing = true
 	}
 	timeout, stall := noPictureFor, errNoPicture
-	if p.room && ready && !p.engine.Muted() {
+	if p.room && p.isDelayBuffering() {
+		// While intentionally accumulating a per-room live delay buffer behind
+		// the live edge, suppress premature 5 s / 20 s stall errors.
+		playing = true
+	} else if p.room && ready && !p.engine.Muted() {
 		// MF's audio clock can advance while it presents the same texture.
 		playing = newPicture
 		timeout, stall = livePictureTimeout, errLivePictureStalled
+	} else if p.room && !ready && pictures == 0 && p.isLoopbackMediaUnreached() {
+		timeout = liveLoopbackUnreachedTimeout
 	}
 	if p.paused || now.Sub(p.lastUpdate) > time.Second || playing {
 		p.waitFrom = now
 		p.resetByteProgress()
-		if (p.err == errNoPicture || p.err == errLivePictureStalled) && playing {
+		if playing && (errors.Is(p.err, errNoPicture) || errors.Is(p.err, errLivePictureStalled)) {
 			p.err = nil
 		}
 	} else {
 		p.noteByteProgress(now)
 	}
 	p.lastUpdate = now
-	if p.err == nil && p.noPictureWait(now) >= timeout {
+	// An engine that reported an error failed rather than stalled: its error
+	// stays the one shown, not errNoPicture 20 s later (#772).
+	if wait := p.noPictureWait(now); p.err == nil && wait >= timeout && (p.engine == nil || p.engine.Err() == nil) {
+		p.failWithStall(stall, wait, ready, buffering, pos, pictures)
+	}
+}
+
+func (p *streamPlayer) isLoopbackMediaUnreached() bool {
+	if p.unreachedFn != nil {
+		return p.unreachedFn()
+	}
+	return p.live.LoopbackMediaUnreached()
+}
+
+func (p *streamPlayer) isDelayBuffering() bool {
+	if p.delayBufFn != nil {
+		return p.delayBufFn()
+	}
+	return p.live.DelayBuffering()
+}
+
+func (p *streamPlayer) stallDiagnostic(reason string) (string, string) {
+	if p.stallDiagFn != nil {
+		return p.stallDiagFn(reason)
+	}
+	return p.live.LoopbackStallDiagnostic(reason)
+}
+
+func (p *streamPlayer) failWithStall(stall error, wait time.Duration, ready, buffering bool, pos time.Duration, pictures uint64) {
+	diagLine, hint := p.stallDiagnostic(stall.Error())
+	if diagLine == "" {
+		// Direct playback has no route counters. Zero would suggest a failed loopback connection.
+		diagLine = "url=<direct> requests=n/a media_requests=n/a upstream_bytes=n/a " + media.ProxyDiagnostics()
+		if !strings.Contains(diagLine, "self_probe=") {
+			diagLine += " self_probe=(stopped)"
+		}
+	}
+	log.Printf("player stall: err=%q wait=%v room=%v ready=%v buffering=%v pos=%v pictures=%d %s",
+		stall.Error(), wait.Round(time.Millisecond), p.room, ready, buffering, pos.Round(time.Millisecond), pictures, diagLine)
+	if p.room && !ready && pictures == 0 && hint != "" {
+		p.err = &stallHintError{msg: hint, cause: stall}
+	} else {
 		p.err = stall
 	}
 }

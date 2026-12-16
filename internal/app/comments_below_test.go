@@ -28,7 +28,8 @@ func TestCommentsBelowTheVideo(t *testing.T) {
 	click("播放与弹幕")
 	tvClickScrolled(t, a, tt, "互动面板位置选择")
 	tt.Frame()
-	click("下方")
+	tvClickScrolled(t, a, tt, "下方")
+	tt.Frame()
 	click("关闭设置")
 	if !a.commentsBelow {
 		t.Fatal("互动面板位置 下方 not chosen")

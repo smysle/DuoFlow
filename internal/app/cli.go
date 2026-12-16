@@ -930,7 +930,9 @@ func (a *app) cliRunSecondary(cmd CLICommand) {
 
 func (a *app) cliRunMode(cmd CLICommand) {
 	a.hubUI.open = false
-	if a.mode != cmd.Mode {
+	if cmd.Query != "" {
+		a.switchMainMode(cmd.Mode)
+	} else if a.mode != cmd.Mode {
 		a.switchMode(cmd.Mode)
 	}
 	switch cmd.Mode {

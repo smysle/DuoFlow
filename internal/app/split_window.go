@@ -72,7 +72,7 @@ func (a *app) toggleSideMute() {
 }
 
 func (a *app) nudgeSideVolume(d float64) {
-	a.setSideVolume(a.sideVolume()+d, false)
+	a.setSideVolume(nudgedVolume(a.sideVolume(), d), false)
 }
 
 // ensureSplitWindow creates a.splitWin on the single running process when
@@ -425,21 +425,14 @@ func (a *app) splitWindowView(c *ui.Context) {
 				}
 			})
 		}
+		if book && a.fq != nil && a.fqTTSActiveForReader(a.fq, &a.fq.reader) {
+			a.volumeKeys(c, false, a.nudgeSideVolume)
+		}
 		if !book && !picking {
-			c.OnShortcut(0, ui.KeyUp, func() {
-				a.nudgeSideVolume(0.1)
+			a.volumeKeys(c, true, func(d float64) {
+				a.nudgeSideVolume(d)
 				a.redraw()
 			})
-			c.OnShortcut(0, ui.KeyDown, func() {
-				a.nudgeSideVolume(-0.1)
-				a.redraw()
-			})
-			for _, k := range a.bound(actVolumeUp).combos {
-				c.OnShortcut(k.mods, k.key, func() { a.nudgeSideVolume(0.1); a.redraw() })
-			}
-			for _, k := range a.bound(actVolumeDown).combos {
-				c.OnShortcut(k.mods, k.key, func() { a.nudgeSideVolume(-0.1); a.redraw() })
-			}
 			if !sp.live && sp.seek != nil {
 				c.OnShortcut(0, ui.KeyLeft, func() {
 					sp.seek(max(0, sp.at-5*time.Second))

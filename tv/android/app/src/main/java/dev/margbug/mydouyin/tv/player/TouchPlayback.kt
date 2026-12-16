@@ -7,6 +7,7 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
@@ -31,8 +33,14 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.margbug.mydouyin.tv.ui.theme.TvIcons
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -49,6 +57,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -56,6 +65,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -66,25 +76,43 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.core.Chapter
+import dev.margbug.mydouyin.tv.core.TapToPause
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
-import dev.margbug.mydouyin.tv.ui.PillButton
+import dev.margbug.mydouyin.tv.ui.DeviceStatus
+import dev.margbug.mydouyin.tv.ui.rememberDeviceStatus
 import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.formatTime
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
+import dev.margbug.mydouyin.tv.ui.PlaybackQueue
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
+/**
+ * The PlayerView resize mode for a touch stage. 铺满裁切 keeps the view at the stage's size
+ * (RESIZE_MODE_FILL) and lets the decoder crop ([videoScalingMode]): RESIZE_MODE_ZOOM grows the
+ * SurfaceView past the stage, and a SurfaceView ignores Compose clipping, so on a tablet the
+ * overflow covered the sidebar and the header (#866).
+ */
 @OptIn(UnstableApi::class)
 internal fun VideoScaleMode.playerResizeMode(): Int = when (this) {
     VideoScaleMode.FIT_CENTER, VideoScaleMode.FIT_TOP -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-    VideoScaleMode.CROP_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-    VideoScaleMode.STRETCH_FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+    VideoScaleMode.CROP_ZOOM, VideoScaleMode.STRETCH_FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+}
+
+/** The decoder scaling for a touch stage: 铺满裁切 crops the frame to the view, keeping its aspect (#866). */
+internal fun VideoScaleMode.videoScalingMode(): Int = when (this) {
+    VideoScaleMode.CROP_ZOOM -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+    else -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT
 }
 
 internal fun VideoScaleMode.coverContentScale(): ContentScale = when (this) {
@@ -161,6 +189,7 @@ internal fun TouchPlayerSurface(
     keepContentOnReset: Boolean = false,
 ) {
     val targetResizeMode = scale.playerResizeMode()
+    val targetScaling = scale.videoScalingMode()
     AndroidView(
         factory = { context -> PlayerView(context).apply {
             useController = false
@@ -175,6 +204,7 @@ internal fun TouchPlayerSurface(
             if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
             view.setKeepContentOnPlayerReset(keepContentOnReset)
             if (view.player !== pb.player) view.player = pb.player
+            pb.player?.let { if (it.videoScalingMode != targetScaling) it.videoScalingMode = targetScaling }
         },
     )
 }
@@ -204,15 +234,17 @@ internal fun touchPlayerOrientation(
     else -> original
 }
 
+/**
+ * Drives the activity's orientation while a touch player shows and gives the user's base back when
+ * it leaves. With [autoLandscape] a landscape video turns the phone on entry (the short feed); the
+ * phone long player passes false, opening in portrait and turning only for its fullscreen button
+ * ([PlaybackController.manualLandscape]).
+ */
 @Composable
-internal fun TouchPlayerHeader(
+internal fun TouchPlayerOrientation(
     pb: PlaybackController,
-    title: String,
-    visible: Boolean,
-    modifier: Modifier,
-    autoLandscape: Boolean = true,
-    orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
-    onBack: () -> Unit,
+    autoLandscape: Boolean,
+    orientationPref: TouchScreenOrientation,
 ) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
@@ -242,6 +274,21 @@ internal fun TouchPlayerHeader(
             activity.requestedOrientation = target
         }
     }
+}
+
+@Composable
+internal fun TouchPlayerHeader(
+    pb: PlaybackController,
+    title: String,
+    visible: Boolean,
+    modifier: Modifier,
+    autoLandscape: Boolean = true,
+    orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
+    onBack: () -> Unit,
+) {
+    val activity = LocalActivity.current
+    val config = LocalConfiguration.current
+    TouchPlayerOrientation(pb, autoLandscape, orientationPref)
     val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     if (!visible) {
         if (shouldShowTouchStatusBarScrim(landscape)) {
@@ -263,18 +310,48 @@ internal fun TouchPlayerHeader(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PillButton("‹ 返回", onBack)
+        HeaderChip("‹ 返回", onBack)
         Box(Modifier.weight(1f)) {
             if (title.isNotEmpty()) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        // Landscape hides the status bar, so the controls bring its clock and battery (#882).
+        if (landscape) {
+            Text(
+                playerStatusText(rememberDeviceStatus()), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = Color.White, maxLines = 1, modifier = Modifier.testTag(PLAYER_STATUS_TAG),
+            )
+        }
         if (activity != null) {
-            PillButton(if (landscape) "竖屏" else "横屏", {
+            HeaderChip(if (landscape) "竖屏" else "横屏") {
                 pb.manualLandscape = !landscape
-            })
+            }
         }
     }
+}
+
+internal const val PLAYER_STATUS_TAG = "player_status"
+
+/** "21:05 · 电量 85%", or 充电中 while charging; the clock alone when the battery is unknown. */
+internal fun playerStatusText(s: DeviceStatus): String = buildString {
+    append(s.clock)
+    if (s.level in 0..100) {
+        if (isNotEmpty()) append(" · ")
+        append(if (s.charging) "充电中 " else "电量 ")
+        append("${s.level}%")
+    }
+}
+
+/** A light chip over the picture: a faint fill and hairline, so it never hides the video behind it (#882). */
+@Composable
+private fun HeaderChip(text: String, onClick: () -> Unit) {
+    Text(
+        text, style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1,
+        modifier = Modifier.clip(CircleShape).background(Color(0x33000000)).border(0.5.dp, Color(0x4DFFFFFF), CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    )
 }
 
 internal const val SHORT_SEEK_STEP_SEC = 10
@@ -322,33 +399,18 @@ internal fun Modifier.seekBarInput(durationMs: Long, inset: Dp, onPreview: (Long
     }
 }
 
-@Composable
-internal fun TouchSeekBar(positionMs: Long, durationMs: Long, preview: MutableState<Long?>, onSeek: (Long) -> Unit) {
-    var previewMs by preview
-    val displayMs = previewMs ?: positionMs
-    val fraction = (displayMs.toFloat() / durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
-    val accent = LocalAccent.current
-    Canvas(
-        Modifier.fillMaxWidth().height(48.dp)
-            .semantics {
-                contentDescription = "播放进度"
-                progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
-                if (durationMs > 0) setProgress {
-                    onSeek(touchSeekPosition(it, durationMs))
-                    true
-                }
-            }
-            .seekBarInput(durationMs, 8.dp, { previewMs = it }, onSeek),
-    ) {
-        val inset = 8.dp.toPx()
-        val start = Offset(inset, center.y)
-        val end = Offset(size.width - inset, center.y)
-        val thumb = Offset(inset + (end.x - inset) * fraction, center.y)
-        drawLine(Color(0x66FFFFFF), start, end, 4.dp.toPx(), StrokeCap.Round)
-        drawLine(accent, start, thumb, 4.dp.toPx(), StrokeCap.Round)
-        drawCircle(accent, 7.dp.toPx(), thumb)
+internal fun List<Chapter>.activeChapterIndex(positionMs: Long): Int = indexOfLast {
+    positionMs >= it.startSec * 1000L && (it.endSec == 0 || positionMs < it.endSec * 1000L)
+}
+
+internal fun DrawScope.drawChapterMarks(chapters: List<Chapter>, durationMs: Long, inset: Float = 0f) {
+    for (chapter in chapters) {
+        val start = chapter.startSec * 1000L
+        if (start <= 0 || start >= durationMs) continue
+        val x = inset + (size.width - 2 * inset) * start / durationMs
+        val half = 4.dp.toPx()
+        drawLine(Color.White, Offset(x, center.y - half), Offset(x, center.y + half), 2.dp.toPx())
     }
-    Text("${formatTime(displayMs / 1000)} / ${formatTime(durationMs / 1000)}", style = MaterialTheme.typography.labelLarge, color = Color.White)
 }
 
 /** Compact single-row seek bar + inline timestamp for the mobile short-feed controls. */
@@ -488,6 +550,72 @@ internal fun swipeStep(dragPx: Float, thresholdPx: Float): Int? = when {
     else -> null
 }
 
+internal const val SHORT_SLIDE_MS = 280
+
+/**
+ * The vertical feed's slide between cards (#792). One player surface stays bound, so the stage itself moves: it
+ * follows the finger with the neighbor card's cover in the gap, and after any one-card step (swipe, key, autoplay)
+ * the new stage slides in from the side it came from. The step is never held back for the animation, so the next
+ * video starts loading the moment the finger lifts.
+ */
+@Stable
+internal class ShortSlide(
+    private val scope: CoroutineScope,
+    private val queue: () -> PlaybackQueue?,
+    /** Whether a step that way lands on another card of the queue, not on an episode or past the end. */
+    private val slidesTo: (Int) -> Boolean,
+) {
+    private val settled = Animatable(0f)
+    private var drag by mutableFloatStateOf(0f)
+    private var shownIndex = -1
+    private var shownCard: Any? = null
+
+    /** The stage's height in px, the distance of one card. */
+    var height = 0f
+
+    /** The stage's vertical offset in px, negative is up. Read it in layout, not composition. */
+    val offset: Float get() = settled.value + drag
+    val moving by derivedStateOf { offset != 0f }
+
+    fun dragTo(dy: Float) {
+        drag = if (slidesTo(if (dy < 0) 1 else -1)) dy.coerceIn(-height, height) else dy * RUBBER_BAND
+    }
+
+    /** Ends a drag: [dir] steps (and the new card slides in) or, when null, the stage settles back. */
+    fun release(dir: Int?, step: (Int) -> Unit) {
+        scope.launch {
+            settled.snapTo(offset)
+            drag = 0f
+            if (dir != null) step(dir)
+            if (!follow()) settled.animateTo(0f, tween(SHORT_SLIDE_MS, easing = FastOutSlowInEasing))
+        }
+    }
+
+    /** Slides the new card in after a one-card step; another change of card (a new list) lands at once. */
+    suspend fun follow(): Boolean {
+        val q = queue()
+        val index = q?.index ?: -1
+        val card = q?.current
+        if (index == shownIndex && card === shownCard) return false
+        val wasShown = shownCard != null
+        val d = if (q != null && q.cards.getOrNull(shownIndex) === shownCard) index - shownIndex else 0
+        shownIndex = index
+        shownCard = card
+        if (!wasShown) return false
+        if (abs(d) != 1) {
+            settled.snapTo(0f)
+            return true
+        }
+        settled.snapTo((settled.value + d * height).coerceIn(-height, height))
+        settled.animateTo(0f, tween(SHORT_SLIDE_MS, easing = FastOutSlowInEasing))
+        return true
+    }
+
+    private companion object {
+        const val RUBBER_BAND = 0.3f
+    }
+}
+
 internal fun stageSeekTarget(startMs: Long, durationMs: Long, width: Int, dx: Float): Long {
     val spanMs = minOf(durationMs, 60_000L)
     return (startMs + (dx / width.coerceAtLeast(1) * spanMs).roundToLong()).coerceIn(0L, durationMs)
@@ -495,35 +623,74 @@ internal fun stageSeekTarget(startMs: Long, durationMs: Long, width: Int, dx: Fl
 
 private data class SeekPreview(val startMs: Long, val targetMs: Long, val durationMs: Long)
 
+/** What a tap or a double tap on a phone player's picture does (#868). */
+internal enum class StageTap { PLAY_PAUSE, TOGGLE_CONTROLS, LIKE, SEEK, NONE }
+
+/**
+ * The short feed: the [TapToPause] tap plays or pauses and the other one shows or hides the controls, except that
+ * under single-tap pause a double tap likes where liking exists. Live never pauses in the feed, so its tap shows
+ * or hides the controls and its double tap likes.
+ */
+internal fun shortFeedTap(double: Boolean, mode: TapToPause, live: Boolean, canLike: Boolean): StageTap = when {
+    live -> if (double) StageTap.LIKE else StageTap.TOGGLE_CONTROLS
+    (mode == TapToPause.SINGLE) != double -> StageTap.PLAY_PAUSE
+    double && canLike -> StageTap.LIKE
+    else -> StageTap.TOGGLE_CONTROLS
+}
+
+/**
+ * The long player: a double tap on a side of a seekable video seeks ([seekDelta] from `doubleTapSeekDelta`, 0 in
+ * the middle and on live). Elsewhere the [TapToPause] tap plays or pauses; under double-tap pause the single tap
+ * shows or hides the controls, and under single-tap pause the middle's double tap is no gesture, so a tap there
+ * pauses at once.
+ */
+internal fun longStageTap(double: Boolean, mode: TapToPause, seekDelta: Int): StageTap = when {
+    double && seekDelta != 0 -> StageTap.SEEK
+    (mode == TapToPause.SINGLE) != double -> StageTap.PLAY_PAUSE
+    double -> StageTap.NONE
+    else -> StageTap.TOGGLE_CONTROLS
+}
+
 @Composable
-internal fun BoxScope.TouchStageGestures(
+internal fun TouchStageGestures(
     pb: PlaybackController,
     shortFeed: Boolean,
     live: Boolean,
-    onTap: () -> Unit,
+    /** With [onTap], which tap pauses; the other one runs [onTap]. */
+    tapToPause: TapToPause,
+    onTap: (() -> Unit)? = null,
     onStep: (Int) -> Unit,
     onSeek: (Long) -> Unit = pb::seekTo,
+    acceptsDown: (PointerType) -> Boolean = { true },
+    /** The vertical feed's stage, moved by a vertical drag (#792). */
+    slide: ShortSlide? = null,
+    content: @Composable () -> Unit = {},
 ) {
     val sessionId = pb.session?.sessionId
     val tap by rememberUpdatedState(onTap)
+    val accepts by rememberUpdatedState(acceptsDown)
     val step by rememberUpdatedState(onStep)
     val seek by rememberUpdatedState(onSeek)
     var preview by remember(sessionId) { mutableStateOf<SeekPreview?>(null) }
-    val gestures = Modifier.matchParentSize().pointerInput(pb, sessionId, live, pb.switching) {
+    val gestures = Modifier.fillMaxSize().pointerInput(pb, sessionId, live, pb.switching) {
         awaitEachGesture {
             // The tap detector takes down. Claim movement only once, on the first axis past slop.
             val down = awaitFirstDown(requireUnconsumed = false)
+            if (!accepts(down.type)) return@awaitEachGesture
             val first = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
                 ?: return@awaitEachGesture
             val delta = first.position - down.position
             if (abs(delta.y) >= abs(delta.x)) {
                 if (!shortFeed && !live) return@awaitEachGesture
                 var dy = delta.y
+                slide?.dragTo(dy)
                 val released = drag(first.id) {
                     dy = it.position.y - down.position.y
+                    slide?.dragTo(dy)
                     it.consume()
                 }
-                if (released) swipeStep(dy, 40.dp.toPx())?.let(step)
+                val dir = if (released) swipeStep(dy, 40.dp.toPx()) else null
+                if (slide != null) slide.release(dir, step) else dir?.let(step)
                 return@awaitEachGesture
             }
             if (live || pb.switching || pb.session?.isLive != false) return@awaitEachGesture
@@ -542,11 +709,13 @@ internal fun BoxScope.TouchStageGestures(
                 preview = null
             }
         }
-    }.pointerInput(pb, sessionId) {
+    }
+    val taps = if (onTap == null) Modifier else Modifier.pointerInput(pb, sessionId, tapToPause) {
         var boosted = false
+        val singlePauses = tapToPause == TapToPause.SINGLE
         detectTapGestures(
-            onTap = { tap() },
-            onDoubleTap = if (shortFeed) null else ({ pb.togglePlayPause() }),
+            onTap = { if (singlePauses) pb.togglePlayPause() else tap?.invoke() },
+            onDoubleTap = { if (singlePauses) tap?.invoke() else pb.togglePlayPause() },
             onLongPress = if (shortFeed && sessionId != null) {
                 {
                     boosted = true
@@ -565,7 +734,8 @@ internal fun BoxScope.TouchStageGestures(
             },
         )
     }
-    Box(gestures, contentAlignment = Alignment.Center) {
+    Box(gestures.then(taps), contentAlignment = Alignment.Center) {
+        content()
         preview?.let {
             val seconds = ((it.targetMs - it.startMs) / 1000.0).roundToLong()
             val offset = if (seconds > 0) "+$seconds" else seconds.toString()

@@ -9,6 +9,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.CoreRuntime
@@ -40,11 +41,17 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
         val quality = s.qualities.firstOrNull { it.active }?.label ?: "自动"
         summary = "mode=${s.source.id}  id=${safeText(s.id)}\n" +
             "streamType=${s.streamType.ifBlank { s.streamKind.name }}  quality=${safeText(quality)}  isLive=${s.isLive}"
-        videoDecoder = "—"
-        audioDecoder = "—"
+        // Keep the decoder names: Media3 reuses a codec for the next item without reporting it again.
+        // A new player starts them over in [attach].
         resolution = "—"
         dropped = 0L
         buffer = "—"
+    }
+
+    fun attach(player: ExoPlayer) {
+        videoDecoder = "—"
+        audioDecoder = "—"
+        player.addAnalyticsListener(this)
     }
 
     override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
@@ -143,5 +150,27 @@ internal class VodFreezeTracker {
         lastFrames = frames ?: -1
         lastPosition = positionMs
         return frames != null && nowMs - sinceMs >= 8_000L
+    }
+}
+
+/**
+ * Require [STALL_MS] of buffering while playing with [MIN_BUFFERED_MS] already loaded ahead. The
+ * network is keeping up, so the renderers are what never become ready (#735).
+ */
+internal class VodStallTracker {
+    private var sinceMs = -1L
+
+    fun observe(nowMs: Long, bufferingWhilePlaying: Boolean, bufferedAheadMs: Long): Boolean {
+        if (!bufferingWhilePlaying || bufferedAheadMs < MIN_BUFFERED_MS) {
+            sinceMs = -1L
+            return false
+        }
+        if (sinceMs < 0) sinceMs = nowMs
+        return nowMs - sinceMs >= STALL_MS
+    }
+
+    companion object {
+        const val MIN_BUFFERED_MS = 5_000L
+        const val STALL_MS = 8_000L
     }
 }

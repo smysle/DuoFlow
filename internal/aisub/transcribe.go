@@ -18,17 +18,22 @@ import (
 )
 
 type transcription struct {
-	Text     string `json:"text"`
-	Language string `json:"language"`
-	Segments []struct {
-		Start    float64 `json:"start"`
-		End      float64 `json:"end"`
-		Text     string  `json:"text"`
-		NoSpeech float64 `json:"no_speech_prob"`
-	} `json:"segments"`
+	Text     string                 `json:"text"`
+	Language string                 `json:"language"`
+	Segments []transcriptionSegment `json:"segments"`
+}
+
+type transcriptionSegment struct {
+	Start    float64 `json:"start"`
+	End      float64 `json:"end"`
+	Text     string  `json:"text"`
+	NoSpeech float64 `json:"no_speech_prob"`
 }
 
 func transcribe(ctx context.Context, client *http.Client, cfg Config, pcm []int16) (transcription, error) {
+	if cfg.LocalASR {
+		return transcribeLocal(ctx, cfg, pcm)
+	}
 	request := func(verbose bool) (transcription, error) {
 		var body bytes.Buffer
 		form := multipart.NewWriter(&body)

@@ -33,6 +33,10 @@ const (
 	CapDanmaku    = "danmaku"
 	CapAISearch   = "ai_search"
 	CapCookieAuth = "cookie_auth"
+	CapWebLogin   = "web_login"
+	// CapQRLogin declares the plugin can drive a native QR-code login flow
+	// (qrStart/qrPoll hooks) surfaced through the mode's QR auth endpoints.
+	CapQRLogin = "qr_login"
 )
 
 // RuntimeConfig configures network and persistence paths for one plugin instance.
@@ -44,6 +48,7 @@ type RuntimeConfig struct {
 }
 
 type NetworkPolicy struct {
+	LoginURL     string   `json:"loginUrl,omitempty"`
 	BaseURL      string   `json:"baseUrl,omitempty"`
 	ProxyPolicy  string   `json:"proxyPolicy,omitempty"` // "direct", "proxy", "system"
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
@@ -252,6 +257,9 @@ func (m Manifest) MatchOpen(text string) (itemID, rawURL, searchQuery string, ok
 	return "", foundURL, "", false
 }
 
+// ContentKindGallery opens a photo post through detail, without episode or stream requests.
+const ContentKindGallery = "gallery"
+
 type CatalogCard struct {
 	ID          string   `json:"id"`
 	WorkID      string   `json:"work_id,omitempty"`
@@ -345,8 +353,15 @@ type SeasonVariant struct {
 	Remarks string `json:"remarks,omitempty"`
 }
 
+type GalleryImage struct {
+	URL    string `json:"url"`
+	Width  int    `json:"width,omitempty"`
+	Height int    `json:"height,omitempty"`
+}
+
 type WorkDetail struct {
 	Card                CatalogCard     `json:"card"`
+	Images              []GalleryImage  `json:"images,omitempty"` // reading order, for content_kind "gallery"
 	Description         string          `json:"description,omitempty"`
 	CurrentEpisodeCount int             `json:"current_episode_count,omitempty"`
 	TotalEpisodeCount   int             `json:"total_episode_count,omitempty"`
@@ -512,6 +527,30 @@ type Instance interface {
 // progressive danmaku batches (such as window 0 before remaining windows).
 type DanmakuStreamer interface {
 	DanmakuStream(ctx context.Context, episodeID string, onBatch func([]DanmakuItem)) ([]DanmakuItem, error)
+}
+
+// QRSessionStart is one QR login ticket created by the plugin.
+type QRSessionStart struct {
+	SessionID       string `json:"session_id"`
+	QRURL           string `json:"qr_url"`
+	ExpiresInSec    int    `json:"expires_in_sec"`
+	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
+	Hint            string `json:"hint,omitempty"`
+}
+
+// QRSessionPoll is the poll result; Status is waiting/scanned/confirmed/
+// expired/failed (same vocabulary as the desktop QR auth endpoints).
+type QRSessionPoll struct {
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+	Account string `json:"account,omitempty"`
+}
+
+// QRAuthenticator is optionally implemented by plugin runtimes that can drive
+// a native QR-code login (manifest capability "qr_login").
+type QRAuthenticator interface {
+	QRSessionStart(ctx context.Context) (QRSessionStart, error)
+	QRSessionPoll(ctx context.Context, sessionID string) (QRSessionPoll, error)
 }
 
 // Factory builds an Instance for a custom/mock registered plugin (used in tests

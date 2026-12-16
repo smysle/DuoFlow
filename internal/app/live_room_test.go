@@ -35,7 +35,7 @@ func TestLiveRoomCommentsGiftsAndControls(t *testing.T) {
 	if !tt.HasText("荣誉 18 粉丝团 5 阿文：晚上好") || !tt.HasText("阿华 送出 小心心 ×3") {
 		t.Fatalf("interaction panel: %v", tt.Texts())
 	}
-	if err := tt.Click("弹幕"); err != nil || !a.dmOff || len(s.danmaku) != 0 {
+	if err := tt.Click("弹幕"); err != nil || !a.dmHidden(modeDouyin) || len(s.danmaku) != 0 {
 		t.Fatalf("disabling danmaku: %v", err)
 	}
 	a.addLiveMessages(chat, s, []dy.LiveMessage{{ID: 12, Text: "仍然可读"}}, now)
@@ -328,10 +328,10 @@ func TestLiveQualityMenuAndSwitch(t *testing.T) {
 	if a.liveQuality != "超清" || s.vp == nil {
 		t.Fatalf("VOD setQuality affected live slot: liveQuality=%q vp=%v", a.liveQuality, s.vp)
 	}
-	// If the current room lacks the chosen liveQuality, the chip shows 智能 while preserving a.liveQuality.
-	s.v.Qualities = []dy.Quality{{Name: "高清", URL: "https://cdn.test/sd.m3u8"}}
+	s.v.Live.Streams = s.v.Live.Streams[3:]
+	s.v.Qualities = s.v.Qualities[3:]
 	tt.Frame()
-	if err := tt.Click("清晰度：智能"); err != nil || a.liveQuality != "超清" {
+	if err := tt.Click("清晰度：高清"); err != nil || a.liveQuality != "超清" {
 		t.Fatalf("fallback chip: err=%v liveQuality=%q", err, a.liveQuality)
 	}
 }

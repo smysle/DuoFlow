@@ -201,14 +201,14 @@ func TestCoreResumeInvalidatesLiveSessionsPreservesVOD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VOD Stream: %v", err)
 	}
-	c.addSession(vodScope)
+	c.addSession(vodScope, false)
 
 	liveScope := newScope(c.env)
 	liveURL, err := liveScope.Stream(context.Background(), liveSrv.URL+"/room.flv", media.StreamOptions{}, false)
 	if err != nil {
 		t.Fatalf("Live Stream: %v", err)
 	}
-	c.addSession(liveScope)
+	c.addSession(liveScope, false)
 
 	if !liveScope.isLive() || vodScope.isLive() {
 		t.Fatalf("expected liveScope.isLive()=true vodScope.isLive()=false, got live=%v vod=%v", liveScope.isLive(), vodScope.isLive())
@@ -288,7 +288,7 @@ func TestCoreResumeReleasesInvalidatedNonLiveVODScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("healthyVOD.Stream: %v", err)
 	}
-	c.addSession(healthyVOD)
+	c.addSession(healthyVOD, false)
 
 	// Simulate an incomplete VOD FLV scope (vod=true, so isLive()==false, but its
 	// loopback route is an FLV puller canceled and dropped by SuspendLoopback).
@@ -302,7 +302,7 @@ func TestCoreResumeReleasesInvalidatedNonLiveVODScope(t *testing.T) {
 	incompleteVODFLV.releases = append(incompleteVODFLV.releases, flvRelease)
 	incompleteVODFLV.mu.Unlock()
 	_ = incompleteVODFLV.Subtitle("vtt", func(context.Context) (string, error) { return "WEBVTT\n", nil })
-	c.addSession(incompleteVODFLV)
+	c.addSession(incompleteVODFLV, false)
 
 	if incompleteVODFLV.isLive() {
 		t.Fatal("expected incompleteVODFLV.isLive() == false")

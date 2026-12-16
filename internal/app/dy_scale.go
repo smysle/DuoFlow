@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -23,7 +22,7 @@ const (
 
 const (
 	dyZoomMin  float32 = 1.0
-	dyZoomMax  float32 = 3.0
+	dyZoomMax  float32 = 4.0
 	dyZoomStep float32 = 0.1
 )
 
@@ -34,22 +33,15 @@ type dyZoomState struct {
 	dragX    float32
 	dragY    float32
 	dragging bool
+	crop     *dyCropState
 }
 
-var (
-	dyZoomMu     sync.Mutex
-	dyZoomStates = map[*app]*dyZoomState{}
-)
+func (a *app) dyZoom() *dyZoomState { return &a.zoomState }
 
-func (a *app) dyZoom() *dyZoomState {
-	dyZoomMu.Lock()
-	defer dyZoomMu.Unlock()
-	st := dyZoomStates[a]
-	if st == nil {
-		st = &dyZoomState{zoom: dyZoomMin}
-		dyZoomStates[a] = st
-	}
-	return st
+func (st *dyZoomState) pan(dx, dy float32) {
+	st.crop = nil
+	st.panX += dx
+	st.panY += dy
 }
 
 func (a *app) hasCustomZoom() bool {
@@ -64,14 +56,13 @@ func (a *app) effectiveVideoZoom() float32 {
 }
 
 func (a *app) resetVideoZoom() {
-	st := a.dyZoom()
-	st.zoom = dyZoomMin
-	st.panX, st.panY = 0, 0
-	st.dragging = false
+	a.zoomState = dyZoomState{zoom: dyZoomMin}
+	a.dyScale = dyScaleFit
 }
 
 func (a *app) setVideoZoom(z float32) {
 	st := a.dyZoom()
+	st.crop = nil
 	z = max(dyZoomMin, min(dyZoomMax, z))
 	if z <= 1.01 {
 		z = dyZoomMin
@@ -148,6 +139,9 @@ func (m dyScaleMode) isDefault() bool { return m == dyScaleFit }
 // to the stage bounds.
 func (a *app) renderStageVideo(c *ui.Context, vp videoPlayer, viewport ui.Element, radius float32) {
 	st := a.dyZoom()
+	if st.crop != nil && a.renderSmartCrop(c, vp, viewport, radius) {
+		return
+	}
 	zoom := a.effectiveVideoZoom()
 	renderScaledVideoWithPan(c, &a.mainVideo, vp, a.dyScale.fit(), zoom, &st.panX, &st.panY, viewport, radius)
 }
@@ -191,7 +185,7 @@ func renderScaledVideoWithPan(c *ui.Context, surface *nativeSurface, vp videoPla
 				*panY = max(-limitY, min(*panY, limitY))
 				ox, oy = *panX, *panY
 			}
-			el.Absolute().Left((last.W-zw)/2 + ox).Top((last.H-zh)/2 + oy).Size(zw, zh)
+			el.Absolute().Left((last.W-zw)/2+ox).Top((last.H-zh)/2+oy).Size(zw, zh)
 		} else {
 			el.Fill()
 		}
@@ -217,16 +211,19 @@ func (a *app) scaleMenu(c *ui.Context, w float32, live bool) {
 	opt := a.dyScale.option()
 	customZoom := a.hasCustomZoom()
 	activeLabel := opt.label
-	if customZoom {
+	smart := a.dyZoom().crop != nil
+	if smart {
+		activeLabel = "智能去黑边"
+	} else if customZoom {
 		activeLabel = fmt.Sprintf("%d%%", int(math.Round(float64(a.effectiveVideoZoom())*100)))
 	}
-	active := !a.dyScale.isDefault() || customZoom
+	active := !a.dyScale.isDefault() || customZoom || smart
 	compact := dyScaleCompact(w, live)
 	shown := "画面"
 	if active && !compact {
 		shown = "画面 · " + activeLabel
 	}
-	b := ui.ButtonBase(c.Key("scale")).Height(28).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("画面：" + activeLabel))
+	b := ui.ButtonBase(c.Key("scale")).Height(28).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("画面：" + activeLabel)).Tooltip(tl("画面：" + activeLabel))
 	if b.Hovered() || a.scaleOpen {
 		b.Background(ui.RGBA(255, 255, 255, 0.12))
 	}
@@ -243,20 +240,57 @@ func (a *app) scaleMenu(c *ui.Context, w float32, live bool) {
 			a.qualityOpen, a.speedOpen, a.volumeOpen, a.dmSettingsOpen, a.chaptersOpen, a.subtitleOpen = false, false, false, false, false, false
 		}
 	}
-	barMenu(c, "scale-menu", b, &a.scaleOpen, 96, func() {
-		if customZoom {
-			if choice(c, "重置缩放", false).Clicked() {
-				a.resetVideoZoom()
-				a.dyScale = dyScaleFit
-				a.scaleOpen = false
+	barMenu(c, "scale-menu", b, &a.scaleOpen, 248, func() {
+		if choice(c, "智能去黑边", smart).Clicked() {
+			a.resetVideoZoom()
+			if !smart {
+				a.dyZoom().crop = &dyCropState{}
 			}
+			a.scaleOpen = false
 		}
-		for _, o := range dyScaleOptions {
-			if choice(c, o.label, !customZoom && o.mode == a.dyScale).Clicked() {
-				a.resetVideoZoom()
-				a.dyScale = o.mode
-				a.scaleOpen = false
+		for _, row := range [][]dyScaleOption{dyScaleOptions[:3], dyScaleOptions[3:]} {
+			ui.Row(c).Children(func() {
+				for _, o := range row {
+					if choice(c, o.label, !smart && !customZoom && o.mode == a.dyScale).Grow(1).Clicked() {
+						a.resetVideoZoom()
+						a.dyScale = o.mode
+						a.scaleOpen = false
+					}
+				}
+			})
+		}
+		zoom := a.effectiveVideoZoom()
+		button := func(label, text string, enabled bool) bool {
+			b := ui.ButtonBase(c.Key(label)).Label(tl(label)).Height(30).Grow(1).Radius(7).Center().Disabled(!enabled)
+			if enabled && (b.Hovered() || b.FocusVisible()) {
+				b.Background(vid.press)
 			}
+			b.Children(func() {
+				ui.Text(c, tl(text)).FontSize(14).TextColor(onOff(enabled, vid.text, vid.faint))
+			})
+			return b.Clicked()
 		}
+		ui.Row(c).AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.06)).Radius(7).Children(func() {
+			if button("缩小一级", "−", zoom > dyZoomMin) {
+				a.setVideoZoom(zoom - dyZoomStep)
+			}
+			ui.Text(c, fmt.Sprintf("%.0f%%", zoom*100)).Width(60).TextAlign(ui.Center).FontSize(13).TextColor(white)
+			if button("放大一级", "+", zoom < dyZoomMax) {
+				a.setVideoZoom(zoom + dyZoomStep)
+			}
+		})
+		ui.Row(c).Children(func() {
+			for _, dir := range []struct {
+				label string
+				x, y  float32
+			}{{"左", -24, 0}, {"上", 0, -24}, {"下", 0, 24}, {"右", 24, 0}} {
+				if button(dir.label, dir.label, zoom > dyZoomMin) {
+					a.dyZoom().pan(dir.x, dir.y)
+				}
+			}
+			if button("重置缩放", "复位", active) {
+				a.resetVideoZoom()
+			}
+		})
 	})
 }

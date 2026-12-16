@@ -2,18 +2,26 @@ package dev.margbug.mydouyin.tv.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import dev.margbug.mydouyin.tv.core.AddSourceRequest
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
+import dev.margbug.mydouyin.tv.core.ErrorAction
+import dev.margbug.mydouyin.tv.core.ErrorDetail
 import dev.margbug.mydouyin.tv.core.TvSettings
 import java.util.concurrent.CopyOnWriteArrayList
 import okhttp3.mockwebserver.Dispatcher
@@ -63,7 +71,7 @@ class SourcesPaneUaTest {
                         MockResponse().setResponseCode(200).setBody("""{"id":"live-new","kind":"${req.kind}","name":"${req.name}"}""")
                     }
                     path == "/api/v1/tvbox/sources" -> MockResponse().setResponseCode(200).setBody(
-                        """{"subscriptions":[],"disks":[],"lives":[{"id":"live-1","name":"客厅直播","url":"https://iptv.example/existing.m3u","userAgent":"ExistingUA/1.0"}],"activeSubId":"","tmdbKey":""}""",
+                        """{"subscriptions":[],"disks":[],"lives":[{"id":"live-1","name":"客厅直播","url":"https://iptv.example/existing.m3u","userAgent":"ExistingUA/1.0"}],"activeSubId":"","tmdbKey":"","localType3":${if (savedSettings.lastOrNull()?.tvboxLocalT3 == true) "[\"DEX\"]" else "[]"},"skippedType3":["JVM"]}""",
                     )
                     path == "/api/v1/tvbox/live/groups" -> MockResponse().setResponseCode(200).setBody("""{"groups":[]}""")
                     else -> MockResponse().setResponseCode(200).setBody("{}")
@@ -78,8 +86,7 @@ class SourcesPaneUaTest {
         server.shutdown()
     }
 
-    @Test
-    fun sourcesPaneShowsCustomUaTagAndSubmitsCustomUserAgent() {
+    private fun showSources(content: @Composable (AppViewModel) -> Unit = { SourcesPane(it) }): AppViewModel {
         val app = RuntimeEnvironment.getApplication()
         if (app.applicationInfo.nativeLibraryDir == null) {
             app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
@@ -105,11 +112,55 @@ class SourcesPaneUaTest {
         composeRule.setContent {
             CompositionLocalProvider(LocalIsTv provides false) {
                 Box(Modifier.size(960.dp, 540.dp)) {
-                    SourcesPane(vm)
+                    content(vm)
                 }
             }
         }
 
+        return vm
+    }
+
+    @Test
+    fun enablingLocalT3SeparatesLocalAndCompanionSites() {
+        val vm = showSources()
+        val label = "允许电视本机解析 T3 源（实验）"
+        composeRule.onNodeWithText(label).performScrollTo().performClick()
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.sources.valueOrNull?.localType3 == listOf("DEX")
+        }
+        assertTrue(savedSettings.single().tvboxLocalT3)
+        composeRule.onNodeWithText("本机可解析 · DEX").performScrollTo().assertIsDisplayed()
+        composeRule.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText(label)))
+            .performScrollToNode(hasText("本机已跳过 · JVM"))
+        composeRule.onNodeWithText("本机已跳过 · JVM").assertIsDisplayed()
+        composeRule.onNodeWithText(label).performScrollTo().performClick()
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            savedSettings.size == 2 && vm.sources.valueOrNull?.localType3?.isEmpty() == true
+        }
+        composeRule.onNodeWithText("已跳过 1 个安卓源", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun typeThreeErrorTurnsOnLocalT3AndRetries() {
+        var retried = 0
+        val error = ErrorDetail(code = NEED_LOCAL_T3, message = "该片源需要电脑端伴侣的安卓源引擎", action = ErrorAction.COMPANION)
+        val vm = showSources { ErrorPane(it, error) { retried++ } }
+        composeRule.onNodeWithText(LOCAL_T3_OFFER, substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("连接桌面伴侣").assertIsDisplayed()
+        composeRule.onNodeWithText("本机解析 T3").performClick()
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            retried == 1
+        }
+        assertTrue(savedSettings.single().tvboxLocalT3)
+        assertTrue(vm.settings.tvboxLocalT3)
+    }
+
+    @Test
+    fun sourcesPaneShowsCustomUaTagAndSubmitsCustomUserAgent() {
+        showSources()
         // Existing source with custom UA displays the tag.
         composeRule.onNodeWithText("自定义 UA").assertIsDisplayed()
 

@@ -1190,10 +1190,8 @@ func TestMultiPluginVODGroupCyclingBrandMenuAndHideByStringID(t *testing.T) {
 	}
 }
 
-// #538: search and sub-pages across modes hide the top-left brandSwitcher, so
-// resting the pointer on the left edge slides out edgeDock while root
-// non-playing pages, modals, brandMenuOpen, and dockOff keep it closed.
-func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
+// #538, #728: both root and search pages offer the edge dock.
+func TestEdgeDockAcrossModes(t *testing.T) {
 	a, tt := allModesApp(t)
 	a.picks.grid = true
 
@@ -1291,10 +1289,23 @@ func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
 			if _, ok := tt.Find("切换模式"); !ok {
 				t.Fatalf("%s root missing brandSwitcher: %q", tc.name, tt.Texts())
 			}
-			dwell(2, 380, 200*time.Millisecond)
+			dwell(32, 380, 200*time.Millisecond)
 			if a.edge.open {
-				t.Fatalf("%s non-playing root unexpectedly opened edgeDock", tc.name)
+				t.Fatal("hovering the sidebar opened the mode dock")
 			}
+			dwell(2, 380, 200*time.Millisecond)
+			if _, ok := tt.Find("切换到 MyHongguo"); !ok {
+				t.Fatal("root page did not show the mode dock on left-edge dwell")
+			}
+			resetPointer()
+			if err := tt.Click("切换模式"); err != nil {
+				t.Fatal(err)
+			}
+			dwell(2, 380, 200*time.Millisecond)
+			if !a.brandMenuOpen || a.edge.open {
+				t.Fatal("the brand menu should keep exclusive control of the edge")
+			}
+			a.brandMenuOpen = false
 			resetPointer()
 
 			tc.openSearch()
@@ -1330,8 +1341,8 @@ func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
 			t.Fatalf("live sidebar search missing brandSwitcher: %q", tt.Texts())
 		}
 		dwell(2, 380, 200*time.Millisecond)
-		if a.edge.open {
-			t.Fatal("idle live page with visible brandSwitcher unexpectedly opened edgeDock")
+		if !a.edge.open {
+			t.Fatal("idle live page did not open edgeDock")
 		}
 		resetPointer()
 

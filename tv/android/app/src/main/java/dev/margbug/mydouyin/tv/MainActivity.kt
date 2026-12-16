@@ -1,13 +1,17 @@
 package dev.margbug.mydouyin.tv
 
 import android.Manifest
+import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Rational
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -23,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -39,17 +44,37 @@ import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.InterfaceMode
+import dev.margbug.mydouyin.tv.ui.LocalFillsScreen
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
 import dev.margbug.mydouyin.tv.ui.detectIsTvDevice
+import dev.margbug.mydouyin.tv.ui.hasTouchscreen
 import dev.margbug.mydouyin.tv.ui.shouldKeepScreenOn
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
-    private val nativeTv by lazy { detectIsTvDevice(this) }
-    private var isTv by mutableStateOf(false)
+    private val touchscreen by lazy { hasTouchscreen() }
+    /** What the device and its last input say; [isTv] is what shows once 界面模式 has its say (#898). */
+    private var detectedTv by mutableStateOf(false)
+    private val isTv: Boolean get() = vm.interfaceMode.isTv(detectedTv)
     private var orientation by mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED)
+
+    /** A layer asked to hide the system bars without rotating (portrait full-screen vertical video). */
+    private val fillsScreen = mutableStateOf(false)
+
+    /** Whether leaving the app (home, recents) floats the phone long player into a PiP window. */
+    private var pipEligible = false
+    private val pip = object : PipController {
+        override val supported: Boolean by lazy {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        }
+        override var inPip by mutableStateOf(false)
+        override var blocked by mutableStateOf(false)
+        override fun enter(): Boolean = enterPip()
+    }
 
     /** Key codes whose DOWN the state machine took; their UP must not reach Compose or onBackPressed. */
     private val swallowed = HashSet<Int>()
@@ -60,8 +85,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        isTv = nativeTv
+        detectedTv = detectIsTvDevice(this)
         orientation = resources.configuration.orientation
+        if (savedInstanceState == null) openDeepLink(intent)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -95,12 +121,23 @@ class MainActivity : ComponentActivity() {
                 }
                 if (requestedOrientation != target) requestedOrientation = target
             }
+            // 界面模式 can leave TV mode without a touch, so the touch window follows the mode itself.
+            LaunchedEffect(isTv) { if (!isTv) enterTouchWindow() }
             val systemBarsDark = appDark || inDarkPlayer
-            val hideSystemBars = shouldHideTouchSystemBars(isTv, orientation, vm.remote)
+            val hideSystemBars = shouldHideTouchSystemBars(isTv, orientation, vm.remote, fillsScreen.value)
             LaunchedEffect(isTv, appDark, systemBarsDark, hideSystemBars) {
                 applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
             }
-            CompositionLocalProvider(LocalIsTv provides isTv) {
+            val session = vm.playback.session
+            val eligible = pip.supported && isPipEligibleLongPlayer(isTv, vm.remote, session?.source, vm.playback.isPlaying, pip.blocked)
+            val aspect = vm.playback.videoAspect
+            LaunchedEffect(eligible, aspect) {
+                pipEligible = eligible
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pip.supported) {
+                    runCatching { setPictureInPictureParams(pipParams(eligible)) }
+                }
+            }
+            CompositionLocalProvider(LocalIsTv provides isTv, LocalFillsScreen provides fillsScreen, LocalPipController provides pip) {
                 BackHandler {
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN))
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.UP))
@@ -108,7 +145,11 @@ class MainActivity : ComponentActivity() {
                 AppRoot(vm)
             }
         }
-        lifecycleScope.launch { vm.exitRequests.collect { finish() } }
+        lifecycleScope.launch {
+            vm.exitRequests.collect { reason ->
+                if (reason == AppViewModel.ExitReason.SLEEP) finishAndRemoveTask() else finish()
+            }
+        }
         lifecycleScope.launch {
             vm.injectKeys.collect { name ->
                 val code = PHONE_KEYS[name] ?: return@collect
@@ -144,7 +185,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyWindowAppearance(appDark: Boolean, systemBarsDark: Boolean, hideSystemBars: Boolean) {
-        window.decorView.setBackgroundColor(if (appDark) Color.BLACK else 0xFFF4F5F7.toInt())
+        window.decorView.setBackgroundColor(if (appDark) Color.BLACK else 0xFFF5F7FB.toInt())
         if (!isTv) {
             applyTouchSystemBars(
                 controller = WindowCompat.getInsetsController(window, window.decorView),
@@ -159,8 +200,18 @@ class MainActivity : ComponentActivity() {
         val systemDark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val appDark = vm.themeMode.isDark(systemDark)
         val systemBarsDark = appDark || isPlayerRemoteState(vm.remote)
-        val hideSystemBars = shouldHideTouchSystemBars(isTv, config.orientation, vm.remote)
+        val hideSystemBars = shouldHideTouchSystemBars(isTv, config.orientation, vm.remote, fillsScreen.value)
         applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openDeepLink(intent)
+    }
+
+    private fun openDeepLink(intent: Intent?) {
+        parseDeepLink(intent?.data)?.let(vm::openDeepLink)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -174,24 +225,31 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (isTv && shouldRestoreTouchMode(nativeTv, ev.actionMasked, ev.source, ev.getToolType(0))) {
-            isTv = false
-            // The remote action dock pins the short feed and intercepts vertical steps.
-            if ((vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) {
-                vm.intent(UiIntent.PickedFromList)
-            }
+        // A forced 界面模式 keeps its interface whatever the input.
+        if (isTv && vm.interfaceMode == InterfaceMode.AUTO &&
+            shouldRestoreTouchMode(touchscreen, ev.actionMasked, ev.source, ev.getToolType(0))
+        ) {
+            detectedTv = false
+            enterTouchWindow()
             requestedOrientation = vm.touchOrientation.baseActivityOrientation()
-            configureTouchEdgeToEdge()
-            syncTouchSystemBars()
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun enterTouchWindow() {
+        // The remote action dock pins the short feed and intercepts vertical steps.
+        if ((vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) {
+            vm.intent(UiIntent.PickedFromList)
+        }
+        configureTouchEdgeToEdge()
+        syncTouchSystemBars()
     }
 
     /** Every key passes the remote state machine first; what it does not consume goes to Compose focus. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (!isTv && event.action == KeyEvent.ACTION_DOWN && isTvPromotionKey(code)) {
-            isTv = true
+            detectedTv = true
         }
         if (!isTv && (code == KeyEvent.KEYCODE_BACK || vm.page == Page.SEARCH && event.isPrintingKey)) {
             return super.dispatchKeyEvent(event)
@@ -240,6 +298,31 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         requestedPostNotifications = true
         ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+    }
+
+    private fun enterPip(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !pip.supported || isTv) return false
+        return runCatching { enterPictureInPictureMode(pipParams(autoEnter = pipEligible)) }.getOrDefault(false)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun pipParams(autoEnter: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder().setAspectRatio(pipAspectRatio(vm.playback.videoAspect))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter).setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    /** Before Android 12 there is no auto-enter: going home from a playing long video enters PiP here. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (pipEligible && Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pip.inPip = isInPictureInPictureMode
     }
 
     override fun onStop() {
@@ -293,6 +376,31 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Android picture-in-picture for the phone long player (API 26+). [enter] floats it now; while it is
+ * [inPip] the player draws only its picture. A screen sets [blocked] while PiP would make no sense
+ * (several live rooms at once).
+ */
+interface PipController {
+    val supported: Boolean
+    val inPip: Boolean
+    var blocked: Boolean
+    fun enter(): Boolean
+}
+
+val LocalPipController = staticCompositionLocalOf<PipController?> { null }
+
+/** A touch long video (not Ximalaya's audio) that is playing floats into PiP when the user leaves. */
+internal fun isPipEligibleLongPlayer(isTv: Boolean, remote: RemoteState, source: Mode?, playing: Boolean, blocked: Boolean): Boolean =
+    !isTv && !blocked && playing && source != null && source != Mode.XIMALAYA && baseRemoteOf(remote) is RemoteState.LongPlayer
+
+/** Android rejects PiP aspect ratios outside 1:2.39 to 2.39:1 (0.42 keeps rounding inside the floor). */
+internal fun pipAspectRatio(videoAspect: Float): Rational {
+    val aspect = videoAspect.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f)
+    val clamped = aspect.coerceIn(0.42f, 2.39f)
+    return Rational((clamped * 1000).toInt(), 1000)
+}
+
 private tailrec fun baseRemoteOf(state: RemoteState): RemoteState =
     if (state is RemoteState.Modal) baseRemoteOf(state.returnTo) else state
 
@@ -305,14 +413,35 @@ internal fun isPlayerRemoteState(state: RemoteState): Boolean =
 
 /**
  * Whether a non-TV window should hide Android system bars (status & navigation bars) during
- * landscape video or live playback (#568). TV mode keeps its fullscreen theme untouched; touch
- * portrait and non-player screens always restore system bars.
+ * landscape video or live playback (#568), or while a layer [fillsScreen] in portrait. TV mode
+ * keeps its fullscreen theme untouched; other touch screens always restore system bars.
  */
 internal fun shouldHideTouchSystemBars(
     isTv: Boolean,
     orientation: Int,
     remote: RemoteState,
-): Boolean = !isTv && orientation == Configuration.ORIENTATION_LANDSCAPE && isPlayerRemoteState(remote)
+    fillsScreen: Boolean = false,
+): Boolean = !isTv && (fillsScreen || orientation == Configuration.ORIENTATION_LANDSCAPE && isPlayerRemoteState(remote))
+
+/** Where a `mydouyin://` link opens. */
+sealed interface DeepLink {
+    data class ModeTab(val mode: Mode) : DeepLink
+    data object Search : DeepLink
+    data object Library : DeepLink
+    data object Settings : DeepLink
+}
+
+/** `mydouyin://mode/<id>`, `mydouyin://search`, `mydouyin://library`, `mydouyin://settings`; anything else is null. */
+internal fun parseDeepLink(uri: Uri?): DeepLink? {
+    if (uri == null || !uri.scheme.equals("mydouyin", ignoreCase = true)) return null
+    return when (uri.host?.lowercase()) {
+        "mode" -> uri.pathSegments.firstOrNull()?.let { Mode.fromId(it) }?.let(DeepLink::ModeTab)
+        "search" -> DeepLink.Search
+        "library" -> DeepLink.Library
+        "settings" -> DeepLink.Settings
+        else -> null
+    }
+}
 
 /** Applies touch system-bar visibility and icon contrast for the current playback & theme state (#568). */
 internal fun applyTouchSystemBars(
@@ -330,8 +459,8 @@ internal fun applyTouchSystemBars(
     }
 }
 
-internal fun shouldRestoreTouchMode(nativeTv: Boolean, action: Int, source: Int, tool: Int): Boolean =
-    !nativeTv && action == MotionEvent.ACTION_DOWN &&
+internal fun shouldRestoreTouchMode(hasTouchscreen: Boolean, action: Int, source: Int, tool: Int): Boolean =
+    hasTouchscreen && action == MotionEvent.ACTION_DOWN &&
         (source and InputDevice.SOURCE_TOUCHSCREEN == InputDevice.SOURCE_TOUCHSCREEN ||
             tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_STYLUS)
 

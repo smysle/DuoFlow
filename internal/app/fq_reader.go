@@ -282,6 +282,8 @@ type fqReaderState struct {
 	layoutDone     bool
 	viewportH      float32
 	pageIdx        int
+	turnID         int
+	turnDir        int
 	totalPages     int
 	pageStep       float32
 	pageSnap       bool
@@ -450,6 +452,7 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 	rd.paraYMonotonic = false
 	rd.layoutDone = false
 	rd.pageIdx = 0
+	rd.turnID, rd.turnDir = 0, 0
 	rd.totalPages = 1
 	rd.pageSnap = false
 	rd.bookLayout = nil
@@ -1256,7 +1259,7 @@ func (a *app) fqReaderStepPage(delta int) {
 			}
 			return
 		}
-		rd.pageIdx = next
+		rd.turnPage(next)
 		return
 	}
 	next := rd.pageIdx + delta
@@ -1280,11 +1283,44 @@ func (a *app) fqReaderStepPage(delta int) {
 		}
 		return
 	}
-	rd.pageIdx = next
+	rd.turnPage(next)
 	if rd.pageStep > 0 {
 		rd.scroll.Y = min(rd.scroll.MaxY, float32(rd.pageIdx)*rd.pageStep)
 	}
 	rd.pageSnap = true
+}
+
+// Only a page turn gets a new view identity. Restoring progress, resizing
+// and changing the font can also change pageIdx without turning a page.
+func (rd *fqReaderState) turnPage(next int) {
+	if next != rd.pageIdx {
+		rd.turnID++
+		rd.turnDir = onOff(next > rd.pageIdx, 1, -1)
+		rd.pageIdx = next
+	}
+}
+
+func (a *app) fqPageBody(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, body func()) {
+	if a.fqPageAnimation == "" || !a.fqIsPagedMode() {
+		body()
+		return
+	}
+	var enter, exit ui.Motion
+	// Fade the old text out before showing the new lines to avoid ghosting.
+	duration := 90 * time.Millisecond
+	if a.fqPageAnimation == "slide" {
+		duration *= 2
+		dx := 100 * float32(rd.turnDir)
+		enter = ui.Motion{XPercent: dx, Opacity: 1}
+		exit = ui.Motion{XPercent: -dx, Opacity: 1}
+	}
+	// mygo retains the outgoing frame without its input handlers. The live
+	// page owns the scroll state even when the next key arrives mid-turn.
+	ui.Box(c.Key("fq-turn:" + rd.itemID + ":" + rd.lastPageMode + ":" + a.fqPageAnimation)).Fill().Clip().ChildExit(exit).Children(func() {
+		ui.Box(c.Key(rd.turnID)).Fill().Background(rp.bg).Transition(ui.ElementTransition{
+			Duration: duration, Enter: &enter, Exit: &exit, AfterExits: a.fqPageAnimation == "fade",
+		}).Children(body)
+	})
 }
 
 func (rd *fqReaderState) applyPageModeTransition(prevMode, nextMode string, step float32) {
@@ -2077,6 +2113,13 @@ func (a *app) fqReaderView(c *ui.Context) {
 			bindFQ(actFQNextChapter, true, nextChapter)
 			bindFQ(actFQBookmark, true, func() { a.fqReaderToggleQuickBookmark() })
 			bindFQ(actFQTTSToggle, true, func() { a.fqTTSToggle() })
+			if a.fqTTSActiveForReader(f, rd) {
+				nudge := a.nudgeVolume
+				if a.fqBeside() {
+					nudge = a.nudgeSideVolume
+				}
+				a.volumeKeys(c, false, nudge)
+			}
 		}
 	}
 
@@ -2164,14 +2207,17 @@ func (a *app) fqReaderView(c *ui.Context) {
 						ui.Text(c, tl("暂无章节内容")).FontSize(13.5).TextColor(rp.muted)
 					})
 				default:
-					if dual {
-						a.fqReaderDualBody(c, f, rd, rp, nb, bodyW, stageH, fontSize, lineH)
-						a.fqReaderPageEdgeZones(c, rd, rp, nb, rd.dualEdgeZonePad(bodyW))
-					} else {
-						a.fqReaderBody(c, f, rd, rp, nb, bodyW, sidePad, fontSize, lineH, singlePaged)
-						if singlePaged {
-							a.fqReaderPageEdgeZones(c, rd, rp, nb, sidePad)
+					a.fqPageBody(c, rd, rp, func() {
+						if dual {
+							a.fqReaderDualBody(c, f, rd, rp, nb, bodyW, stageH, fontSize, lineH)
+						} else {
+							a.fqReaderBody(c, f, rd, rp, nb, bodyW, sidePad, fontSize, lineH, singlePaged)
 						}
+					})
+					if dual {
+						a.fqReaderPageEdgeZones(c, rd, rp, nb, rd.dualEdgeZonePad(bodyW))
+					} else if singlePaged {
+						a.fqReaderPageEdgeZones(c, rd, rp, nb, sidePad)
 					}
 				}
 				a.fqTTSFloatingBar(c, f, rd, rp, nb, bodyW)
@@ -2353,7 +2399,7 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 	highlightActive := rd.searchOpen && !rd.searchBookMode && len(rd.matches) > 0 && len(rd.paraMatchRange) == len(rd.trimmedParas)
 	ttsPara, ttsHighlighted := a.fqTTSHighlightPara(f, rd)
 	ttsBarOpen := a.fqTTSActiveForReader(f, rd)
-	customFont := rd.fontFamily
+	customFont := a.fqBodyFont(rd)
 	selectable := !ch.FontUnmapped && !rd.autoRead.active && !tapTurnOn
 	indentOn := !rd.noIndent
 	paraGap := fontSize * 0.72
@@ -2372,6 +2418,9 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 			}
 			if strings.TrimSpace(ch.Title) != "" {
 				t := rawText(c, ch.Title).FontSize(fontSize + 7).FontWeight(700).TextColor(rp.strong).LineHeight(1.32)
+				if customFont != "" {
+					t.Font(customFont)
+				}
 				if selectable {
 					t.Selectable().SelectionColor(selColor)
 				}
@@ -2859,8 +2908,9 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 	curTheme := a.fqPaperThemeValue()
 	curMode := a.fqPageModeValue()
 
-	ui.Column(c.Key("fq-rd-typo-pop")).Absolute().Top(topBarHeight+6).Right(rightInset).Width(316).
-		Padding(16).Gap(14).Radius(14).ZIndex(50).
+	_, winH := a.fqRoom(c)
+	ui.Scroll(c.Key("fq-rd-typo-pop")).Absolute().Top(topBarHeight+6).Right(rightInset).Width(316).
+		MaxHeight(max(120, winH-topBarHeight-16)).Padding(16).Gap(10).Radius(14).ZIndex(50).
 		Background(rp.popover).Border(1, rp.hairline).Shadow(0, 14, 34, -8, rp.shadow).Children(func() {
 		// Header
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
@@ -2875,6 +2925,8 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 				ui.Text(c, tl("恢复默认")).FontSize(11.5).TextColor(rp.muted).SingleLine()
 			})
 			if reset.Clicked() {
+				a.fqReaderFont, a.fqPageAnimation = "", ""
+				a.fqPaperTheme = fqDefaultPaperTheme
 				a.fqFontSize = fqDefaultFontSize
 				a.fqLineHeightPct = fqDefaultLineHeightPct
 				a.fqPageWidth = fqDefaultPageWidth
@@ -2884,6 +2936,33 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 				a.fqSetSpineStyle(fqDefaultSpineStyle)
 			}
 		})
+
+		choose := func(key, title, current string, choices []fqChoice, pick func(string)) {
+			ui.Row(c.Key("fq-rd-" + key)).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, tl(title)).FontSize(12.5).TextColor(rp.text)
+				ui.Spacer(c)
+				ui.Row(c).Padding(2).Gap(2).Radius(9).Background(rp.chrome).Border(1, rp.hairline).Children(func() {
+					for _, option := range choices {
+						active := current == option.value
+						b := ui.ButtonBase(c.Key(key + ":" + option.value)).Height(26).PaddingX(onOff[float32](uiEnglish.Load(), 7, 9)).Radius(7).Center().
+							FocusRing(false).AccessSelected(active).Label(tl(option.label))
+						if active {
+							b.Background(rp.accent)
+						} else if b.Hovered() {
+							b.Background(rp.hover)
+						}
+						b.Children(func() {
+							ui.Text(c, tl(option.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
+								TextColor(onOff(active, white, rp.muted)).SingleLine()
+						})
+						if b.Clicked() && !active {
+							pick(option.value)
+						}
+					}
+				})
+			})
+		}
+		choose("font", "正文字体", a.fqReaderFont, fqReaderFonts, func(v string) { a.fqReaderFont = v })
 
 		// Font size stepper (13..32)
 		fqReaderStepperRow(c, rp, "font", "字号", fmt.Sprintf("%dpx", fontSize),
@@ -2977,85 +3056,13 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 			})
 		})
 
-		segPadX := onOff[float32](uiEnglish.Load(), 8, 11)
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("翻页模式")).FontSize(12.5).TextColor(rp.text)
-			ui.Spacer(c)
-			ui.Row(c.Key("fq-rd-mode-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-				Border(1, rp.hairline).Children(func() {
-				for _, m := range fqPageModes {
-					active := curMode == m.value
-					b := ui.ButtonBase(c.Key("fq-rd-mode:" + m.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-						FocusRing(false).AccessSelected(active).Label(tl(m.label))
-					if active {
-						b.Background(rp.accent)
-					} else if b.Hovered() {
-						b.Background(rp.hover)
-					}
-					b.Children(func() {
-						ui.Text(c, tl(m.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-							TextColor(onOff(active, white, rp.muted)).SingleLine()
-					})
-					if b.Clicked() {
-						a.fqReaderSetPageMode(m.value)
-					}
-				}
-			})
-		})
-
+		choose("mode", "翻页模式", curMode, fqPageModes, a.fqReaderSetPageMode)
 		if curMode == fqPageModeDouble {
-			curSpine := a.fqSpineStyleValue()
-			ui.Row(c.Key("fq-rd-spine-row")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("双页书脊中缝")).FontSize(12.5).TextColor(rp.text)
-				ui.Spacer(c)
-				ui.Row(c.Key("fq-rd-spine-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-					Border(1, rp.hairline).Children(func() {
-					for _, sp := range fqSpineStyles {
-						active := curSpine == sp.value
-						b := ui.ButtonBase(c.Key("fq-rd-spine:" + sp.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-							FocusRing(false).AccessSelected(active).Label(tl(sp.label))
-						if active {
-							b.Background(rp.accent)
-						} else if b.Hovered() {
-							b.Background(rp.hover)
-						}
-						b.Children(func() {
-							ui.Text(c, tl(sp.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-								TextColor(onOff(active, white, rp.muted)).SingleLine()
-						})
-						if b.Clicked() {
-							a.fqSetSpineStyle(sp.value)
-						}
-					}
-				})
-			})
+			choose("spine", "双页书脊中缝", a.fqSpineStyleValue(), fqSpineStyles, a.fqSetSpineStyle)
 		}
 		if isFQPagedMode(curMode) {
-			curTapTurn := a.fqTapTurnValue()
-			ui.Row(c.Key("fq-rd-tapturn-row")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("点击翻页")).FontSize(12.5).TextColor(rp.text)
-				ui.Spacer(c)
-				ui.Row(c.Key("fq-rd-tapturn-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-					Border(1, rp.hairline).Children(func() {
-					for _, tm := range fqTapTurnModes {
-						active := curTapTurn == tm.value
-						b := ui.ButtonBase(c.Key("fq-rd-tapturn:" + tm.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-							FocusRing(false).AccessSelected(active).Label(tl(tm.label))
-						if active {
-							b.Background(rp.accent)
-						} else if b.Hovered() {
-							b.Background(rp.hover)
-						}
-						b.Children(func() {
-							ui.Text(c, tl(tm.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-								TextColor(onOff(active, white, rp.muted)).SingleLine()
-						})
-						if b.Clicked() {
-							a.fqSetTapTurn(tm.value)
-						}
-					}
-				})
-			})
+			choose("animation", "翻页动画", a.fqPageAnimation, fqPageAnimations, func(v string) { a.fqPageAnimation = v })
+			choose("tapturn", "点击翻页", a.fqTapTurnValue(), fqTapTurnModes, a.fqSetTapTurn)
 		}
 		a.fqReaderCloudAutoSyncRow(c, a.fq, rp)
 	})

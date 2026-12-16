@@ -2,6 +2,7 @@ package aisub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -13,15 +14,22 @@ import (
 type TranslateMode string
 
 const (
-	TranslateFree TranslateMode = ""    // built-in free fallback chain (default)
-	TranslateLLM  TranslateMode = "llm" // user-configured OpenAI-compatible chat completions
-	TranslateOff  TranslateMode = "off" // transcription only, no translation
+	TranslateFree  TranslateMode = ""      // built-in free fallback chain (default)
+	TranslateLLM   TranslateMode = "llm"   // user-configured OpenAI-compatible chat completions
+	TranslateLocal TranslateMode = "local" // offline translation, independent of ASR
+	TranslateOff   TranslateMode = "off"   // transcription only, no translation
 )
 
-// Config holds user-supplied ASR and optional LLM translation settings.
-// MyDouyin ships no bundled ASR keys or model downloaders; users configure
-// their own cloud or local OpenAI-compatible endpoints.
+// Config keeps API settings intact when switching to local inference.
 type Config struct {
+	LocalASR         bool          `json:"localASR,omitempty"`
+	WhisperModel     string        `json:"whisperModel,omitempty"`
+	TranslationModel string        `json:"translationModel,omitempty"`
+	DownloadDir      string        `json:"downloadDir,omitempty"` // sole folder for both existing and new weights
+	UseGPU           bool          `json:"useGPU,omitempty"`
+	KeepLoaded       bool          `json:"keepLoaded,omitempty"`
+	workers          *localWorkers // scoped to a single playback session or test
+
 	BaseURL  string `json:"baseUrl,omitempty"`
 	APIKey   string `json:"apiKey,omitempty"`
 	Model    string `json:"model,omitempty"`
@@ -35,6 +43,23 @@ type Config struct {
 	LLMBaseURL string `json:"llmBaseUrl,omitempty"`
 	LLMAPIKey  string `json:"llmApiKey,omitempty"`
 	LLMModel   string `json:"llmModel,omitempty"`
+}
+
+// Older settings could specify a separate lookup folder. Only import it
+// when no download folder was selected, and never write the old key back.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type config Config
+	legacy := struct {
+		*config
+		ModelDir string `json:"modelDir"`
+	}{config: (*config)(c)}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.DownloadDir) == "" {
+		c.DownloadDir = strings.TrimSpace(legacy.ModelDir)
+	}
+	return nil
 }
 
 // Preset prefills common BaseURL and Model fields in Settings without
@@ -77,32 +102,45 @@ var Presets = []Preset{
 // Normalized returns a trimmed copy with defaults applied.
 func (c Config) Normalized() Config {
 	out := Config{
-		BaseURL:        strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
-		APIKey:         strings.TrimSpace(c.APIKey),
-		Model:          strings.TrimSpace(c.Model),
-		Language:       strings.TrimSpace(c.Language),
-		TranslateMode:  c.TranslateMode,
-		TargetLang:     strings.TrimSpace(c.TargetLang),
-		Bilingual:      c.Bilingual,
-		VerticalOffset: min(max(0, c.VerticalOffset), 240),
-		LLMBaseURL:     strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
-		LLMAPIKey:      strings.TrimSpace(c.LLMAPIKey),
-		LLMModel:       strings.TrimSpace(c.LLMModel),
+		LocalASR:         c.LocalASR,
+		WhisperModel:     strings.TrimSpace(c.WhisperModel),
+		TranslationModel: strings.TrimSpace(c.TranslationModel),
+		DownloadDir:      strings.TrimSpace(c.DownloadDir),
+		UseGPU:           c.UseGPU,
+		KeepLoaded:       c.KeepLoaded,
+		BaseURL:          strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"),
+		APIKey:           strings.TrimSpace(c.APIKey),
+		Model:            strings.TrimSpace(c.Model),
+		Language:         strings.TrimSpace(c.Language),
+		TranslateMode:    c.TranslateMode,
+		TargetLang:       strings.TrimSpace(c.TargetLang),
+		Bilingual:        c.Bilingual,
+		VerticalOffset:   min(max(0, c.VerticalOffset), 240),
+		LLMBaseURL:       strings.TrimRight(strings.TrimSpace(c.LLMBaseURL), "/"),
+		LLMAPIKey:        strings.TrimSpace(c.LLMAPIKey),
+		LLMModel:         strings.TrimSpace(c.LLMModel),
 	}
 	switch out.TranslateMode {
-	case TranslateFree, TranslateLLM, TranslateOff:
+	case TranslateFree, TranslateLLM, TranslateOff, TranslateLocal:
 	default:
 		out.TranslateMode = TranslateFree
 	}
 	if out.TargetLang == "" {
 		out.TargetLang = "zh-CN"
 	}
+	if out.LocalASR && out.WhisperModel == "" {
+		out.WhisperModel = out.LocalModel(false).ID
+	}
+	if out.TranslateMode == TranslateLocal && out.TranslationModel == "" {
+		out.TranslationModel = out.LocalModel(true).ID
+	}
 	return out
 }
 
 // IsZero reports whether the user has not configured any AI subtitle fields.
 func (c Config) IsZero() bool {
-	return strings.TrimSpace(c.BaseURL) == "" &&
+	return !c.LocalASR && !c.UseGPU && !c.KeepLoaded && c.DownloadDir == "" && c.WhisperModel == "" && c.TranslationModel == "" &&
+		strings.TrimSpace(c.BaseURL) == "" &&
 		strings.TrimSpace(c.APIKey) == "" &&
 		strings.TrimSpace(c.Model) == "" &&
 		strings.TrimSpace(c.Language) == "" &&
@@ -118,11 +156,17 @@ func (c Config) IsZero() bool {
 // Validate checks boundary invariants on user-entered URLs and required fields.
 func (c Config) Validate() error {
 	n := c.Normalized()
-	if n.BaseURL == "" {
+	if n.LocalASR {
+		if err := n.validateLocal(false); err != nil {
+			return err
+		}
+	} else if n.BaseURL == "" {
 		return errors.New("请填写语音识别接口地址")
-	}
-	if err := validateHTTPURL(n.BaseURL); err != nil {
+	} else if err := validateHTTPURL(n.BaseURL); err != nil {
 		return errors.New("语音识别接口地址须以 http:// 或 https:// 开头")
+	}
+	if n.TranslateMode == TranslateLocal {
+		return n.validateLocal(true)
 	}
 	if n.TranslateMode == TranslateLLM {
 		if n.LLMBaseURL == "" {

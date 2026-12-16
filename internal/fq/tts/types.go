@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	ProviderFanqie = "fanqie"
 	ProviderSystem = "system"
 	ProviderOpenAI = "openai"
 
@@ -94,6 +95,8 @@ func (c ChapterInput) BookKey() string {
 // NormalizeProvider maps empty or unknown values to ProviderSystem.
 func NormalizeProvider(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case ProviderFanqie:
+		return ProviderFanqie
 	case ProviderOpenAI:
 		return ProviderOpenAI
 	default:

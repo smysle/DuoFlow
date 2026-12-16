@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -114,7 +115,7 @@ func TestLiveLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	search := c.Search("猫")
+	search := c.Search("猫", SearchFilter{})
 	vs, err := search()
 	if err != nil || len(vs) == 0 {
 		t.Fatalf("search: %d videos, %v", len(vs), err)
@@ -583,8 +584,16 @@ func TestVerifyHeldBack(t *testing.T) {
 
 	c.ResetReplyPage()
 	w.replies, w.scripts = []string{`{"http":200,"text":"","verify":true}`}, nil
-	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 1 {
+	_, err = c.Replies("1", "2")()
+	if !errors.Is(err, ErrVerify) || len(w.scripts) != 1 {
 		t.Fatalf("held back in the page too: %v, the page asked %d times", err, len(w.scripts))
+	}
+	// The app passes the verification by asking that same read from a page
+	// the user can see (#761).
+	ve, ok := errors.AsType[*VerifyError](err)
+	if !ok || !strings.HasPrefix(ve.URL, "https://www.douyin.com/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&") ||
+		!strings.Contains(ve.URL, "item_id=1&comment_id=2&") {
+		t.Fatalf("held-back reply names %+v, want the reply read as the page asks it", ve)
 	}
 }
 
@@ -602,24 +611,24 @@ func TestSearchHeldBack(t *testing.T) {
 		return &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: io.NopCloser(strings.NewReader(searchHeld))}, nil
 	})}, signer: sign.New(ua)}
 	c.login.Store(&login{cookie: "sessionid=s"})
-	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) {
+	if _, err := c.Search("猫", SearchFilter{})(); !errors.Is(err, ErrVerify) {
 		t.Fatalf("client held back: %v", err)
 	}
 	w := &fakeWeb{replies: []string{reply(searchHeld),
 		reply(`{"status_code":0,"data":[{"aweme_info":{"aweme_id":"7","desc":"猫","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}],"has_more":0,"cursor":10}`)}}
 	c.SetWeb(w)
-	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
+	if _, err := c.Search("猫", SearchFilter{})(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
 		t.Fatalf("held back, not passed yet: %v, the page asked %d times", err, len(w.scripts))
 	}
 	c.KeepReplyPage() // what the app does once the page passed
-	if _, err := c.Search("猫")(); !errors.Is(err, ErrVerify) {
+	if _, err := c.Search("猫", SearchFilter{})(); !errors.Is(err, ErrVerify) {
 		t.Fatalf("page held back: %v", err)
 	}
-	vs, err := c.Search("猫")()
+	vs, err := c.Search("猫", SearchFilter{})()
 	if err != nil || len(vs) != 1 || vs[0].ID != "7" {
 		t.Fatalf("page passed: %v %v", vs, err)
 	}
-	if want, _ := json.Marshal(SearchVerifyPath("猫")); !strings.Contains(w.scripts[0], strings.Trim(string(want), `"`)) {
+	if want, _ := json.Marshal(SearchVerifyPath("猫", SearchFilter{})); !strings.Contains(w.scripts[0], strings.Trim(string(want), `"`)) {
 		t.Fatalf("page asked %q", w.scripts[0])
 	}
 }
@@ -697,7 +706,7 @@ func TestSearchGeneral(t *testing.T) {
 		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}, signer: sign.New(ua)}
 	c.login.Store(&login{cookie: "sessionid=s"})
-	next := c.SearchGeneral("庆余年")
+	next := c.SearchGeneral("庆余年", SearchFilter{})
 	var ids []string
 	for range 3 {
 		vs, err := next()
@@ -1332,6 +1341,39 @@ func feedJSON(n int, withSuggest, withMeta bool) []byte {
 	return []byte(`{"status_code":0,"aweme_list":[` + strings.Join(items, ",") + `]}`)
 }
 
+// #760: a video's 共创 come from cooperation_info as the feed gave them on
+// 2026-12-15, each once with their role, the author and accountless ones
+// left out; a video without any has none.
+func TestVideosCoCreators(t *testing.T) {
+	const play = `"video":{"duration":15000,"play_addr":{"width":1080,"height":1920,"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v"]}}`
+	body := `{"status_code":0,"aweme_list":[
+		{"aweme_id":"1","author":{"nickname":"主作者","sec_uid":"sec-author"},` + play + `,"cooperation_info":{"co_creators":[
+			{"avatar_thumb":{"url_list":["https://p3.douyinpic.com/a.jpeg"]},"follow_status":1,"index":0,"invite_status":1,"nickname":"出镜者","role_id":13,"role_title":"出镜","sec_uid":"sec-a","uid":"11"},
+			{"nickname":"主作者","role_title":"策划","sec_uid":"sec-author","uid":"10"},
+			{"nickname":"后期者","role_title":" 后期 ","sec_uid":"sec-b","uid":"12"},
+			{"nickname":"出镜者","role_title":"出镜","sec_uid":"sec-a","uid":"11"},
+			{"nickname":"无账号","role_title":"出镜"}
+		],"extra":"{\"is_cooperation\":1}","tag":""}},
+		{"aweme_id":"2","author":{"nickname":"独立作者","sec_uid":"sec-solo"},` + play + `}
+	]}`
+	var r awemeList
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		t.Fatal(err)
+	}
+	vs := videos(r.List)
+	if len(vs) != 2 {
+		t.Fatalf("videos: %+v", vs)
+	}
+	cs := vs[0].CoCreators
+	if len(cs) != 2 || cs[0].ID != "sec-a" || cs[0].Name != "出镜者" || cs[0].Role != "出镜" || cs[0].UID != "11" ||
+		cs[0].Avatar != "https://p3.douyinpic.com/a.jpeg" || cs[0].FollowStatus != 1 || cs[1].ID != "sec-b" || cs[1].Role != "后期" {
+		t.Fatalf("co-creators: %+v", cs)
+	}
+	if vs[1].CoCreators != nil {
+		t.Fatalf("a solo video has co-creators: %+v", vs[1].CoCreators)
+	}
+}
+
 // Feed's work after the reply arrives: decoding a 20-video page and videos().
 func BenchmarkParseFeed(b *testing.B) {
 	for _, tc := range []struct{ suggest, meta bool }{{false, false}, {true, false}, {true, true}} {
@@ -1444,7 +1486,7 @@ func TestSearchRobustnessAndTopUp(t *testing.T) {
 			return `{"status_code":0,"has_more":0,"cursor":20,"data":[{"aweme_info":{"aweme_id":"a4","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?4"]}}}}]}`
 		})
 		c.login.Store(&login{cookie: "sessionid=s"})
-		next := c.SearchGeneral("测试")
+		next := c.SearchGeneral("测试", SearchFilter{})
 		p1, err := next()
 		if err != nil || len(p1) != 3 {
 			t.Fatalf("p1 = %v, %v", p1, err)
@@ -1611,6 +1653,33 @@ func TestNoticesReadMarksFirstPageOnlyAndDecodesID(t *testing.T) {
 	}
 	if len(*reqs) != 2 || (*reqs)[0].URL.Query().Get("is_mark_read") != "1" || (*reqs)[1].URL.Query().Get("is_mark_read") != "0" {
 		t.Fatalf("NoticesRead flags: p1=%q p2=%q", (*reqs)[0].URL.Query().Get("is_mark_read"), (*reqs)[1].URL.Query().Get("is_mark_read"))
+	}
+}
+
+// #766: each notice carries its kind by Douyin's type, and a like folding
+// several likers keeps them all.
+func TestNoticesKindAndLikers(t *testing.T) {
+	c, _ := fakeDouyin(func(*http.Request) string {
+		return `{"status_code":0,"has_more":0,"max_time":1,"notice_list_v2":[
+			{"nid_str":"c","type":31,"create_time":5,"aweme_id":"v1","comment":{"comment_type":2,"comment":{"text":"回复内容","user":{"sec_uid":"u1","nickname":"甲"}}}},
+			{"nid_str":"l","type":41,"create_time":4,"aweme_id":"v1","digg":{"digg_type":3,"from_user":[{"sec_uid":"u2","nickname":"乙"},{"sec_uid":"u3","nickname":"丙"},{"sec_uid":"u4","nickname":"丁"}],"comment":{"text":"我的评论"}}},
+			{"nid_str":"f","type":33,"create_time":3,"follow":{"from_user":{"sec_uid":"u5","nickname":"戊"}}},
+			{"nid_str":"x","type":45,"create_time":2}
+		]}`
+	})
+	c.login.Store(&login{cookie: "sessionid=s"})
+	ns, err := c.Notices()()
+	if err != nil || len(ns) != 3 {
+		t.Fatalf("Notices: %+v, %v", ns, err)
+	}
+	if ns[0].Kind != NoticeComment || ns[0].Action != "回复了你的评论" || ns[0].User.Name != "甲" {
+		t.Fatalf("reply: %+v", ns[0])
+	}
+	if l := ns[1]; l.Kind != NoticeLike || l.Action != "赞了你的评论" || l.User.Name != "乙" || len(l.Others) != 2 || l.Others[0].ID != "u3" || l.Others[1].Name != "丁" {
+		t.Fatalf("like: %+v", l)
+	}
+	if ns[2].Kind != NoticeFollow || ns[2].User.ID != "u5" {
+		t.Fatalf("follow: %+v", ns[2])
 	}
 }
 
@@ -1786,4 +1855,63 @@ func TestPostsNewer(t *testing.T) {
 			t.Fatalf("ceil range mismatch:\n got=%v\nwant=%v", gotIDs, want)
 		}
 	})
+}
+
+// TestSearchFilterQuery: 筛选 goes out as Douyin's own search page sent it
+// (seen 2026-12-16): 综合 as one filter_selected, 视频 each row on its own
+// key and without 内容形式; nothing picked asks for no filter (#858).
+func TestSearchFilterQuery(t *testing.T) {
+	general := func(f SearchFilter) url.Values {
+		q, _ := url.ParseQuery(generalSearchQuery("猫", f, 0))
+		return q
+	}
+	video := func(f SearchFilter) url.Values {
+		q, _ := url.ParseQuery(searchQuery("猫", f, 0))
+		return q
+	}
+	for _, q := range []url.Values{general(SearchFilter{}), video(SearchFilter{})} {
+		if q.Get("is_filter_search") != "0" || q.Has("filter_selected") || q.Has("sort_type") {
+			t.Fatalf("no filter: %v", q)
+		}
+	}
+	f := SearchFilter{0, 3, 3, 2, 0} // 半年内, 5分钟以上, 最近看过
+	if q := general(f); q.Get("is_filter_search") != "1" || q.Get("filter_selected") != `{"sort_type":"0","publish_time":"180","filter_duration":"5-10000","search_range":"1"}` {
+		t.Fatalf("综合: %v", q)
+	}
+	f = SearchFilter{1, 2, 0, 1, 2} // 最新发布, 一周内, 关注的人, 图文
+	if q := video(f); q.Get("is_filter_search") != "1" || q.Get("sort_type") != "2" || q.Get("publish_time") != "7" ||
+		q.Get("filter_duration") != "" || q.Get("search_range") != "3" || q.Has("content_type") || q.Has("filter_selected") {
+		t.Fatalf("视频: %v", q)
+	}
+	if q := video(SearchFilter{4: 2}); q.Get("is_filter_search") != "0" {
+		t.Fatalf("视频 filtered by 内容形式 alone: %v", q)
+	}
+}
+
+// The gateway's 403 on a login's own lists (an Android WebView sign-in without
+// UIFID, #862) is asked of the page, which signs and sends its own cookies.
+// Without a page the 403 stays an error.
+func TestLikedGatewayForbiddenUsesPage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	n := 0
+	forbidden := funcRT(func(*http.Request) (*http.Response, error) {
+		n++
+		return &http.Response{StatusCode: 403, Status: "403 Forbidden", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	c := &Client{http: &http.Client{Transport: forbidden}, signer: sign.New(ua), configDir: t.TempDir()}
+	c.login.Store(&login{cookie: "sessionid=test", signedIn: true})
+	if _, err := c.Liked("self")(); err == nil {
+		t.Fatal("403 without a page: want an error")
+	} else if _, ok := errors.AsType[*GatewayForbiddenError](err); !ok || !strings.Contains(err.Error(), "403 Forbidden") {
+		t.Fatalf("403 without a page: %v", err)
+	}
+	w := &fakeWeb{replies: []string{reply(`{"status_code":0,"aweme_list":[{"aweme_id":"7","video":{"play_addr":{"url_list":["https://cdn/aweme/v1/play/7"]}}}],"max_cursor":1,"has_more":0}`)}}
+	c.SetWeb(w)
+	vs, err := c.Liked("self")()
+	if err != nil || len(vs) != 1 || vs[0].ID != "7" || len(w.scripts) != 1 {
+		t.Fatalf("403 with a page: %v %+v calls=%d", err, vs, len(w.scripts))
+	}
+	if !strings.Contains(w.scripts[0], "/aweme/v1/web/aweme/favorite/") {
+		t.Fatalf("page asked for the wrong path: %q", w.scripts[0])
+	}
 }

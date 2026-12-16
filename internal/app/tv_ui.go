@@ -25,12 +25,17 @@ func (a *app) tvView(c *ui.Context) {
 
 	_, winH := a.roomSize(c)
 	playing := a.tvPlaying() || a.tvLivePlaying()
-	ui.Box(c.Key("tv-root")).Fill().Children(func() {
+	root := ui.Box(c.Key("tv-root")).Fill()
+	if tp := t.player; tp != nil && a.tvPlaying() {
+		a.coverMenu(root, t.img, tp.vod.CoverURL, "MyTV", tp.vod.Title, tp.vod.ID)
+	}
+	root.Children(func() {
 		a.mainVideo.background(c, pal.bg)
 		if a.theater && playing {
 			ui.Row(c.Key("tv-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.tvPlayerView(c, t)
 			})
+			a.tvDock(c, t, winH) // at the left edge (#890)
 			a.tvCompanionDialogOverlay(c, t)
 			a.tvPanLoginOverlay(c, t)
 			return
@@ -1175,7 +1180,7 @@ func (a *app) tvPosterButton(c *ui.Context, t *tvApp, p tvPoster, onClick func()
 			ui.Text(c, tl(p.meta)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 		}
 	})
-	// A long press or a right click searches every source for the title; the
+	// A long press searches every source for the title; the
 	// click that ends a long press opens nothing.
 	clicked := btn.Clicked()
 	id := p.title + "\x00" + p.cover
@@ -1201,7 +1206,16 @@ func (a *app) tvPosterButton(c *ui.Context, t *tvApp, p tvPoster, onClick func()
 	if clicked {
 		onClick()
 	}
-	if btn.RightClicked() {
+	if strings.TrimSpace(p.cover) != "" {
+		btn.ContextMenu(func(m *ui.Menu) {
+			if m.Item(tl("搜索同名影片")).Chosen() {
+				a.tvSearch(p.title)
+			}
+			if m.Item(tl("下载封面")).Chosen() {
+				a.downloadCover(p.cover, "MyTV", p.title, "", t.img.fetch)
+			}
+		})
+	} else if btn.RightClicked() {
 		a.tvSearch(p.title)
 	}
 }
@@ -1627,6 +1641,21 @@ func (a *app) tvChannelRows(c *ui.Context, row func(string, string, func())) {
 			a.settingsOpen = false
 			a.tvOpenSubDialog()
 		}
+	})
+	row("自定义弹幕源", "弹弹play 兼容服务地址或 XML / JSON 直链，留空清除", func() {
+		if !t.dmSourceEdited {
+			t.dmSourceDraft = t.state.DanmakuSource
+		}
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			field, in := tvFieldOpts(c, "tv-dm-source", &t.dmSourceDraft, &t.dmSourceBox, "弹幕源地址", false)
+			field.Width(186)
+			if in.Changed() {
+				t.dmSourceEdited = true
+			}
+			if ui.Button(c.Key("tv-dm-save"), tl("保存弹幕源")).Clicked() || in.Submitted() {
+				a.tvSaveDanmakuSource(t)
+			}
+		})
 	})
 	row("MyTV 去除插播广告", "跳过点播视频里插入的几秒广告，下一集起生效", func() {
 		on := t.state.AdsFiltered()
@@ -2076,6 +2105,7 @@ func (a *app) tvHistoryCard(c *ui.Context, t *tvApp, h tvbox.HistoryEntry) ui.El
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(6)
 	wrap.Children(func() {
 		btn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Gap(8).FocusRing(false).Label(tl("继续观看 " + h.Title))
+		a.coverMenu(btn, t.img, h.CoverURL, "MyTV", h.Title, "")
 		hovered := btn.Hovered()
 		btn.Children(func() {
 			ui.Box(c).AspectRatio(2.0/3.0).Radius(10).Clip().Background(pal.well).

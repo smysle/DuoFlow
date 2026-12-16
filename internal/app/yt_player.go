@@ -237,6 +237,7 @@ type ytReplyThread struct {
 	loading bool
 	err     string
 	gen     int
+	auto    autoPager
 }
 
 type ytCommentFeed struct {
@@ -298,6 +299,7 @@ type ytPlayer struct {
 	cancel   context.CancelFunc
 	loadGen  int
 	errMsg   string
+	errHint  string
 	signIn   bool // the error is YouTube wanting a sign-in
 	paused   bool
 	resume   time.Duration
@@ -822,7 +824,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 		yp.status = "当前显示输出不支持此视频轨，正在切换到 SDR…"
 	}
 	yp.loadGen++
-	yp.errMsg = ""
+	yp.errMsg, yp.errHint = "", ""
 	yp.signIn = false
 	yp.resume = max(0, resume)
 
@@ -959,6 +961,9 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.loading = false
 				yp.errMsg = "YouTube 提示：" + ws.PlayabilityErr
 				yp.signIn = ws.NeedSignIn
+				if y.signedIn && ws.NeedSignIn {
+					yp.errHint = ytProxyHint
+				}
 			})
 			return
 		}
@@ -1062,7 +1067,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			yp.curHeight = selH
 			yp.curFPS = selFPS
 			yp.curAudioTrackID = selAudioID
-			yp.errMsg = ""
+			yp.errMsg, yp.errHint = "", ""
 			yp.finished = false
 			speed := a.speedOf(modeYouTube)
 			if speed <= 0 {
@@ -1575,6 +1580,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		radius = 0
 	}
 	box := ui.Box(c.Key("yt-stage")).Grow(1).MinHeight(280).Radius(radius).Clip().Background(ui.RGB(0, 0, 0))
+	a.coverMenu(box, y.img, ytFirstNonEmpty(yp.detail.Cover, yp.video.Cover), "YouTube", yp.video.Title, yp.video.ID)
 	if nativePlayer(yp.pl.vp) {
 		box.Background(ui.Color{})
 	}
@@ -1686,6 +1692,9 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 			ui.Column(c.Key("yt-err")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(12).PaddingX(24).
 				Background(ui.RGBA(0, 0, 0, 0.72)).ZIndex(14).Children(func() {
 				ui.Text(c, tl(yp.errMsg)).FontSize(13.5).TextColor(white).MaxLines(4)
+				if yp.errHint != "" {
+					ui.Text(c, tl(yp.errHint)).FontSize(13.5).TextColor(white).MaxLines(4)
+				}
 				ui.Row(c).Gap(10).Children(func() {
 					if yp.signIn && ui.Button(c.Key("yt-verify"), tl("登录验证")).Clicked() {
 						a.ytOpenVerify(yp)
@@ -2209,6 +2218,9 @@ func (a *app) ytWatchFoot(c *ui.Context, yp *ytPlayer, winH float32) {
 			if watchQuiet(c, "yt-act-download", iconDownload, onOff(a.yt.downloading(yp.video.ID), "下载中…", "下载")).Clicked() {
 				a.ytChooseDownload(yp)
 			}
+			if cover := ytFirstNonEmpty(yp.detail.Cover, yp.video.Cover); cover != "" && watchQuiet(c, "yt-act-cover", iconImage, "下载封面").Clicked() {
+				a.downloadCover(cover, "YouTube", yp.video.Title, yp.video.ID, a.yt.img.fetch)
+			}
 			if watchQuiet(c, "yt-act-browser", iconGlobe, "浏览器打开").Clicked() {
 				u := "https://www.youtube.com/watch?v=" + yp.video.ID
 				go func() { _ = openExternalBrowser(u) }()
@@ -2286,7 +2298,12 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 			cmLbl = "评论 " + yp.comments.total
 		}
 		tabs = append(tabs, tabSpec{ytDrawerTabComments, "cm", cmLbl}, tabSpec{ytDrawerTabRelated, "rel", "相关推荐"})
-		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(onOff[float32](hasQueue, 10, 18)).AlignItems(ui.Center).Children(func() {
+		if a.subPanel.sidebar {
+			tabs = append(tabs, tabSpec{subPanelTab, "subs", "字幕"})
+		} else if yp.drawerTab == subPanelTab {
+			yp.drawerTab = ytDrawerTabComments
+		}
+		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(onOff[float32](hasQueue || a.subPanel.sidebar, 10, 18)).AlignItems(ui.Center).Children(func() {
 			for _, tb := range tabs {
 				if a.biliUnderlineTab(c, "yt-dtab:"+tb.key, tb.label, yp.drawerTab == tb.idx) {
 					yp.drawerTab = tb.idx
@@ -2324,6 +2341,8 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 			a.ytDrawerComments(c, y, yp)
 		case ytDrawerTabChapters:
 			a.ytDrawerChapters(c, yp, width)
+		case subPanelTab:
+			a.subtitlePanel(c, "yt-subs")
 		default:
 			a.ytDrawerVideos(c, y, yp, width)
 		}
@@ -2363,6 +2382,7 @@ func (a *app) ytDrawerVideos(c *ui.Context, y *ytApp, yp *ytPlayer, width float3
 				})
 			}
 		})
+		a.coverMenu(row, y.img, v.Cover, "YouTube", v.Title, v.ID)
 		if row.Hovered() {
 			a.ytNoteCardHover(c, v)
 		}
@@ -2507,12 +2527,15 @@ func (a *app) ytCommentReplies(c *ui.Context, y *ytApp, yp *ytPlayer, cm yt.Comm
 				})
 			})
 		}
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		row := ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			switch {
 			case th.loading:
 				ui.Text(c, tl("正在加载回复…")).FontSize(cmLink).TextColor(pal.faint)
 			case th.err != "":
 				ui.Text(c, tl(th.err)).FontSize(cmLink).TextColor(pal.accent).Shrink(1)
+				if th.cont != "" && biliTextButton(c, "ytretry:"+cm.ID, "重试") {
+					a.ytLoadReplies(yp, th)
+				}
 			case th.hasMore && th.cont != "":
 				if biliTextButton(c, "ytmore:"+cm.ID, "加载更多回复") {
 					a.ytLoadReplies(yp, th)
@@ -2522,6 +2545,7 @@ func (a *app) ytCommentReplies(c *ui.Context, y *ytApp, yp *ytPlayer, cm yt.Comm
 				a.ytToggleReplies(yp, cm)
 			}
 		})
+		th.auto.load(c, row, len(th.items), th.hasMore && th.cont != "" && !th.loading && th.err == "", func() { a.ytLoadReplies(yp, th) })
 	})
 }
 

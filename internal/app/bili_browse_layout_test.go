@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,5 +371,65 @@ func TestBiliDynamicUpPanelAndKindTabs(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("全部动态") || !tt.HasText("全站新片") {
 		t.Fatalf("narrow 动态: %q", tt.Texts())
+	}
+}
+
+// Showing an UP's posts clears their update dot, and a portal answer that
+// still says has_update while they are shown does not bring it back (#780).
+func TestBiliDynamicViewedUpLosesDot(t *testing.T) {
+	t.Parallel()
+	var portals atomic.Int32
+	svc := &stubBiliService{
+		loggedIn: true,
+		account:  bili.Account{MID: 1, Name: "测试号"},
+		dynamicFn: func(_ context.Context, q bili.DynamicQuery) (bili.DynamicPage, error) {
+			return bili.DynamicPage{Items: []bili.Video{{BVID: fmt.Sprintf("BV1dynmid%03d", q.MID), CID: 1, Title: fmt.Sprintf("新片%d", q.MID)}}}, nil
+		},
+		dynamicUpsFn: func(context.Context) ([]bili.DynamicUp, error) {
+			portals.Add(1)
+			return []bili.DynamicUp{
+				{Author: bili.Author{MID: 99, Name: "影视飓风"}, Updated: true},
+				{Author: bili.Author{MID: 7, Name: "老师好"}, Updated: true},
+			}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	tt.SetSize(1920, 960)
+	a.switchMode(modeBili)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "UPs loaded", func() bool { return tt.HasText("影视飓风") && tt.HasText("新片0") })
+	dots := func() map[int64]bool {
+		out := map[int64]bool{}
+		for _, u := range a.bili.dynamic.ups {
+			out[u.MID] = u.Updated
+		}
+		return out
+	}
+	if got := dots(); !got[99] || !got[7] {
+		t.Fatalf("dots before viewing: %v", got)
+	}
+
+	if err := tt.Click("影视飓风"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "the UP's posts", func() bool { return tt.HasText("新片99") })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after viewing 影视飓风: %v", got)
+	}
+
+	if err := tt.Click("刷新动态"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "the portal again", func() bool { return portals.Load() == 2 && a.bili.dynamic.upsLoaded })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after 刷新 on 影视飓风: %v", got)
+	}
+
+	if err := tt.Click("全部动态"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "every UP again", func() bool { return tt.HasText("新片0") })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after 全部动态: %v", got)
 	}
 }

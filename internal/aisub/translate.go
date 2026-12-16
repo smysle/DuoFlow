@@ -61,9 +61,12 @@ func (t translator) translate(ctx context.Context, cues []Cue, preceding []strin
 	}
 	var values []string
 	var err error
-	if t.cfg.TranslateMode == TranslateLLM {
+	switch t.cfg.TranslateMode {
+	case TranslateLocal:
+		values, err = translateLocal(ctx, t.cfg, lines)
+	case TranslateLLM:
 		values, err = translateLLM(ctx, t.http, t.cfg, preceding, lines)
-	} else {
+	default:
 		in := make([]yt.SubtitleCue, len(lines))
 		for i, text := range lines {
 			in[i].Text = text
@@ -240,7 +243,7 @@ func requestLLMTranslation(ctx context.Context, client *http.Client, cfg Config,
 		{Role: "user", Content: string(input)},
 	}})
 	key := cfg.LLMAPIKey
-	if key == "" {
+	if key == "" && !cfg.LocalASR {
 		key = cfg.APIKey
 	}
 	var reply struct {

@@ -242,6 +242,9 @@ func (c *Client) parseConfig(ctx context.Context, text, subURL, finalURL, depotU
 		t := SiteType(rs.Type.v)
 		if t == SiteSpider && !spiders {
 			cfg.Diag.SkippedType3++
+			if rs.Hide.v != 1 && DexSpider(string(rs.API), firstNonEmpty(string(rs.Jar), string(rc.Spider))) {
+				cfg.Diag.SkippedDex++
+			}
 			if len(cfg.Diag.SkippedNames) < maxSkipNames {
 				cfg.Diag.SkippedNames = append(cfg.Diag.SkippedNames, firstNonEmpty(string(rs.Name), string(rs.Key)))
 			}

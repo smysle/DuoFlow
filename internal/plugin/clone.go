@@ -193,6 +193,13 @@ func cloneCalendarDays(in []CalendarDay) []CalendarDay {
 }
 
 func cloneWorkDetail(wd WorkDetail) WorkDetail {
+	var images []GalleryImage
+	for _, img := range wd.Images {
+		if url := strings.TrimSpace(img.URL); url != "" {
+			img.URL = strings.Clone(url)
+			images = append(images, img)
+		}
+	}
 	var vars []SeasonVariant
 	if wd.Variants != nil {
 		vars = make([]SeasonVariant, len(wd.Variants))
@@ -207,6 +214,7 @@ func cloneWorkDetail(wd WorkDetail) WorkDetail {
 	}
 	return WorkDetail{
 		Card:                cloneCatalogCard(wd.Card),
+		Images:              images,
 		Description:         strings.Clone(wd.Description),
 		CurrentEpisodeCount: wd.CurrentEpisodeCount,
 		TotalEpisodeCount:   wd.TotalEpisodeCount,

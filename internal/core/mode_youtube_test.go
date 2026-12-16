@@ -46,6 +46,45 @@ func (f *fakeYT) MediaHeaders() map[string]string                         { retu
 func (f *fakeYT) MediaClient() *http.Client                               { return http.DefaultClient }
 func (f *fakeYT) SetSigning(string, int)                                  {}
 func (f *fakeYT) Watch(context.Context, string) (*yt.WatchSession, error) { return f.ws, nil }
+func (f *fakeYT) WatchDetail(_ context.Context, id, _ string, _ bool) (yt.VideoDetail, error) {
+	if f.ws != nil && f.ws.Detail.ID != "" {
+		return f.ws.Detail, nil
+	}
+	return yt.VideoDetail{
+		Video: yt.Video{
+			ID: id, Title: "Silicon Deep Dive", Author: "TechLab", ChannelID: "UC123",
+			AuthorAvatar: "https://yt3.ggpht.com/avatar.jpg", ViewText: "94万次观看", PublishText: "2天前",
+		},
+		FullDescription: "Hardware pipeline overview.",
+		LikesText:       "6.8K",
+		SubCountText:    "42万位订阅者",
+		CommentsToken:   "tok-root",
+	}, nil
+}
+func (f *fakeYT) Comments(_ context.Context, token string) (yt.CommentPage, error) {
+	switch token {
+	case "tok-root":
+		return yt.CommentPage{
+			TotalText:    "2,410",
+			Continuation: "tok-page2",
+			HasMore:      true,
+			Items: []yt.Comment{{
+				ID: "yt-c1", Author: "Alice", Avatar: "https://yt3.ggpht.com/u1.jpg",
+				Text: "Great breakdown!", TimeText: "1天前", Likes: "1.2K",
+				ReplyCount: 4, ReplyToken: "tok-rep-c1", Pinned: true,
+			}},
+		}, nil
+	case "tok-rep-c1":
+		return yt.CommentPage{
+			Items: []yt.Comment{{
+				ID: "yt-r1", Author: "Bob", Avatar: "https://yt3.ggpht.com/u2.jpg",
+				Text: "Agreed!", TimeText: "12小时前", Likes: "35",
+			}},
+		}, nil
+	default:
+		return yt.CommentPage{}, nil
+	}
+}
 func (f *fakeYT) FetchText(context.Context, string) (string, error) {
 	f.fetches.Add(1)
 	// Like player_es6_tcl, this needs mutable intrinsics and ES2020 syntax.

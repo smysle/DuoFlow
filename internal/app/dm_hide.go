@@ -44,6 +44,7 @@ func (a *app) hideDM(account string, ch dy.Chat) {
 	}
 	hidden[ch.ID] = max(time.Now().UnixMilli(), lastDMTime(ch))
 	a.setHiddenDMs(account, hidden)
+	a.readDMs(ch.ID)
 }
 
 func (a *app) unhideNewDMs(account string, chats []dy.Chat) {
@@ -65,20 +66,33 @@ func (a *app) unhideNewDMs(account string, chats []dy.Chat) {
 	}
 }
 
+// The panel and the background timer share one request, even if the user
+// closes and reopens the panel while Chats is still reading pages.
 func (a *app) refreshDMs(d *dms) {
+	if a.quitting || a.acctBusy || a.dmFetching {
+		return
+	}
 	client, fetch := a.c, a.fetchDMs
 	if fetch == nil && client != nil {
 		fetch = client.Chats
 	}
-	if a.acctBusy || fetch == nil || !d.sync.start() {
+	if fetch == nil || d != nil && !d.sync.start() {
 		return
 	}
-	gen, account := a.acctGen, d.account
+	gen, watch, account := a.acctGen, a.dmWatch, a.dmAccount()
+	if account == "" && watch != nil {
+		account = watch.account
+	}
+	if d != nil && d.account != "" {
+		account = d.account
+	}
+	a.dmFetching = true
+	started := a.clockNow()
 	go func() {
 		chats, err := fetch()
 		// On cold start the profile may still be waiting for the following list.
 		// Resolve the owner before showing any potentially hidden rows.
-		if account == "" && client != nil && len(chats) > 0 {
+		if account == "" && client != nil && (len(chats) > 0 || watch != nil && err == nil) {
 			me, lookupErr := client.Self()
 			if lookupErr != nil {
 				chats, err = nil, lookupErr
@@ -86,21 +100,36 @@ func (a *app) refreshDMs(d *dms) {
 			account = me.ID
 		}
 		a.post(func() {
-			d.sync.busy = false
-			if a.dms != d || gen != a.acctGen {
+			defer func() {
+				a.dmFetching = false
+				if a.dmWatch != nil && a.dmWatch.timer == nil {
+					a.syncDMWatch()
+				}
+			}()
+			if d != nil {
+				d.sync.busy = false
+			}
+			if a.quitting {
 				return
 			}
-			if a.acctBusy {
-				d.sync.at = time.Time{}
+			owner := a.dmAccount()
+			if gen != a.acctGen || a.acctBusy || account != "" && owner != "" && owner != account {
+				if d != nil {
+					d.sync.at = time.Time{}
+				}
+				return
+			}
+			if watch != nil && watch == a.dmWatch {
+				a.finishDMPoll(watch, account, chats, err, started)
+			}
+			d := a.dms
+			if d == nil || d.account != "" && account != "" && d.account != account {
 				return
 			}
 			if account != "" {
-				if a.me.ID != "" && account != a.me.ID {
-					a.dms = nil
-					return
-				}
 				d.account = account
 			}
+			d.sync.at = time.Now()
 			d.loading, d.msg = false, ""
 			if err != nil {
 				d.msg = err.Error()
@@ -122,6 +151,9 @@ func (a *app) refreshDMs(d *dms) {
 				}
 			}
 			d.chats = chats
+			if d.jump != "" {
+				a.selectDMTarget(d)
+			}
 		})
 	}()
 }

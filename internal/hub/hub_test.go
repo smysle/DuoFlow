@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -826,5 +827,19 @@ func TestDynamicPluginSourceRegistry(t *testing.T) {
 	}
 	if got := nova.Label(); got != "novavod" {
 		t.Fatalf("unregistered source fallback Label() = %q, want %q", got, "novavod")
+	}
+}
+
+func TestDuoFlowEpisodeCountMigration(t *testing.T) {
+	var item Item
+	if err := json.Unmarshal([]byte(`{"src":"hongguo","id":"series","totalEps":42,"vertical":false}`), &item); err != nil {
+		t.Fatal(err)
+	}
+	if item.TotalEpisodes != 42 || item.Vertical == nil || *item.Vertical || item.ID != "series" {
+		t.Fatalf("legacy history lost metadata: %+v", item)
+	}
+	b, err := json.Marshal(item)
+	if err != nil || !bytes.Contains(b, []byte(`"totalEpisodes":42`)) || bytes.Contains(b, []byte(`"totalEps"`)) {
+		t.Fatalf("new history encoding: %s, %v", b, err)
 	}
 }

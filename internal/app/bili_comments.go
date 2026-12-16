@@ -36,7 +36,7 @@ type biliCommentPanel struct {
 	*biliCommentComposer
 	comments *biliCommentFeed
 	ownerMID int64
-	player   *biliPlayer // only for routing notifications to a separate player window
+	player   *biliPlayer // routes notifications and picture previews to the player window
 }
 
 func (bp *biliPlayer) commentPanel() biliCommentPanel {
@@ -50,7 +50,7 @@ func (a *app) biliCommentItem(c *ui.Context, b *biliApp, bp biliCommentPanel, cm
 			ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 				a.biliCommenterLine(c, bp, cm, cmText-2)
 				a.biliCommentText(c, b, bp.comments, cm, cmText)
-				a.biliCommentPictures(c, b, cm)
+				a.biliCommentPictures(c, b, bp.player, cm)
 				a.biliCommentMeta(c, bp, cm, cm.RPID)
 				a.biliCommentReplies(c, b, bp, cm)
 			})
@@ -65,7 +65,7 @@ func (a *app) biliReplyItem(c *ui.Context, b *biliApp, bp biliCommentPanel, root
 		ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 			a.biliCommenterLine(c, bp, cm, cmReplyText-2)
 			a.biliCommentText(c, b, bp.comments, cm, cmReplyText)
-			a.biliCommentPictures(c, b, cm)
+			a.biliCommentPictures(c, b, bp.player, cm)
 			a.biliCommentMeta(c, bp, cm, root)
 		})
 	})
@@ -291,8 +291,8 @@ func (a *app) biliCommentRuns(c *ui.Context, b *biliApp, cm bili.Comment, size f
 }
 
 // biliCommentPictures are cm's pictures: one in its own shape, several as
-// a row of squares. A click opens them at full size in the app's viewer.
-func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, cm bili.Comment) {
+// a row of squares. A click opens them in the window showing the comment.
+func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, bp *biliPlayer, cm bili.Comment) {
 	if len(cm.Pictures) == 0 {
 		return
 	}
@@ -322,7 +322,11 @@ func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, cm bili.Comment) {
 				for j, q := range cm.Pictures {
 					pics[j] = dy.CommentPic{Thumb: bili.ResizeImageURL(q.URL, 300, 300), Origin: q.URL}
 				}
-				a.openPicViewer(b.img, pics, i)
+				viewer := &a.picViewer
+				if bp != nil && bp.owner != nil {
+					viewer = &bp.owner.picViewer
+				}
+				viewer.show(b.img, pics, i)
 			}
 		}
 	})
@@ -385,12 +389,15 @@ func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp biliCommentPanel,
 		for _, sub := range subs {
 			a.biliReplyItem(c, b, bp, cm.RPID, sub)
 		}
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		row := ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			switch {
 			case open && th.loading:
 				ui.Text(c, tl("正在加载回复…")).FontSize(cmLink).TextColor(pal.faint)
 			case open && th.err != "":
 				ui.Text(c, tl(th.err)).FontSize(cmLink).TextColor(pal.accent).Shrink(1)
+				if biliTextButton(c, fmt.Sprintf("bcm-retry:%d", cm.RPID), "重试") {
+					a.biliLoadReplies(f, cm.RPID, th)
+				}
 			case open && th.hasMore:
 				if biliTextButton(c, fmt.Sprintf("bcm-more:%d", cm.RPID), "加载更多回复") {
 					a.biliLoadReplies(f, cm.RPID, th)
@@ -404,6 +411,9 @@ func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp biliCommentPanel,
 				a.biliToggleReplyThread(f, cm.RPID)
 			}
 		})
+		if open {
+			th.auto.load(c, row, len(th.items), th.hasMore && !th.loading && th.err == "", func() { a.biliLoadReplies(f, cm.RPID, th) })
+		}
 	})
 }
 

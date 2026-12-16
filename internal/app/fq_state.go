@@ -57,7 +57,42 @@ const (
 	fqMaxCacheLimitMB       = 2048
 )
 
-var fqPaperThemes = []struct{ value, label string }{
+type fqChoice struct{ value, label string }
+
+var fqReaderFonts = []fqChoice{
+	{"", "随界面"}, {"song", "宋体"}, {"kai", "楷体"}, {"hei", "黑体"},
+}
+
+var fqPageAnimations = []fqChoice{
+	{"", "无动画"}, {"fade", "淡入淡出"}, {"slide", "滑动"},
+}
+
+func fqChoiceValue(choices []fqChoice, value string) string {
+	for _, choice := range choices {
+		if choice.value == value {
+			return value
+		}
+	}
+	return choices[0].value
+}
+
+func (a *app) fqBodyFont(rd *fqReaderState) string {
+	// Some chapters require a downloaded font to decode their glyphs.
+	if rd.fontFamily != "" {
+		return rd.fontFamily
+	}
+	switch a.fqReaderFont {
+	case "song":
+		return "Songti SC, SimSun, Noto Serif CJK SC, Source Han Serif SC, serif"
+	case "kai":
+		return "Kaiti SC, STKaiti, KaiTi, LXGW WenKai, AR PL UKai CN, serif"
+	case "hei":
+		return "PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Source Han Sans SC, sans-serif"
+	}
+	return ""
+}
+
+var fqPaperThemes = []fqChoice{
 	{"follow", "跟随"},
 	{"paper", "素纸"},
 	{"sepia", "羊皮"},
@@ -65,19 +100,19 @@ var fqPaperThemes = []struct{ value, label string }{
 	{"night", "夜间"},
 }
 
-var fqPageModes = []struct{ value, label string }{
+var fqPageModes = []fqChoice{
 	{fqPageModeScroll, "滚动"},
 	{fqPageModePaged, "翻页"},
 	{fqPageModeDouble, "双页"},
 }
 
-var fqSpineStyles = []struct{ value, label string }{
+var fqSpineStyles = []fqChoice{
 	{fqSpineCrease, "书脊"},
 	{fqSpineLine, "细线"},
 	{fqSpineNone, "无界"},
 }
 
-var fqTapTurnModes = []struct{ value, label string }{
+var fqTapTurnModes = []fqChoice{
 	{fqTapTurnOff, "关闭"},
 	{fqTapTurnLR, "左右"},
 	{fqTapTurnLCR, "左中右"},

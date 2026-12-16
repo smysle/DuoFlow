@@ -16,6 +16,8 @@ import (
 )
 
 const (
+	// Windows restores the stream's own sound after this much silence (#259).
+	splitMute            = 8 * time.Second
 	mp4SplitVideo        = "video-only.mp4"
 	mp4SplitAudio        = "audio-source.mp4"
 	mp4SplitBlock        = 2 << 20

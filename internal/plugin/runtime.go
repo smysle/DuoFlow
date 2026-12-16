@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"douyin/internal/media"
+
 	"github.com/MoeForge/moejs"
 	"github.com/MoeForge/moejs/eventloop"
 	"github.com/MoeForge/moejs/webapi"
@@ -290,6 +292,7 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			}
 			if !s.legacyHostConfig {
 				cfg["hevcAudioProbe"] = true
+				cfg["cctvH5E"] = media.H5EAvailable()
 			}
 			return r.FromGo(cfg)
 		}),
@@ -351,7 +354,7 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			if err != nil {
 				return moejs.Undefined(), err
 			}
-			if key == "__session_authenticated" {
+			if key == "__session_authenticated" && !s.net.webLogin {
 				_, _, baseHost, _ := s.net.snapshotConfig()
 				if s.net.sessions.isAuthenticated(baseHost) {
 					return moejs.String("true"), nil
@@ -383,6 +386,9 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			return moejs.Undefined(), nil
 		}),
 		"getCookieHeader": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			if s.net.webLogin {
+				return moejs.String(""), nil
+			}
 			rawURL, err := jsArgToString(r, args, 0)
 			if err != nil {
 				return moejs.Undefined(), err
@@ -395,6 +401,9 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			return moejs.String(s.net.sessions.cookieHeader(u, baseHost)), nil
 		}),
 		"importCookie": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			if s.net.webLogin {
+				return moejs.Undefined(), ErrUnsupported
+			}
 			rawCookie, err := jsArgToString(r, args, 0)
 			if err != nil {
 				return moejs.Undefined(), err
@@ -416,6 +425,9 @@ func (s *scriptInstance) hostGlobals() map[string]any {
 			return moejs.Undefined(), nil
 		}),
 		"clearCookies": moejs.NativeFunc(func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+			if s.net.webLogin {
+				return moejs.Undefined(), ErrUnsupported
+			}
 			if err := s.net.sessions.clear(); err != nil {
 				return moejs.Undefined(), err
 			}
@@ -468,6 +480,10 @@ func (s *scriptInstance) callHook(
 	}
 
 	callCtx, cancelCall := context.WithCancelCause(ctx)
+	if web := s.net.webSession(); web != nil {
+		stop := context.AfterFunc(web.ctx, func() { cancelCall(context.Canceled) })
+		defer stop()
+	}
 	w.api.SetContext(callCtx)
 
 	interruptDone := make(chan struct{})
@@ -930,4 +946,32 @@ func (s *scriptInstance) ImportCookie(raw string) error {
 
 func (s *scriptInstance) Logout(ctx context.Context) error {
 	return s.callHook(ctx, s.compiled.hooks.logout, nil, nil)
+}
+
+// QRSessionStart implements QRAuthenticator when the plugin exports qrStart.
+func (s *scriptInstance) QRSessionStart(ctx context.Context) (QRSessionStart, error) {
+	if !s.compiled.hooks.qrStart.ok {
+		return QRSessionStart{}, ErrUnsupported
+	}
+	var out QRSessionStart
+	err := s.callHook(ctx, s.compiled.hooks.qrStart, nil, &out)
+	if err != nil {
+		return QRSessionStart{}, err
+	}
+	return out, nil
+}
+
+// QRSessionPoll implements QRAuthenticator when the plugin exports qrPoll.
+func (s *scriptInstance) QRSessionPoll(ctx context.Context, sessionID string) (QRSessionPoll, error) {
+	if !s.compiled.hooks.qrPoll.ok {
+		return QRSessionPoll{}, ErrUnsupported
+	}
+	var out QRSessionPoll
+	err := s.callHook(ctx, s.compiled.hooks.qrPoll, func(*moejs.Runtime) ([]moejs.Value, error) {
+		return []moejs.Value{moejs.String(sessionID)}, nil
+	}, &out)
+	if err != nil {
+		return QRSessionPoll{}, err
+	}
+	return out, nil
 }

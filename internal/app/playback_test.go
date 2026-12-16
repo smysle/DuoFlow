@@ -376,6 +376,7 @@ func TestReverseAutoNextInAuthorWorks(t *testing.T) {
 
 	tt := newTester(a)
 	tt.Frame()
+	openBarMore(t, tt)
 	if err := tt.Click("倒序"); err != nil {
 		t.Fatalf("no 倒序 chip in the author's works: %v; %q", err, tt.Texts())
 	}

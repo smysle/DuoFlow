@@ -82,6 +82,67 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 	}()
 }
 
+// --- 正在看 (/x/player/online/total, #784) ---
+
+// biliOnlineEvery is how often 正在看 is asked again while the video plays.
+const biliOnlineEvery = 45 * time.Second
+
+// biliOnline is 「N 人正在看」 for the part showing: B站's own words for the
+// number ("" while unknown or hidden), the part they are for, when they
+// were last asked for, and the ask in flight.
+type biliOnline struct {
+	total  string
+	cid    int64
+	at     time.Time
+	gen    int
+	cancel context.CancelFunc
+}
+
+// stop drops the ask in flight, to be asked again as the player shows.
+func (o *biliOnline) stop() {
+	if o.cancel != nil {
+		o.cancel()
+		o.cancel, o.at = nil, time.Time{}
+	}
+	o.gen++
+}
+
+// biliPollOnline runs as the player's stage is drawn, so a window
+// minimized, in the tray or closed asks nothing: each part asks once as it
+// shows, paused or not, then every biliOnlineEvery while it plays.
+func (a *app) biliPollOnline(bp *biliPlayer) {
+	b, o := a.bili, &bp.online
+	cid, bvid := bp.currentCID(), bp.video.BVID
+	if b == nil || b.svc == nil || cid <= 0 || !strings.HasPrefix(bvid, "BV") {
+		return
+	}
+	now := a.clockNow()
+	if cid == o.cid && (o.cancel != nil || !o.at.IsZero() && (bp.paused || bp.finished || now.Sub(o.at) < biliOnlineEvery)) {
+		return
+	}
+	if cid != o.cid {
+		o.stop()
+		o.total = ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+	o.gen++
+	o.cid, o.at, o.cancel = cid, now, cancel
+	gen, svc := o.gen, b.svc
+	go func() {
+		total, err := svc.OnlineTotal(ctx, bvid, cid)
+		cancel()
+		a.post(func() {
+			if o.gen != gen {
+				return
+			}
+			o.cancel = nil
+			if err == nil { // a failed ask keeps the number shown
+				o.total = total
+			}
+		})
+	}()
+}
+
 func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	b := a.bili
 	if b == nil || b.svc == nil || bp == nil {
@@ -567,6 +628,9 @@ func (a *app) biliWatchActionBar(c *ui.Context, bp *biliPlayer, compact bool) {
 		}
 		a.biliShareButton(c, bp, compact)
 		a.biliWatchDownloadButton(c, bp, compact)
+		if cover := bp.downloadCoverURL(); cover != "" && watchQuiet(c, "bili-act-cover", iconImage, "下载封面").Clicked() {
+			a.downloadCover(cover, platformBili, biliPipTitle(bp), bp.video.BVID, a.bili.img.fetch)
+		}
 	})
 }
 

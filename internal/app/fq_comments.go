@@ -54,6 +54,20 @@ type fqReplyThread struct {
 	loading bool
 	err     string
 	gen     int
+	auto    autoPager
+}
+
+// Unlike ui.List, a plain scroll container has no EndReached event.
+// Only moving down can request a page, never a redraw after a response.
+type commentScroll struct {
+	ui.ScrollState
+	lastY float32
+}
+
+func (s *commentScroll) reachedEnd() bool {
+	down := s.Y > s.lastY
+	s.lastY = s.Y
+	return down && s.MaxY > 0 && s.MaxY-s.Y <= 160
 }
 
 type fqCommentThread struct {
@@ -71,11 +85,12 @@ type fqCommentThread struct {
 	loading    bool
 	err        string
 	authPrompt bool
-	scroll     ui.ScrollState
+	scroll     commentScroll
 	expanded   map[string]bool
 	replies    map[string]*fqReplyThread
 	liking     map[string]bool
 	gen        int
+	auto       autoPager
 }
 
 func (th *fqCommentThread) effectiveSort() int {
@@ -104,7 +119,7 @@ func (th *fqCommentThread) reset(targetKey string, sort int) {
 	th.loaded = false
 	th.loading = false
 	th.err = ""
-	th.scroll = ui.ScrollState{}
+	th.scroll = commentScroll{}
 	th.expanded = map[string]bool{}
 	th.replies = map[string]*fqReplyThread{}
 	th.liking = map[string]bool{}
@@ -1530,9 +1545,13 @@ func (a *app) fqCommentThreadView(
 
 	ui.Box(c).Height(1).Background(rp.hairline)
 
+	if th.scroll.reachedEnd() && len(th.items) > 0 && th.hasMore && !th.loading && th.err == "" && onMore != nil {
+		onMore()
+	}
+
 	// Scrollable body
 	ui.Scroll(c.Key("fq-cm-list:"+idPrefix+":"+th.targetKey)).Grow(1).MinHeight(0).
-		TrackScroll(&th.scroll).Padding(10, 12, 22, 12).Gap(8).Children(func() {
+		TrackScroll(&th.scroll.ScrollState).Padding(10, 12, 22, 12).Gap(8).Children(func() {
 		if topSlot != nil {
 			topSlot()
 		}
@@ -1562,7 +1581,7 @@ func (a *app) fqCommentThreadView(
 			}
 
 			// Pagination footer
-			ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
+			foot := ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
 				switch {
 				case th.loading:
 					ui.Text(c, tl("正在加载更多评论…")).FontSize(11.5).TextColor(rp.faint)
@@ -1581,6 +1600,9 @@ func (a *app) fqCommentThreadView(
 					ui.Text(c, tl("没有更多评论了")).FontSize(11).TextColor(rp.faint)
 				}
 			})
+			if onMore != nil {
+				th.auto.load(c, foot, len(th.items), th.hasMore && !th.loading && th.err == "", onMore)
+			}
 		}
 	})
 }
@@ -1836,6 +1858,7 @@ func (a *app) fqCommentRepliesBlock(c *ui.Context, f *fqApp, th *fqCommentThread
 			if moreBtn.Clicked() {
 				a.fqLoadMoreReplies(f, th, parent, false)
 			}
+			rt.auto.load(c, moreBtn, len(rt.items), !rt.loading && rt.err == "", func() { a.fqLoadMoreReplies(f, th, parent, false) })
 		case rt.loaded && len(rt.items) == 0:
 			ui.Text(c, tl("暂无回复")).FontSize(11).TextColor(rp.faint)
 		}

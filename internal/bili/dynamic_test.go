@@ -2,12 +2,33 @@ package bili
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync"
 	"testing"
 )
+
+func TestMovieArchiveEpisode(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   int64
+	}{
+		{`"jump_url":"//www.bilibili.com/bangumi/play/ep8709645?theme=movie"`, 8709645},
+		{`"ep_id":"8709645"`, 8709645},
+		{`"jump_url":"//www.bilibili.com/video/BV1gnCizmEBU"`, 0},
+		{`"redirect_url":"/bangumi/play/epinvalid"`, 0},
+	} {
+		var item rawDynamicItem
+		if err := json.Unmarshal([]byte(`{"modules":{"module_dynamic":{"major":{"type":"MAJOR_TYPE_ARCHIVE","archive":{"bvid":"BV1gnCizmEBU",`+tc.fields+`}}}}}`), &item); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := item.card(false); !ok || v.EPID != tc.want || v.BVID != "BV1gnCizmEBU" {
+			t.Errorf("%s: got %q ep%d, want ep%d", tc.fields, v.BVID, v.EPID, tc.want)
+		}
+	}
+}
 
 // 关注动态 (#280): 综合 holds videos, picture posts and forwards, 视频 the
 // videos only, either of one followed UP; the side panel lists the UPs.

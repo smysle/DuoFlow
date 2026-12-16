@@ -185,3 +185,16 @@ func countNewerNotices(ns []dy.Notice, lastTime int64, lastID string) int {
 	}
 	return nNew
 }
+
+// unreadBesidesLikes is unread less the likes among top's newest unread,
+// for 点赞不计入通知红点 (#766). Unread ones past top, which the count has
+// but the page does not, still count.
+func unreadBesidesLikes(top []dy.Notice, unread int) int {
+	n := unread
+	for _, x := range top[:min(unread, len(top))] {
+		if x.Kind == dy.NoticeLike {
+			n--
+		}
+	}
+	return n
+}

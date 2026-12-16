@@ -48,7 +48,7 @@ var (
 	embeddedRe   = regexp.MustCompile(`(?i)(?:[a-z0-9-]+\.)?(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com)[^\s"'<>，。；！]*`)
 	shareTitleRe = regexp.MustCompile(`【([^【】]{1,28})】`)
 	shareCleanRe = regexp.MustCompile(`(?i)的(?:斗鱼|虎牙|抖音|B站)?直播间?$`)
-	prefixCmdRe  = regexp.MustCompile(`(?i)^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+([a-zA-Z0-9_.-]+)|([0-9][a-zA-Z0-9_.-]*))$`)
+	prefixCmdRe  = regexp.MustCompile(`(?i)^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音|twitch|ttv|tw)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+([a-zA-Z0-9_.-]+)|([0-9][a-zA-Z0-9_.-]*))$`)
 	bareRoomIDRe = regexp.MustCompile(`^[0-9]{1,20}$`)
 
 	douyuURLRidRe   = regexp.MustCompile(`[?&](?:rid|roomId|room_id)=(\d+)`)
@@ -262,6 +262,8 @@ func mapPrefixPlatform(rawPrefix string) Platform {
 		return PlatformBili
 	case "douyin", "dyin", "抖音":
 		return PlatformDouyin
+	case "twitch", "ttv", "tw":
+		return PlatformTwitch
 	default:
 		return PlatformHuya
 	}
@@ -313,6 +315,9 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 		roomID := m[2]
 		if roomID == "" {
 			roomID = m[3]
+		}
+		if platform == PlatformTwitch {
+			roomID = strings.ToLower(roomID)
 		}
 		return ParsedInput{
 			OK:            true,
@@ -406,6 +411,25 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 				RoomID:        roomID,
 				URL:           CanonicalURL(PlatformDouyu, roomID),
 				SuggestedName: suggestedName,
+			}
+		}
+
+		if host == "twitch.tv" || strings.HasSuffix(host, ".twitch.tv") {
+			if login := twitchLogin(host, segments, u.Query()); login != "" {
+				return ParsedInput{
+					OK:            true,
+					Platform:      PlatformTwitch,
+					RoomID:        login,
+					URL:           CanonicalURL(PlatformTwitch, login),
+					SuggestedName: suggestedName,
+				}
+			}
+			return ParsedInput{
+				OK:            true,
+				Platform:      PlatformWeb,
+				RoomID:        BuildWebRoomID(extractedURL),
+				URL:           extractedURL,
+				SuggestedName: orFallback(suggestedName, "Twitch"),
 			}
 		}
 
@@ -569,6 +593,41 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 		OK:     false,
 		Reason: "无法识别的链接或房间号",
 	}
+}
+
+var twitchLoginRe = regexp.MustCompile(`^[a-z0-9_]{1,25}$`)
+
+// twitchLogin is the channel a twitch.tv link plays live: twitch.tv/<login>
+// (and its /videos, /about… pages), m.twitch.tv/<login>,
+// twitch.tv/popout/<login>/chat and player.twitch.tv/?channel=<login>. A
+// site page (directory, videos/<id>, settings…) or a clip has none.
+func twitchLogin(host string, segments []string, q url.Values) string {
+	var login string
+	switch {
+	case strings.HasPrefix(host, "clips."):
+		return ""
+	case strings.HasPrefix(host, "player."):
+		login = q.Get("channel")
+	case len(segments) >= 2 && strings.EqualFold(segments[0], "popout"):
+		login = segments[1]
+	case len(segments) >= 1 && !isTwitchSitePath(strings.ToLower(segments[0])):
+		login = segments[0]
+	}
+	login = strings.ToLower(strings.TrimSpace(login))
+	if !twitchLoginRe.MatchString(login) {
+		return ""
+	}
+	return login
+}
+
+func isTwitchSitePath(seg string) bool {
+	switch seg {
+	case "directory", "videos", "settings", "search", "downloads", "jobs", "turbo", "subscriptions",
+		"inventory", "wallet", "friends", "messages", "p", "store", "prime", "drops", "login",
+		"signup", "privacy", "legal", "team", "moderator", "u", "following", "broadcast":
+		return true
+	}
+	return false
 }
 
 func isDouyuNonRoomPath(seg string) bool {
@@ -869,7 +928,7 @@ func IsDirectLinkOrCommand(raw string) bool {
 	}
 	low := strings.ToLower(trimmed)
 	for _, pfx := range []string{
-		"hy:", "huya:", "dy:", "douyu:", "bili:", "bilibili:", "douyin:",
+		"hy:", "huya:", "dy:", "douyu:", "bili:", "bilibili:", "douyin:", "twitch:", "ttv:", "tw:",
 		"虎牙:", "虎牙：", "斗鱼:", "斗鱼：", "b站:", "b站：", "抖音:", "抖音：",
 	} {
 		if strings.HasPrefix(low, pfx) {

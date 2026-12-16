@@ -1,8 +1,9 @@
-//go:build windows || (darwin && !ios) || (linux && !android)
+//go:build windows || (darwin && !ios) || (linux && !android && !mydouyin_web)
 
 package media
 
 import (
+	"image"
 	"io"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ type SourcePlayer struct {
 	*ui.VideoPlayer
 	dec                  *sourceFrames
 	bitmap               *ui.Bitmap
+	stream               func(<-chan struct{}, chan<- sourceFrame)
 	frames               chan sourceFrame
 	stop, done           chan struct{}
 	last                 time.Time
@@ -90,6 +92,10 @@ func (p *SourcePlayer) start() {
 	dec := p.dec.VideoSeeker
 	go func() {
 		defer close(done)
+		if p.stream != nil {
+			p.stream(stop, frames)
+			return
+		}
 		for {
 			select {
 			case <-stop:
@@ -186,6 +192,12 @@ func (p *SourcePlayer) Close() {
 	p.VideoPlayer.Close()
 }
 
+// CurrentImage borrows the presented Source Reader frame on the UI thread.
+func (p *SourcePlayer) CurrentImage() *image.RGBA {
+	img, _ := p.dec.current.Image.(*image.RGBA)
+	return img
+}
+
 // Draw advances at most to the last decoded sample. A stalled reader must
 // leave Position still so the audio synchronizer and watchdog see the stall.
 func (p *SourcePlayer) Draw(c *ui.Context) ui.Element {
@@ -228,6 +240,7 @@ func (p *SourcePlayer) Draw(c *ui.Context) ui.Element {
 			break
 		}
 		if due.Image != nil {
+			p.dec.current = due
 			p.bitmap.Update(due.Image)
 			p.pictures++
 		}
@@ -239,7 +252,7 @@ func (p *SourcePlayer) Draw(c *ui.Context) ui.Element {
 }
 
 func sourceReaderCandidate(vod bool, proxyURL string, opts StreamOptions) bool {
-	if !vod || opts.SourceReader || opts.SABR != nil {
+	if !vod || opts.SourceReader || opts.ManualReaderFallback || opts.SABR != nil {
 		return false
 	}
 	if opts.DASH == nil {
@@ -249,12 +262,26 @@ func sourceReaderCandidate(vod bool, proxyURL string, opts StreamOptions) bool {
 	return codec == "" || strings.HasPrefix(codec, "avc1") || strings.HasPrefix(codec, "avc3")
 }
 
+// sourceReaderRejection reports a codec Media Foundation rejected.
 func sourceReaderRejection(err error) bool {
+	return hasHRESULT(err, "0xc00d5212", "0xc00d36b4")
+}
+
+// readerRecovers reports a Media Engine failure the Source Reader recovers
+// from by playing a file Go downloaded, which opens no URL: a rejected codec,
+// or a loopback proxy Media Foundation's network source never reached
+// (0xc00d0035, NS_E_SERVER_NOT_FOUND), as behind a system proxy that the
+// engine's no-proxy locator does not keep it from (#258, #772).
+func readerRecovers(err error) bool {
+	return sourceReaderRejection(err) || hasHRESULT(err, "0xc00d0035")
+}
+
+func hasHRESULT(err error, codes ...string) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	for _, code := range []string{"0xc00d5212", "0xc00d36b4"} {
+	for _, code := range codes {
 		if _, rest, ok := strings.Cut(msg, code); ok && (rest == "" || !strings.ContainsRune("0123456789abcdef", rune(rest[0]))) {
 			return true
 		}

@@ -1,0 +1,3 @@
+# 保留上游章节测试样本的原始字节，避免检出时转换换行符。
+internal/weread/testdata/chapter5_html.txt binary
+internal/weread/testdata/chapter5_styles.txt binary

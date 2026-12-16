@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/hub"
 	"douyin/internal/yt"
 )
 
@@ -23,6 +24,7 @@ func (a *app) ytView(c *ui.Context) {
 			ui.Row(c.Key("yt-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.ytPlayerView(c, y, y.top())
 			})
+			a.ytDock(c, y, winH) // at the left edge (#890)
 			return
 		}
 		a.ytDock(c, y, winH)
@@ -139,6 +141,7 @@ func (a *app) ytTopBar(c *ui.Context, y *ytApp) {
 			if a.query != "" {
 				if iconButton(c.Key("yt-search-clear"), iconClose, 12, pal.muted, "清空搜索").Clicked() {
 					a.query = ""
+					a.cancelSuggestions()
 					y.sugs, y.sugFor = nil, ""
 				}
 			}
@@ -167,7 +170,8 @@ func (a *app) ytSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.YouTube)
+	hasRecent := len(history.Searches(1)) > 0
 	if q == "" && !hasRecent {
 		return
 	}
@@ -188,7 +192,7 @@ func (a *app) ytSearchList(c *ui.Context) {
 	ui.Column(c.Key("yt-sug-list")).Absolute().Top(top).Left(left).Width(width).Padding(8, 6).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 		if q == "" {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
 				a.ytSearch(w)
 			})
@@ -542,6 +546,7 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(8)
 	wrap.Children(func() {
 		mainBtn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Title))
+		a.coverMenu(mainBtn, y.img, v.Cover, "YouTube", v.Title, v.ID)
 		mainBtn.Children(func() {
 			// A Short's cover is its 9:16 frame: shown whole on black, not cropped to a sliver.
 			coverBg, coverFit := pal.well, ui.Cover

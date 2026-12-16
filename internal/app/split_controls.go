@@ -106,7 +106,7 @@ func (a *app) sideClock(sp sidePlay) string {
 	if a.split.seeking && sp.dur > 0 {
 		at = time.Duration(float64(sp.dur) * float64(a.split.seekAt))
 	}
-	return clock(at) + " / " + clock(sp.dur)
+	return playerTime(clock(at), clock(sp.dur))
 }
 
 // speedLabel is speed s as a chip says it: 倍速 at 1x.
@@ -182,8 +182,8 @@ func (a *app) sideControls(c *ui.Context, sp sidePlay, w float32) {
 			}
 			ui.Box(c).Grow(1)
 			if show[sideBarDanmaku] && sp.dmFly != nil {
-				if sideChip(c, "split-side-dm", "弹", onOff(a.dmOff, "副栏开启弹幕", "副栏关闭弹幕"), !a.dmOff, false).Clicked() {
-					a.dmOff = !a.dmOff
+				if sideChip(c, "split-side-dm", "弹", onOff(a.dmHidden(a.split.side), "副栏开启弹幕", "副栏关闭弹幕"), !a.dmHidden(a.split.side), false).Clicked() {
+					a.toggleDanmaku(a.split.side)
 					if sp.dmLoad != nil {
 						sp.dmLoad()
 					}
@@ -448,7 +448,7 @@ func (a *app) sideSeekBar(c *ui.Context, sp sidePlay) {
 // stage, while 弹 is on: in the band the picture takes when it shows whole.
 // Its layer is its own, so the main pane's flies on beside it.
 func (a *app) sideDanmaku(c *ui.Context, sp sidePlay, stage ui.Rect) {
-	if sp.dmFly == nil || a.dmOff {
+	if sp.dmFly == nil || a.dmHidden(a.split.side) {
 		return
 	}
 	top, height := float32(0), stage.H

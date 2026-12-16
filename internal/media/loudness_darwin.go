@@ -37,12 +37,14 @@ var (
 	acDispose    func(conv uintptr) int32
 	acSetProp    func(conv uintptr, id, size uint32, data unsafe.Pointer) int32
 	acFillBuffer func(conv, proc, userData uintptr, packets *uint32, out *audioBufferList1, descs uintptr) int32
+	acGetProp    func(conv uintptr, id uint32, size *uint32, data unsafe.Pointer) int32
 
 	cmFormatSubType func(desc uintptr) uint32
 	cmAudioASBD     func(desc uintptr) uintptr // *audioStreamBasicDescription
 
-	tapCallbacks   [52]byte // MTAudioProcessingTapCallbacks, packed to 4 bytes but for clientInfo
-	acInputProcPtr uintptr
+	tapCallbacks    [52]byte // MTAudioProcessingTapCallbacks, packed to 4 bytes but for clientInfo
+	acInputProcPtr  uintptr
+	pcmInputProcPtr uintptr // live_boost_darwin.go's encoder input
 )
 
 const (
@@ -110,6 +112,7 @@ func loudnessInit() {
 	purego.RegisterLibFunc(&acDispose, at, "AudioConverterDispose")
 	purego.RegisterLibFunc(&acSetProp, at, "AudioConverterSetProperty")
 	purego.RegisterLibFunc(&acFillBuffer, at, "AudioConverterFillComplexBuffer")
+	purego.RegisterLibFunc(&acGetProp, at, "AudioConverterGetProperty")
 
 	// version 0 at 0; clientInfo, init, finalize, prepare, unprepare and
 	// process at 4, 12, ... 44: the header packs the struct to 4 bytes.
@@ -120,6 +123,7 @@ func loudnessInit() {
 		binary.LittleEndian.PutUint64(tapCallbacks[12+8*i:], uint64(fn))
 	}
 	acInputProcPtr = purego.NewCallback(aacInputProc)
+	pcmInputProcPtr = purego.NewCallback(pcmInputProc)
 }
 
 // ptrAt turns an address C gave into a pointer to T.

@@ -3,6 +3,8 @@ package live
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +22,13 @@ const (
 	PlatformDouyu  Platform = "douyu"
 	PlatformBili   Platform = "bilibili"
 	PlatformDouyin Platform = "douyin"
+	PlatformTwitch Platform = "twitch"
 	PlatformWeb    Platform = "web"
 )
 
 func IsLivePlatform(p Platform) bool {
 	switch p {
-	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin:
+	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformTwitch:
 		return true
 	default:
 		return false
@@ -59,6 +62,11 @@ func CanonicalURL(platform Platform, roomID string) string {
 			return "https://live.douyin.com"
 		}
 		return "https://live.douyin.com/" + cleanID
+	case PlatformTwitch:
+		if cleanID == "" {
+			return "https://www.twitch.tv"
+		}
+		return "https://www.twitch.tv/" + strings.ToLower(cleanID)
 	default:
 		return cleanID
 	}
@@ -84,6 +92,25 @@ type RoomStatus struct {
 	Avatar     string    `json:"avatar,omitempty"`
 	State      LiveState `json:"state"`
 	CheckedAt  time.Time `json:"checkedAt"`
+}
+
+// FollowSync is what came of asking one platform's account for the rooms it
+// follows.
+type FollowSync int
+
+const (
+	FollowSignedOut   FollowSync = iota // no account signed in: nothing asked
+	FollowSynced                        // Rooms are the followed rooms on air now
+	FollowUnsupported                   // signed in, but the follow list can't be read
+	FollowFailed                        // the request failed: Err says why
+)
+
+// AccountFollows is one platform's answer to which followed rooms are live.
+type AccountFollows struct {
+	Platform Platform
+	Sync     FollowSync
+	Rooms    []RoomStatus
+	Err      error
 }
 
 type Quality struct {
@@ -131,16 +158,47 @@ type StreamRequest struct {
 	SupportsHEVC bool     `json:"supportsHevc"`
 }
 
+// Why a live chat send failed, as the platform answered. The app words them.
+var (
+	// ErrChatSignedOut: no saved login carries what the platform's chat needs.
+	ErrChatSignedOut = errors.New("live: chat needs a signed-in account")
+	// ErrChatLoginExpired: the platform refused the saved login.
+	ErrChatLoginExpired = errors.New("live: chat login expired")
+	// ErrChatNoReceipt: the message went out but the platform never confirmed it.
+	ErrChatNoReceipt = errors.New("live: chat send not confirmed")
+)
+
+// ChatRejected is the platform refusing one message (muted, too fast, a
+// banned word…): Code is its own code, Msg its own words when it gave any.
+type ChatRejected struct {
+	Code int
+	Msg  string
+}
+
+func (e *ChatRejected) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return fmt.Sprintf("live: chat rejected (code %d)", e.Code)
+}
+
 type DanmakuMsg struct {
-	ID        string    `json:"id,omitempty"`
-	Platform  Platform  `json:"platform"`
-	User      string    `json:"user"`
-	Text      string    `json:"text"`
-	Color     uint32    `json:"color,omitempty"`
-	Mode      uint8     `json:"mode,omitempty"`
-	SuperChat bool      `json:"superChat,omitempty"`
-	Price     int       `json:"price,omitempty"`
-	At        time.Time `json:"at"`
+	ID                string    `json:"id,omitempty"`
+	Platform          Platform  `json:"platform"`
+	User              string    `json:"user"`
+	Text              string    `json:"text"`
+	Color             uint32    `json:"color,omitempty"`
+	Mode              uint8     `json:"mode,omitempty"`
+	SuperChat         bool      `json:"superChat,omitempty"`
+	SuperChatDelete   bool      `json:"superChatDelete,omitempty"`
+	SuperChatBackfill bool      `json:"superChatBackfill,omitempty"`
+	Price             int       `json:"price,omitempty"`
+	PriceCNY          float64   `json:"priceCny,omitempty"`
+	DurationSec       int       `json:"durationSec,omitempty"`
+	ExpiresAt         time.Time `json:"expiresAt,omitempty"`
+	HeaderColor       uint32    `json:"headerColor,omitempty"`
+	BgColor           uint32    `json:"bgColor,omitempty"`
+	At                time.Time `json:"at"`
 }
 
 type SearchRoom struct {
