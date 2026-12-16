@@ -779,13 +779,26 @@ func (c *Core) snapshotLazyModes() []*lazyMode {
 // didReceiveMemoryWarning): older inactive play sessions, mode caches, VOD/MKV/
 // SABR caches, and idle plugin workers drop their memory back to the OS.
 func (c *Core) Trim(level int) {
-	// Keep at most the newest active play session during memory pressure
-	// (normal operation retains up to keepSessions = 3).
+	c.TrimKeeping(level, "")
+}
+
+// TrimKeeping 优先保留界面正在播放的会话。预热下一条时，最后建立的会话还没有播放。
+func (c *Core) TrimKeeping(level int, playingID string) {
 	c.mu.Lock()
 	var stale []*PlayScope
 	if len(c.sessions) > 1 {
-		stale = append(stale, c.sessions[:len(c.sessions)-1]...)
-		c.sessions = append([]*PlayScope(nil), c.sessions[len(c.sessions)-1])
+		keep := len(c.sessions) - 1
+		if playingID != "" {
+			for i, s := range c.sessions {
+				if s.id == playingID {
+					keep = i
+					break
+				}
+			}
+		}
+		active := c.sessions[keep]
+		stale = slices.Delete(c.sessions, keep, keep+1)
+		c.sessions = []*PlayScope{active}
 	}
 	c.mu.Unlock()
 	for _, s := range stale {

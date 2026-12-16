@@ -14,6 +14,28 @@ import (
 	"douyin/internal/media"
 )
 
+func TestTrimKeepingForegroundSession(t *testing.T) {
+	root := t.TempDir()
+	c, err := Start(filepath.Join(root, "data"), filepath.Join(root, "cache"), Config{DeviceID: "ios-trim-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	active, warm := newScope(c.env), newScope(c.env)
+	c.addSession(active, false)
+	c.addSession(warm, false)
+	c.TrimKeeping(1, active.id)
+	if c.sessionScope(active.id) != active || c.sessionScope(warm.id) != nil || !warm.released || active.released {
+		t.Fatal("预热会话较新时仍须保留前台会话")
+	}
+	next := newScope(c.env)
+	c.addSession(next, false)
+	c.TrimKeeping(1, "已失效的会话")
+	if c.sessionScope(next.id) != next || !active.released {
+		t.Fatal("指定会话不存在时应回退至最新会话")
+	}
+}
+
 func TestCoreSuspendResumeAndTrim(t *testing.T) {
 	root := t.TempDir()
 	c, err := Start(filepath.Join(root, "data"), filepath.Join(root, "cache"), Config{

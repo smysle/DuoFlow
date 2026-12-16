@@ -38,6 +38,11 @@ func DuoFlowTrimMemory(level C.int) {
 	trimMemory(int(level))
 }
 
+//export DuoFlowTrimKeeping
+func DuoFlowTrimKeeping(level C.int, playingID *C.char) {
+	trimKeeping(int(level), C.GoString(playingID))
+}
+
 //export DuoFlowSuspendCore
 func DuoFlowSuspendCore() {
 	suspendCore()

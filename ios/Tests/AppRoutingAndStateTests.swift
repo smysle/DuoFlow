@@ -3762,6 +3762,41 @@ final class AppRoutingAndStateTests: XCTestCase {
     }
 
     @MainActor
+    func testWarmSessionPromotesOnceAndReleasesOnExit() async throws {
+        let listener = try LoopbackHoldListener()
+        defer { listener.close() }
+        let url = listener.url("warm.mp4")
+        let client = StubCoreClient(session: PlaySession(source: .douyin, id: "a"))
+        client.playHandler = { request in
+            PlaySession(sessionId: "s-" + request.id, source: .douyin, id: request.id,
+                        streamUrl: url, streamType: "progressive")
+        }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        defer { controller.stop() }
+        func show(_ id: String) async {
+            await controller.play(card: MediaCard(source: .douyin, id: id, title: id),
+                                  request: PlayRequest(source: .douyin, id: id), settings: CoreSettings(), autoPlay: false)
+        }
+        await show("a")
+        controller.prepareNext(PlayRequest(source: .douyin, id: "b"))
+        try await Task.sleep(for: .milliseconds(580))
+        XCTAssertEqual(controller.session?.id, "a")
+        XCTAssertEqual(client.playCallCount, 2)
+        await show("b")
+        XCTAssertEqual(client.playCallCount, 2)
+        XCTAssertEqual(controller.session?.id, "b")
+        XCTAssertFalse(client.closedSessionIds.contains("s-b"))
+        controller.prepareNext(PlayRequest(source: .douyin, id: "c"))
+        try await Task.sleep(for: .milliseconds(580))
+        controller.discardPrepared()
+        for _ in 0..<40 where !client.closedSessionIds.contains("s-c") {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(client.closedSessionIds.contains("s-c"))
+        XCTAssertFalse(client.closedSessionIds.contains("s-b"))
+    }
+
+    @MainActor
     func testRepliesMergePreviewPagesSearchAndClearOnReset() async throws {
         let listener = try LoopbackHoldListener()
         defer { listener.close() }

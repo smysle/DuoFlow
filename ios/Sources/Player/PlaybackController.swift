@@ -109,8 +109,8 @@ public final class PlaybackController: ObservableObject {
     private static let unsupportedExtensions: Set<String> = ["mkv", "flv", "avi", "rmvb", "wmv", "webm", "ogg"]
     private static let unsupportedSchemes: Set<String> = ["rtmp", "rtmps", "rtsp", "mms"]
 
-    // Single persistent AVPlayer, DanmakuEngine, and isolated high-frequency / mini-bar state holders.
-    public let player = AVPlayer()
+    // 预热命中时整体接管播放器，避免同一播放项被两个 AVPlayer 绑定。
+    @Published public private(set) var player = AVPlayer()
     public let danmakuEngine = DanmakuEngine()
     public let progressState = PlaybackProgressState()
     public let miniBarState = PlaybackMiniBarState()
@@ -310,6 +310,11 @@ public final class PlaybackController: ObservableObject {
     private var hasActivatedAudioSession: Bool = false
     private let audioSessionTokenBox = AudioSessionTokenBox()
     private let activeCoreSessionIdBox = CoreSessionIdBox()
+    private let warmSessionIdBox = CoreSessionIdBox()
+    private var warmTask: Task<Void, Never>?
+    private var warmRequest: PlayRequest?
+    private var warmSession: PlaySession?
+    private var warmPlayer: AVPlayer?
     @Published private var externalPlayerInstalledCache: [ExternalPlayerApp: Bool] = [:]
     private var isRestoringFromPiP: Bool = false
 
@@ -363,6 +368,11 @@ public final class PlaybackController: ObservableObject {
 
     deinit {
         observerBag.teardown()
+        warmTask?.cancel()
+        if let id = warmSessionIdBox.take() {
+            let coreClient = client
+            Task { try? await coreClient.closePlay(sessionId: id) }
+        }
         if let id = activeCoreSessionIdBox.take() {
             let coreClient = client
             Task.detached {
@@ -728,6 +738,74 @@ public final class PlaybackController: ObservableObject {
     // MARK: - Playback Lifecycle
 
     /// Resolves a `PlaySession` from Go core and begins playback on the persistent `AVPlayer`.
+    // 预热只占用一个额外的点播会话。播放前不注册音频、进度、画中画或远程控制。
+    func prepareNext(_ request: PlayRequest?) {
+        guard let request, let current = session, !current.isLive, !current.isCollectionSession,
+              request != lastRequest, request.source == current.source,
+              [.douyin, .tiktok, .hongguo].contains(request.source),
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            discardPrepared()
+            return
+        }
+        guard request != warmRequest else { return }
+        discardPrepared()
+        warmRequest = request
+        let generation = playGeneration
+        warmTask = Task { [weak self, client] in
+            do {
+                // 连划期间不为掠过的卡片发起请求。
+                try await Task.sleep(for: .milliseconds(320))
+                try Task.checkCancellation()
+                let next = try await client.play(request: request)
+                guard let self, !Task.isCancelled, generation == self.playGeneration,
+                      self.warmRequest == request, !next.isLive,
+                      !next.streamUrl.isEmpty, let url = URL(string: next.streamUrl),
+                      !self.requiresExternalPlayer(session: next, url: url) else {
+                    Task { try? await client.closePlay(sessionId: next.sessionId) }
+                    return
+                }
+                let asset = AVURLAsset(url: url, options: self.buildAssetOptions(for: url, headers: next.headers))
+                let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 1.5
+                let standby = AVPlayer()
+                standby.isMuted = true
+                standby.allowsExternalPlayback = false
+                standby.preventsDisplaySleepDuringVideoPlayback = false
+                standby.replaceCurrentItem(with: item)
+                self.warmSessionIdBox.set(next.sessionId)
+                self.warmSession = next
+                self.warmPlayer = standby
+            } catch {
+                if !Task.isCancelled, self?.warmRequest == request { self?.discardPrepared() }
+            }
+        }
+    }
+
+    func discardPrepared() {
+        warmTask?.cancel()
+        warmTask = nil
+        warmPlayer?.replaceCurrentItem(with: nil)
+        warmPlayer = nil
+        warmRequest = nil
+        warmSession = nil
+        closeCoreSession(warmSessionIdBox.take())
+    }
+
+    private func takePrepared(_ request: PlayRequest) -> PlaySession? {
+        defer { discardPrepared() }
+        guard request == warmRequest, let resolved = warmSession, let standby = warmPlayer,
+              let item = standby.currentItem, item.status != .failed else { return nil }
+        _ = warmSessionIdBox.take()
+        warmPlayer = nil
+        item.preferredForwardBufferDuration = 0
+        standby.allowsExternalPlayback = true
+        standby.isMuted = false
+        observerBag.clearPlayerObservers()
+        player = standby
+        setupPlayerObservers()
+        return resolved
+    }
+
     public func play(
         card: MediaCard,
         request: PlayRequest,
@@ -827,8 +905,10 @@ public final class PlaybackController: ObservableObject {
         danmakuEngine.clear()
         danmakuEngine.apply(settings: settings)
 
+        let prepared = takePrepared(request)
         let fetchTask = Task { [client] in
-            try await client.play(request: request)
+            if let prepared { return prepared }
+            return try await client.play(request: request)
         }
         activePlayTask = fetchTask
         defer {
@@ -865,7 +945,8 @@ public final class PlaybackController: ObservableObject {
                 startAtSec: startAtSec,
                 autoPlay: autoPlay,
                 generation: generation,
-                isFailoverAttempt: !resetRetryCount
+                isFailoverAttempt: !resetRetryCount,
+                preparedItem: prepared == nil ? nil : player.currentItem
             ) {
                 guard !Task.isCancelled, generation == playGeneration else { return }
                 await startPlayInternal(
@@ -929,6 +1010,7 @@ public final class PlaybackController: ObservableObject {
     /// Returns any in-flight progress flush task so callers can await it before tearing down loopback listeners.
     @discardableResult
     public func pauseForBackgroundSuspend() -> Task<Void, Never>? {
+        discardPrepared()
         let flushTask: Task<Void, Never>?
         if session != nil && !endedFired {
             flushTask = reportProgress(finished: false, flush: true)
@@ -1016,6 +1098,7 @@ public final class PlaybackController: ObservableObject {
 
     /// Stops playback, reports final progress, closes server-side PlayScope, clears overlays, resets speed & mini-player, and clears Now Playing.
     public func stop() {
+        discardPrepared()
         if session != nil && !endedFired {
             reportProgress(finished: false, flush: true)
         }
@@ -1904,7 +1987,8 @@ public final class PlaybackController: ObservableObject {
         startAtSec: Double?,
         autoPlay: Bool,
         generation: UInt64,
-        isFailoverAttempt: Bool
+        isFailoverAttempt: Bool,
+        preparedItem: AVPlayerItem?
     ) -> PlayRequest? {
         let trimmedStream = resolved.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedStreamURL = trimmedStream.isEmpty ? nil : URL(string: trimmedStream)
@@ -2019,7 +2103,8 @@ public final class PlaybackController: ObservableObject {
             streamURL: streamURL,
             startSec: startSec,
             autoPlay: autoPlay,
-            generation: generation
+            generation: generation,
+            preparedItem: preparedItem
         )
         refreshRemoteCommandStates()
 
@@ -2061,16 +2146,17 @@ public final class PlaybackController: ObservableObject {
         streamURL: URL,
         startSec: Double,
         autoPlay: Bool,
-        generation: UInt64
+        generation: UInt64,
+        preparedItem: AVPlayerItem? = nil
     ) {
         teardownAudioPlayer()
         clearCurrentItemObservers()
         playbackHealthySinceClock = nil
         needsReloadOnResume = false
 
-        let assetOptions = buildAssetOptions(for: streamURL, headers: resolved.headers)
-        let asset = AVURLAsset(url: streamURL, options: assetOptions)
-        let item = AVPlayerItem(asset: asset)
+        let item = preparedItem ?? AVPlayerItem(asset: AVURLAsset(
+            url: streamURL, options: buildAssetOptions(for: streamURL, headers: resolved.headers)
+        ))
         if resolved.isLive {
             item.preferredForwardBufferDuration = 4.0
         }
@@ -2089,7 +2175,7 @@ public final class PlaybackController: ObservableObject {
         )
 
         attachItemObservers(to: item, sessionId: resolved.sessionId, generation: generation)
-        player.replaceCurrentItem(with: item)
+        if preparedItem == nil { player.replaceCurrentItem(with: item) }
 
         applyAudioVolume()
         let rate = effectiveRate
@@ -2733,8 +2819,8 @@ public final class PlaybackController: ObservableObject {
     private func setupPlayerObservers() {
         let statusObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             let status = player.timeControlStatus
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            Task { @MainActor [weak self, weak player] in
+                guard let self, self.player === player else { return }
                 switch status {
                 case .playing:
                     self.stallRecoveryTask?.cancel()
@@ -3579,6 +3665,11 @@ public final class PlaybackController: ObservableObject {
             itemNotificationTokens.append(token)
         }
 
+        func clearPlayerObservers() {
+            playerObservations.forEach { $0.invalidate() }
+            playerObservations.removeAll()
+        }
+
         func addPlayerObservation(_ observation: NSKeyValueObservation) {
             playerObservations.append(observation)
         }
@@ -3626,8 +3717,7 @@ public final class PlaybackController: ObservableObject {
             clearPeriodicObserver(on: periodicPlayer)
             clearItemObservers()
             clearAudioItemObservation()
-            playerObservations.forEach { $0.invalidate() }
-            playerObservations.removeAll()
+            clearPlayerObservers()
             notificationTokens.forEach { NotificationCenter.default.removeObserver($0) }
             notificationTokens.removeAll()
             for (command, target) in remoteTargets {

@@ -1509,6 +1509,7 @@ public final class AppStore: ObservableObject {
         switch phase {
         case .background:
             isInBackground = true
+            playbackController?.discardPrepared()
             guard bootState == .ready, !isCoreSuspended else { return }
             if playbackController?.hasActiveBackgroundKeepAlive == true {
                 return
@@ -1619,8 +1620,10 @@ public final class AppStore: ObservableObject {
         imageLoader?.trimMemory()
         reverseBridge?.trimMemory()
         feedCache.trimMemory()
+        let activeID = playbackController?.session?.sessionId ?? ""
+        playbackController?.discardPrepared()
         Task.detached(priority: .utility) { [runtime] in
-            runtime.trimMemory(level: 1)
+            runtime.trimMemory(level: 1, keeping: activeID)
         }
     }
 

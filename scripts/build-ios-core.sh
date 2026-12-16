@@ -82,7 +82,7 @@ EOF
 	# Verify all required C symbols exist in the static archive in one pass (avoids SIGPIPE under pipefail).
 	local syms
 	syms="$(nm -g "$slice_dir/libduoflow_core.a" 2>/dev/null)"
-	for sym in _DuoFlowStartCore _DuoFlowStopCore _DuoFlowTrimMemory _DuoFlowSuspendCore _DuoFlowResumeCore _DuoFlowFreeString; do
+	for sym in _DuoFlowStartCore _DuoFlowStopCore _DuoFlowTrimMemory _DuoFlowTrimKeeping _DuoFlowSuspendCore _DuoFlowResumeCore _DuoFlowFreeString; do
 		if ! grep -q " T ${sym}$" <<<"$syms"; then
 			echo "ERROR: missing exported symbol ${sym} in $slice_dir/libduoflow_core.a" >&2
 			exit 1

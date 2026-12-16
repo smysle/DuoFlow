@@ -335,7 +335,11 @@ public struct ShortFeedStage: View {
         .onChange(of: cards) { _, incoming in
             syncExternalCards(incoming)
         }
+        .onChange(of: controller.hasRenderedFirstFrame) { _, ready in
+            if ready { prepareNextCard() }
+        }
         .onChange(of: feedCards.count) { _, newCount in
+            prepareNextCard()
             if newCount == 0 {
                 currentIndex = 0
             } else {
@@ -399,6 +403,7 @@ public struct ShortFeedStage: View {
             cancelDouyinMixSwitch()
             hud.cancelAll()
             if controller.clearStageCallbacks(ownerID: stageOwnerID) {
+                controller.discardPrepared()
                 controller.setBoost2x(false)
             }
         }
@@ -2734,6 +2739,21 @@ public struct ShortFeedStage: View {
         if delta > 0, let nextSeason = controller.session?.nextCard {
             advanceToNextSeason(nextSeason)
         }
+    }
+
+    private func prepareNextCard() {
+        guard controller.hasRenderedFirstFrame, controller.currentCard?.uniqueKey == currentCard?.uniqueKey,
+              UIApplication.shared.applicationState == .active else { return }
+        let next = currentIndex + 1
+        guard feedCards.indices.contains(next), !feedCards[next].isLive else {
+            controller.discardPrepared()
+            return
+        }
+        let card = feedCards[next]
+        controller.prepareNext(PlayRequest(
+            source: card.source, id: card.id, episodeIndex: card.episodeIndex,
+            quality: preferredQualityForCard(card), extra: card.extra
+        ))
     }
 
     private func loadCurrentCard() async {

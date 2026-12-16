@@ -81,11 +81,15 @@ func stopCore() {
 }
 
 func trimMemory(level int) {
+	trimKeeping(level, "")
+}
+
+func trimKeeping(level int, playingID string) {
 	mu.Lock()
 	c := running
 	mu.Unlock()
 	if c != nil {
-		c.Trim(level)
+		c.TrimKeeping(level, playingID)
 	} else {
 		debug.FreeOSMemory()
 	}

@@ -189,8 +189,8 @@ public final class CoreRuntime: @unchecked Sendable {
         }
     }
 
-    public func trimMemory(level: Int) {
-        DuoFlowTrimMemory(Int32(clamping: level))
+    public func trimMemory(level: Int, keeping sessionID: String = "") {
+        sessionID.withCString { DuoFlowTrimKeeping(Int32(clamping: level), UnsafeMutablePointer(mutating: $0)) }
         rotateStderrIfOversized()
     }
 
