@@ -71,11 +71,12 @@ func (w *wereadMode) Auth(ctx context.Context) AuthState {
 	if err != nil || u == nil {
 		return AuthState{SignedIn: true, CanImport: true}
 	}
-	return AuthState{
-		SignedIn:  true,
-		Account:   firstNonEmptyString(u.Name, strconv.Itoa(u.VID)),
-		CanImport: true,
+	state := AuthState{SignedIn: true, Account: u.Name, CanImport: true}
+	if u.VID > 0 {
+		state.AccountID = strconv.Itoa(u.VID)
+		state.Account = firstNonEmptyString(u.Name, state.AccountID)
 	}
+	return state
 }
 
 func (w *wereadMode) cachedUser(ctx context.Context) (*weread.WebUser, error) {
@@ -147,8 +148,8 @@ func (w *wereadMode) Logout(context.Context) error {
 	return nil
 }
 
-func (w *wereadMode) Close()  {}
-func (w *wereadMode) Trim()   {}
+func (w *wereadMode) Close() {}
+func (w *wereadMode) Trim()  {}
 
 func (w *wereadMode) Channels(context.Context) ([]ChannelTab, error) {
 	return []ChannelTab{

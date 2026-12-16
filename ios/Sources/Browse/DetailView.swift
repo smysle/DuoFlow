@@ -104,6 +104,7 @@ public struct DetailView: View {
 
     private let card: MediaCard
     private let client: any CoreClientProtocol
+    private let cachedAuth: AuthStatus?
     private let imageLoader: any CoverImageLoaderProtocol
     @ObservedObject private var postureStore: DuoPostureStore
     private let modeInfos: [ModeInfo]
@@ -118,6 +119,7 @@ public struct DetailView: View {
     private let onClose: () -> Void
 
     @State private var detail: Detail?
+    @State private var hasWeReadBookmark = false
     @State private var isLoading: Bool = true
     @State private var error: ErrorDetail?
     @State private var selectedRouteId: String = ""
@@ -131,6 +133,7 @@ public struct DetailView: View {
     public init(
         card: MediaCard,
         client: any CoreClientProtocol,
+        cachedAuth: AuthStatus? = nil,
         imageLoader: any CoverImageLoaderProtocol,
         postureStore: DuoPostureStore,
         modeInfos: [ModeInfo] = [],
@@ -146,6 +149,7 @@ public struct DetailView: View {
     ) {
         self.card = card
         self.client = client
+        self.cachedAuth = cachedAuth
         self.imageLoader = imageLoader
         _postureStore = ObservedObject(wrappedValue: postureStore)
         self.modeInfos = modeInfos
@@ -627,6 +631,11 @@ public struct DetailView: View {
                 )
             } else {
                 Button {
+                    // 空值只表示默认打开，阅读器会按当前账户解析本地书签。
+                    if displayCard.source == .weread, hasWeReadBookmark || !canResume {
+                        onRead(displayCard, "")
+                        return
+                    }
                     let targetIndex = resumeEpisode?.index ?? episodes.first?.index ?? 0
                     launchEpisode(index: targetIndex, resume: canResume)
                 } label: {
@@ -968,8 +977,15 @@ public struct DetailView: View {
         lastScrolledChunkKey = nil
 
         do {
-            let fetched = try await client.detail(card: targetCard)
+            var fetched = try await client.detail(card: targetCard)
+            var bookmark: WeReadBookmark?
+            if fetched.card.source == .weread {
+                let store = await WeReadResumeStore.resolve(book: fetched.card, cachedAuth: cachedAuth, client: client)
+                bookmark = store?.bookmark()
+                bookmark?.apply(to: &fetched)
+            }
             guard !Task.isCancelled, generation == loadGeneration else { return }
+            hasWeReadBookmark = bookmark != nil
             detail = fetched
             if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
                 selectedRouteId = fetched.resumeRouteId
@@ -1003,6 +1019,15 @@ public struct DetailView: View {
         let episode = route?.episodes.first(where: { $0.index == index })
 
         if targetCard.source.isReaderMode {
+            if targetCard.source == .weread {
+                // 目录（包括标记为上次阅读的那一章）和从头读都明确从所选章首打开。
+                guard let episode, !episode.id.isEmpty else {
+                    onToast?("未找到章节，请刷新目录")
+                    return
+                }
+                onRead(targetCard, episode.id)
+                return
+            }
             let itemId = resume ? "" : (episode?.id ?? "")
             onRead(targetCard, itemId)
             return

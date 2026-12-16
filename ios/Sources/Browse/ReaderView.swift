@@ -647,9 +647,80 @@ private final class PaginationCancellationFlag: @unchecked Sendable {
     }
 }
 
+// 微信读书的进度接口只接受段落，字符偏移仅供本机重新分页时定位。
+struct WeReadBookmark: Codable, Equatable {
+    let progress: ReadProgress
+    let charOffset: Int
+
+    static func capture(
+        bookId: String, chapter: ReadChapter, paragraph: Int, charOffset: Int, confirmed: Bool
+    ) -> WeReadBookmark? {
+        guard confirmed, !chapter.locked, chapter.bookId == bookId, !chapter.itemId.isEmpty,
+              chapter.paragraphs.indices.contains(paragraph) else { return nil }
+        let progress = ReadProgress(bookId: bookId, itemId: chapter.itemId, paragraph: paragraph)
+        return WeReadBookmark(progress: progress, charOffset: charOffset)
+    }
+
+    func position(in chapter: ReadChapter) -> (paragraph: Int, offset: Int)? {
+        guard chapter.bookId == progress.bookId, chapter.itemId == progress.itemId,
+              !chapter.locked, !chapter.paragraphs.isEmpty else { return nil }
+        let paragraph = min(max(0, progress.paragraph), chapter.paragraphs.count - 1)
+        let text = chapter.paragraphs[paragraph].trimmingCharacters(in: .whitespacesAndNewlines)
+        let offset = paragraph == progress.paragraph ? min(max(0, charOffset), max(0, text.count - 1)) : 0
+        return (paragraph, offset)
+    }
+
+    func apply(to detail: inout Detail) {
+        guard detail.card.source == .weread, detail.card.id == progress.bookId else { return }
+        for route in detail.routes {
+            if let episode = route.episodes.first(where: { $0.id == progress.itemId }) {
+                detail.resumeRouteId = route.id
+                detail.resumeEpisodeIndex = episode.index
+                return
+            }
+        }
+    }
+}
+
+struct WeReadResumeStore {
+    private let key: String
+    private let bookId: String
+    private let defaults: UserDefaults
+
+    init?(book: MediaCard, auth: AuthStatus?, defaults: UserDefaults = .standard) {
+        guard book.source == .weread, !book.id.isEmpty,
+              let status = auth?.modes[book.source.id], status.signedIn else { return nil }
+        let account = status.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !account.isEmpty else { return nil }
+        self.defaults = defaults
+        bookId = book.id
+        key = "duoflow.weread.resume.v1.\(Data(account.utf8).base64EncodedString()).\(book.id)"
+    }
+
+    static func resolve(book: MediaCard, cachedAuth: AuthStatus?, client: any CoreClientProtocol) async -> WeReadResumeStore? {
+        // 正常打开详情及阅读器时复用启动时的账户资料，缺少稳定标识再尝试刷新。
+        if let cached = Self(book: book, auth: cachedAuth) { return cached }
+        return Self(book: book, auth: try? await client.authStatus())
+    }
+
+    func bookmark(for requestedItemId: String = "") -> WeReadBookmark? {
+        guard requestedItemId.isEmpty, let data = defaults.data(forKey: key),
+              let saved = try? JSONDecoder().decode(WeReadBookmark.self, from: data),
+              saved.progress.bookId == bookId, !saved.progress.itemId.isEmpty else { return nil }
+        return saved
+    }
+
+    func save(_ bookmark: WeReadBookmark) {
+        guard bookmark.progress.bookId == bookId, !bookmark.progress.itemId.isEmpty,
+              let data = try? JSONEncoder().encode(bookmark) else { return }
+        defaults.set(data, forKey: key)
+    }
+}
+
 @MainActor
 private final class ReaderScrollBox {
     var progressRatio: CGFloat = 0
+    var userScrolled = false
 }
 
 private struct ReaderPaperPillButtonStyle: PrimitiveButtonStyle {
@@ -777,6 +848,7 @@ public struct ReaderView: View {
     private let book: MediaCard
     private let initialItemId: String
     private let client: any CoreClientProtocol
+    private let cachedAuth: AuthStatus?
     @ObservedObject private var postureStore: DuoPostureStore
     private let oledBlack: Bool
     private let onOpenTOC: (() -> Void)?
@@ -797,6 +869,9 @@ public struct ReaderView: View {
     @State private var spokenItemID: String?
     @State private var spokenIndex: Int?
     @State private var chapter: ReadChapter?
+    @State private var weReadStore: WeReadResumeStore?
+    @State private var pendingWeReadBookmark: WeReadBookmark?
+    @State private var unconfirmedWeReadStart = false
     @State private var prefetchedNext: ReadChapter?
     @State private var isPrefetchingNext: Bool = false
     @State private var prefetchingItemId: String = ""
@@ -844,6 +919,7 @@ public struct ReaderView: View {
         book: MediaCard,
         initialItemId: String = "",
         client: any CoreClientProtocol,
+        cachedAuth: AuthStatus? = nil,
         postureStore: DuoPostureStore,
         oledBlack: Bool = false,
         onOpenTOC: (() -> Void)? = nil,
@@ -858,6 +934,7 @@ public struct ReaderView: View {
         self.onNarrationActivity = onNarrationActivity
         self.initialItemId = initialItemId
         self.client = client
+        self.cachedAuth = cachedAuth
         _narration = StateObject(wrappedValue: FanqieAudioPlayer(
             backend: book.source == .fanqie ? client as? any FanqieAudioBackend : nil
         ))
@@ -1098,7 +1175,13 @@ public struct ReaderView: View {
             }
         }
         .task(id: "\(book.id)|\(initialItemId)") {
-            await loadChapter(itemId: initialItemId, atEnd: false)
+            if book.source == .weread {
+                let store = await WeReadResumeStore.resolve(book: book, cachedAuth: cachedAuth, client: client)
+                guard !Task.isCancelled else { return }
+                weReadStore = store
+                pendingWeReadBookmark = weReadStore?.bookmark(for: initialItemId)
+            }
+            await loadChapter(itemId: pendingWeReadBookmark?.progress.itemId ?? initialItemId, atEnd: false)
         }
         .onChange(of: continuingNarration || (narration.isActive && !narration.isPaused)) { _, active in
             onNarrationActivity(active)
@@ -1665,11 +1748,16 @@ public struct ReaderView: View {
                     )
                 }
                 .coordinateSpace(name: "readerScroll")
+                .simultaneousGesture(DragGesture().onChanged { _ in
+                    scrollBox.userScrolled = true
+                }, including: book.source == .weread ? .all : .subviews)
                 .onPreferenceChange(ReaderScrollRatioPreferenceKey.self) { ratio in
                     scrollBox.progressRatio = ratio
                 }
                 .onPreferenceChange(ReaderVisibleParagraphsPreferenceKey.self) { anchor in
                     guard let anchor else { return }
+                    // 程序定位期间，首屏的临时锚点不能覆盖续读段落。
+                    guard book.source != .weread || scrollBox.userScrolled else { return }
                     if let visibleChapter = activeList.first(where: { $0.itemId == anchor.itemId }),
                        self.chapter?.itemId != visibleChapter.itemId
                     {
@@ -2882,6 +2970,15 @@ public struct ReaderView: View {
 
     // MARK: - Chapter Loading, Prefetching & Saving
 
+    private func fetchChapter(bookId: String, itemId: String) async throws -> ReadChapter {
+        let result = try await client.readChapter(mode: book.source, bookId: bookId, itemId: itemId)
+        if book.source == .weread,
+           result.bookId != book.id || result.itemId.isEmpty || (!itemId.isEmpty && result.itemId != itemId) {
+            throw CoreAPIError(status: 409, detail: ErrorDetail(message: "返回的章节与请求不符，请重试或从目录重新选择", action: .retry))
+        }
+        return result
+    }
+
     private func loadChapter(itemId: String, atEnd: Bool) async {
         guard !Task.isCancelled else { return }
         prefetchTask?.cancel()
@@ -2924,7 +3021,7 @@ public struct ReaderView: View {
         error = nil
 
         do {
-            let fetched = try await client.readChapter(mode: book.source, bookId: book.id, itemId: itemId)
+            let fetched = try await fetchChapter(bookId: book.id, itemId: itemId)
             guard gen == loadGeneration, !Task.isCancelled else { return }
             await applyLoadedChapter(fetched, atEnd: atEnd, generation: gen)
         } catch is CancellationError {
@@ -2959,13 +3056,23 @@ public struct ReaderView: View {
         chapterAppliedGeneration &+= 1
         isLoading = false
         error = nil
-        pendingTargetItemId = loaded.itemId
         pendingTargetAtEnd = false
         pendingJumpToEnd = atEnd
         pendingScrollRatioForPageSync = nil
         scrollBox.progressRatio = 0
         currentParagraph = atEnd ? max(0, loaded.paragraphs.count - 1) : max(0, loaded.paragraph)
         currentParagraphCharOffset = 0
+        if book.source == .weread {
+            // 无书签的默认入口可能只拿到适配器兜底的首章，等实际翻页后再写进度。
+            unconfirmedWeReadStart = pendingTargetItemId.isEmpty
+            scrollBox.userScrolled = false
+            if !atEnd, let position = pendingWeReadBookmark?.position(in: loaded) {
+                currentParagraph = position.paragraph
+                currentParagraphCharOffset = position.offset
+            }
+            if !loaded.locked { pendingWeReadBookmark = nil }
+        }
+        pendingTargetItemId = loaded.itemId
         currentPageIndex = 0
 
         await flushSaveProgressImmediately()
@@ -2995,7 +3102,7 @@ public struct ReaderView: View {
                 }
             }
             guard !Task.isCancelled else { return }
-            if let nextChapter = try? await client.readChapter(mode: book.source, bookId: bookId, itemId: nextId),
+            if let nextChapter = try? await fetchChapter(bookId: bookId, itemId: nextId),
                !Task.isCancelled,
                pGen == prefetchGeneration,
                generation == loadGeneration
@@ -3044,7 +3151,7 @@ public struct ReaderView: View {
                 }
             }
             do {
-                let fetched = try await client.readChapter(mode: book.source, bookId: bookId, itemId: targetId)
+                let fetched = try await fetchChapter(bookId: bookId, itemId: targetId)
                 guard !Task.isCancelled, appendGen == scrollAppendGeneration, gen == loadGeneration else { return }
                 if !scrollChapters.contains(where: { $0.itemId == fetched.itemId }) {
                     scrollChapters.append(fetched)
@@ -3059,14 +3166,27 @@ public struct ReaderView: View {
         }
     }
 
-    private func scheduleDebouncedSave() {
-        saveTask?.cancel()
-        guard let ch = chapter, !ch.locked else { return }
-        let progress = ReadProgress(
+    private func captureProgress() -> ReadProgress? {
+        guard let ch = chapter, !ch.locked else { return nil }
+        if book.source == .weread {
+            guard let bookmark = WeReadBookmark.capture(
+                bookId: book.id, chapter: ch, paragraph: currentParagraph,
+                charOffset: currentParagraphCharOffset, confirmed: !unconfirmedWeReadStart
+            ) else { return nil }
+            weReadStore?.save(bookmark)
+            return bookmark.progress
+        }
+        return ReadProgress(
             bookId: ch.bookId.isEmpty ? book.id : ch.bookId,
             itemId: ch.itemId,
             paragraph: currentParagraph
         )
+    }
+
+    private func scheduleDebouncedSave() {
+        saveTask?.cancel()
+        if unconfirmedWeReadStart { unconfirmedWeReadStart = false }
+        guard let progress = captureProgress() else { return }
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
@@ -3077,24 +3197,14 @@ public struct ReaderView: View {
     private func flushSaveProgressImmediately() async {
         saveTask?.cancel()
         saveTask = nil
-        guard let ch = chapter, !ch.locked else { return }
-        let progress = ReadProgress(
-            bookId: ch.bookId.isEmpty ? book.id : ch.bookId,
-            itemId: ch.itemId,
-            paragraph: currentParagraph
-        )
+        guard let progress = captureProgress() else { return }
         _ = try? await client.saveReadProgress(progress, mode: book.source)
     }
 
     private func flushSaveProgressDetached() {
         saveTask?.cancel()
         saveTask = nil
-        guard let ch = chapter, !ch.locked else { return }
-        let progress = ReadProgress(
-            bookId: ch.bookId.isEmpty ? book.id : ch.bookId,
-            itemId: ch.itemId,
-            paragraph: currentParagraph
-        )
+        guard let progress = captureProgress() else { return }
         let apiClient = client
         Task {
             _ = try? await apiClient.saveReadProgress(progress, mode: book.source)

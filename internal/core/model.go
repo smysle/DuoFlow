@@ -487,9 +487,10 @@ type QRPoll struct {
 }
 
 type AuthState struct {
-	SignedIn bool   `json:"signedIn"`
-	Account  string `json:"account"`
-	CanQR    bool   `json:"canQr"`
+	SignedIn  bool   `json:"signedIn"`
+	Account   string `json:"account"`
+	AccountID string `json:"accountId,omitempty"` // 供客户端区分同名账户的阅读书签。
+	CanQR     bool   `json:"canQr"`
 	// CanImport is whether POST /auth/{mode}/import takes cookies.
 	CanImport bool `json:"canImport"`
 	// MultiAccount is whether the mode keeps several logins

@@ -549,6 +549,7 @@ private struct RootContentView: View {
             DetailView(
                 card: card,
                 client: client,
+                cachedAuth: store.authStatus,
                 imageLoader: imageLoader,
                 postureStore: store.postureStore,
                 modeInfos: store.modeInfos,
@@ -714,6 +715,7 @@ private struct RootContentView: View {
                 book: book,
                 initialItemId: initialItemId,
                 client: client,
+                cachedAuth: store.authStatus,
                 postureStore: store.postureStore,
                 oledBlack: store.settings.oledBlack,
                 onOpenTOC: {

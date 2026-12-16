@@ -1908,6 +1908,7 @@ public struct ReadProgress: Codable, Equatable, Sendable {
 public struct AuthModeStatus: Codable, Equatable, Sendable {
     public var signedIn: Bool
     public var account: String
+    public var accountId: String
     public var canQr: Bool
     public var canImport: Bool
     public var needsLogin: Bool?
@@ -1915,23 +1916,26 @@ public struct AuthModeStatus: Codable, Equatable, Sendable {
     public init(
         signedIn: Bool = false,
         account: String = "",
+        accountId: String = "",
         canQr: Bool = false,
         canImport: Bool = false,
         needsLogin: Bool? = nil
     ) {
         self.signedIn = signedIn
         self.account = account
+        self.accountId = accountId
         self.canQr = canQr
         self.canImport = canImport
         self.needsLogin = needsLogin
     }
 
-    enum CodingKeys: String, CodingKey { case signedIn, account, canQr, canImport, needsLogin }
+    enum CodingKeys: String, CodingKey { case signedIn, account, accountId, canQr, canImport, needsLogin }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         signedIn = try c.decodeIfPresent(Bool.self, forKey: .signedIn) ?? false
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
+        accountId = try c.decodeIfPresent(String.self, forKey: .accountId) ?? ""
         canQr = try c.decodeIfPresent(Bool.self, forKey: .canQr) ?? false
         canImport = try c.decodeIfPresent(Bool.self, forKey: .canImport) ?? false
         needsLogin = try c.decodeIfPresent(Bool.self, forKey: .needsLogin)
