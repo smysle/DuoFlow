@@ -952,6 +952,7 @@ func (c *Core) deleteHistory(r *http.Request) (any, error) {
 		c.clearModeHistory(m)
 	default:
 		c.hidden.hide(hub.Item{Source: hub.Source(src), ID: id}.Key())
+		c.env.hub.Forget(hub.Source(src), id)
 		if m, ok := c.parseMode(src); ok {
 			var a adapter
 			if l := c.lazyModeOf(m); l != nil {

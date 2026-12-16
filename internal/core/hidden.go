@@ -9,8 +9,7 @@ import (
 	"douyin/internal/hub"
 )
 
-// hiddenStore is the history entries the TV deleted one by one, which the
-// hub's log has no way to drop: each stays hidden until watched again.
+// hiddenStore 保留旧版单条删除记录，直到用户重新观看。
 type hiddenStore struct {
 	path string
 	mu   sync.Mutex

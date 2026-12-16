@@ -220,12 +220,13 @@ func (s *companionState) historyChanged() {
 // both sides keep each item's latest play (hub.Log.Record is LWW by
 // WatchedAt), so repeating a sync changes nothing.
 func (s *companionState) syncHistory(ctx context.Context) (int, error) {
-	merged, err := s.client.SyncHistory(ctx, s.c.env.hub.Recent(0))
+	// 旧版本单条删除只写入隐藏列表，双向同步都要尊重这些记录。
+	merged, err := s.client.SyncHistory(ctx, s.c.hidden.filter(s.c.env.hub.Recent(0)))
 	if err != nil {
 		return 0, err
 	}
 	items := slices.DeleteFunc(merged, func(it hub.Item) bool { return it.WatchedAt.IsZero() })
-	s.c.env.hub.RecordBatch(items)
+	s.c.env.hub.RecordBatch(s.c.hidden.filter(items))
 	return len(merged), nil
 }
 

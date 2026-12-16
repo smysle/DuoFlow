@@ -485,7 +485,15 @@ func TestProgressGoesToHistoryAndDeleteHidesIt(t *testing.T) {
 	if got := c.env.hub.Recent(0)[0].Cover; got != "https://i0.hdslb.com/a.jpg" {
 		t.Fatalf("hub keeps %q, want the site's cover", got)
 	}
+	old := c.env.hub.Recent(0)
 	call(t, c, "DELETE", "/api/v1/hub/history?source=bili&id=BV1xx411c7mD", nil, nil)
+	if len(c.env.hub.Recent(0)) != 0 {
+		t.Fatal("已删除记录不应继续参与伴侣同步")
+	}
+	c.env.hub.RecordBatch(old)
+	if len(c.env.hub.Recent(0)) != 0 {
+		t.Fatal("伴侣的旧副本不应在本地恢复")
+	}
 	call(t, c, "GET", "/api/v1/hub/history", nil, &h)
 	if len(h.Items) != 0 {
 		t.Fatalf("after delete: %+v", h.Items)

@@ -576,6 +576,62 @@ func TestForgetItemPersistsTombstoneAndReappearsOnRewatch(t *testing.T) {
 	}
 }
 
+func TestRecordBatchRespectsHistoryDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		drop func(*Log)
+		want string
+	}{
+		{"单条删除", func(l *Log) { l.Forget(Douyin, "a") }, "b a"},
+		{"清空来源", func(l *Log) { l.Clear(Douyin) }, "a"},
+		{"全部清空", func(l *Log) { l.Clear("") }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.json")
+			l, err := OpenLog(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.now = func() time.Time { return at(10) }
+			old := Item{Source: Douyin, ID: "a", WatchedAt: at(5), Progress: time.Minute}
+			l.Record(old)
+			tc.drop(l)
+
+			// 旧副本进度不同，不能仅靠暂停时的位置判断是否重看。
+			batch := []Item{
+				{Source: Douyin, ID: "a", WatchedAt: at(9), Progress: time.Second},
+				{Source: Douyin, ID: "a", WatchedAt: at(10)},
+				{Source: Douyin, ID: "a"},
+				{Source: Douyin, ID: "b", WatchedAt: at(8)},
+				{Source: Bili, ID: "a", WatchedAt: at(7)},
+			}
+			check := func(l *Log) {
+				t.Helper()
+				l.RecordBatch(batch)
+				if _, ok := l.Get(Douyin, "a"); ok || ids(l.Recent(0)) != tc.want {
+					t.Errorf("旧记录回流或误删其他记录：%+v", l.Recent(0))
+				}
+			}
+			check(l)
+			if err := l.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			again, err := OpenLog(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer again.Flush()
+			check(again)
+			rewatch := old
+			rewatch.WatchedAt = at(11)
+			again.RecordBatch([]Item{rewatch})
+			if got, ok := again.Get(Douyin, "a"); !ok || !got.WatchedAt.Equal(rewatch.WatchedAt) || len(again.Visible([]Item{got})) != 1 {
+				t.Fatal("删除后的新观看应可见")
+			}
+		})
+	}
+}
+
 func TestForgetIgnoresUnchangedCheckpointUntilProgressChanges(t *testing.T) {
 	l, err := OpenLog("")
 	if err != nil {

@@ -120,11 +120,15 @@ func OpenLog(path string) (*Log, error) {
 // the earlier progress only when this record has none), plus any metadata the
 // earlier record had and this lacks.
 func (l *Log) Record(it Item) {
-	l.RecordBatch([]Item{it})
+	l.record([]Item{it}, false)
 }
 
 // RecordBatch merges a sync payload and trims the timeline once.
 func (l *Log) RecordBatch(items []Item) {
+	l.record(items, true)
+}
+
+func (l *Log) record(items []Item, fromSync bool) {
 	if l == nil || len(items) == 0 {
 		return
 	}
@@ -132,7 +136,7 @@ func (l *Log) RecordBatch(items []Item) {
 	defer l.mu.Unlock()
 	changed := false
 	for _, it := range items {
-		if it.ID != "" && l.recordLocked(it) {
+		if it.ID != "" && l.recordLocked(it, fromSync) {
 			changed = true
 		}
 	}
@@ -142,12 +146,16 @@ func (l *Log) RecordBatch(items []Item) {
 	}
 }
 
-func (l *Log) recordLocked(it Item) bool {
+func (l *Log) recordLocked(it Item, fromSync bool) bool {
+	key := it.Key()
+	// 同步副本先按原始观看时间判断，避免旧记录被补上当前时间或抹掉删除标记。
+	if fromSync && !l.visibleLocked(it, key) {
+		return false
+	}
 	if it.WatchedAt.IsZero() {
 		it.WatchedAt = l.now()
 	}
-	key := it.Key()
-	if _, hidden := l.hidden[key]; hidden {
+	if !fromSync {
 		if fp, ok := l.forgottenAt[key]; ok &&
 			it.Episode == fp.episode &&
 			(it.Progress-fp.progress).Abs() < time.Second {
@@ -289,15 +297,19 @@ func (l *Log) Visible(items []Item) []Item {
 	defer l.mu.Unlock()
 	out := items[:0:0]
 	for _, it := range items {
-		if t, ok := l.cleared[it.Source]; ok && !it.WatchedAt.After(t) {
-			continue
+		if l.visibleLocked(it, it.Key()) {
+			out = append(out, it)
 		}
-		if t, ok := l.hidden[it.Key()]; ok && !it.WatchedAt.After(t) {
-			continue
-		}
-		out = append(out, it)
 	}
 	return out
+}
+
+func (l *Log) visibleLocked(it Item, key string) bool {
+	if t, ok := l.cleared[it.Source]; ok && !it.WatchedAt.After(t) {
+		return false
+	}
+	t, hidden := l.hidden[key]
+	return !hidden || it.WatchedAt.After(t)
 }
 
 // SearchHistory is a view over the log. Isolation applies equally to reads,
