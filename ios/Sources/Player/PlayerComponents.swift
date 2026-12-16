@@ -1047,9 +1047,42 @@ internal struct PlayerEpisodeGrid: View {
     var minimumItemWidth: CGFloat = 84
     let onSelect: (Int) -> Void
 
+    @State private var groupStart: Int?
+    @State private var descending = false
+
     var body: some View {
-        let entries = Self.makeEntries(from: episodes)
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
+        let groups = DetailView.episodeGroupDescriptors(count: episodes.count, reversed: descending)
+        let current = episodes.firstIndex(where: { $0.index == currentEpisodeIndex }) ?? 0
+        let position = groupStart ?? current
+        let selected = groups.firstIndex { ($0.startIndex...$0.endIndex).contains(position) } ?? 0
+        VStack(alignment: .leading, spacing: 10) {
+            if groups.count > 1 {
+                HStack(spacing: 10) {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                ForEach(groups.indices, id: \.self) { idx in
+                                    Button(groups[idx].label) { groupStart = groups[idx].startIndex }
+                                        .buttonStyle(DuoPillButtonStyle(active: selected == idx, accent: accent, compact: true))
+                                        .id(groups[idx].id)
+                                }
+                            }
+                        }
+                        .task(id: groups[selected].id) { proxy.scrollTo(groups[selected].id, anchor: .center) }
+                    }
+                    Button(descending ? "倒序" : "正序") { descending.toggle() }
+                        .font(.caption).foregroundStyle(accent)
+                }
+            }
+            grid(DetailView.episodeSlice(episodes: episodes, groupOffset: selected, reversed: descending))
+        }
+        .onChange(of: currentEpisodeIndex) { _, _ in groupStart = nil }
+        .onChange(of: episodes.first?.id) { _, _ in groupStart = nil }
+    }
+
+    private func grid(_ visible: [Episode]) -> some View {
+        let entries = Self.makeEntries(from: visible)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
             ForEach(entries) { entry in
                 let ep = entry.episode
                 let isCurrent = ep.index == currentEpisodeIndex
@@ -1240,6 +1273,11 @@ internal struct PlayerCommentsPanel: View {
     var accent: Color = DuoTheme.accent
 
     @State private var searchText = ""
+    @FocusState private var composing: Bool
+    @State private var showEmotes = false
+    @State private var packages: [EmotePackage] = []
+    @State private var packageIndex = 0
+    @State private var byHeat = false
 
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -1263,6 +1301,139 @@ internal struct PlayerCommentsPanel: View {
     }
 
     var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                if let ep = controller.session?.hongguoEpisode {
+                    Picker("讨论范围", selection: Binding(
+                        get: { controller.episodeDiscussion },
+                        set: { value in Task { await controller.switchDiscussion(episode: value) } }
+                    )) {
+                        Text("剧评").tag(false)
+                        Text("第 \(ep.index + 1) 集").tag(true)
+                    }.pickerStyle(.segmented)
+                } else {
+                    Text(controller.commentTotal > 0 ? "评论 \(DuoFormatters.count(controller.commentTotal))" : "评论")
+                        .font(.subheadline.bold())
+                    Spacer()
+                }
+                Button(byHeat ? "按热度" : "默认排序") { byHeat.toggle() }
+                    .font(.caption).foregroundStyle(accent)
+                    .accessibilityHint("切换已加载评论的排序")
+            }.padding(.horizontal, 14)
+            commentBody
+            if controller.canSubmitComment { composer }
+        }
+        .onChange(of: controller.discussionID) { _, _ in
+            packages = []
+            packageIndex = 0
+            showEmotes = false
+            searchText = ""
+            composing = false
+        }
+    }
+
+    private var composer: some View {
+        VStack(spacing: 6) {
+            if let reply = controller.replyRecipient {
+                HStack {
+                    Text("回复 " + reply.name).lineLimit(1)
+                    Spacer()
+                    Button("取消回复") { controller.replyRecipient = nil }
+                }.font(.caption)
+            }
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    showEmotes.toggle()
+                    composing = !showEmotes
+                } label: {
+                    Image(systemName: showEmotes ? "keyboard" : "face.smiling").font(.title3)
+                }.accessibilityLabel(showEmotes ? "键盘" : "表情")
+                TextField("写评论…", text: $controller.commentDraft, axis: .vertical)
+                    .lineLimit(1...4).focused($composing)
+                    .padding(9).background(DuoTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12))
+                    .onChange(of: composing) { _, active in if active { showEmotes = false } }
+                Button {
+                    Task {
+                        if await controller.sendDraft() {
+                            composing = false
+                            showEmotes = false
+                            searchText = ""
+                        }
+                    }
+                } label: {
+                    if controller.submittingComment { ProgressView() }
+                    else { Image(systemName: "arrow.up.circle.fill").font(.title).foregroundStyle(accent) }
+                }
+                .disabled(controller.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("发送")
+            }
+            if showEmotes { emotePanel }
+        }
+        .disabled(controller.submittingComment)
+        .foregroundStyle(DuoTheme.textPrimary)
+        .padding(.horizontal, 14).padding(.vertical, 6)
+    }
+
+    private var emotePanel: some View {
+        VStack(spacing: 6) {
+            if !packages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(packages.indices, id: \.self) { idx in
+                            Button(packages[idx].title) { packageIndex = idx }
+                                .foregroundStyle(idx == packageIndex ? accent : DuoTheme.textSecondary)
+                        }
+                    }
+                }.font(.caption)
+            }
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))]) {
+                    if packages.indices.contains(packageIndex), let items = packages[packageIndex].emotes {
+                        ForEach(items.indices, id: \.self) { idx in
+                            let item = items[idx]
+                            Button { controller.commentDraft += item.text } label: {
+                                if let url = item.url, !url.isEmpty {
+                                    CoverAsyncImage(urlString: url, source: source, loader: imageLoader, contentMode: .fit)
+                                        .frame(width: 36, height: 36)
+                                } else { Text(item.text).font(.caption) }
+                            }.accessibilityLabel(item.text)
+                        }
+                    } else {
+                        ForEach(["😀","😆","🥹","👏","👍","❤️","🎉","🤔","😅","🌹","😂","🥰"], id: \.self) { emoji in
+                            Button(emoji) { controller.commentDraft += emoji }.font(.title2)
+                        }
+                    }
+                }
+            }.frame(maxHeight: 128)
+        }
+        .task(id: controller.discussionID) {
+            guard packages.isEmpty, [.douyin, .bili].contains(source) else { return }
+            let result = try? await controller.emotePackages()
+            if !Task.isCancelled { packages = result ?? [] }
+        }
+    }
+
+    @ViewBuilder
+    private func interactions(_ item: Comment, parent: Comment? = nil) -> some View {
+        if controller.canSubmitComment {
+            Button("回复") {
+                controller.replyRecipient = .init(parent: parent?.id ?? item.id,
+                                                   child: parent == nil ? nil : item.id, name: item.author)
+                composing = true
+            }.foregroundStyle(accent).disabled(controller.submittingComment)
+        }
+        if source == .bili {
+            Button { Task { await controller.toggleCommentLike(item, parent: parent?.id) } } label: {
+                Label(DuoFormatters.count(item.likeCount), systemImage: item.liked ? "heart.fill" : "heart")
+            }
+            .disabled(controller.pendingLikes.contains(item.id))
+            .foregroundStyle(item.liked ? accent : DuoTheme.textSecondary)
+        } else if item.likeCount > 0 {
+            Label(DuoFormatters.count(item.likeCount), systemImage: "heart").foregroundStyle(DuoTheme.textTertiary)
+        }
+    }
+
+    private var commentBody: some View {
         Group {
             if controller.comments.isEmpty && controller.isLoadingComments {
                 VStack(spacing: 10) {
@@ -1287,7 +1458,8 @@ internal struct PlayerCommentsPanel: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let matches = controller.comments.filter { controller.commentMatches($0, query: query) }
+                let filtered = controller.comments.filter { controller.commentMatches($0, query: query) }
+                let matches = byHeat ? filtered.sorted { $0.likeCount > $1.likeCount } : filtered
                 VStack(spacing: 0) {
                     commentSearch
                     ScrollView {
@@ -1379,11 +1551,7 @@ internal struct PlayerCommentsPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 14) {
-                    if item.likeCount > 0 {
-                        Label(DuoFormatters.count(item.likeCount), systemImage: "hand.thumbsup")
-                            .font(.caption2)
-                            .foregroundStyle(DuoTheme.textTertiary)
-                    }
+                    Group { interactions(item) }.font(.caption)
                     if !item.location.isEmpty {
                         Text(item.location).font(.caption2).foregroundStyle(DuoTheme.textTertiary)
                     }
@@ -1436,6 +1604,7 @@ internal struct PlayerCommentsPanel: View {
                         .font(.footnote)
                         .foregroundStyle(DuoTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) { interactions(reply, parent: item) }.font(.caption)
                 }
                 .padding(.leading, 10)
                 .padding(.vertical, 4)

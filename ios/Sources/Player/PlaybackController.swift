@@ -153,6 +153,29 @@ public final class PlaybackController: ObservableObject {
 
     @Published private(set) var replyThreads: [String: ReplyThread] = [:]
     @Published public var comments: [Comment] = []
+    @Published private(set) var episodeDiscussion = false
+    @Published private(set) var canSubmitComment = false
+    @Published private(set) var commentTotal: Int64 = 0
+    @Published private(set) var submittingComment = false
+    @Published private(set) var pendingLikes: Set<String> = []
+    @Published var commentDraft = ""
+    @Published var replyRecipient: ReplyRecipient?
+    struct ReplyRecipient: Equatable {
+        let parent: String
+        let child: String?
+        let name: String
+    }
+
+    var discussionID: String { session?.discussionID(episode: episodeDiscussion) ?? "" }
+    private struct Discussion {
+        let items: [Comment]
+        let replies: [String: ReplyThread]
+        let cursor: String
+        let hasMore: Bool
+        let total: Int64
+    }
+    private var otherDiscussion: Discussion?
+    private var discussionGeneration = UUID()
     @Published public var commentsHasMore: Bool = false
     @Published public var isLoadingComments: Bool = false
     @Published public var transientToast: String?
@@ -869,6 +892,7 @@ public final class PlaybackController: ObservableObject {
         player.replaceCurrentItem(with: nil)
 
         session = nil
+        resetDiscussion()
         currentCard = card
         lastRequest = request
         currentSettings = settings
@@ -1118,6 +1142,7 @@ public final class PlaybackController: ObservableObject {
         danmakuEngine.clear()
 
         session = nil
+        resetDiscussion()
         currentCard = nil
         lastRequest = nil
         syncPlaybackRate(isLive: false)
@@ -1506,6 +1531,110 @@ public final class PlaybackController: ObservableObject {
         }
     }
 
+    private func resetDiscussion() {
+        episodeDiscussion = false
+        otherDiscussion = nil
+        discussionGeneration = UUID()
+        pendingLikes = []
+        submittingComment = false
+        canSubmitComment = false
+        commentTotal = 0
+        commentDraft = ""
+        replyRecipient = nil
+    }
+
+    func switchDiscussion(episode: Bool) async {
+        guard session?.hongguoEpisode != nil, episode != episodeDiscussion else { return }
+        commentsRequestID &+= 1
+        commentsTask?.cancel()
+        commentsTask = nil
+        let saved = otherDiscussion
+        otherDiscussion = comments.isEmpty ? nil : Discussion(
+            items: comments, replies: replyThreads.mapValues { value in
+                var thread = value
+                thread.requestID = nil
+                return thread
+            }, cursor: commentsCursor, hasMore: commentsHasMore, total: commentTotal
+        )
+        episodeDiscussion = episode
+        isLoadingComments = false
+        comments = saved?.items ?? []
+        replyThreads = saved?.replies ?? [:]
+        commentsCursor = saved?.cursor ?? ""
+        commentsHasMore = saved?.hasMore ?? true
+        commentTotal = saved?.total ?? 0
+        if saved == nil { await loadComments(reset: true) }
+    }
+
+    func emotePackages() async throws -> [EmotePackage] {
+        guard let mode = session?.source, canSubmitComment else { return [] }
+        return try await client.emotePackages(mode: mode)
+    }
+
+    @discardableResult
+    func sendDraft() async -> Bool {
+        let text = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let mode = session?.source, canSubmitComment, !submittingComment, !text.isEmpty else { return false }
+        let token = discussionGeneration
+        let recipient = replyRecipient
+        let submission = CommentSubmission(id: discussionID, text: text, replyId: recipient?.parent, replyToReplyId: recipient?.child)
+        submittingComment = true
+        defer { if token == discussionGeneration { submittingComment = false } }
+        do {
+            var posted = try await client.submitComment(mode: mode, submission: submission)
+            guard token == discussionGeneration, discussionID == submission.id else { return false }
+            if let recipient, let i = comments.firstIndex(where: { $0.id == recipient.parent }) {
+                var thread = replyThreads[recipient.parent] ?? ReplyThread(
+                    items: comments[i].replies, hasMore: canFetchReplies(for: comments[i]) &&
+                        comments[i].replyCount > Int64(comments[i].replies.count)
+                )
+                if posted.replyTo.isEmpty { posted.replyTo = recipient.name }
+                if !thread.items.contains(where: { $0.id == posted.id }) {
+                    thread.items.insert(posted, at: 0)
+                    comments[i].replyCount += 1
+                }
+                thread.expanded = true
+                replyThreads[recipient.parent] = thread
+            } else if recipient == nil && !comments.contains(where: { $0.id == posted.id }) {
+                comments.insert(posted, at: 0)
+                commentTotal = max(commentTotal + 1, Int64(comments.count))
+            }
+            commentDraft = ""
+            replyRecipient = nil
+            showToast("已发送")
+            return true
+        } catch {
+            if token == discussionGeneration { showToast(browseErrorDetail(from: error).message) }
+            return false
+        }
+    }
+
+    func toggleCommentLike(_ item: Comment, parent: String?) async {
+        guard session?.source == .bili, pendingLikes.insert(item.id).inserted else { return }
+        let token = discussionGeneration
+        defer { if token == discussionGeneration { pendingLikes.remove(item.id) } }
+        do {
+            let liked = try await client.likeComment(mode: .bili, id: discussionID, commentId: item.id, like: !item.liked)
+            guard token == discussionGeneration, liked != item.liked else { return }
+            var updated = item
+            updated.liked = liked
+            updated.likeCount = max(0, item.likeCount + (liked ? 1 : -1))
+            if let parent, let i = comments.firstIndex(where: { $0.id == parent }) {
+                if let j = replyThreads[parent]?.items.firstIndex(where: { $0.id == item.id }) {
+                    replyThreads[parent]?.items[j] = updated
+                }
+                if let j = comments[i].replies.firstIndex(where: { $0.id == item.id }) {
+                    comments[i].replies[j] = updated
+                }
+            } else if let i = comments.firstIndex(where: { $0.id == item.id }) {
+                comments[i].liked = liked
+                comments[i].likeCount = updated.likeCount
+            }
+        } catch {
+            if token == discussionGeneration { showToast(browseErrorDetail(from: error).message) }
+        }
+    }
+
     func commentMatches(_ comment: Comment, query: String) -> Bool {
         if comment.matches(query) { return true }
         let replies = replyThreads[comment.id]?.items ?? comment.replies
@@ -1534,6 +1663,7 @@ public final class PlaybackController: ObservableObject {
         guard let current = session, var thread = replyThreads[comment.id],
               thread.hasMore, !thread.isLoading else { return }
         let generation = playGeneration
+        let target = discussionID
         let cursor = thread.nextCursor
         let requestID = UUID()
         thread.requestID = requestID
@@ -1542,13 +1672,13 @@ public final class PlaybackController: ObservableObject {
         let result: CommentPage?
         do {
             result = try await client.commentReplies(
-                mode: current.source, id: current.commentTargetId, replyId: comment.id, cursor: cursor
+                mode: current.source, id: target, replyId: comment.id, cursor: cursor
             )
         } catch {
             result = nil
         }
         guard generation == playGeneration, session?.sessionId == current.sessionId,
-              session?.commentTargetId == current.commentTargetId,
+              discussionID == target,
               var updated = replyThreads[comment.id], updated.requestID == requestID else { return }
         updated.requestID = nil
         if let page = result {
@@ -1583,7 +1713,7 @@ public final class PlaybackController: ObservableObject {
         }
 
         let expectedSessionId = currentSession.sessionId
-        let expectedTargetId = currentSession.commentTargetId
+        let expectedTargetId = discussionID
         let expectedSource = currentSession.source
         let cursorToFetch = commentsCursor
         let generation = playGeneration
@@ -1605,10 +1735,14 @@ public final class PlaybackController: ObservableObject {
                       self.playGeneration == generation,
                       self.commentsRequestID == requestID,
                       self.session?.sessionId == expectedSessionId,
-                      self.session?.commentTargetId == expectedTargetId,
+                      self.discussionID == expectedTargetId,
                       self.session?.source == expectedSource
                 else {
                     return
+                }
+                if cursorToFetch.isEmpty {
+                    self.commentTotal = page.total
+                    self.canSubmitComment = page.canPost && expectedSource != .hongguo
                 }
                 var existingIds = Set(self.comments.map(\.id))
                 let fresh = page.items.filter { existingIds.insert($0.id).inserted }
@@ -2028,6 +2162,7 @@ public final class PlaybackController: ObservableObject {
             closeCoreSession(leaked)
         }
         session = resolved
+        episodeDiscussion = resolved.hongguoEpisode != nil
         durationSec = Double(max(0, resolved.durationSec))
 
         let isAudioMode = card.isRadioCard

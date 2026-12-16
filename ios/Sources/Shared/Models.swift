@@ -1057,6 +1057,7 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
     public var timeText: String
     public var likeCount: Int64
     public var replyCount: Int64
+    public var liked = false
     public var replyTo: String = ""
     public var location: String = ""
     public var replies: [Comment] = []
@@ -1070,7 +1071,7 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
         self.timeText = timeText; self.likeCount = likeCount; self.replyCount = replyCount
     }
 
-    enum CodingKeys: String, CodingKey { case id, author, avatar, text, timeText, likeCount, replyCount, replyTo, location, replies }
+    enum CodingKeys: String, CodingKey { case id, author, avatar, text, timeText, likeCount, liked, replyCount, replyTo, location, replies }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
@@ -1080,6 +1081,7 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
         timeText = try c.decodeIfPresent(String.self, forKey: .timeText) ?? ""
         likeCount = try c.decodeIfPresent(Int64.self, forKey: .likeCount) ?? 0
         replyCount = try c.decodeIfPresent(Int64.self, forKey: .replyCount) ?? 0
+        liked = try c.decodeIfPresent(Bool.self, forKey: .liked) ?? false
         replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo) ?? ""
         location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""
         replies = try c.decodeIfPresent([Comment].self, forKey: .replies) ?? []
@@ -1087,6 +1089,8 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct CommentPage: Codable, Equatable, Sendable {
+    public var canPost = false
+    public var total: Int64 = 0
     public var items: [Comment]
     public var nextCursor: String
     public var hasMore: Bool
@@ -1095,9 +1099,11 @@ public struct CommentPage: Codable, Equatable, Sendable {
         self.items = items; self.nextCursor = nextCursor; self.hasMore = hasMore
     }
 
-    enum CodingKeys: String, CodingKey { case items, nextCursor, hasMore }
+    enum CodingKeys: String, CodingKey { case items, nextCursor, hasMore, canPost, total }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        canPost = try c.decodeIfPresent(Bool.self, forKey: .canPost) ?? false
+        total = try c.decodeIfPresent(Int64.self, forKey: .total) ?? 0
         items = try c.decodeIfPresent([Comment].self, forKey: .items) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor) ?? ""
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false

@@ -254,6 +254,24 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         )
     }
 
+    public func submitComment(mode: CoreMode, submission: CommentSubmission) async throws -> Comment {
+        try await requestJSON(method: "POST", segments: ["modes", mode.id, "comments"], body: submission)
+    }
+
+    public func likeComment(mode: CoreMode, id: String, commentId: String, like: Bool) async throws -> Bool {
+        struct Like: Encodable { let id: String; let commentId: String; let like: Bool }
+        struct Result: Decodable { let liked: Bool }
+        let result: Result = try await requestJSON(method: "POST", segments: ["modes", mode.id, "comments", "like"],
+                                                   body: Like(id: id, commentId: commentId, like: like))
+        return result.liked
+    }
+
+    public func emotePackages(mode: CoreMode) async throws -> [EmotePackage] {
+        struct Panel: Decodable { let packages: [EmotePackage]? }
+        let panel: Panel = try await requestJSON(method: "GET", segments: ["modes", mode.id, "emotes"])
+        return (panel.packages ?? []).filter { $0.emotes?.isEmpty == false }
+    }
+
     public func commentReplies(mode: CoreMode, id: String, replyId: String, cursor: String) async throws -> CommentPage {
         try await requestJSON(
             method: "GET",

@@ -236,6 +236,12 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         return FeedPage()
     }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
+    var submitHandler: ((CommentSubmission) throws -> Comment)?
+    func submitComment(mode: CoreMode, submission: CommentSubmission) async throws -> Comment {
+        try submitHandler?(submission) ?? Comment(id: "new", text: submission.text)
+    }
+    func likeComment(mode: CoreMode, id: String, commentId: String, like: Bool) async throws -> Bool { like }
+    func emotePackages(mode: CoreMode) async throws -> [EmotePackage] { [] }
     func commentReplies(mode: CoreMode, id: String, replyId: String, cursor: String) async throws -> CommentPage {
         let handler = stateLock.withLock { _replyHandler }
         return try handler?(mode, id, replyId, cursor) ?? CommentPage()
@@ -3794,6 +3800,57 @@ final class AppRoutingAndStateTests: XCTestCase {
         }
         XCTAssertTrue(client.closedSessionIds.contains("s-c"))
         XCTAssertFalse(client.closedSessionIds.contains("s-b"))
+    }
+
+    @MainActor
+    func testHongguoDiscussionSeparatesEpisodeAndSeries() async throws {
+        let client = StubCoreClient(session: PlaySession(source: .hongguo, id: "book"))
+        client.commentsHandler = { _, id, _ in CommentPage(items: [Comment(id: id)]) }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        controller.session = PlaySession(sessionId: "session", source: .hongguo, id: "book",
+                                         episodes: [Episode(index: 7, id: "ep8")], currentEpisodeIndex: 7)
+        await controller.loadComments(reset: true)
+        XCTAssertEqual(controller.comments.first?.id, "book")
+        await controller.switchDiscussion(episode: true)
+        XCTAssertEqual(controller.comments.first?.id, "book:ep8")
+        await controller.switchDiscussion(episode: false)
+        XCTAssertEqual(controller.comments.first?.id, "book")
+        XCTAssertFalse(controller.canSubmitComment)
+        XCTAssertEqual(PlaySession(source: .hongguo, id: "only").discussionID(episode: true), "only")
+    }
+
+    @MainActor
+    func testCommentSubmissionDraftNestedReplyAndLike() async throws {
+        let client = StubCoreClient(session: PlaySession(source: .bili, id: "BV1"))
+        client.commentsHandler = { _, _, _ in
+            var page = CommentPage(items: [Comment(id: "root")])
+            page.canPost = true
+            return page
+        }
+        let controller = PlaybackController(client: client, imageLoader: nil)
+        controller.session = client.nextPlaySession
+        await controller.loadComments(reset: true)
+        controller.commentDraft = "  草稿  "
+        controller.replyRecipient = .init(parent: "root", child: "child", name: "作者")
+        client.submitHandler = { _ in throw URLError(.notConnectedToInternet) }
+        let failed = await controller.sendDraft()
+        XCTAssertFalse(failed)
+        XCTAssertEqual(controller.commentDraft, "  草稿  ")
+        client.submitHandler = { payload in
+            XCTAssertEqual(payload.id, "BV1")
+            XCTAssertEqual(payload.replyId, "root")
+            XCTAssertEqual(payload.replyToReplyId, "child")
+            XCTAssertEqual(payload.text, "草稿")
+            return Comment(id: "sent", text: payload.text)
+        }
+        let sent = await controller.sendDraft()
+        XCTAssertTrue(sent)
+        XCTAssertTrue(controller.commentDraft.isEmpty)
+        let reply = try XCTUnwrap(controller.replyThreads["root"]?.items.first)
+        XCTAssertEqual(reply.replyTo, "作者")
+        await controller.toggleCommentLike(reply, parent: "root")
+        XCTAssertEqual(controller.replyThreads["root"]?.items.first?.likeCount, 1)
+        XCTAssertEqual(controller.comments.first?.replyCount, 1)
     }
 
     @MainActor
