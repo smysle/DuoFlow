@@ -10,6 +10,7 @@ public struct ShortFeedStage: View {
     public let cards: [MediaCard]
     public let startIndex: Int
     public let initialRequest: PlayRequest?
+    private let restoredRequest: PlayRequest?
     public let startAtSec: Double?
     @ObservedObject public var controller: PlaybackController
     @ObservedObject public var postureStore: DuoPostureStore
@@ -19,7 +20,7 @@ public struct ShortFeedStage: View {
     public let onClose: () -> Void
     public let onSelectCard: (MediaCard) -> Void
     public let onSettingsChange: (CoreSettings) -> Void
-    public let onLoadMoreCards: (@MainActor () async -> [MediaCard])?
+    public let onLoadMoreCards: (@MainActor () async -> ShortFeedPageResult?)?
     public let onOpenLogin: ((CoreMode) -> Void)?
     public let onOpenSettings: (() -> Void)?
     public let canDislikeDouyin: Bool
@@ -106,6 +107,7 @@ public struct ShortFeedStage: View {
         cards: [MediaCard],
         startIndex: Int,
         initialRequest: PlayRequest? = nil,
+        restoredRequest: PlayRequest? = nil,
         startAtSec: Double? = nil,
         controller: PlaybackController,
         postureStore: DuoPostureStore,
@@ -115,7 +117,7 @@ public struct ShortFeedStage: View {
         onClose: @escaping () -> Void,
         onSelectCard: @escaping (MediaCard) -> Void,
         onSettingsChange: @escaping (CoreSettings) -> Void,
-        onLoadMoreCards: (@MainActor () async -> [MediaCard])? = nil,
+        onLoadMoreCards: (@MainActor () async -> ShortFeedPageResult?)? = nil,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
         canDislikeDouyin: Bool = true,
@@ -126,6 +128,7 @@ public struct ShortFeedStage: View {
         self.cards = cards
         self.startIndex = startIndex
         self.initialRequest = initialRequest
+        self.restoredRequest = restoredRequest
         self.startAtSec = startAtSec
         self.controller = controller
         self.postureStore = postureStore
@@ -2600,7 +2603,7 @@ public struct ShortFeedStage: View {
         if currentIndex + 1 < feedCards.count {
             return true
         }
-        return controller.session?.nextCard != nil
+        return controller.session?.nextCard != nil || canLoadMoreCards
     }
 
     private func preferredQualityForCard(_ card: MediaCard) -> String {
@@ -2654,17 +2657,19 @@ public struct ShortFeedStage: View {
         return !isEpisodeStepping && !hasEpisodes && !hasInitialRequest && hasPaginatableCount
     }
 
-    private func triggerPaginationIfNeeded() {
-        guard let onLoadMoreCards,
-              !isLoadingMoreCards,
-              !paginationExhausted,
-              Self.shouldAllowFeedPagination(
+    private var canLoadMoreCards: Bool {
+        onLoadMoreCards != nil && !isLoadingMoreCards && !paginationExhausted
+            && Self.shouldAllowFeedPagination(
                 feedCount: feedCards.count,
                 isEpisodeStepping: isEpisodeStepping,
                 hasEpisodes: hasEpisodes,
                 hasInitialRequest: initialRequest != nil,
                 allowSingleCard: currentCard?.source == .douyin && onRefreshDouyinRecommend != nil
-              ),
+            )
+    }
+
+    private func triggerPaginationIfNeeded() {
+        guard let onLoadMoreCards, canLoadMoreCards,
               currentIndex >= max(0, feedCards.count - 3)
         else {
             return
@@ -2681,18 +2686,17 @@ public struct ShortFeedStage: View {
                     paginationTask = nil
                 }
             }
-            let fetched = await onLoadMoreCards()
-            guard !Task.isCancelled, paginationGeneration == gen else { return }
+            guard let page = await onLoadMoreCards(),
+                  !Task.isCancelled, paginationGeneration == gen, page.error == nil else { return }
+            paginationExhausted = page.exhausted
             let existingKeys = Set(feedCards.map(Self.sourceScopedKey(for:)))
             var seenNew = Set<String>()
-            let fresh = fetched.filter { card in
+            let fresh = page.cards.filter { card in
                 guard !isCardDislikedInSession(card) else { return false }
                 let key = Self.sourceScopedKey(for: card)
                 return !existingKeys.contains(key) && seenNew.insert(key).inserted
             }
-            if fresh.isEmpty {
-                paginationExhausted = true
-            } else {
+            if !fresh.isEmpty {
                 feedCards.append(contentsOf: fresh)
             }
         }
@@ -2740,6 +2744,9 @@ public struct ShortFeedStage: View {
         }
         if delta > 0, let nextSeason = controller.session?.nextCard {
             advanceToNextSeason(nextSeason)
+        } else if delta > 0 {
+            // 末卡上滑不会改变播放索引，需主动重试上次失败或全重复的分页。
+            triggerPaginationIfNeeded()
         }
     }
 
@@ -2763,42 +2770,35 @@ public struct ShortFeedStage: View {
         ))
     }
 
+    static func playbackRequest(
+        for card: MediaCard, initialRequest: PlayRequest?, restoredRequest: PlayRequest?, preferredQuality: String
+    ) -> PlayRequest {
+        // 画中画必须原样复用选集和画质，空画质也不能被偏好覆盖。
+        if let restoredRequest, restoredRequest.source == card.source, restoredRequest.id == card.id {
+            return restoredRequest
+        }
+        var request = initialRequest ?? PlayRequest(
+            source: card.source, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra
+        )
+        if request.quality.isEmpty { request.quality = preferredQuality }
+        return request
+    }
+
     private func loadCurrentCard() async {
         guard let card = currentCard else { return }
         if mixSwitchTask != nil || isSwitchingDouyinMix {
             cancelDouyinMixSwitch()
         }
 
-        let request: PlayRequest
-        let initialStartSec: Double?
-
-        if !hasConsumedInitialRequest {
-            hasConsumedInitialRequest = true
-            if var explicit = initialRequest {
-                if explicit.quality.isEmpty {
-                    explicit.quality = preferredQualityForCard(card)
-                }
-                request = explicit
-            } else {
-                request = PlayRequest(
-                    source: card.source,
-                    id: card.id,
-                    episodeIndex: card.episodeIndex,
-                    quality: preferredQualityForCard(card),
-                    extra: card.extra
-                )
-            }
-            initialStartSec = startAtSec
-        } else {
-            request = PlayRequest(
-                source: card.source,
-                id: card.id,
-                episodeIndex: card.episodeIndex,
-                quality: preferredQualityForCard(card),
-                extra: card.extra
-            )
-            initialStartSec = nil
-        }
+        let firstLoad = !hasConsumedInitialRequest
+        hasConsumedInitialRequest = true
+        let request = Self.playbackRequest(
+            for: card,
+            initialRequest: firstLoad ? initialRequest : nil,
+            restoredRequest: firstLoad ? restoredRequest : nil,
+            preferredQuality: preferredQualityForCard(card)
+        )
+        let initialStartSec = firstLoad ? startAtSec : nil
 
         let isSameActiveSession = initialStartSec == nil
             && controller.isSameActiveSession(card: card, request: request)

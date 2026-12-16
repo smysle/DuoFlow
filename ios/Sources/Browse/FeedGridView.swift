@@ -54,6 +54,15 @@ internal func stableCardEntries(_ cards: [MediaCard]) -> [IdentifiableMediaCard]
 
 // MARK: - Feed Cache Store
 
+public struct ShortFeedPageResult: Sendable {
+    let cards: [MediaCard]
+    let nextCursor: String
+    let hasMore: Bool
+    let error: ErrorDetail?
+
+    var exhausted: Bool { error == nil && !hasMore }
+}
+
 public struct CachedFeedState: Equatable {
     public var page: FeedPage?
     public var filter: [String: String]
@@ -490,7 +499,8 @@ public final class FeedCacheStore: ObservableObject {
     public func loadMore(
         mode: CoreMode,
         channelId: String,
-        client: any CoreClientProtocol
+        client: any CoreClientProtocol,
+        retryStalledCursor: Bool = false
     ) async {
         lastClient = client
         let key = feedKey(mode: mode, channelId: channelId)
@@ -551,8 +561,10 @@ public final class FeedCacheStore: ObservableObject {
             }
 
             let cursorAdvanced = !nextPage.nextCursor.isEmpty && nextPage.nextCursor != currentCursor
-            merged.nextCursor = cursorAdvanced ? nextPage.nextCursor : ""
-            merged.hasMore = nextPage.hasMore && cursorAdvanced
+            // 短视频流允许用户再次上滑重试，列表自动加载仍沿用防循环保护。
+            let retry = retryStalledCursor && nextPage.hasMore && !cursorAdvanced
+            merged.nextCursor = cursorAdvanced ? nextPage.nextCursor : (retry ? currentCursor : "")
+            merged.hasMore = nextPage.hasMore && (cursorAdvanced || retry)
             merged = clampPage(merged)
             if merged.filters.isEmpty {
                 merged.filters = nextPage.filters
@@ -680,19 +692,27 @@ public final class FeedCacheStore: ObservableObject {
         channelId: String,
         client: (any CoreClientProtocol)? = nil
     ) async -> [MediaCard] {
+        await loadShortFeedPage(mode: mode, channelId: channelId, client: client)?.cards ?? []
+    }
+
+    func loadShortFeedPage(
+        mode: CoreMode,
+        channelId: String,
+        client: (any CoreClientProtocol)? = nil
+    ) async -> ShortFeedPageResult? {
         let resolvedChannel = channelId.isEmpty ? (selectedChannel(for: mode)?.id ?? "") : channelId
-        guard !resolvedChannel.isEmpty else { return [] }
-        if let effectiveClient = client ?? lastClient {
-            await loadMore(mode: mode, channelId: resolvedChannel, client: effectiveClient)
+        let key = feedKey(mode: mode, channelId: resolvedChannel)
+        guard !resolvedChannel.isEmpty, let effectiveClient = client ?? lastClient,
+              let before = feeds[key], !before.isLoading, !before.isLoadingMore else { return nil }
+        let resetToken = resetTokens[key]
+        await loadMore(mode: mode, channelId: resolvedChannel, client: effectiveClient, retryStalledCursor: true)
+        guard !Task.isCancelled, resetTokens[key] == resetToken,
+              let state = feeds[key], let page = state.page else { return nil }
+        if let error = state.loadMoreError {
+            return ShortFeedPageResult(cards: [], nextCursor: page.nextCursor, hasMore: page.hasMore, error: error)
         }
-        let page = feeds[feedKey(mode: mode, channelId: resolvedChannel)]?.page
-        let rawItems: [MediaCard]
-        if let items = page?.items, !items.isEmpty {
-            rawItems = items
-        } else {
-            rawItems = page?.shelves.flatMap(\.items) ?? []
-        }
-        return Self.filterShortFeedCards(rawItems).filter { card in
+        let rawItems = page.items.isEmpty ? page.shelves.flatMap(\.items) : page.items
+        let cards = Self.filterShortFeedCards(rawItems).filter { card in
             if mode == .youtube {
                 return card.isVertical
             }
@@ -701,6 +721,7 @@ public final class FeedCacheStore: ObservableObject {
             }
             return card.totalEpisodes <= 1
         }
+        return ShortFeedPageResult(cards: cards, nextCursor: page.nextCursor, hasMore: page.hasMore, error: nil)
     }
 
     public func trimMemory(keepingActiveKey: String? = nil) {

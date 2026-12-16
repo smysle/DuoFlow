@@ -78,7 +78,11 @@ public final class AppStore: ObservableObject {
     @Published public var destination: AppDestination = .browse
     /// Monotonically incremented whenever `destination` is pushed, replaced, or handed off
     /// so SwiftUI player/detail/reader stages never reuse stale `@State` across transitions.
-    @Published public private(set) var destinationTransitionID: Int = 0
+    @Published public private(set) var destinationTransitionID: Int = 0 {
+        didSet { shortFeedPiPRequest = nil }
+    }
+    // 只供本次画中画返回时首播使用，不改变队列的分页资格。
+    private(set) var shortFeedPiPRequest: PlayRequest?
     @Published public var loginSheet: LoginSheetRequest? {
         didSet {
             if loginSheet != nil, activeDynamicPost != nil {
@@ -1040,6 +1044,15 @@ public final class AppStore: ObservableObject {
         )
     }
 
+    func pushRestoredShortFeed(_ restored: AppDestination, lastRequest: PlayRequest?) {
+        pushDestination(restored)
+        guard case .shortFeed(let cards, let index, _, _, _) = restored,
+              cards.indices.contains(index),
+              let lastRequest, lastRequest.source == cards[index].source, lastRequest.id == cards[index].id
+        else { return }
+        shortFeedPiPRequest = lastRequest
+    }
+
     private func restorePiPPlayerStage() {
         let saved = suspendedPiPDestination
         suspendedPiPDestination = nil
@@ -1070,7 +1083,7 @@ public final class AppStore: ObservableObject {
                     resumeSec: resumeSec,
                     paginationChannelId: paginationChannelId
                 )
-                pushDestination(restored)
+                pushRestoredShortFeed(restored, lastRequest: controller.lastRequest)
                 return
             case .audioPlayer(let savedCard, let savedReq, _):
                 let card = controller.currentCard ?? savedCard
@@ -1091,7 +1104,10 @@ public final class AppStore: ObservableObject {
             pushDestination(.audioPlayer(card: card, initialRequest: req, startAtSec: nil))
         } else if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo)
             && !(controller.session?.isLive ?? card.isLive) {
-            pushDestination(.shortFeed(cards: [card], startIndex: 0, initialRequest: req, startAtSec: resumeSec))
+            pushRestoredShortFeed(
+                .shortFeed(cards: [card], startIndex: 0, initialRequest: req, startAtSec: resumeSec),
+                lastRequest: req
+            )
         } else {
             pushDestination(.longPlayer(card: card, initialRequest: req, queue: [], startAtSec: resumeSec))
         }
@@ -1257,16 +1273,38 @@ public final class AppStore: ObservableObject {
         channelId: String,
         client: any CoreClientProtocol
     ) async -> [MediaCard] {
+        await loadShortFeedPage(mode: mode, channelId: channelId, client: client)?.cards ?? []
+    }
+
+    func loadShortFeedPage(
+        mode: CoreMode,
+        channelId: String,
+        client: (any CoreClientProtocol)? = nil
+    ) async -> ShortFeedPageResult? {
+        guard let client = client ?? self.client else { return nil }
         let startTransitionID = destinationTransitionID
-        let fetched = await feedCache.loadMoreForShortFeed(mode: mode, channelId: channelId, client: client)
-        guard !Task.isCancelled,
-              !fetched.isEmpty,
-              destinationTransitionID == startTransitionID,
-              case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId) = destination,
-              paginationChannelId == channelId
-        else {
-            return fetched
+        var cursors = Set<String>()
+        // 单次最多跨三页，重复或停滞时保留下一次上滑的重试机会。
+        while !Task.isCancelled {
+            let cursor = feedCache.feedState(mode: mode, channelId: channelId).page?.nextCursor ?? ""
+            cursors.insert(cursor)
+            guard let page = await feedCache.loadShortFeedPage(mode: mode, channelId: channelId, client: client),
+                  !Task.isCancelled, destinationTransitionID == startTransitionID,
+                  case .shortFeed(_, _, _, _, let channel) = destination, channel == channelId
+            else { return nil }
+            guard page.error == nil else { return page }
+            let appended = appendShortFeedCards(page.cards)
+            if appended || !page.hasMore
+                || page.nextCursor.isEmpty || cursors.contains(page.nextCursor) || cursors.count >= 3 {
+                return page
+            }
         }
+        return nil
+    }
+
+    private func appendShortFeedCards(_ fetched: [MediaCard]) -> Bool {
+        guard case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId) = destination
+        else { return false }
         var existingKeys = Set(cards.map { "\($0.source.id)::\($0.id)" })
         var merged = cards
         for card in fetched {
@@ -1278,16 +1316,15 @@ public final class AppStore: ObservableObject {
                 merged.append(card)
             }
         }
-        if merged.count != cards.count {
-            destination = .shortFeed(
-                cards: merged,
-                startIndex: startIndex,
-                initialRequest: initialRequest,
-                startAtSec: startAtSec,
-                paginationChannelId: paginationChannelId
-            )
-        }
-        return fetched
+        guard merged.count != cards.count else { return false }
+        destination = .shortFeed(
+            cards: merged,
+            startIndex: startIndex,
+            initialRequest: initialRequest,
+            startAtSec: startAtSec,
+            paginationChannelId: paginationChannelId
+        )
+        return true
     }
 
     public func refreshDouyinRecommendForShortFeed(channelId: String?) async -> [MediaCard]? {

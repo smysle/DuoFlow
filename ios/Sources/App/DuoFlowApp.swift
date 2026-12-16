@@ -611,9 +611,10 @@ private struct RootContentView: View {
             .transition(.opacity)
             .zIndex(20)
         case .shortFeed(let cards, let startIndex, let initialRequest, let startAtSec, let paginationChannelId):
-            let loadMoreCards: (@MainActor () async -> [MediaCard])? = {
+            let loadMoreCards: (@MainActor () async -> ShortFeedPageResult?)? = {
                 guard let channelId = paginationChannelId,
                       !channelId.isEmpty,
+                      let mode = cards.first?.source,
                       initialRequest == nil else {
                     return nil
                 }
@@ -623,14 +624,14 @@ private struct RootContentView: View {
                     return nil
                 }
                 return {
-                    guard let mode = cards.first?.source else { return [] }
-                    return await store.loadMoreForShortFeed(mode: mode, channelId: channelId)
+                    await store.loadShortFeedPage(mode: mode, channelId: channelId)
                 }
             }()
             ShortFeedStage(
                 cards: cards,
                 startIndex: startIndex,
                 initialRequest: initialRequest,
+                restoredRequest: store.shortFeedPiPRequest,
                 startAtSec: startAtSec,
                 controller: playbackController,
                 postureStore: store.postureStore,
