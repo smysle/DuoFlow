@@ -1276,8 +1276,8 @@ final class FanqieAudioPlayer: ObservableObject {
     }
 
     private func claimOfficialAudioSession() {
-        NarrationAudio.activate()
         NotificationCenter.default.post(name: .duoPlaybackWillStart, object: self)
+        PlaybackController.activateAuxiliaryAudio(mode: .spokenAudio)
     }
 
     private func resolvedToneTitle(toneId: Int64, fallback: String) -> String {
@@ -1356,10 +1356,4 @@ final class FanqieAudioPlayer: ObservableObject {
 
 enum NarrationAudio {
     static func clampedRate(_ value: Float) -> Float { min(2, max(0.5, value)) }
-
-    static func activate() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio)
-        try? session.setActive(true)
-    }
 }

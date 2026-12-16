@@ -47,7 +47,7 @@ final class NativeTTSPlayer: NSObject {
         isSpeaking = true
         isPaused = false
         NotificationCenter.default.post(name: .duoPlaybackWillStart, object: self)
-        NarrationAudio.activate()
+        PlaybackController.activateAuxiliaryAudio(mode: .spokenAudio)
         speakParagraph(min(max(0, index), max(0, paragraphs.count)))
     }
 
@@ -59,6 +59,7 @@ final class NativeTTSPlayer: NSObject {
     func resume() {
         guard isSpeaking, isPaused else { return }
         NotificationCenter.default.post(name: .duoPlaybackWillStart, object: self)
+        PlaybackController.activateAuxiliaryAudio(mode: .spokenAudio)
         isPaused = !synthesizer.continueSpeaking()
     }
 

@@ -1193,7 +1193,19 @@ public final class PlaybackController: ObservableObject {
 
     // MARK: - Transport & Controls
 
+    // 朗读与离线播放共用已有的串行音频队列，避免在主线程等待系统切换音频路由。
+    static func activateAuxiliaryAudio(mode: AVAudioSession.Mode) {
+        audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: mode)
+            try? session.setActive(true)
+        }
+    }
+
     func yieldToOtherPlayback() {
+        audioSessionTokenBox.advance()
+        lastAudioSessionMode = nil
+        hasActivatedAudioSession = false
         if isLoading && session == nil { stop(); return }
         guard isPlaying || player.timeControlStatus != .paused || shouldAutoPlayWhenReady else { return }
         shouldAutoPlayWhenReady = false

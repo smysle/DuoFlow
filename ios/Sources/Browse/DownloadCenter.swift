@@ -204,7 +204,7 @@ private struct OfflinePlayer: View {
             }
             .onAppear {
                 NotificationCenter.default.post(name: .duoPlaybackWillStart, object: player)
-                try? AVAudioSession.sharedInstance().setCategory(.playback)
+                PlaybackController.activateAuxiliaryAudio(mode: .moviePlayback)
                 player.replaceCurrentItem(with: AVPlayerItem(url: url))
                 player.play()
             }
