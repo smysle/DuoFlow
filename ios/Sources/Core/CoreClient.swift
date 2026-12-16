@@ -254,6 +254,24 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
         )
     }
 
+    public func downloads() async throws -> [DownloadItem] {
+        struct ListResponse: Decodable { let items: [DownloadItem] }
+        let response: ListResponse = try await requestJSON(method: "GET", segments: ["downloads"])
+        return response.items
+    }
+
+    public func enqueueDownload(_ request: DownloadRequest) async throws -> DownloadItem {
+        try await requestJSON(method: "POST", segments: ["downloads"], body: request)
+    }
+
+    public func updateDownload(jobId: String, action: DownloadAction) async throws {
+        if action == .delete {
+            try await requestVoid(method: "DELETE", segments: ["downloads", jobId])
+        } else {
+            try await requestVoid(method: "POST", segments: ["downloads", jobId, action.rawValue])
+        }
+    }
+
     public func submitComment(mode: CoreMode, submission: CommentSubmission) async throws -> Comment {
         try await requestJSON(method: "POST", segments: ["modes", mode.id, "comments"], body: submission)
     }

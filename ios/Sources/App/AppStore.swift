@@ -1632,6 +1632,7 @@ public final class AppStore: ObservableObject {
     private func handleCoreEvent(_ event: CoreEvent) async {
         switch event {
         case .downloadUpdated(_, let title, let status):
+            NotificationCenter.default.post(name: .downloadListChanged, object: nil)
             if status == "completed" { showToast("下载完成 · " + title) }
             if status == "failed" { showToast("下载失败 · " + title) }
         case .authUpdated(let mode, _, _):

@@ -296,7 +296,7 @@ public final class PlaybackController: ObservableObject {
 
     // MARK: - Private Internals
 
-    private let client: any CoreClientProtocol
+    let client: any CoreClientProtocol
     private let imageLoader: (any CoverImageLoaderProtocol)?
     private var lastAppliedSettings: CoreSettings?
     private var playGeneration: UInt64 = 0
@@ -1192,6 +1192,20 @@ public final class PlaybackController: ObservableObject {
     }
 
     // MARK: - Transport & Controls
+
+    func yieldToOtherPlayback() {
+        if isLoading && session == nil { stop(); return }
+        guard isPlaying || player.timeControlStatus != .paused || shouldAutoPlayWhenReady else { return }
+        shouldAutoPlayWhenReady = false
+        stallRecoveryTask?.cancel()
+        retryTask?.cancel()
+        retryTask = nil
+        player.pause()
+        audioPlayer?.pause()
+        isPlaying = false
+        isBuffering = false
+        if !endedFired { reportProgress(finished: false, flush: true) }
+    }
 
     public func togglePlayPause() {
         let wantsToPause = isPlaying

@@ -1899,6 +1899,7 @@ public struct ShortFeedStage: View {
 
     private func qualityAndSpeedContent(includeDouyinRecommendActions: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 18) {
+            PlayerDownloadButton(controller: controller)
             if !isLive {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("播放倍速")

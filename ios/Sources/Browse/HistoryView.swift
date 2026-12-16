@@ -19,6 +19,7 @@ public struct HistoryView: View {
     @State private var error: ErrorDetail?
     @State private var selectedSource: CoreMode?
     @State private var isManaging: Bool = false
+    @State private var showDownloads = false
     @State private var showClearAllConfirmation: Bool = false
     @State private var isClearingAll: Bool = false
     @State private var deletingKeys: Set<String> = []
@@ -119,6 +120,7 @@ public struct HistoryView: View {
             loadTask?.cancel()
             loadTask = nil
         }
+        .sheet(isPresented: $showDownloads) { DownloadCenter(client: client) }
         .alert("清空全部观看历史？", isPresented: $showClearAllConfirmation) {
             Button("清空全部", role: .destructive) {
                 Task { await clearAllHistory() }
@@ -146,6 +148,11 @@ public struct HistoryView: View {
 
             Spacer(minLength: 6)
 
+            Button { showDownloads = true } label: {
+                Image(systemName: "arrow.down.circle").font(.title3).frame(width: 36, height: 44)
+            }
+            .accessibilityLabel("离线下载")
+            .foregroundStyle(DuoTheme.accent)
             if !items.isEmpty {
                 Button("清空全部") {
                     showClearAllConfirmation = true

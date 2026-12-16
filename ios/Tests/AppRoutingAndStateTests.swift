@@ -236,6 +236,9 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         return FeedPage()
     }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
+    func downloads() async throws -> [DownloadItem] { [] }
+    func enqueueDownload(_ request: DownloadRequest) async throws -> DownloadItem { throw URLError(.unsupportedURL) }
+    func updateDownload(jobId: String, action: DownloadAction) async throws {}
     var submitHandler: ((CommentSubmission) throws -> Comment)?
     func submitComment(mode: CoreMode, submission: CommentSubmission) async throws -> Comment {
         try submitHandler?(submission) ?? Comment(id: "new", text: submission.text)

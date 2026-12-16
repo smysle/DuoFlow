@@ -656,6 +656,13 @@ public struct DetailView: View {
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
                     }
 
+                    if !isReservationOnly && !isBook {
+                        let ep = resumeEpisode ?? episodes.first
+                        let target = PlayRequest(source: displayCard.source, id: displayCard.id,
+                                                 routeId: activeRoute?.id ?? "", episodeIndex: ep?.index ?? 0,
+                                                 episodeId: ep?.id ?? "")
+                        OfflineButton(client: client, request: DownloadRequest(card: displayCard, request: target))
+                    }
                     if detail.canCollect {
                         let collectLabel: String = {
                             if isBook { return detail.collected ? "已在书架" : "加入书架" }

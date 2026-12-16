@@ -485,6 +485,7 @@ public struct AudioPlayerStage: View {
 
             Spacer()
 
+            if !isLiveAudio { PlayerDownloadButton(controller: controller, compact: true) }
             AirPlayRoutePickerButton(accent: accent)
                 .frame(width: 34, height: 34)
         }

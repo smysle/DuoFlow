@@ -111,6 +111,9 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage
     func detail(card: MediaCard) async throws -> Detail
     func comments(mode: CoreMode, id: String, cursor: String) async throws -> CommentPage
+    func downloads() async throws -> [DownloadItem]
+    func enqueueDownload(_ request: DownloadRequest) async throws -> DownloadItem
+    func updateDownload(jobId: String, action: DownloadAction) async throws
     func submitComment(mode: CoreMode, submission: CommentSubmission) async throws -> Comment
     func likeComment(mode: CoreMode, id: String, commentId: String, like: Bool) async throws -> Bool
     func emotePackages(mode: CoreMode) async throws -> [EmotePackage]

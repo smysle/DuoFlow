@@ -62,6 +62,9 @@ public struct DuoFlowApp: App {
             .onChange(of: scenePhase) { _, newPhase in
                 owner.store.handleScenePhase(newPhase)
             }
+            .onReceive(NotificationCenter.default.publisher(for: .duoPlaybackWillStart)) { _ in
+                owner.store.playbackController?.yieldToOtherPlayback()
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                 owner.store.handleMemoryWarning()
             }

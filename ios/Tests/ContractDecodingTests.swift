@@ -24,6 +24,43 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(settings.hiddenDouyinChannels, ["live", "picks"])
     }
 
+    func testDownloadsUseSelectedEpisodeAndOnlyCurrentEndpoint() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderAndReplyProtocol.self]
+        let endpoint = CoreEndpoint(apiBaseUrl: "http://127.0.0.1:8123", token: "test")
+        let client = CoreClient(endpoint: endpoint, session: URLSession(configuration: config))
+        let request = PlayRequest(source: .hongguo, id: "series")
+        let card = MediaCard(source: .hongguo, id: "series", title: "剧集")
+        let session = PlaySession(source: .hongguo, id: "series",
+                                  episodes: [Episode(index: 3, id: "ep4")], currentEpisodeIndex: 3)
+        let download = try XCTUnwrap(DownloadRequest(card: card, request: request, session: session))
+        XCTAssertEqual(download.episodeIndex, 3)
+        XCTAssertEqual(download.episodeId, "ep4")
+        XCTAssertNil(DownloadRequest(card: MediaCard(source: .live, id: "room", isLive: true), request: request))
+        let job = try await client.enqueueDownload(download)
+        XCTAssertNotNil(job.localURL(endpoint: endpoint))
+        XCTAssertNil(job.localURL(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:8124", token: "test")))
+        let list = try await client.downloads()
+        XCTAssertEqual(list.first?.phase, .completed)
+        for action in [DownloadAction.cancel, .retry, .delete] {
+            try await client.updateDownload(jobId: job.jobId, action: action)
+        }
+    }
+
+    func testCommunityEndpoints() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderAndReplyProtocol.self]
+        let client = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:8123", token: "test"),
+                                session: URLSession(configuration: config))
+        let packages = try await client.emotePackages(mode: .bili)
+        XCTAssertEqual(packages.first?.emotes?.first?.text, "[赞]")
+        let post = CommentSubmission(id: "BV1", text: "[赞]", replyId: nil, replyToReplyId: nil)
+        let result = try await client.submitComment(mode: .bili, submission: post)
+        XCTAssertEqual(result.text, "[赞]")
+        let liked = try await client.likeComment(mode: .bili, id: "BV1", commentId: result.id, like: true)
+        XCTAssertTrue(liked)
+    }
+
     func testReaderAndReplyRequestsUseTheSelectedSource() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ReaderAndReplyProtocol.self]
@@ -1169,7 +1206,20 @@ private final class ReaderAndReplyProtocol: URLProtocol, @unchecked Sendable {
         guard let url = request.url else { return }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let result: String
+        let job = #"{"jobId":"dl-1","source":"hongguo","title":"剧集","subtitle":"","author":"","status":"completed","fileUrl":"http://127.0.0.1:8123/api/v1/downloads/dl-1/file","error":"","bytesDone":8,"bytesTotal":8,"progress":1}"#
         switch (request.httpMethod, url.path) {
+        case ("GET", "/api/v1/downloads"):
+            result = #"{"items":[\#(job)]}"#
+        case ("POST", "/api/v1/downloads"), ("POST", "/api/v1/downloads/dl-1/cancel"), ("POST", "/api/v1/downloads/dl-1/retry"):
+            result = job
+        case ("DELETE", "/api/v1/downloads/dl-1"):
+            result = #"{"ok":true}"#
+        case ("GET", "/api/v1/modes/bili/emotes"):
+            result = #"{"packages":[{"title":"默认","emotes":[{"text":"[赞]"}]}]}"#
+        case ("POST", "/api/v1/modes/bili/comments"):
+            result = #"{"id":"comment","text":"[赞]"}"#
+        case ("POST", "/api/v1/modes/bili/comments/like"):
+            result = #"{"liked":true}"#
         case ("GET", "/api/v1/fanqie/chapter"), ("GET", "/api/v1/weread/chapter"):
             XCTAssertEqual(query, [URLQueryItem(name: "book", value: "bk"), URLQueryItem(name: "item", value: "123")])
             let mode = url.deletingLastPathComponent().lastPathComponent

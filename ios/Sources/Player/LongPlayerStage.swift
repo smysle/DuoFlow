@@ -1754,6 +1754,7 @@ public struct LongPlayerStage: View {
 
     private var moreActionsSheetContent: some View {
         VStack(alignment: .leading, spacing: 16) {
+            PlayerDownloadButton(controller: controller)
             VStack(alignment: .leading, spacing: 8) {
                 Text("互动操作")
                     .font(.subheadline.weight(.semibold))
