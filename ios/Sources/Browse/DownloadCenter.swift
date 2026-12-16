@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import SwiftUI
 
 struct OfflineButton: View {
@@ -93,14 +94,16 @@ struct DownloadCenter: View {
             }
             .refreshable { await refresh() }
             .task(id: phase) {
-                guard phase == .active else { return }
-                repeat {
+                // 首次显示时窗口可能还未激活，先读取本地任务，后台停掉轮询。
+                guard loading || phase == .active else { return }
+                await refresh()
+                while !Task.isCancelled && phase == .active && jobs.contains(where: { $0.phase == .active }) {
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
                     await refresh()
-                    guard jobs.contains(where: { $0.phase == .active }) else { return }
-                    try? await Task.sleep(for: .seconds(1))
-                } while !Task.isCancelled
+                }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .downloadListChanged)) { _ in
+            .onReceive(NotificationCenter.default.publisher(for: .downloadListChanged)
+                .throttle(for: .milliseconds(500), scheduler: RunLoop.main, latest: true)) { _ in
                 guard phase == .active else { return }
                 Task { await refresh() }
             }

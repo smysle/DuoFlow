@@ -1417,8 +1417,8 @@ public final class PlaybackController: ObservableObject {
         await play(card: card, request: req, settings: currentSettings, startAtSec: startSec)
     }
 
-    public func selectEpisode(_ index: Int) async {
-        guard var req = lastRequest, let card = currentCard else { return }
+    func episodeRequest(_ index: Int) -> PlayRequest? {
+        guard var req = lastRequest, let card = currentCard else { return nil }
         let episodes = (session?.episodes.isEmpty == false ? session?.episodes : nil) ?? backgroundEpisodeQueue
         let matched = episodes.first(where: { $0.index == index })
             ?? (episodes.indices.contains(index) ? episodes[index] : nil)
@@ -1433,6 +1433,11 @@ public final class PlaybackController: ObservableObject {
         } else {
             req.extra = card.extra
         }
+        return req
+    }
+
+    public func selectEpisode(_ index: Int) async {
+        guard let req = episodeRequest(index), let card = currentCard else { return }
         await play(card: card, request: req, settings: currentSettings, startAtSec: 0)
     }
 

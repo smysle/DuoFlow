@@ -1807,7 +1807,8 @@ public struct ShortFeedStage: View {
                                 episodes: episodes,
                                 currentEpisodeIndex: controller.session?.currentEpisodeIndex,
                                 accent: accent,
-                                minimumItemWidth: 82
+                                minimumItemWidth: 82,
+                                numbered: controller.session?.source == .hongguo
                             ) { index in
                                 Task { await controller.selectEpisode(index) }
                                 activeSheet = nil
@@ -2745,6 +2746,11 @@ public struct ShortFeedStage: View {
     private func prepareNextCard() {
         guard controller.hasRenderedFirstFrame, controller.currentCard?.uniqueKey == currentCard?.uniqueKey,
               UIApplication.shared.applicationState == .active else { return }
+        if isEpisodeStepping, let episodes = controller.session?.episodes, let pos = currentEpisodePosition {
+            guard episodes.indices.contains(pos + 1) else { controller.discardPrepared(); return }
+            controller.prepareNext(controller.episodeRequest(episodes[pos + 1].index))
+            return
+        }
         let next = currentIndex + 1
         guard feedCards.indices.contains(next), !feedCards[next].isLive else {
             controller.discardPrepared()

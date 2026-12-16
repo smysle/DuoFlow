@@ -1539,7 +1539,8 @@ public struct LongPlayerStage: View {
                         episodes: episodes,
                         currentEpisodeIndex: controller.session?.currentEpisodeIndex,
                         accent: accent,
-                        minimumItemWidth: 84
+                        minimumItemWidth: 84,
+                        numbered: controller.session?.source == .hongguo
                     ) { index in
                         Task { await controller.selectEpisode(index) }
                         activeSheet = nil

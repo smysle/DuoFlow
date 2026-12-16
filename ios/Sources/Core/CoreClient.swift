@@ -279,10 +279,13 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     }
 
     public func updateDownload(jobId: String, action: DownloadAction) async throws {
-        if action == .delete {
+        switch action {
+        case .delete:
             try await requestVoid(method: "DELETE", segments: ["downloads", jobId])
-        } else {
-            try await requestVoid(method: "POST", segments: ["downloads", jobId, action.rawValue])
+        case .cancel:
+            try await requestVoid(method: "POST", segments: ["downloads", jobId, "cancel"])
+        case .retry:
+            try await requestVoid(method: "POST", segments: ["downloads", jobId, "retry"])
         }
     }
 

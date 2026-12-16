@@ -236,7 +236,8 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
         return FeedPage()
     }
     func detail(card: MediaCard) async throws -> Detail { Detail() }
-    func downloads() async throws -> [DownloadItem] { [] }
+    var downloadFixtures: [DownloadItem] = []
+    func downloads() async throws -> [DownloadItem] { downloadFixtures }
     func enqueueDownload(_ request: DownloadRequest) async throws -> DownloadItem { throw URLError(.unsupportedURL) }
     func updateDownload(jobId: String, action: DownloadAction) async throws {}
     var submitHandler: ((CommentSubmission) throws -> Comment)?
@@ -3803,6 +3804,67 @@ final class AppRoutingAndStateTests: XCTestCase {
         }
         XCTAssertTrue(client.closedSessionIds.contains("s-c"))
         XCTAssertFalse(client.closedSessionIds.contains("s-b"))
+    }
+
+    // 只渲染本次测试创建的 SwiftUI 视图，保留应用内面板截图供离线验收。
+    @MainActor
+    private func capturePanel<V: View>(_ panel: V, title: String, height: CGFloat = 540) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: panel.preferredColorScheme(.dark))
+        window.rootViewController = host
+        window.overrideUserInterfaceStyle = .dark
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let size = CGSize(width: 390, height: height)
+        let content = host.view!
+        content.frame = CGRect(origin: .zero, size: size)
+        try await Task.sleep(for: .milliseconds(260))
+        content.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: content.bounds).image { _ in
+            XCTAssertTrue(content.drawHierarchy(in: content.bounds, afterScreenUpdates: true))
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = title
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
+    func testOfflinePlayerPanels() async throws {
+        let client = StubCoreClient(session: PlaySession(source: .bili, id: "BV1"))
+        let loader = CoverImageLoader(client: client)
+        let controller = PlaybackController(client: client, imageLoader: loader)
+        let episodes = (0..<111).map { Episode(index: $0, id: "ep-\($0)", title: "第 \($0 + 1) 集") }
+        let grid = PlayerEpisodeGrid(episodes: episodes, currentEpisodeIndex: 41, accent: DuoTheme.accent, numbered: true) { _ in }
+        try await capturePanel(ScrollView { grid.padding() }.background(DuoTheme.surface), title: "分组选集")
+        client.commentsHandler = { mode, _, _ in
+            var main = Comment(id: "root", author: "小帆", text: "第三分钟那段镜头是怎么拍的？", timeText: "昨天", likeCount: 42, replyCount: 1)
+            main.replies = [Comment(id: "reply", author: "岛屿", text: "片尾有拍摄花絮。")]
+            var page = CommentPage(items: [main, Comment(id: "c2", author: "松林", text: "这一段配乐也很好听。", likeCount: 8)])
+            page.total = 2
+            page.canPost = mode == .bili
+            return page
+        }
+        for source in [CoreMode.bili, .hongguo] {
+            controller.session = PlaySession(sessionId: source.id, source: source, id: "book",
+                                             episodes: episodes, currentEpisodeIndex: 41)
+            if source == .hongguo { await controller.switchDiscussion(episode: true) }
+            else { await controller.loadComments(reset: true) }
+            let root = try XCTUnwrap(controller.comments.first)
+            await controller.toggleReplies(for: root)
+            if source == .bili { controller.replyRecipient = .init(parent: root.id, child: nil, name: root.author) }
+            try await capturePanel(PlayerCommentsPanel(controller: controller, imageLoader: loader, source: source)
+                .padding(.vertical).background(DuoTheme.surface), title: source.fallbackLabel + "评论")
+        }
+        client.downloadFixtures = try JSONDecoder().decode([DownloadItem].self, from: Data("""
+        [
+        {"jobId":"a","source":"hongguo","title":"海边小镇","subtitle":"第 42 集","author":"","status":"downloading","fileUrl":"","error":"","bytesDone":3500000,"bytesTotal":10000000,"progress":0.35},
+        {"jobId":"b","source":"bili","title":"南方的夏天","subtitle":"","author":"小帆","status":"completed","fileUrl":"","error":"","bytesDone":14000000,"bytesTotal":14000000,"progress":1},
+        {"jobId":"c","source":"ximalaya","title":"漫步城市","subtitle":"第 3 期","author":"","status":"failed","fileUrl":"","error":"网络连接已中断","bytesDone":0,"bytesTotal":0,"progress":0}
+        ]
+        """.utf8))
+        try await capturePanel(DownloadCenter(client: client), title: "离线下载", height: 680)
     }
 
     @MainActor

@@ -1045,6 +1045,7 @@ internal struct PlayerEpisodeGrid: View {
     let currentEpisodeIndex: Int?
     let accent: Color
     var minimumItemWidth: CGFloat = 84
+    var numbered = false
     let onSelect: (Int) -> Void
 
     @State private var groupStart: Int?
@@ -1082,22 +1083,26 @@ internal struct PlayerEpisodeGrid: View {
 
     private func grid(_ visible: [Episode]) -> some View {
         let entries = Self.makeEntries(from: visible)
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)], spacing: 8) {
+        let columns = numbered
+            ? Array(repeating: GridItem(.flexible(minimum: 32), spacing: 7), count: 5)
+            : [GridItem(.adaptive(minimum: minimumItemWidth), spacing: 8)]
+        return LazyVGrid(columns: columns, spacing: 8) {
             ForEach(entries) { entry in
                 let ep = entry.episode
                 let isCurrent = ep.index == currentEpisodeIndex
                 Button {
                     onSelect(ep.index)
                 } label: {
-                    Text(ep.title.isEmpty ? "第 \(ep.index + 1) 集" : ep.title)
-                        .font(.caption.weight(isCurrent ? .semibold : .medium))
+                    Text(numbered ? (isCurrent ? "▶ " : "") + String(ep.index + 1)
+                         : (ep.title.isEmpty ? "第 \(ep.index + 1) 集" : ep.title))
+                        .font((numbered ? Font.subheadline : .caption).weight(isCurrent ? .semibold : .medium))
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, numbered ? 2 : 10)
+                        .frame(maxWidth: .infinity, minHeight: numbered ? 44 : 34)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isCurrent ? accent.opacity(0.24) : DuoTheme.surfaceElevated)
+                                .fill(isCurrent ? accent.opacity(numbered ? 1 : 0.24) : DuoTheme.surfaceElevated)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .stroke(isCurrent ? accent.opacity(0.65) : DuoTheme.stroke, lineWidth: 1)
@@ -1106,6 +1111,8 @@ internal struct PlayerEpisodeGrid: View {
                         .foregroundStyle(isCurrent ? DuoTheme.textPrimary : DuoTheme.textSecondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(ep.title.isEmpty ? "第 \(ep.index + 1) 集" : ep.title)
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
             }
         }
     }
