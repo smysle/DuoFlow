@@ -117,11 +117,7 @@ struct DownloadCenter: View {
                 Button("取消", role: .cancel) {}
             }
             .fullScreenCover(item: $playing) { job in
-                if let url = job.localURL(endpoint: client.endpoint) {
-                    OfflinePlayer(url: url)
-                } else {
-                    Button("地址已更新，返回下载列表") { playing = nil; Task { await refresh() } }
-                }
+                OfflinePlayer(client: client, jobID: job.jobId)
             }
         }
         .preferredColorScheme(.dark)
@@ -189,25 +185,146 @@ extension Notification.Name {
     static let duoPlaybackWillStart = Notification.Name("DuoFlow.playbackWillStart")
 }
 
+struct DownloadRecovery {
+    var position: CMTime = .zero
+    var wantsPlayback = true
+
+    mutating func remember(time: CMTime, status: AVPlayer.TimeControlStatus? = nil) {
+        // 失效播放项可能已归零，只有主动记录播放状态时才接受从头播放。
+        if time.isNumeric && (time > .zero || (time == .zero && status != nil)) { position = time }
+        if let status { wantsPlayback = status != .paused }
+    }
+
+    // 场景激活早于内核恢复完成，重试时必须重新读取任务和端点，不能拼接旧地址。
+    @MainActor
+    static func playbackURL(
+        jobID: String, endpoint: () -> CoreEndpoint,
+        retryDelays: [Duration] = [.milliseconds(200), .milliseconds(500), .seconds(1), .seconds(2)],
+        downloads: @MainActor () async throws -> [DownloadItem]
+    ) async throws -> URL {
+        for delay in [.zero] + retryDelays {
+            if delay > .zero { try await Task.sleep(for: delay) }
+            try Task.checkCancellation()
+            let current = endpoint()
+            let jobs = try? await downloads()
+            try Task.checkCancellation()
+            if current == endpoint(), let job = jobs?.first(where: { $0.jobId == jobID }),
+               let url = job.localURL(endpoint: current) { return url }
+        }
+        throw CoreClientError.invalidResponse
+    }
+}
+
 private struct OfflinePlayer: View {
-    let url: URL
+    private enum Stage { case loading, ready, failed }
+
+    let client: any CoreClientProtocol
+    let jobID: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @State private var player = AVPlayer()
+    @State private var recovery = DownloadRecovery()
+    @State private var stage = Stage.loading
+    @State private var attempt = 0
 
     var body: some View {
         VideoPlayer(player: player)
+            .disabled(stage != .ready)
             .background(.black)
+            .overlay {
+                if stage == .failed {
+                    Button("离线播放失败，点此重试") { attempt += 1 }
+                        .buttonStyle(.borderedProminent)
+                } else if stage == .loading { ProgressView().tint(.white) }
+            }
             .overlay(alignment: .topLeading) {
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").padding(13).background(.ultraThinMaterial, in: Circle())
                 }.foregroundStyle(.white).padding().accessibilityLabel("关闭播放")
             }
-            .onAppear {
-                NotificationCenter.default.post(name: .duoPlaybackWillStart, object: player)
-                PlaybackController.activateAuxiliaryAudio(mode: .moviePlayback)
-                player.replaceCurrentItem(with: AVPlayerItem(url: url))
-                player.play()
+            .task(id: phase == .active ? attempt : nil) {
+                guard phase == .active else { return }
+                await restore()
             }
-            .onDisappear { player.pause(); player.replaceCurrentItem(with: nil) }
+            .onChange(of: phase) { previous, next in
+                // 先记录意图，避免系统进入后台时的自动暂停覆盖用户选择。
+                guard next != .active else { return }
+                if stage == .ready {
+                    recovery.remember(time: player.currentTime(),
+                                      status: previous == .active ? player.timeControlStatus : nil)
+                }
+                if next == .background || stage == .loading { detach() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .duoPlaybackWillStart)) { note in
+                guard (note.object as? AVPlayer) !== player else { return }
+                recovery.wantsPlayback = false
+                player.pause()
+            }
+            .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { _ in
+                guard phase == .active, stage == .ready, player.currentItem?.status == .readyToPlay else { return }
+                let playing = player.timeControlStatus != .paused
+                guard playing != recovery.wantsPlayback else { return }
+                recovery.wantsPlayback = playing
+                if playing { claimAudio() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)
+                .receive(on: DispatchQueue.main)) { note in
+                guard let item = note.object as? AVPlayerItem, item === player.currentItem else { return }
+                fail()
+            }
+            .onDisappear { detach() }
+    }
+
+    private func restore() async {
+        do {
+            let item: AVPlayerItem
+            if stage == .ready, let current = player.currentItem {
+                // 控制中心等短暂失焦不会挂起内核，继续观察原播放项。
+                item = current
+            } else {
+                stage = .loading
+                let url = try await DownloadRecovery.playbackURL(
+                    jobID: jobID, endpoint: { client.endpoint }, downloads: { try await client.downloads() }
+                )
+                try Task.checkCancellation()
+                if player.status == .failed { player = AVPlayer() }
+                item = AVPlayerItem(url: url)
+                player.replaceCurrentItem(with: item)
+            }
+            for await status in item.publisher(for: \.status).filter({ $0 != .unknown }).values {
+                guard !Task.isCancelled, item === player.currentItem else { return }
+                if status == .failed { fail(); return }
+                guard status == .readyToPlay, stage == .loading else { continue }
+                if recovery.position > .zero {
+                    let finished = await player.seek(to: recovery.position, toleranceBefore: .zero, toleranceAfter: .zero)
+                    guard !Task.isCancelled, item === player.currentItem else { return }
+                    guard finished, item.status != .failed else { fail(); return }
+                }
+                stage = .ready
+                if recovery.wantsPlayback {
+                    claimAudio()
+                    player.play()
+                }
+            }
+        } catch {
+            if !Task.isCancelled { fail() }
+        }
+    }
+
+    private func claimAudio() {
+        NotificationCenter.default.post(name: .duoPlaybackWillStart, object: player)
+        PlaybackController.activateAuxiliaryAudio(mode: .moviePlayback)
+    }
+
+    private func fail() {
+        if stage == .ready { recovery.remember(time: player.currentTime()) }
+        detach()
+        stage = .failed
+    }
+
+    private func detach() {
+        stage = .loading
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 }

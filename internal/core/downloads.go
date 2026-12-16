@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -414,19 +415,53 @@ func (r *dlRun) get(u string, off, n int64) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+	if n > 0 {
+		if err := checkHLSRange(resp, off, n); err != nil {
+			resp.Body.Close()
+			return nil, ErrUpstream(err)
+		}
+	} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		resp.Body.Close()
 		return nil, ErrUpstream(fmt.Errorf("下载失败：HTTP %d", resp.StatusCode))
 	}
 	return resp, nil
 }
 
-// copy writes body to w, counting bytes; share turns the count into the
-// progress to report.
-func (r *dlRun) copy(w io.Writer, body io.Reader, total int64, share func(done int64) float64) error {
+// 同一资源可能对应多个分段，不能把整个资源当作其中一段写入。
+func checkHLSRange(resp *http.Response, off, n int64) error {
+	if resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("分段下载需要 HTTP 206，实际为 HTTP %d", resp.StatusCode)
+	}
+	cr := strings.Join(resp.Header.Values("Content-Range"), ",")
+	unit, value, _ := strings.Cut(cr, " ")
+	span, size, _ := strings.Cut(value, "/")
+	first, last, _ := strings.Cut(span, "-")
+	start, startErr := strconv.ParseUint(first, 10, 63)
+	end, endErr := strconv.ParseUint(last, 10, 63)
+	total, totalErr := strconv.ParseUint(size, 10, 64)
+	validSize := size == "*" || (totalErr == nil && total > end)
+	if !strings.EqualFold(unit, "bytes") || !validSize || startErr != nil || endErr != nil ||
+		int64(start) != off || int64(end) != off+n-1 {
+		return fmt.Errorf("分段 Content-Range 无效，期望 bytes %d-%d，实际为 %q", off, off+n-1, cr)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != n {
+		return fmt.Errorf("分段长度不符，期望 %d 字节，声明 %d 字节", n, resp.ContentLength)
+	}
+	return nil
+}
+
+// copy 累计下载进度。指定范围时，即使没有 Content-Length 也要核对实际长度。
+func (r *dlRun) copy(w io.Writer, body io.Reader, total, rangeLen int64, share func(done int64) float64) error {
 	buf := make([]byte, 64<<10)
+	start := r.bytes
 	for {
 		n, err := body.Read(buf)
+		if rangeLen > 0 {
+			got := r.bytes - start + int64(n)
+			if got > rangeLen || (got < rangeLen && (err == io.EOF || err == io.ErrUnexpectedEOF)) {
+				return ErrUpstream(fmt.Errorf("分段长度不符，期望 %d 字节，已收到 %d 字节", rangeLen, got))
+			}
+		}
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr
@@ -454,7 +489,7 @@ func (r *dlRun) progressive(resp *http.Response, ct string) (dlResult, error) {
 		return dlResult{}, err
 	}
 	total := max(resp.ContentLength, 0)
-	err = r.copy(f, resp.Body, total, func(done int64) float64 {
+	err = r.copy(f, resp.Body, total, 0, func(done int64) float64 {
 		if total <= 0 {
 			return 0
 		}
@@ -614,7 +649,7 @@ func (r *dlRun) fetchAll(files []hlsFile, open func(hlsFile) (io.Writer, func() 
 		}
 		w, closeFn, err := open(f)
 		if err == nil {
-			err = r.copy(w, resp.Body, 0, func(int64) float64 { return float64(i) / float64(len(files)) })
+			err = r.copy(w, resp.Body, 0, f.n, func(int64) float64 { return float64(i) / float64(len(files)) })
 			if cerr := closeFn(); err == nil {
 				err = cerr
 			}
@@ -650,6 +685,9 @@ func parseMediaPlaylist(base *url.URL, text, prefix string) (mediaPlaylist, erro
 			ref.off, ref.n = rng.off, rng.n
 			if ref.off < 0 {
 				ref.off = ends[ref.url]
+			}
+			if ref.n <= 0 || ref.off > math.MaxInt64-ref.n {
+				return "", ErrUpstream(errors.New("播放列表的 BYTERANGE 无效"))
 			}
 			ends[ref.url] = ref.off + ref.n
 		}
@@ -717,9 +755,17 @@ func parseMediaPlaylist(base *url.URL, text, prefix string) (mediaPlaylist, erro
 func parseByteRange(s string) hlsRef {
 	n, o, ok := strings.Cut(strings.Trim(s, `"`), "@")
 	r := hlsRef{off: -1}
-	r.n, _ = strconv.ParseInt(n, 10, 64)
+	length, err := strconv.ParseUint(n, 10, 63)
+	if err != nil {
+		return hlsRef{}
+	}
+	r.n = int64(length)
 	if ok {
-		r.off, _ = strconv.ParseInt(o, 10, 64)
+		offset, err := strconv.ParseUint(o, 10, 63)
+		if err != nil {
+			return hlsRef{}
+		}
+		r.off = int64(offset)
 	}
 	return r
 }

@@ -140,6 +140,99 @@ func TestDownloadFMP4PlaylistBecomesOneFile(t *testing.T) {
 	}
 }
 
+func TestDownloadHLSByteRange(t *testing.T) {
+	const playlist = `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4,
+#EXT-X-BYTERANGE:4@0
+shared.m4s
+#EXTINF:4,
+#EXT-X-BYTERANGE:4
+shared.m4s
+#EXT-X-ENDLIST
+`
+	for _, tc := range []struct {
+		name                        string
+		status                      int
+		contentRange, body, wantErr string
+	}{
+		{"共享资源连续两段", 206, "bytes 4-7/8", "BBBB", ""},
+		{"资源总长未知", 206, "bytes 4-7/*", "BBBB", ""},
+		{"忽略范围", 200, "", "AAAABBBB", "HTTP 200"},
+		{"缺少范围", 206, "", "BBBB", "Content-Range"},
+		{"重复首段", 206, "bytes 0-3/8", "AAAA", "Content-Range"},
+		{"终点错误", 206, "bytes 4-6/8", "BBBB", "Content-Range"},
+		{"总长不足", 206, "bytes 4-7/7", "BBBB", "Content-Range"},
+		{"响应过短", 206, "bytes 4-7/8", "BBB", "长度"},
+		{"响应过长", 206, "bytes 4-7/8", "BBBBB", "长度"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/index.m3u8":
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+					fmt.Fprint(w, playlist)
+				case "/init.mp4":
+					if rg := r.Header.Get("Range"); rg != "" {
+						t.Errorf("完整初始化文件不应指定 Range，收到 %q", rg)
+					}
+					fmt.Fprint(w, "INIT")
+				case "/shared.m4s":
+					if tc.status == http.StatusOK {
+						fmt.Fprint(w, tc.body)
+						return
+					}
+					switch r.Header.Get("Range") {
+					case "bytes=0-3":
+						w.Header().Set("Content-Range", "bytes 0-3/8")
+						w.WriteHeader(http.StatusPartialContent)
+						fmt.Fprint(w, "AAAA")
+					case "bytes=4-7":
+						if tc.contentRange != "" {
+							w.Header().Set("Content-Range", tc.contentRange)
+						}
+						w.WriteHeader(tc.status)
+						w.(http.Flusher).Flush() // 不发送 Content-Length，必须核对实际字节数。
+						fmt.Fprint(w, tc.body)
+					default:
+						t.Errorf("请求范围错误：%q", r.Header.Get("Range"))
+						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(cdn.Close)
+			c, _ := startStreamCore(t, t.TempDir(), cdn.URL+"/index.m3u8")
+			it := waitOffline(t, c, addDownload(t, c).JobID)
+			if tc.wantErr != "" {
+				if it.Status != DownloadFailed || !strings.Contains(it.Error, tc.wantErr) || it.FileURL != "" || it.FilePath != "" {
+					t.Fatalf("应下载失败且不发布文件，实际为 %+v", it)
+				}
+				return
+			}
+			if it.Status != DownloadCompleted || it.BytesDone != 12 {
+				t.Fatalf("下载结果异常：%+v", it)
+			}
+			if got := httpGet(t, it.FileURL); got != "INITAAAABBBB" {
+				t.Fatalf("合并内容错误：%q", got)
+			}
+		})
+	}
+}
+
+func TestDownloadInvalidHLSByteRange(t *testing.T) {
+	base, _ := url.Parse("https://example.com/index.m3u8")
+	for _, br := range []string{"0", "bad", "4@-1", "4@bad", "4@9223372036854775806"} {
+		text := "#EXTM3U\n#EXT-X-BYTERANGE:" + br + "\nshared.ts\n#EXT-X-ENDLIST\n"
+		if _, err := parseMediaPlaylist(base, text, "s"); err == nil {
+			t.Errorf("应拒绝无效范围 %q", br)
+		}
+	}
+}
+
 func TestDownloadMasterPlaylistMirrorsBestVariantAndAudio(t *testing.T) {
 	cdn := hlsCDN(t)
 	c, _ := startStreamCore(t, t.TempDir(), cdn.URL+"/ts/master.m3u8")
