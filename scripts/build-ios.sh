@@ -79,14 +79,51 @@ fi
 if [[ "$PACKAGE_IPA" -eq 1 ]]; then
 	APP_PATH="$DERIVED/Build/Products/Release-iphoneos/DuoFlow.app"
 	IPA_PATH="$ROOT/build.noindex/DuoFlow-unsigned.ipa"
-	STAGE_DIR="$ROOT/build.noindex/ipa-stage"
-	rm -rf "$STAGE_DIR" "$IPA_PATH"
-	mkdir -p "$STAGE_DIR/Payload"
-	cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
-	xattr -cr "$STAGE_DIR/Payload" 2>/dev/null || true
-	(cd "$STAGE_DIR" && zip -qryX "$IPA_PATH" Payload)
-	xattr -c "$IPA_PATH" 2>/dev/null || true
-	rm -rf "$STAGE_DIR"
-	echo "==> Packaged $IPA_PATH"
-	ls -lh "$IPA_PATH"
+	# 每次构建独立归档。核对包内主程序和版本后，再更新兼容旧流程的固定路径。
+	python3 - "$ROOT" "$APP_PATH" "$IPA_PATH" <<'PYIPA'
+import datetime
+import hashlib
+import pathlib
+import plistlib
+import re
+import shutil
+import sys
+import zipfile
+
+root, app, latest = map(pathlib.Path, sys.argv[1:])
+project = (root / "ios/project.yml").read_text()
+
+def setting(name):
+    match = re.search(r'^\s*' + name + r':\s*"([0-9.]+)"', project, re.M)
+    if not match:
+        raise SystemExit("无法读取版本配置 " + name)
+    return match.group(1)
+
+version = setting("MARKETING_VERSION")
+build = setting("CURRENT_PROJECT_VERSION")
+stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+folder = root / "outputs" / f"DuoFlow-{version}-{stamp}"
+folder.mkdir(parents=True, exist_ok=False)
+ipa = folder / f"DuoFlow-{version}-{build}-iOS-unsigned-{stamp}.ipa"
+prefix = "Payload/DuoFlow.app/"
+with zipfile.ZipFile(ipa, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+    for file in sorted(app.rglob("*")):
+        if file.is_file():
+            archive.write(file, prefix + file.relative_to(app).as_posix())
+
+with zipfile.ZipFile(ipa) as archive:
+    info = plistlib.loads(archive.read(prefix + "Info.plist"))
+    expected = {"CFBundleIdentifier": "com.smysle.duoflow.ios",
+                "CFBundleShortVersionString": version, "CFBundleVersion": build}
+    for key, value in expected.items():
+        if info.get(key) != value:
+            raise SystemExit(f"IPA 的 {key} 与预期不符，请检查构建配置")
+    binary = archive.getinfo(prefix + info["CFBundleExecutable"])
+    if not binary.file_size or not (binary.external_attr >> 16) & 0o111 or archive.testzip():
+        raise SystemExit("IPA 主程序不可执行或压缩包损坏")
+digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
+(folder / "SHA256SUMS").write_text(f"{digest}  {ipa.name}\n")
+shutil.copyfile(ipa, latest)
+print(f"已核验并归档 {ipa}\nSHA-256 {digest}")
+PYIPA
 fi

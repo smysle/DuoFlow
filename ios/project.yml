@@ -10,8 +10,8 @@ settings:
     SWIFT_VERSION: "5.9"
     SWIFT_STRICT_CONCURRENCY: targeted
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
-    MARKETING_VERSION: "0.3.12"
-    CURRENT_PROJECT_VERSION: "312"
+    MARKETING_VERSION: "0.3.13"
+    CURRENT_PROJECT_VERSION: "313"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -23,6 +23,10 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
+      - path: ../LICENSE
+        buildPhase: resources
+      - path: ../NOTICE
+        buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
