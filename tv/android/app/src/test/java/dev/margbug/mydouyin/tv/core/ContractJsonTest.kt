@@ -624,6 +624,7 @@ class ContractJsonTest {
 
     @Test
     fun dynamicRuntimePluginModeDeserializesAndRoundTripsAcrossWireModels() {
+        val builtins = Mode.entries.toList()
         val modesPayload = CoreJson.decodeFromString(
             ModesResponse.serializer(),
             """{"modes":[{"id":"tvbox","name":"MyTV","label":"影视","group":"vod_drama","accentColor":"#0EA5E9","ready":true},{"id":"novavod","name":"NovaVOD","label":"新影视","group":"vod_drama","accentColor":"#8B5CF6","ready":true,"signedIn":false,"capabilities":["home","detail","search","cookie_auth"],"iconUrl":"/api/v1/modes/novavod/icon","isPlugin":true}]}""",
@@ -640,8 +641,9 @@ class ContractJsonTest {
         assertTrue(novaInfo.isPlugin)
         assertEquals("/api/v1/modes/novavod/icon", novaInfo.iconUrl)
         assertEquals(listOf("home", "detail", "search", "cookie_auth"), novaInfo.capabilities)
-        // Mode.entries stays fixed at the 11 canonical built-ins.
-        assertEquals(11, Mode.entries.size)
+        // 动态解析插件不能修改内置模式列表。
+        assertEquals(builtins, Mode.entries)
+        assertFalse(nova in Mode.entries)
 
         assertEquals(
             CoreEvent.RemoteOpen(nova, "nv_1001"),

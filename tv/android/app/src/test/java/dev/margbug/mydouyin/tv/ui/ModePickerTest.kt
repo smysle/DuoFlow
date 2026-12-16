@@ -11,13 +11,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Mode picker groups all 11 modes into Scheme B's 6 cards with remembered sub-modes and symmetrical rows. */
+/** 检查分组覆盖、上次所选模式和卡片布局。 */
 class ModePickerTest {
     @Test
-    fun schemeBSixGroupsCoverAllElevenModesWithoutDuplicatesOrOmissions() {
+    fun schemeBSixGroupsCoverAllModesWithoutDuplicatesOrOmissions() {
         val groups = ModeGroup.entries
         assertEquals(6, groups.size)
-        assertEquals(11, Mode.entries.size)
+        assertEquals(12, Mode.entries.size)
         assertEquals(
             listOf(
                 ModeGroup.SHORT_VIDEO,
@@ -52,7 +52,8 @@ class ModePickerTest {
         assertEquals(listOf(Mode.RENREN, Mode.DONGPIAN), ModeGroup.VOD_DRAMA.siblingsOf(Mode.TVBOX))
         assertEquals(listOf(Mode.RENREN, Mode.TVBOX), ModeGroup.VOD_DRAMA.siblingsOf(Mode.DONGPIAN))
         assertEquals(Mode.XIMALAYA, ModeGroup.READ_LISTEN.siblingOf(Mode.FANQIE))
-        assertEquals(Mode.FANQIE, ModeGroup.READ_LISTEN.siblingOf(Mode.XIMALAYA))
+        assertEquals(Mode.WEREAD, ModeGroup.READ_LISTEN.siblingOf(Mode.XIMALAYA))
+        assertEquals(Mode.FANQIE, ModeGroup.READ_LISTEN.siblingOf(Mode.WEREAD))
 
         assertFalse(ModeGroup.HONGGUO.isMulti)
         assertNull(ModeGroup.HONGGUO.siblingOf(Mode.HONGGUO))
@@ -158,7 +159,7 @@ class ModePickerTest {
 
     @Test
     fun hidingModesFiltersGroupsCollapsesMultiGroupsAndSkipsHiddenRememberedModes() {
-        val hidden = setOf(Mode.DOUYIN, Mode.FANQIE, Mode.XIMALAYA, Mode.LIVE, Mode.TVBOX)
+        val hidden = setOf(Mode.DOUYIN, Mode.FANQIE, Mode.XIMALAYA, Mode.WEREAD, Mode.LIVE, Mode.TVBOX)
 
         // Fully hidden groups disappear; partially hidden multi-mode groups stay visible with remaining siblings.
         val visibleGroups = ModeGroup.visibleGroups(hidden)

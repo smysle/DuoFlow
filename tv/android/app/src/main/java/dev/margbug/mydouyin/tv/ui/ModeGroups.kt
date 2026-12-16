@@ -4,8 +4,7 @@ import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 
 /**
- * Scheme B's 6 top-level mode groups on Android TV, preserving static defaults for the 11
- * built-in [Mode] engines and dynamically folding runtime-installed plugins into their declared group.
+ * Android TV 的六个分组保留内置模式的默认顺序，运行时安装的插件按声明加入对应分组。
  */
 enum class ModeGroup(
     val groupId: String,
@@ -17,7 +16,7 @@ enum class ModeGroup(
     VIDEO_COMMUNITY("video_community", "视频社区", listOf(Mode.BILI, Mode.YOUTUBE)),
     VOD_DRAMA("vod_drama", "影视剧集", listOf(Mode.RENREN, Mode.TVBOX, Mode.DONGPIAN)),
     LIVE_HUB("live_hub", "聚合直播", listOf(Mode.LIVE)),
-    READ_LISTEN("read_listen", "阅读听书", listOf(Mode.FANQIE, Mode.XIMALAYA));
+    READ_LISTEN("read_listen", "阅读听书", listOf(Mode.FANQIE, Mode.XIMALAYA, Mode.WEREAD));
 
     val isMulti: Boolean get() = modes.size > 1
 
