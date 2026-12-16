@@ -110,6 +110,97 @@ func (a apiClient) do(method, path string, in, out any) {
 	}
 }
 
+func tvboxFallbackRoutes(base string) []tvbox.PlayRoute {
+	routes := []tvbox.PlayRoute{{Flag: "a"}, {Flag: "b"}, {Flag: "c"}}
+	for i, count := range []int{10, 3, 10} {
+		r := &routes[i]
+		ext := "m3u8"
+		if i == 0 {
+			ext = "html"
+		}
+		for n := 1; n <= count; n++ {
+			r.Episodes = append(r.Episodes, tvbox.Episode{
+				Name: fmt.Sprintf("第%d集", n), URL: fmt.Sprintf("%s/v/%s/%d.%s", base, r.Flag, n, ext),
+			})
+		}
+	}
+	return routes
+}
+
+func TestTVBoxResolveSameEpisode(t *testing.T) {
+	m := tvboxMode{svc: tvbox.New(tvbox.Config{ProfileDir: t.TempDir()})}
+	const base = "http://127.0.0.1:18999"
+	for _, tc := range []struct {
+		name       string
+		from, want int
+		change     func([]tvbox.PlayRoute)
+	}{
+		{"跳过只有三集的线路", 0, 2, nil},
+		{"首集非直链但第十集可播", 0, 2, func(r []tvbox.PlayRoute) {
+			r[2].Episodes[0].URL = base + "/v/c/1.html"
+		}},
+		{"无可用同集直链", 0, -1, func(r []tvbox.PlayRoute) {
+			r[2].Episodes[9].URL = base + "/v/c/10.html"
+		}},
+		{"所选线路直接播放", 2, 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := tvboxFallbackRoutes(base)
+			if tc.change != nil {
+				tc.change(routes)
+			}
+			res, ri, err := m.resolve(context.Background(), tvbox.Site{Type: tvbox.SiteCMSJSON}, routes, tc.from, 9)
+			if tc.want < 0 {
+				var e *Error
+				if !errors.As(err, &e) || e.Code != "unsupported" || res != nil || ri != tc.from {
+					t.Fatalf("无可用同集线路时返回线路 %d，结果 %+v，错误 %v", ri, res, err)
+				}
+				return
+			}
+			if err != nil || ri != tc.want || res == nil || res.URL != base+"/v/c/10.m3u8" {
+				t.Fatalf("期望线路 c 的第 10 集，返回线路 %d，结果 %+v，错误 %v", ri, res, err)
+			}
+		})
+	}
+}
+
+func TestTVBoxFallbackPlaybackHistory(t *testing.T) {
+	ctx := context.Background()
+	srv := fakeTVBox(t, 10)
+	c := startCore(t, Config{})
+	a, err := c.mode(ModeTVBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := a.(*tvboxMode)
+	if _, err := m.AddSource(ctx, TVSourceInput{Kind: "sub", URL: srv.URL + "/config.json"}); err != nil {
+		t.Fatal(err)
+	}
+	const id = "cms::42"
+	routes := tvboxFallbackRoutes(srv.URL)
+	routes[2].Episodes[9].Name = "EP10"
+	m.mu.Lock()
+	m.details[id] = tvboxDetail{d: &tvbox.VodDetail{Vod: tvbox.Vod{ID: "42", Title: "三体"}, Routes: routes}, at: time.Now()}
+	m.mu.Unlock()
+
+	scope := newScope(m.e)
+	defer scope.release()
+	s, err := m.Play(ctx, scope, PlayRequest{ID: id, RouteID: "route-0", EpisodeIndex: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Routes) != 3 || s.Routes[0].Active || s.Routes[1].Active || !s.Routes[2].Active ||
+		s.CurrentEpisodeIndex != 9 || len(s.Episodes) != 10 || s.Episodes[9].Title != "EP10" {
+		t.Fatalf("切线后应选中线路 c 的第 10 集，实际会话 %+v", s)
+	}
+	if err := m.Report(ctx, ProgressReport{SessionID: scope.id, ID: s.ID, EpisodeIndex: s.CurrentEpisodeIndex, PositionSec: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if h, ok := m.store.LookupHistory("cms", "42"); !ok || h.RouteFlag != "c" || h.EpisodeIdx != 9 || h.EpisodeName != "EP10" {
+		t.Fatalf("切线后的历史记录不一致：%+v", h)
+	}
+}
+
 func TestTVBoxSubscriptionToPlayback(t *testing.T) {
 	srv := fakeTVBox(t, 2)
 	c, err := Start(t.TempDir(), t.TempDir(), Config{})

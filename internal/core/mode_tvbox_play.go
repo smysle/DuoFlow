@@ -250,7 +250,7 @@ func (t *tvboxMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest)
 		t.e.events.Emit(EvToast, map[string]string{"message": res.Message, "level": "info"})
 	}
 	route := d.Routes[ri]
-	ep := route.Episodes[min(ei, len(route.Episodes)-1)]
+	ep := route.Episodes[ei]
 	src, qualities := tvboxStream(res, req.Quality)
 	opts := media.StreamOptions{Headers: res.Headers, Client: t.svc.MediaClient(), FilterAds: t.store.LoadState().AdsFiltered()}
 	u, err := scope.Stream(ctx, src, opts, true)
@@ -323,14 +323,19 @@ func (t *tvboxMode) resolve(ctx context.Context, site tvbox.Site, routes []tvbox
 	if err != nil {
 		return nil, ri, err
 	}
-	if res.URL != "" && (!res.Parse || tvbox.IsDirectMediaURL(res.URL)) {
+	playable := func(p *tvbox.PlayResult) bool {
+		return p.URL != "" && (!p.Parse || tvbox.IsDirectMediaURL(p.URL))
+	}
+	if playable(res) {
 		return res, ri, nil
 	}
 	for i, r := range routes {
-		if i != ri && len(r.Episodes) > 0 && tvbox.IsDirectMediaURL(r.Episodes[0].URL) {
-			if alt, err := t.play(ctx, site, r, min(ei, len(r.Episodes)-1)); err == nil && alt.URL != "" {
-				return alt, i, nil
-			}
+		// 自动切线只尝试同一集的直链，缺集时跳过，避免误播末集。
+		if i == ri || ei >= len(r.Episodes) || !tvbox.IsDirectMediaURL(r.Episodes[ei].URL) {
+			continue
+		}
+		if alt, err := t.play(ctx, site, r, ei); err == nil && playable(alt) {
+			return alt, i, nil
 		}
 	}
 	if res.URL == "" {
