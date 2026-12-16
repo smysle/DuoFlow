@@ -1,6 +1,7 @@
 package dy
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -102,6 +103,54 @@ func TestPager(t *testing.T) {
 	}
 	if fmt.Sprint(got) != "[1 2 3]" || i != len(pages) {
 		t.Fatalf("got %v after %d fetches", got, i)
+	}
+}
+
+func TestPagerBoundsEmptyPagesAndResumes(t *testing.T) {
+	calls := 0
+	next := pager(func() ([]int, bool, error) {
+		calls++
+		if calls <= maxEmptyPages {
+			return nil, true, nil
+		}
+		return []int{42}, false, nil
+	})
+	if _, err := next(); !errors.Is(err, ErrEmptyPages) || calls != maxEmptyPages {
+		t.Fatalf("连续空页未及时停止，请求 %d 次，错误 %v", calls, err)
+	}
+	if page, err := next(); err != nil || !slices.Equal(page, []int{42}) {
+		t.Fatalf("重试后应收到有效内容 %v %v", page, err)
+	}
+	if page, err := next(); err != nil || len(page) != 0 || calls != maxEmptyPages+1 {
+		t.Fatalf("到达末页后又发起请求 %v %v", page, err)
+	}
+}
+
+func TestPicksContextRetryAndCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var indices []string
+	c, _ := fakeDouyin(func(r *http.Request) string {
+		indices = append(indices, r.URL.Query().Get("refresh_index"))
+		switch len(indices) {
+		case 1:
+			return ""
+		case 2:
+			cancel()
+			return `{"has_more":1}`
+		default:
+			return `{"has_more":0}`
+		}
+	})
+	next := c.PicksContext(0)
+	if _, err := next(ctx); err == nil {
+		t.Fatal("首个空响应应失败")
+	}
+	if _, err := next(ctx); !errors.Is(err, context.Canceled) || !slices.Equal(indices, []string{"1", "1"}) {
+		t.Fatalf("失败后应重试原页，取消后应停止请求 %v %v", indices, err)
+	}
+	if _, err := next(t.Context()); err != nil || !slices.Equal(indices, []string{"1", "1", "2"}) {
+		t.Fatalf("更换上下文后未继续翻页 %v %v", indices, err)
 	}
 }
 

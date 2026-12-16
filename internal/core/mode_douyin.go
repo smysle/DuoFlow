@@ -34,7 +34,7 @@ var (
 // dyAPI is the subset of *dy.Client used by feeds, personal center, search, live rooms, and follow writes.
 type dyAPI interface {
 	Feed() ([]dy.Video, error)
-	Picks(tab int) dy.Pager[dy.Video]
+	PicksContext(tab int) dy.ContextPager[dy.Video]
 	FollowFeed() dy.Pager[dy.Video]
 	FollowLive() ([]dy.Video, error)
 	History() dy.Pager[dy.Video]
@@ -223,6 +223,8 @@ func dyErr(err error) error {
 			return ErrNeedLogin("抖音拒绝了视频详情请求（403），登录可能已失效。请在设置中重新扫码登录或连接客厅伴侣")
 		}
 		return ErrUpstream(errors.New("抖音拒绝了视频详情请求（403）。请返回刷新推荐列表重试，或在设置中扫码登录抖音"))
+	case errors.Is(err, dy.ErrEmptyPages):
+		return ErrUpstream(err)
 	case errors.Is(err, dy.ErrNeedLogin):
 		return ErrNeedLogin("抖音说没登录：请重新导入 Cookie，或用电脑端「客厅伴侣」同步登录")
 	case errors.Is(err, dy.ErrVerify):
@@ -318,11 +320,11 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	var (
 		pageKey = q.Channel
 		filters []FilterGroup
-		start   func() dy.Pager[dy.Video]
+		start   func() dy.ContextPager[dy.Video]
 	)
 	switch q.Channel {
 	case "", "recommend":
-		start = func() dy.Pager[dy.Video] { return m.api().Feed }
+		start = adaptPager(func() dy.Pager[dy.Video] { return m.api().Feed })
 	case "picks":
 		tabs := dy.VisibleTabs(m.settings().HiddenDouyinPickTabs)
 		tabID := dyPicksTab(tabs, q.Filter.Get("tab"))
@@ -331,23 +333,23 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			q.Cursor = "" // A hidden category's pager cannot supply the fallback category.
 		}
 		filters = []FilterGroup{dyPicksFilter(tabs)}
-		start = func() dy.Pager[dy.Video] { return m.api().Picks(tabID) }
+		start = func() dy.ContextPager[dy.Video] { return m.api().PicksContext(tabID) }
 	case "follow":
 		if !m.signedIn() {
 			return FeedPage{}, ErrNeedLogin("登录抖音后查看关注")
 		}
-		start = m.api().FollowFeed
+		start = adaptPager(m.api().FollowFeed)
 	case "history":
 		if !m.signedIn() {
 			return FeedPage{}, ErrNeedLogin("登录抖音后查看观看历史")
 		}
-		start = m.api().History
+		start = adaptPager(m.api().History)
 	case "live":
-		start = m.c.LiveRooms
+		start = adaptPager(m.c.LiveRooms)
 	default:
 		return FeedPage{}, errNotFound("抖音没有这个频道：" + q.Channel)
 	}
-	vs, next, err := m.pages.page(ctx, pageKey, q.Cursor, start)
+	vs, next, err := m.pages.pageContext(ctx, pageKey, q.Cursor, start)
 	if err != nil {
 		return FeedPage{}, dyErr(err)
 	}
@@ -1990,7 +1992,7 @@ type cursorPages[T any] struct {
 
 type pagerSlot[T any] struct {
 	mu   sync.Mutex
-	next dy.Pager[T]
+	next dy.ContextPager[T]
 }
 
 const keepPagers = 48
@@ -2000,6 +2002,20 @@ func newCursorPages[T any]() *cursorPages[T] { return &cursorPages[T]{m: map[str
 // page is the next page of key's list: from cursor's pager, or with ""
 // from a pager start makes. next is "" after the last page.
 func (p *cursorPages[T]) page(ctx context.Context, key, cursor string, start func() dy.Pager[T]) (items []T, next string, err error) {
+	return p.pageContext(ctx, key, cursor, adaptPager(start))
+}
+
+func adaptPager[T any](start func() dy.Pager[T]) func() dy.ContextPager[T] {
+	return func() dy.ContextPager[T] {
+		next := start()
+		return func(context.Context) ([]T, error) { return next() }
+	}
+}
+
+func (p *cursorPages[T]) pageContext(ctx context.Context, key, cursor string, start func() dy.ContextPager[T]) (items []T, next string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	var slot *pagerSlot[T]
 	if cursor == "" {
 		slot = &pagerSlot[T]{next: start()}
@@ -2017,10 +2033,14 @@ func (p *cursorPages[T]) page(ctx context.Context, key, cursor string, start fun
 		err   error
 	}
 	got := make(chan answer, 1)
-	p.pending.Go(func() { // dy's calls take no context
+	p.pending.Go(func() {
 		slot.mu.Lock()
 		defer slot.mu.Unlock()
-		items, err := slot.next()
+		if err := ctx.Err(); err != nil {
+			got <- answer{nil, err}
+			return
+		}
+		items, err := slot.next(ctx)
 		got <- answer{items, err}
 	})
 	// A pager stays where it was when a fetch fails, so its cursor goes back for the

@@ -1766,17 +1766,32 @@ func (c *Client) Feed() ([]Video, error) {
 	return videos(r.List), nil
 }
 
-// A Pager returns the next page of a list each call, and an empty page after
-// the last. Pages are fetched until one has an entry, as ads and photo posts
-// are dropped and can make up a whole page.
+// Pager 在真正到达末页后返回空列表。过滤广告等内容产生的连续空页有跳过上限。
 type Pager[T any] func() ([]T, error)
 
-// pager makes a Pager of fetch, which returns a page and whether more follow.
+// ContextPager 每次调用接收本次翻页的上下文，不保留首屏请求的取消状态。
+type ContextPager[T any] func(context.Context) ([]T, error)
+
+const maxEmptyPages = 3
+
+var ErrEmptyPages = errors.New("连续多页没有可显示的内容，请重试")
+
 func pager[T any](fetch func() ([]T, bool, error)) Pager[T] {
+	next := contextPager(func(context.Context) ([]T, bool, error) { return fetch() })
+	return func() ([]T, error) { return next(context.Background()) }
+}
+
+func contextPager[T any](fetch func(context.Context) ([]T, bool, error)) ContextPager[T] {
 	done := false
-	return func() ([]T, error) {
-		for !done {
-			page, more, err := fetch()
+	return func(ctx context.Context) ([]T, error) {
+		for empty := 0; !done; empty++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if empty == maxEmptyPages {
+				return nil, ErrEmptyPages
+			}
+			page, more, err := fetch(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -2902,9 +2917,14 @@ func VisibleTabs(hidden []int) []Tab {
 
 // Picks pages through 精选's videos of the tab with the given ID, 0 for all.
 func (c *Client) Picks(tab int) Pager[Video] {
-	n := 0
-	return pager(func() ([]Video, bool, error) {
-		n++
+	next := c.PicksContext(tab)
+	return func() ([]Video, error) { return next(context.Background()) }
+}
+
+// PicksContext 允许当前请求取消在途的精选翻页。失败时保留原页码。
+func (c *Client) PicksContext(tab int) ContextPager[Video] {
+	n := 1
+	return contextPager(func(ctx context.Context) ([]Video, bool, error) {
 		q := fmt.Sprintf("module_id=3003101&count=20&refresh_index=%d&refer_type=10&pull_type=%d&awemePcRecRawData=%%7B%%22is_client%%22%%3Afalse%%7D", n, min(n-1, 1)*2)
 		if tab != 0 {
 			q += "&tag_id=" + strconv.Itoa(tab)
@@ -2913,9 +2933,10 @@ func (c *Client) Picks(tab int) Pager[Video] {
 			awemeList
 			HasMore int `json:"has_more"`
 		}
-		if err := c.callJSON("POST", "/aweme/v2/web/module/feed/", q, "", &r); err != nil {
+		if err := c.callJSONContext(ctx, "POST", "/aweme/v2/web/module/feed/", q, "", &r); err != nil {
 			return nil, false, err
 		}
+		n++
 		return videos(r.List), r.HasMore != 0, nil
 	})
 }

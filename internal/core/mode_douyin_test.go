@@ -313,9 +313,10 @@ func sliceUserPager(pages [][]dy.User, err error) dy.Pager[dy.User] {
 
 func (f *fakeDYAPI) Feed() ([]dy.Video, error) { return f.recommend, nil }
 
-func (f *fakeDYAPI) Picks(tab int) dy.Pager[dy.Video] {
+func (f *fakeDYAPI) PicksContext(tab int) dy.ContextPager[dy.Video] {
 	f.picksCalls = append(f.picksCalls, tab)
-	return slicePager(f.picksPages[tab], f.picksErr)
+	next := slicePager(f.picksPages[tab], f.picksErr)
+	return func(context.Context) ([]dy.Video, error) { return next() }
 }
 
 func (f *fakeDYAPI) FollowFeed() dy.Pager[dy.Video] {
@@ -821,8 +822,10 @@ func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
 	}
 }
 
-func (f *tracingDYAPI) Feed() ([]dy.Video, error)                 { return nil, nil }
-func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]              { return slicePager(nil, nil) }
+func (f *tracingDYAPI) Feed() ([]dy.Video, error) { return nil, nil }
+func (f *tracingDYAPI) PicksContext(int) dy.ContextPager[dy.Video] {
+	return func(context.Context) ([]dy.Video, error) { return nil, nil }
+}
 func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]            { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowLive() ([]dy.Video, error)           { return nil, nil }
 func (f *tracingDYAPI) History() dy.Pager[dy.Video]               { return slicePager(nil, nil) }
@@ -1738,6 +1741,70 @@ func TestDouyinPicksHiddenCategoryFallback(t *testing.T) {
 			t.Fatalf("hidden %s: options = %v", tc.hidden, opts)
 		}
 		q.Cursor = ""
+	}
+}
+
+type cancelablePicksAPI struct {
+	*fakeDYAPI
+	started chan struct{}
+	stopped chan struct{}
+}
+
+func (f *cancelablePicksAPI) PicksContext(int) dy.ContextPager[dy.Video] {
+	calls := 0
+	return func(ctx context.Context) ([]dy.Video, error) {
+		calls++
+		switch calls {
+		case 2:
+			return nil, dy.ErrEmptyPages
+		case 3:
+			close(f.started)
+			<-ctx.Done()
+			close(f.stopped)
+			return nil, ctx.Err()
+		}
+		return []dy.Video{{ID: fmt.Sprint(calls), PlayURL: "https://example.com/test.mp4"}}, ctx.Err()
+	}
+}
+
+func TestDouyinPicksRetryAfterEmptyPagesAndCancellation(t *testing.T) {
+	api := &cancelablePicksAPI{&fakeDYAPI{}, make(chan struct{}), make(chan struct{})}
+	m := newTestDYMode(t, api, false)
+	q := FeedQuery{Channel: "picks"}
+	firstCtx, stopFirst := context.WithCancel(t.Context())
+	first, err := m.Feed(firstCtx, q)
+	stopFirst()
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("首屏缺少游标 %v %v", first, err)
+	}
+	q.Cursor = first.NextCursor
+	if _, err := m.Feed(t.Context(), q); err == nil {
+		t.Fatal("连续空页应当允许重试")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := m.Feed(ctx, q)
+		result <- err
+	}()
+	select {
+	case <-api.started:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("用原游标重试时未进入请求")
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("请求应取消，实际为 %v", err)
+	}
+	select {
+	case <-api.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消未传递至精选数据源")
+	}
+	page, err := m.Feed(t.Context(), q)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "4" {
+		t.Fatalf("取消后无法沿用原游标 %v %v", page, err)
 	}
 }
 
