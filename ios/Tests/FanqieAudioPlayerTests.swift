@@ -261,6 +261,128 @@ final class FanqieAudioPlayerTests: XCTestCase {
         XCTAssertFalse(player.isActive)
     }
 
+    private nonisolated static func streamBatch(_ parts: [Int], isEnd: Bool = false) -> CoreFanqieAudioStream {
+        CoreFanqieAudioStream(
+            sessionId: "sess", taskId: "task",
+            segments: parts.map { part in
+                CoreFanqieAudioStreamSegment(
+                    partNo: part, sentenceIndex: part, durationMs: 3200,
+                    streamUrl: "http://127.0.0.1:43211/seg/\(part)",
+                    paraIndex: part - 1, hasParaIndex: true
+                )
+            },
+            isEnd: isEnd, reqGapMs: 300
+        )
+    }
+
+    func testStreamPollTimeoutDrainsBufferWithoutFinishingOrReplaying() async {
+        let backend = FakeFanqieAudioBackend()
+        backend.streamHandler = { req in
+            if req.sessionId.isEmpty { return Self.streamBatch([1, 2]) }
+            throw URLError(.timedOut)
+        }
+        let stream = FakeStreamPlayback()
+        let system = FakeSystemSpeech()
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: system,
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        var completed = 0
+        var notices: [String] = []
+        player.onChapterFinished = { completed += 1 }
+        player.onNotice = { notices.append($0) }
+        player.setPreferStreamTTS(true)
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙", "丙"])
+        await waitUntil { backend.streamRequests.count >= 4 }
+
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(backend.closedSessions.isEmpty)
+        stream.emitEnded()
+        XCTAssertEqual(stream.playedURLs.map(\.lastPathComponent), ["1", "2"])
+        stream.emitEnded()
+        await waitUntil { backend.closedSessions.contains("sess") }
+        XCTAssertEqual(backend.streamRequests.count, 4)
+        XCTAssertEqual(completed, 0)
+        XCTAssertFalse(player.isActive)
+        XCTAssertEqual(player.spokenParagraph, 1)
+        XCTAssertTrue(backend.playCalls.isEmpty)
+        XCTAssertTrue(system.spokenFrom.isEmpty)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertTrue(notices.first?.contains("重试") == true)
+    }
+
+    func testStreamPollTimeoutBeforeRequestedParagraphFallsBackAtOriginalPosition() async {
+        let backend = FakeFanqieAudioBackend()
+        backend.streamHandler = { req in
+            if req.sessionId.isEmpty { return Self.streamBatch([1]) }
+            throw URLError(.timedOut)
+        }
+        backend.playHandler = { _, _, _ in
+            CoreFanqieAudioPlay(sessionId: "whole", streamUrl: "http://127.0.0.1:43211/whole", durationMs: 20_000)
+        }
+        let stream = FakeStreamPlayback()
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: FakeSystemSpeech(),
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        player.onChapterFinished = { XCTFail("尚未开始朗读目标段落，不应换章") }
+        player.setPreferStreamTTS(true)
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"], fromParagraph: 1)
+        await waitUntil { backend.closedSessions.contains("sess") && player.isPlaying }
+        XCTAssertEqual(backend.playCalls.count, 1)
+        XCTAssertEqual(stream.playedURLs.map(\.lastPathComponent), ["whole"])
+        XCTAssertEqual(stream.playedStartMs, [10_000])
+        player.stop()
+    }
+
+    func testStreamPollStopsAfterRepeatedBatchesWhileWaiting() async {
+        let backend = FakeFanqieAudioBackend()
+        let stream = FakeStreamPlayback()
+        backend.streamHandler = { [weak backend] _ in
+            if backend?.streamRequests.count == 2 { await stream.emitEnded() }
+            return Self.streamBatch([1])
+        }
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: FakeSystemSpeech(),
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        player.onChapterFinished = { XCTFail("重复批次不能作为章节结束信号") }
+        player.setPreferStreamTTS(true)
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"])
+        await waitUntil { backend.closedSessions.contains("sess") }
+        XCTAssertFalse(player.isActive)
+        XCTAssertEqual(backend.streamRequests.count, 21)
+        XCTAssertEqual(stream.playedURLs.count, 1)
+        player.stop()
+    }
+
+    func testStreamPollRetryDeduplicatesAndFinishesOnlyAfterExplicitEnd() async {
+        let backend = FakeFanqieAudioBackend()
+        let stream = FakeStreamPlayback()
+        backend.streamHandler = { [weak backend] req in
+            if req.sessionId.isEmpty { return Self.streamBatch([1]) }
+            if backend?.streamRequests.count == 2 {
+                await stream.emitEnded()
+                throw URLError(.timedOut)
+            }
+            return Self.streamBatch([1, 2], isEnd: true)
+        }
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: FakeSystemSpeech(),
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        var completed = 0
+        player.onChapterFinished = { completed += 1 }
+        player.setPreferStreamTTS(true)
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"])
+        await waitUntil { stream.playedURLs.count == 2 }
+        XCTAssertEqual(stream.playedURLs.map(\.lastPathComponent), ["1", "2"])
+        XCTAssertEqual(completed, 0)
+        stream.emitEnded()
+        XCTAssertEqual(completed, 1)
+        XCTAssertFalse(player.isActive)
+    }
+
     func testStreamTTSOffAudioHandoffUsesWholeChapterAndKeepsSession() async {
         let backend = FakeFanqieAudioBackend()
         backend.streamHandler = { req in

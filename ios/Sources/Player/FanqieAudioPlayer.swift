@@ -324,6 +324,10 @@ final class FanqieAudioPlayer: ObservableObject {
         let paragraphs: [String]
     }
 
+    private enum StreamPollState {
+        case polling, ended, interrupted
+    }
+
     private enum DefaultsKey {
         static let provider = "duoflow.fanqie.audio.provider"
         static let toneId = "duoflow.fanqie.audio.toneId"
@@ -413,8 +417,7 @@ final class FanqieAudioPlayer: ObservableObject {
     private var streamSegments: [CoreFanqieAudioStreamSegment] = []
     private var streamSeenKeys: Set<String> = []
     private var streamIndex = 0
-    private var streamIsEnd = false
-    private var streamTaskId = ""
+    private var streamPollState: StreamPollState = .polling
     private var streamToneTitle = ""
     private var streamPredictDurationMs: Int64 = 0
     private var streamPrefixMs: Int64 = 0
@@ -555,11 +558,10 @@ final class FanqieAudioPlayer: ObservableObject {
             claimOfficialAudioSession()
             streamPlayer.resume(rate: speed)
         case .officialStream:
-            claimOfficialAudioSession()
-            if waitingForNextSegment, streamSegments.indices.contains(streamIndex) {
-                waitingForNextSegment = false
-                playCurrentStreamSegment()
+            if waitingForNextSegment {
+                continueStreamIfReady()
             } else {
+                claimOfficialAudioSession()
                 streamPlayer.resume(rate: speed)
             }
         case .loading, .idle:
@@ -767,7 +769,7 @@ final class FanqieAudioPlayer: ObservableObject {
             }
 
             resetStreamQueue()
-            streamTaskId = first.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let taskId = first.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
             streamToneTitle = resolvedToneTitle(
                 toneId: first.toneId > 0 ? first.toneId : toneId,
                 fallback: first.toneTitle
@@ -775,7 +777,7 @@ final class FanqieAudioPlayer: ObservableObject {
             streamStartParagraph = fromParagraph
             appendStreamBatch(first, paragraphs: paragraphs)
 
-            if streamSegments.isEmpty && (streamIsEnd || streamTaskId.isEmpty) {
+            if (first.isEnd && streamSegments.isEmpty) || (!first.isEnd && taskId.isEmpty) {
                 closeActiveSession()
                 onNotice?("逐句流式合成暂不可用，已切换整章官方朗读")
                 return false
@@ -783,14 +785,10 @@ final class FanqieAudioPlayer: ObservableObject {
 
             if let startIdx = resolveStreamStartIndex(fromParagraph: fromParagraph) {
                 startStreamPlayback(at: startIdx)
-            } else {
-
-                waitingForNextSegment = true
             }
 
             let sessionId = activeSessionId ?? ""
-            let taskId = streamTaskId
-            if !streamIsEnd, !taskId.isEmpty {
+            if !first.isEnd {
                 let initialGap = first.reqGapMs
                 pollTask = Task { [weak self] in
                     await self?.pollStreamLoop(
@@ -826,25 +824,25 @@ final class FanqieAudioPlayer: ObservableObject {
     ) async {
         var gapMs = Self.clampedPollGapMs(initialGapMs)
         var currentTaskId = taskId
+        var failures = 0
+        var idlePolls = 0
 
-        while token == generation, !Task.isCancelled, !streamIsEnd {
+        while token == generation, !Task.isCancelled, streamPollState == .polling {
+            let previousCount = streamSegments.count
+            var fallbackNotice = "逐句流式合成暂不可用，已切换整章官方朗读"
             do {
                 try await pollSleep(gapMs)
-            } catch {
-                return
-            }
-            guard token == generation, !Task.isCancelled, !streamIsEnd else { return }
+                guard token == generation, !Task.isCancelled else { return }
 
-            let req = CoreFanqieAudioStreamRequest(
-                sessionId: sessionId,
-                bookId: bookId,
-                itemId: itemId,
-                toneId: toneId,
-                taskId: currentTaskId,
-                isLocalBook: false,
-                blockReaderSentencePart: false
-            )
-            do {
+                let req = CoreFanqieAudioStreamRequest(
+                    sessionId: sessionId,
+                    bookId: bookId,
+                    itemId: itemId,
+                    toneId: toneId,
+                    taskId: currentTaskId,
+                    isLocalBook: false,
+                    blockReaderSentencePart: false
+                )
                 let batch = try await backend.fanqieAudioStream(req)
                 guard token == generation, !Task.isCancelled else {
                     if !batch.sessionId.isEmpty, batch.sessionId != sessionId {
@@ -854,47 +852,35 @@ final class FanqieAudioPlayer: ObservableObject {
                 }
                 if !batch.taskId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     currentTaskId = batch.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    streamTaskId = currentTaskId
                 }
                 gapMs = Self.clampedPollGapMs(batch.reqGapMs)
                 appendStreamBatch(batch, paragraphs: paragraphs)
-
-                if case .loading = activeMode {
-                    if let startIdx = resolveStreamStartIndex(fromParagraph: streamStartParagraph) {
-                        waitingForNextSegment = false
-                        startStreamPlayback(at: startIdx)
-                    } else if streamIsEnd {
-                        if streamSegments.isEmpty {
-                            closeActiveSession()
-                            onNotice?("逐句流式合成暂不可用，已切换整章官方朗读")
-                            await loadWholeChapterAudio(
-                                token: token,
-                                backend: backend,
-                                bookId: bookId,
-                                itemId: itemId,
-                                paragraphs: paragraphs,
-                                fromParagraph: streamStartParagraph
-                            )
-                            return
-                        }
-                        waitingForNextSegment = false
-                        startStreamPlayback(at: streamSegments.count - 1)
-                    }
-                } else if waitingForNextSegment, !isPaused {
-                    if streamSegments.indices.contains(streamIndex) {
-                        waitingForNextSegment = false
-                        playCurrentStreamSegment()
-                    } else if streamIsEnd {
-                        waitingForNextSegment = false
-                        finishCurrentChapter()
-                    }
-                }
             } catch {
                 guard token == generation, !Task.isCancelled else { return }
-                streamIsEnd = true
-                if case .loading = activeMode, streamSegments.isEmpty {
+                failures += 1
+                fallbackNotice = streamFallbackNotice(for: error)
+                if let api = error as? CoreAPIError, api.detail.action != .retry {
+                    streamPollState = .interrupted
+                }
+            }
+
+            // 只在收到新片段时清零，防止空批次、重复片段和超时交替出现时无限轮询。
+            if streamSegments.count > previousCount {
+                failures = 0
+                idlePolls = 0
+            } else {
+                idlePolls += 1
+                if streamPollState == .polling, failures >= 3 || idlePolls >= 20 {
+                    streamPollState = .interrupted
+                }
+            }
+
+            if case .loading = activeMode {
+                if let startIdx = resolveStreamStartIndex(fromParagraph: streamStartParagraph) {
+                    startStreamPlayback(at: startIdx)
+                } else if streamPollState != .polling {
                     closeActiveSession()
-                    onNotice?(streamFallbackNotice(for: error))
+                    onNotice?(fallbackNotice)
                     await loadWholeChapterAudio(
                         token: token,
                         backend: backend,
@@ -905,15 +891,8 @@ final class FanqieAudioPlayer: ObservableObject {
                     )
                     return
                 }
-                if waitingForNextSegment {
-                    waitingForNextSegment = false
-                    if streamSegments.indices.contains(streamIndex) {
-                        playCurrentStreamSegment()
-                    } else {
-                        finishCurrentChapter()
-                    }
-                }
-                return
+            } else if waitingForNextSegment {
+                continueStreamIfReady()
             }
         }
     }
@@ -1054,7 +1033,7 @@ final class FanqieAudioPlayer: ObservableObject {
             streamSegments.append(seg)
         }
         if batch.isEnd {
-            streamIsEnd = true
+            streamPollState = .ended
         }
         let summed = streamSegments.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
         durationMs = max(streamPredictDurationMs, summed)
@@ -1074,7 +1053,7 @@ final class FanqieAudioPlayer: ObservableObject {
             }
         }
         if !hasAnyParaIndex { return 0 }
-        return streamIsEnd ? streamSegments.count - 1 : nil
+        return streamPollState == .ended ? streamSegments.count - 1 : nil
     }
 
     private func streamSegmentIndexForStep(targetPara: Int, delta: Int) -> Int? {
@@ -1105,15 +1084,24 @@ final class FanqieAudioPlayer: ObservableObject {
     }
 
     private func advanceStreamSegment() {
+        guard !waitingForNextSegment else { return }
         streamIndex += 1
+        waitingForNextSegment = true
+        continueStreamIfReady()
+    }
+
+    private func continueStreamIfReady() {
         if streamSegments.indices.contains(streamIndex) {
+            guard !isPaused else { return }
+            waitingForNextSegment = false
             playCurrentStreamSegment()
             notifyChange()
-        } else if streamIsEnd {
+        } else if streamPollState == .ended, !isPaused {
             finishCurrentChapter()
-        } else {
-            waitingForNextSegment = true
-            notifyChange()
+        } else if streamPollState == .interrupted {
+            // 已播过的句子无法精确映射到整章音频，播完缓存后停在当前段落。
+            stop()
+            onNotice?("逐句朗读中断，请点击「朗读」重试")
         }
     }
 
@@ -1329,8 +1317,7 @@ final class FanqieAudioPlayer: ObservableObject {
         streamSegments = []
         streamSeenKeys = []
         streamIndex = 0
-        streamIsEnd = false
-        streamTaskId = ""
+        streamPollState = .polling
         streamToneTitle = ""
         streamPredictDurationMs = 0
         streamPrefixMs = 0
