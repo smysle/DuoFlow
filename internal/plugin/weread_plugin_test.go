@@ -6,11 +6,11 @@ package plugin
 import (
 	"context"
 	"crypto/md5"
-	"strconv"
 	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -44,6 +44,7 @@ func compileWeRead(t *testing.T, mux http.Handler) *scriptInstance {
 }
 
 func TestWeReadCompilesAndReadsChapter(t *testing.T) {
+	const cover = "https://example.com/cover.jpg"
 	// 端到端 mock：正链路加密由插件内 encryptDT 测试镜像覆盖，这里验证
 	// 编译、hook 解析、空书架与未登录通路不 panic。
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +55,7 @@ func TestWeReadCompilesAndReadsChapter(t *testing.T) {
 			w.Write([]byte("{}"))
 		case r.URL.Path == "/web/book/info":
 			json.NewEncoder(w).Encode(map[string]any{
-				"errCode": 0, "bookId": "b1", "title": "书", "format": "epub", "cover": "",
+				"errCode": 0, "bookId": "b1", "title": "书", "format": "epub", "cover": cover,
 			})
 		case r.URL.Path == "/web/book/chapterInfos":
 			json.NewEncoder(w).Encode(map[string]any{
@@ -78,7 +79,7 @@ func TestWeReadCompilesAndReadsChapter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("detail: %v", err)
 	}
-	if d.Card.Title != "书" || d.TotalEpisodeCount != 2 {
+	if d.Card.Title != "书" || d.TotalEpisodeCount != 2 || d.Card.PosterURL != cover {
 		t.Fatalf("detail = %+v", d.Card)
 	}
 

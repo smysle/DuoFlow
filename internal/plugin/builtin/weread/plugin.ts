@@ -45,11 +45,10 @@ interface FeedSection {
   cards: CatalogCard[];
 }
 
-interface EpisodeItem {
-  id: string;
-  number: number;
+interface Chapter {
+  chapterUid: number;
+  chapterIdx?: number;
   title: string;
-  token: string;
 }
 
 function cardOf(b: { bookId: string; title: string; author: string; cover: string }, remarks?: string): CatalogCard {
@@ -122,31 +121,28 @@ export async function suggest(prefix: string): Promise<any[]> {
 
 // ---------- 详情与目录 ----------
 
-// kv 缓存目录，readChapter 反查 uid↔index 用
-function tocKey(bookId: string): string {
-  return "toc_" + bookId;
-}
-
-function saveToc(bookId: string, chapters: any[]): void {
-  try {
-    host.kvSet(tocKey(bookId), JSON.stringify(chapters));
-  } catch (e) { /* 目录过大时降级，readChapter 会重新拉 */ }
-}
-
-function loadToc(bookId: string): any[] | null {
-  const raw = host.kvGet(tocKey(bookId));
+// 每个插件实例只保留最近一本书的目录。书号和目录一起写入，避免并发切书时错配。
+function loadToc(bookId: string): Chapter[] | null {
+  const raw = host.kvGet("toc");
   if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    return null;
+  const toc = JSON.parse(raw);
+  return toc.bookId === bookId ? toc.chapters : null;
+}
+
+async function refreshToc(bookId: string): Promise<Chapter[]> {
+  const chapters = await fetchChapterInfos(bookId);
+  if (!chapters.length) {
+    host.kvSet("toc", null);
+    throw new Error("目录为空");
   }
+  const raw = JSON.stringify({ bookId, chapters });
+  host.kvSet("toc", raw.length <= 1024 * 1024 ? raw : null);
+  return chapters;
 }
 
 export async function detail(variantId: string): Promise<any> {
   const info = await fetchBookInfo(variantId);
-  const chapters = await fetchChapterInfos(variantId);
-  saveToc(variantId, chapters);
+  const chapters = await refreshToc(variantId);
   return {
     card: {
       ...cardOf(info, info.format === "txt" ? "TXT" : "EPUB"),
@@ -160,11 +156,7 @@ export async function detail(variantId: string): Promise<any> {
 }
 
 export async function episodes(variantId: string, offset: number, limit: number): Promise<any> {
-  let chapters = loadToc(variantId);
-  if (!chapters) {
-    chapters = await fetchChapterInfos(variantId);
-    saveToc(variantId, chapters);
-  }
+  const chapters = loadToc(variantId) || await refreshToc(variantId);
   const slice = chapters.slice(offset, offset + (limit || chapters.length));
   return {
     episodes: slice.map((ch, i) => ({
@@ -188,11 +180,7 @@ export async function allEpisodes(variantId: string): Promise<any[]> {
 // ---------- 章节阅读（reader 能力） ----------
 
 export async function readChapter(bookId: string, itemId: string): Promise<any> {
-  let chapters = loadToc(bookId);
-  if (!chapters) {
-    chapters = await fetchChapterInfos(bookId);
-    saveToc(bookId, chapters);
-  }
+  const chapters = loadToc(bookId) || await refreshToc(bookId);
   let idx = 0;
   if (itemId) {
     idx = -1;
@@ -228,9 +216,10 @@ export async function readChapter(bookId: string, itemId: string): Promise<any> 
 export async function saveChapterProgress(
   bookId: string, itemId: string, paragraph: number, offset: number,
 ): Promise<void> {
-  const uid = parseInt(itemId, 10);
-  if (!uid) return;
-  await uploadProgress(bookId, uid, uid, Math.min(99, Math.max(1, paragraph)));
+  if (!bookId || !/^\d+$/.test(itemId)) throw new Error("缺少书号或章节号无效");
+  const uid = Number(itemId);
+  const chapter = loadToc(bookId)?.find((ch) => ch.chapterUid === uid);
+  await uploadProgress(bookId, uid, chapter?.chapterIdx ?? 0, paragraph);
 }
 
 // ---------- 登录 ----------
@@ -249,5 +238,6 @@ export function importCookie(raw: string): void {
 }
 
 export async function logout(): Promise<void> {
+  host.kvSet("toc", null);
   apiLogout();
 }

@@ -194,7 +194,7 @@ export async function searchBooks(keyword: string, count: number, offset: number
     const b = item.bookInfo || item;
     books.push({
       bookId: b.bookId || "", title: b.title || "", author: b.author || "",
-      cover: (b.cover || "").replace("s:", "t6:"), intro: b.intro || "", category: b.category || "",
+      cover: b.cover || "", intro: b.intro || "", category: b.category || "",
     });
   }
   return books;
@@ -219,7 +219,7 @@ export async function fetchBookInfo(bookId: string): Promise<BookInfo> {
   const b = out.bookId ? out : (out.bookInfo || out);
   return {
     bookId: b.bookId || bookId, title: b.title || "", author: b.author || "",
-    cover: (b.cover || "").replace("s:", "t6:"), intro: b.intro || "",
+    cover: b.cover || "", intro: b.intro || "",
     format: b.format || "epub", category: b.category, publisher: b.publisher,
     finished: b.finished,
   };

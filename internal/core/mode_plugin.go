@@ -699,18 +699,30 @@ func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWo
 		return cached, nil
 	}
 	var (
-		wg     sync.WaitGroup
 		det    plugin.WorkDetail
 		eps    []plugin.EpisodeItem
 		detErr error
 		epsErr error
 	)
-	wg.Add(2)
-	go func() { defer wg.Done(); det, detErr = p.inst.Detail(ctx, variantID) }()
-	go func() { defer wg.Done(); eps, epsErr = p.inst.AllEpisodes(ctx, variantID) }()
-	wg.Wait()
-	if detErr != nil && epsErr != nil {
-		return pluginWorkBundle{}, detErr
+	if p.mode == ModeWeread && p.manifest().Builtin {
+		// 微信读书的详情会刷新目录，等待它完成再读取章节，避免重复请求或读到旧目录。
+		det, detErr = p.inst.Detail(ctx, variantID)
+		if detErr != nil {
+			return pluginWorkBundle{}, detErr
+		}
+		eps, epsErr = p.inst.AllEpisodes(ctx, variantID)
+		if epsErr != nil {
+			return pluginWorkBundle{}, epsErr
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); det, detErr = p.inst.Detail(ctx, variantID) }()
+		go func() { defer wg.Done(); eps, epsErr = p.inst.AllEpisodes(ctx, variantID) }()
+		wg.Wait()
+		if detErr != nil && epsErr != nil {
+			return pluginWorkBundle{}, detErr
+		}
 	}
 	if det.Card.ID == "" {
 		det.Card.ID = variantID
@@ -722,10 +734,17 @@ func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWo
 	return bundle, nil
 }
 
-func pluginEpisodes(items []plugin.EpisodeItem) []Episode {
+func pluginEpisodes(items []plugin.EpisodeItem, reader bool) []Episode {
 	out := make([]Episode, 0, len(items))
 	for i, ep := range items {
 		title := strings.TrimSpace(ep.Title)
+		if reader {
+			if title == "" {
+				title = fmt.Sprintf("第%d章", max(ep.Number, i+1))
+			}
+			out = append(out, Episode{Index: i, ID: ep.ID, Title: title})
+			continue
+		}
 		if title == "" {
 			title = fmt.Sprintf("第%d集", max(ep.Number, i+1))
 		}
@@ -817,13 +836,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 		return Detail{}, err
 	}
 	det := bundle.Detail
-	eps := pluginEpisodes(bundle.Episodes)
-	// 阅读器的目录、章节请求与本地书签共用原始章节 ID。视频播放令牌只用于视频。
-	if p.manifest().HasCapability(plugin.CapReader) {
-		for i, chapter := range bundle.Episodes {
-			eps[i].ID = chapter.ID
-		}
-	}
+	eps := pluginEpisodes(bundle.Episodes, p.manifest().HasCapability(plugin.CapReader))
 	card := p.catalogCard(det.Card)
 	totalEps := max(det.TotalEpisodeCount, det.CurrentEpisodeCount, len(eps))
 	card.TotalEpisodes = totalEps
@@ -1282,7 +1295,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		eps     []Episode
 	)
 	if len(bundle.Episodes) > 0 {
-		eps = pluginEpisodes(bundle.Episodes)
+		eps = pluginEpisodes(bundle.Episodes, false)
 		if token != "" || epID != "" {
 			if i := slices.IndexFunc(bundle.Episodes, func(e plugin.EpisodeItem) bool {
 				return (token != "" && e.Token == token) || (epID != "" && e.ID == epID)
@@ -2011,19 +2024,18 @@ func decodePluginBundle(raw []byte) (plugin.Bundle, error) {
 	}, nil
 }
 
-// --- reader capability (manifest "reader") ---
-
-// chapterReader exposes the instance when it implements plugin.ChapterReader.
 func (p *pluginMode) chapterReader() (plugin.ChapterReader, error) {
 	r, ok := p.inst.(plugin.ChapterReader)
-	if !ok {
+	if !ok || !p.manifest().HasCapability(plugin.CapReader) {
 		return nil, ErrUnsupported("该插件不支持章节阅读")
 	}
 	return r, nil
 }
 
-// Chapter reads one text chapter through the plugin's readChapter hook.
 func (p *pluginMode) Chapter(ctx context.Context, bookID, itemID string) (ReadChapter, error) {
+	if bookID == "" {
+		return ReadChapter{}, errBadRequest("缺少 book")
+	}
 	r, err := p.chapterReader()
 	if err != nil {
 		return ReadChapter{}, err
@@ -2040,8 +2052,15 @@ func (p *pluginMode) Chapter(ctx context.Context, bookID, itemID string) (ReadCh
 	}, nil
 }
 
-// SaveProgress uploads the reading position through the plugin hook.
 func (p *pluginMode) SaveProgress(ctx context.Context, rp ReadProgress) error {
+	if rp.BookID == "" || rp.ItemID == "" {
+		return errBadRequest("缺少 bookId 或 itemId")
+	}
+	if p.mode == ModeWeread {
+		if _, err := strconv.ParseUint(rp.ItemID, 10, 64); err != nil {
+			return errBadRequest("itemId 不是章节号")
+		}
+	}
 	r, err := p.chapterReader()
 	if err != nil {
 		return err
