@@ -1065,7 +1065,7 @@ func (a *app) sendDirectMessage(d *dms) {
 	queue := d.pending[ch.ID]
 	draft := d.draft
 	text := strings.TrimSpace(draft)
-	if len(queue) == 0 && text == "" {
+	if (len(queue) == 0 && text == "") || !a.canQueueDM() {
 		return
 	}
 	// An upload holds the composer; text replies queue behind each other (#950).
@@ -1975,18 +1975,25 @@ func shareKey(v dy.Video, u dy.Sharee) string {
 // background behind the other sends (#950): the panel can close, the video
 // go on.
 func (a *app) shareTo(v dy.Video, u dy.Sharee) {
-	if a.sendShare == nil {
+	if a.sendShare == nil || !a.canQueueDM() {
 		return
 	}
 	if a.shared == nil {
 		a.shared = map[string]string{}
 	}
 	key := shareKey(v, u)
+	if a.shared[key] == "sending" {
+		return
+	}
+	gen := a.acctGen
 	a.shared[key] = "sending"
 	send := a.sendShare
 	a.outbox.add(func() {
 		err := send(v, u)
 		a.post(func() {
+			if gen != a.acctGen {
+				return
+			}
 			if err != nil {
 				delete(a.shared, key)
 				a.toast = "没分享给" + u.Name + "：" + err.Error()
@@ -3095,22 +3102,26 @@ func (a *app) toggleReplies(cm dy.Comment) {
 	}
 }
 
-// A page can overlap earlier pages and comments just posted locally. Keep
-// the first row and its local state. Rows without an ID are keyed by index.
 func appendCommentPage(items, page []dy.Comment) []dy.Comment {
+	return appendCommentRows(items, page, func(c *dy.Comment) string { return c.ID })
+}
+
+// 相邻页可能重叠，或包含刚发出的评论。保留原行和本地状态，无 ID 的行仍按顺序显示。
+func appendCommentRows[T any](items, page []T, id func(*T) string) []T {
 	if len(page) == 0 {
 		return items
 	}
 	seen := make(map[string]bool, len(items)+len(page))
 	for i := range items {
-		seen[items[i].ID] = true
+		seen[id(&items[i])] = true
 	}
-	for _, cm := range page {
-		if cm.ID != "" && seen[cm.ID] {
+	for i := range page {
+		key := id(&page[i])
+		if key != "" && seen[key] {
 			continue
 		}
-		seen[cm.ID] = true
-		items = append(items, cm)
+		seen[key] = true
+		items = append(items, page[i])
 	}
 	return items
 }

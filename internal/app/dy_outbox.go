@@ -10,15 +10,34 @@ import (
 	"douyin/internal/dy"
 )
 
-// dyOutbox sends what the user asked Douyin to deliver (a share to a friend,
-// a direct message) in the background, one at a time in the order asked
-// (#950). Every send goes through the app's one Douyin page, which takes one
-// at a time anyway; a queue keeps them in order instead of racing for it.
-// Its goroutine ends when nothing is left to send.
+const maxPendingDMs = 128
+
+// 私信与分享共用一个抖音页面，按提交顺序串行发送。
 type dyOutbox struct {
 	mu      sync.Mutex
 	jobs    []func()
 	running bool
+}
+
+// 只有界面线程会入队，后台投递只会减少待发数量。
+func (a *app) canQueueDM() bool {
+	if a.acctBusy || a.loginOpen {
+		a.toast = "账号正在切换，请稍候"
+		return false
+	}
+	a.outbox.mu.Lock()
+	full := len(a.outbox.jobs) >= maxPendingDMs
+	a.outbox.mu.Unlock()
+	if full {
+		a.toast = "待发消息过多，请稍后再试"
+	}
+	return !full
+}
+
+func (o *dyOutbox) busy() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.running
 }
 
 func (o *dyOutbox) add(job func()) {
@@ -36,6 +55,7 @@ func (o *dyOutbox) drain() {
 	for {
 		o.mu.Lock()
 		if len(o.jobs) == 0 {
+			o.jobs = nil
 			o.running = false
 			o.mu.Unlock()
 			return
@@ -77,6 +97,7 @@ func (a *app) dmTextDone(d *dms, ch dy.Chat, draft, text string, msg dy.Message,
 	if a.dms != d || len(d.outgoing) == 0 {
 		return
 	}
+	d.outgoing[0] = dmOutgoing{}
 	d.outgoing = d.outgoing[1:]
 	d.sending, d.sendChat = len(d.outgoing) > 0, ""
 	if d.sending {
@@ -84,7 +105,7 @@ func (a *app) dmTextDone(d *dms, ch dy.Chat, draft, text string, msg dy.Message,
 	}
 	if err != nil {
 		// The words go back to be sent again, unless the user typed others.
-		if d.open >= 0 && d.open < len(d.chats) && d.chats[d.open].ID == ch.ID {
+		if d.viewing(ch.ID) {
 			if d.draft == "" {
 				d.draft = draft
 			}

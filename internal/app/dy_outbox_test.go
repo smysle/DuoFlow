@@ -131,3 +131,20 @@ func TestSharesGoInTurn(t *testing.T) {
 		t.Fatalf("a failed share: %v, UI %q", a.shared, tt.Texts())
 	}
 }
+
+func TestDMOutboxAccountBoundary(t *testing.T) {
+	a := &app{}
+	a.outbox.running = true
+	if !a.accountBusy() {
+		t.Fatal("消息未投递完就允许切换账号")
+	}
+	a.acctBusy = true
+	if a.canQueueDM() {
+		t.Fatal("切换期间仍能排入消息")
+	}
+	a.acctBusy = false
+	a.outbox.jobs = make([]func(), maxPendingDMs)
+	if a.canQueueDM() {
+		t.Fatal("队列已满仍能继续添加")
+	}
+}

@@ -221,6 +221,8 @@ var enTextDouyin = map[string]string{
 	"管理屏蔽词":  "Manage blocked words",
 	// dy_accounts.go
 	"账号列表没保存：%s":       "Account list wasn't saved: %s",
+	"消息发送中，请稍后再切换账号":   "Wait for pending messages and shares before switching accounts",
+	"待发消息过多，请稍后再试":     "Too many pending messages. Try again later",
 	"账号正在切换，请稍候":       "Switching accounts, please wait",
 	"账号没切换：%s":         "Account wasn't switched: %s",
 	"这个账号的登录已失效，请重新扫码": "This account's sign-in has expired. Scan again",

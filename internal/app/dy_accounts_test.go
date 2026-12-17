@@ -22,8 +22,12 @@ func TestAccountSwitchDropsTheAccountBefore(t *testing.T) {
 	a.me, a.follows, a.unread, a.signedIn = dy.User{ID: "secA", Name: "大号"}, []dy.User{{ID: "x"}}, 3, true
 	a.followState = map[string]int{"x": 1}
 	a.notes = &notes{}
+	a.shared = map[string]string{"42|a": "done"}
 
 	a.resetAccount()
+	if len(a.shared) != 0 {
+		t.Fatal("切换账号后仍保留了上个账号的分享状态")
+	}
 
 	if a.me.ID != "" || a.follows != nil || a.mine != nil || a.mineFrom != nil || a.followState != nil || a.unread != 0 || a.signedIn || a.notes != nil {
 		t.Fatalf("account state kept: me %+v follows %v mine %v mineFrom %v followState %v unread %d signedIn %v", a.me, a.follows, a.mine, a.mineFrom, a.followState, a.unread, a.signedIn)

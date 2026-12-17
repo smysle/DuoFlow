@@ -97,6 +97,7 @@ func (a *app) enterSession(session string) {
 // the settings' 默认首页 (#836).
 func (a *app) resetAccount() {
 	a.acctGen++
+	a.shared = nil
 	a.stopDMWatch()
 	a.signedIn = false
 	if !a.isTikTok() && len(a.pages) > 0 {
@@ -148,6 +149,11 @@ func (a *app) rememberAccount(me dy.User) {
 func (a *app) accountBusy() bool {
 	if a.acctBusy || a.loginOpen {
 		a.toast = "账号正在切换，请稍候"
+		return true
+	}
+	// 投递使用当前登录态，队列清空以前不能换成另一个账号。
+	if a.outbox.busy() {
+		a.toast = "消息发送中，请稍后再切换账号"
 		return true
 	}
 	return false
