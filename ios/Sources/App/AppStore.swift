@@ -743,7 +743,7 @@ public final class AppStore: ObservableObject {
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
 
         // 图文即使来自竖屏插件，也和书籍一样先打开详情。
-        if card.source.isReaderMode || Detail.isGalleryCard(card) {
+        if card.isBook(in: modeInfos) || card.isGalleryCard {
             return .detail(card)
         }
 
@@ -781,14 +781,7 @@ public final class AppStore: ObservableObject {
         // Douyin & TikTok non-live videos (including landscape Douyin clips): stay in ShortFeedStage.
         if card.source == .douyin || card.source == .tiktok {
             let filtered = queue.filter {
-                $0.source == card.source
-                    && !$0.isLive
-                    && !$0.isCollection
-                    && !$0.isReservationOnly
-                    && !$0.isFolder
-                    && !$0.isUserCard
-                    && !$0.isDynamicPostCard
-                    && $0.totalEpisodes <= 1
+                $0.source == card.source && $0.isShortFeedCandidate && $0.totalEpisodes <= 1
             }
             let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
@@ -834,7 +827,7 @@ public final class AppStore: ObservableObject {
             let req = PlayRequest(source: .youtube, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
             if card.isVertical {
                 let shortsQueue = queue.filter {
-                    $0.source == .youtube && $0.isVertical && !$0.isLive && !$0.isUserCard && !$0.isDynamicPostCard
+                    $0.source == .youtube && $0.isVertical && $0.isShortFeedCandidate
                 }
                 let selection = resolveQueueSelection(for: card, in: shortsQueue)
                 return .shortFeed(
@@ -861,16 +854,7 @@ public final class AppStore: ObservableObject {
         // Vertical plugin short dramas (e.g. `dongpian`): single-ep goes straight to ShortFeedStage; multi-ep goes to Detail.
         if card.source.supportsVerticalShortStage(card: card, modeInfo: modeInfo) && card.totalEpisodes <= 1 {
             let filtered = queue.filter {
-                $0.source == card.source
-                    && $0.isVertical
-                    && !Detail.isGalleryCard($0)
-                    && !$0.isLive
-                    && !$0.isCollection
-                    && !$0.isReservationOnly
-                    && !$0.isFolder
-                    && !$0.isUserCard
-                    && !$0.isDynamicPostCard
-                    && $0.totalEpisodes <= 1
+                $0.source == card.source && $0.isVertical && $0.isShortFeedCandidate && $0.totalEpisodes <= 1
             }
             let selection = resolveQueueSelection(for: card, in: filtered)
             let req: PlayRequest? = startSec != nil
@@ -959,7 +943,7 @@ public final class AppStore: ObservableObject {
             return
         }
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
-        if card.source.isReaderMode {
+        if card.isBook(in: modeInfos) {
             pushDestination(.reader(book: card, initialItemId: ""))
         } else if card.isRadioCard || card.source.isAudioMode(modeInfos: modeInfos) || (card.id.hasPrefix("remote:") && card.isAudioFile) {
             let effectiveStart = (card.isRadioCard || card.isLive) ? nil : startAtSec
@@ -1750,7 +1734,7 @@ public final class AppStore: ObservableObject {
                 triggerHongguoCloudSync(force: false)
             }
         case .companionHandoff(let handoff):
-            if handoff.card.source.isReaderMode {
+            if handoff.card.isBook(in: modeInfos) {
                 let transition = destinationTransitionID
                 let postToken = activeDynamicPostToken
                 let detail = try? await client?.detail(card: handoff.card)

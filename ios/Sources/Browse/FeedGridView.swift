@@ -191,17 +191,12 @@ public final class FeedCacheStore: ObservableObject {
         lastClient = client
     }
 
-    private static func isShortFeedCard(_ card: MediaCard) -> Bool {
-        !card.isLive && !card.isCollection && !card.isReservationOnly
-            && !card.isFolder && !card.isUserCard && !card.isDynamicPostCard
-    }
-
     public static func filterShortFeedCards(_ cards: [MediaCard]) -> [MediaCard] {
-        cards.filter(isShortFeedCard)
+        cards.filter(\.isShortFeedCandidate)
     }
 
     static func isHongguoDramaCard(_ card: MediaCard) -> Bool {
-        card.source == .hongguo && !card.id.isEmpty && !card.isRadioCard && isShortFeedCard(card)
+        card.source == .hongguo && !card.id.isEmpty && card.isShortFeedCandidate
     }
 
     static func hongguoDramaCards(_ cards: [MediaCard]) -> [MediaCard] {
@@ -1076,15 +1071,15 @@ internal struct MediaCardCoverView: View {
 
     private var episodeTag: String? {
         if card.episode > 0 && card.totalEpisodes > 0 {
-            return card.source.isReaderMode
+            return card.isBook()
                 ? "第\(card.episode)/\(card.totalEpisodes)章"
                 : "第\(card.episode)/\(card.totalEpisodes)集"
         }
         if card.totalEpisodes > 0 {
-            return card.source.isReaderMode ? "共\(card.totalEpisodes)章" : "全\(card.totalEpisodes)集"
+            return card.isBook() ? "共\(card.totalEpisodes)章" : "全\(card.totalEpisodes)集"
         }
         if card.episode > 0 {
-            return card.source.isReaderMode ? "第\(card.episode)章" : "第\(card.episode)集"
+            return card.isBook() ? "第\(card.episode)章" : "第\(card.episode)集"
         }
         return nil
     }

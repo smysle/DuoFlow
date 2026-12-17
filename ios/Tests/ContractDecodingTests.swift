@@ -80,7 +80,7 @@ final class ContractDecodingTests: XCTestCase {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         let api = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "test"), session: session)
-        for mode in [CoreMode.fanqie, .weread] {
+        for mode in [CoreMode.fanqie, .weread, CoreMode("books")] {
             let chapter = try await api.readChapter(mode: mode, bookId: "bk", itemId: "123")
             XCTAssertEqual(chapter.title, mode.id)
             try await api.saveReadProgress(ReadProgress(bookId: "bk", itemId: "123", paragraph: 5), mode: mode)
@@ -344,6 +344,8 @@ final class ContractDecodingTests: XCTestCase {
         let note = MediaCard(source: mode, id: "n1", isVertical: true, extra: ["contentKind": .string("gallery")])
         let video = MediaCard(source: mode, id: "v1", isVertical: true)
         let queue = [note, video]
+        XCTAssertEqual(FeedCacheStore.filterShortFeedCards(queue), [video])
+        XCTAssertNil(DownloadRequest(card: note, request: PlayRequest(source: mode, id: note.id)))
         XCTAssertEqual(AppStore.resolveCardDestination(note, queue: queue, modeInfos: []), .detail(note))
         XCTAssertEqual(AppStore.resolveCardDestination(video, queue: queue, modeInfos: []),
                        .shortFeed(cards: [video], startIndex: 0))
@@ -1294,11 +1296,11 @@ private final class ReaderAndReplyProtocol: URLProtocol, @unchecked Sendable {
             result = #"{"id":"comment","text":"[赞]"}"#
         case ("POST", "/api/v1/modes/bili/comments/like"):
             result = #"{"liked":true}"#
-        case ("GET", "/api/v1/fanqie/chapter"), ("GET", "/api/v1/weread/chapter"):
+        case ("GET", "/api/v1/fanqie/chapter"), ("GET", "/api/v1/weread/chapter"), ("GET", "/api/v1/modes/books/chapter"):
             XCTAssertEqual(query, [URLQueryItem(name: "book", value: "bk"), URLQueryItem(name: "item", value: "123")])
             let mode = url.deletingLastPathComponent().lastPathComponent
             result = #"{"bookId":"bk","itemId":"123","title":"\#(mode)"}"#
-        case ("POST", "/api/v1/fanqie/progress"), ("POST", "/api/v1/weread/progress"):
+        case ("POST", "/api/v1/fanqie/progress"), ("POST", "/api/v1/weread/progress"), ("POST", "/api/v1/modes/books/progress"):
             result = #"{"ok":true}"#
         case ("GET", "/api/v1/modes/bili/comments"):
             XCTAssertEqual(query, [URLQueryItem(name: "id", value: "BV1"), URLQueryItem(name: "replyId", value: "thread"),

@@ -543,27 +543,18 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
 
     // MARK: - 阅读器
 
+    private func readerPath(_ mode: CoreMode, _ action: String) -> [String] {
+        // 保留旧内核的番茄和微信读书路径，其余阅读插件按模式路由。
+        mode.isReaderMode ? [mode.id, action] : ["modes", mode.id, action]
+    }
+
     public func readChapter(mode: CoreMode = .fanqie, bookId: String, itemId: String = "") async throws -> ReadChapter {
         let query = [("book", bookId), ("item", itemId)]
-        switch mode {
-        case .weread:
-            return try await requestJSON(method: "GET", segments: ["weread", "chapter"], queryItems: query)
-        case .fanqie:
-            return try await requestJSON(method: "GET", segments: ["fanqie", "chapter"], queryItems: query)
-        default:
-            throw URLError(.unsupportedURL)
-        }
+        return try await requestJSON(method: "GET", segments: readerPath(mode, "chapter"), queryItems: query)
     }
 
     public func saveReadProgress(_ progress: ReadProgress, mode: CoreMode = .fanqie) async throws {
-        switch mode {
-        case .weread:
-            try await requestVoid(method: "POST", segments: ["weread", "progress"], body: progress)
-        case .fanqie:
-            try await requestVoid(method: "POST", segments: ["fanqie", "progress"], body: progress)
-        default:
-            throw URLError(.unsupportedURL)
-        }
+        try await requestVoid(method: "POST", segments: readerPath(mode, "progress"), body: progress)
     }
 
     // MARK: - Hongguo Cloud Sync & Reservations

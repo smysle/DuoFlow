@@ -7,7 +7,7 @@ public struct DownloadRequest: Encodable, Sendable {
     let episodeId, quality, audioQuality: String
 
     init?(card: MediaCard, request: PlayRequest, session: PlaySession? = nil) {
-        guard !card.isLive, !card.isRadioCard, !card.source.isReaderMode,
+        guard !card.isLive, !card.isRadioCard, !card.isBook(), !card.isGalleryCard,
               session?.isLive != true, !request.id.isEmpty else { return nil }
         let ep = session?.episodes.first { $0.index == session?.currentEpisodeIndex }
         source = request.source

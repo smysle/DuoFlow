@@ -391,8 +391,8 @@ public struct HistoryView: View {
     @ViewBuilder
     private func historyContextMenu(for card: MediaCard) -> some View {
         let isAudio = card.isRadioCard || card.source.isAudioMode(modeInfos: modeInfos)
-        let actionTitle = card.source.isReaderMode ? "继续阅读" : (isAudio ? "继续收听" : "继续观看")
-        let actionIcon = card.source.isReaderMode ? "book.fill" : (isAudio ? "headphones" : "play.fill")
+        let actionTitle = card.isBook(in: modeInfos) ? "继续阅读" : (isAudio ? "继续收听" : "继续观看")
+        let actionIcon = card.isBook(in: modeInfos) ? "book.fill" : (isAudio ? "headphones" : "play.fill")
         Button {
             onOpenCard(card, playbackQueue(for: card))
         } label: {
@@ -424,12 +424,12 @@ public struct HistoryView: View {
             return card.badge.isEmpty ? nil : card.badge
         }
         if card.episode > 0 && card.totalEpisodes > 0 {
-            return card.source.isReaderMode
+            return card.isBook(in: modeInfos)
                 ? "第\(card.episode)/\(card.totalEpisodes)章"
                 : "第\(card.episode)/\(card.totalEpisodes)集"
         }
         if card.episode > 0 {
-            return card.source.isReaderMode ? "第\(card.episode)章" : "第\(card.episode)集"
+            return card.isBook(in: modeInfos) ? "第\(card.episode)章" : "第\(card.episode)集"
         }
         if !card.badge.isEmpty {
             return card.badge
@@ -438,7 +438,7 @@ public struct HistoryView: View {
     }
 
     private func resumeTimestampText(for card: MediaCard) -> String? {
-        guard !card.source.isReaderMode && !card.isRadioCard && !card.isLive else { return nil }
+        guard !card.isBook(in: modeInfos) && !card.isRadioCard && !card.isLive else { return nil }
         if card.progressSec > 0 && card.durationSec > 0 {
             return "\(DuoFormatters.duration(card.progressSec)) / \(DuoFormatters.duration(card.durationSec))"
         }
@@ -456,7 +456,7 @@ public struct HistoryView: View {
         if let ep = resumeEpisodeBadge(for: card) {
             parts.append(ep)
         }
-        if card.progressSec > 0 && !card.source.isReaderMode && !card.isRadioCard && !card.isLive {
+        if card.progressSec > 0 && !card.isBook(in: modeInfos) && !card.isRadioCard && !card.isLive {
             let verb = (card.source.isAudioMode(modeInfos: modeInfos) || card.isRadioCard) ? "听到" : "看到"
             parts.append("\(verb) \(DuoFormatters.duration(card.progressSec))")
         }

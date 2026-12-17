@@ -76,8 +76,8 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
         if isAudioMode { return true }
         guard !isReaderMode else { return false }
         guard let info = modeInfos.first(where: { $0.id == self }) else { return false }
-        if info.capabilities.contains("audio") { return true }
-        if info.capabilities.contains("reader") { return false }
+        if info.hasCapability("audio") { return true }
+        if info.hasCapability("reader") { return false }
         let group = info.group
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -97,19 +97,10 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     /// - Dynamic or built-in plugin vertical dramas (e.g. `dongpian` `short_drama`, or plugins with `isVertical`)
     /// Never routes live rooms, books, audio modes, folders, or unreleased reservations to `ShortFeedStage`.
     public func supportsVerticalShortStage(card: MediaCard, modeInfo: ModeInfo? = nil) -> Bool {
-        let isDynamicAudio = modeInfo?.capabilities.contains("audio") == true
+        let isDynamicAudio = modeInfo?.hasCapability("audio") == true
             || modeInfo?.group.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "read_listen"
-        guard !card.isLive
-            && !card.isCollection
-            && !Detail.isGalleryCard(card)
-            && modeInfo?.capabilities.contains("reader") != true
-            && !isReaderMode
-            && !isAudioMode
-            && !isDynamicAudio
-            && !card.isRadioCard
-            && !card.isFolder
-            && !card.isReservationOnly
-            && !card.isDynamicPostCard else {
+        guard card.isShortFeedCandidate, modeInfo?.hasCapability("reader") != true,
+              !isReaderMode, !isAudioMode, !isDynamicAudio else {
             return false
         }
         if isShortFeedDefault {
@@ -375,6 +366,10 @@ public struct ModeInfo: Codable, Equatable, Identifiable, Sendable {
     public var isPlugin: Bool
     public var layout: String
 
+    func hasCapability(_ name: String) -> Bool {
+        capabilities.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(name) == .orderedSame }
+    }
+
     public init(
         id: CoreMode,
         name: String = "",
@@ -616,10 +611,23 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         return BiliDynamicPost(card: self)
     }
 
-    /// True when this card represents a live/online radio station (built-in `.radio` or `extra["contentKind"] == "radio"`).
-    public var isRadioCard: Bool {
-        source == .radio
-            || extra["contentKind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "radio"
+    private var contentKind: String? {
+        extra["contentKind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public var isRadioCard: Bool { source == .radio || contentKind == "radio" }
+
+    var isGalleryCard: Bool { contentKind == "gallery" }
+
+    func isBook(in modes: [ModeInfo] = []) -> Bool {
+        if source.isReaderMode || contentKind == "book" { return true }
+        guard let info = modes.first(where: { $0.id == source }) else { return false }
+        return info.hasCapability("reader") && !info.hasCapability("audio")
+    }
+
+    var isShortFeedCandidate: Bool {
+        !isLive && !isCollection && !isReservationOnly && !isFolder && !isUserCard
+            && !isDynamicPostCard && !isGalleryCard && !isRadioCard && !isBook()
     }
 
     /// True when this card refers to a standalone audio file (e.g. OpenList/WebDAV remote disk audio).
@@ -1023,13 +1031,9 @@ public struct Detail: Codable, Equatable, Sendable {
     public var canFollow: Bool
     public var followed: Bool
 
-    static func isGalleryCard(_ card: MediaCard) -> Bool {
-        card.extra["contentKind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gallery"
-    }
-
     // 插件也可只返回图片，不显式标注 gallery。B 站动态沿用原有阅读入口。
     public var isGallery: Bool {
-        Self.isGalleryCard(card) || (card.source != .bili && postBody?.images.isEmpty == false)
+        card.isGalleryCard || (card.source != .bili && postBody?.images.isEmpty == false)
     }
 
     public init(

@@ -141,11 +141,12 @@ public struct BiliDynamicPostSheet: View {
             copiedResetTask = nil
         }
         .fullScreenCover(item: $lightboxRequest) { req in
-            BiliDynamicImageLightbox(
+            PostImageLightbox(
                 images: req.images,
+                source: .bili,
                 initialIndex: req.initialIndex,
                 imageLoader: imageLoader
-            ) {
+            ) { _ in
                 lightboxRequest = nil
             }
         }
@@ -535,19 +536,22 @@ private struct SingleDynamicImageView: View {
 
 // MARK: - Fullscreen Image Lightbox
 
-private struct BiliDynamicImageLightbox: View {
+struct PostImageLightbox: View {
+    let source: CoreMode
     let images: [String]
     let imageLoader: any CoverImageLoaderProtocol
-    let onClose: () -> Void
+    let onClose: (Int) -> Void
 
     @State private var currentIndex: Int
 
     init(
         images: [String],
+        source: CoreMode,
         initialIndex: Int,
         imageLoader: any CoverImageLoaderProtocol,
-        onClose: @escaping () -> Void
+        onClose: @escaping (Int) -> Void
     ) {
+        self.source = source
         self.images = images
         self.imageLoader = imageLoader
         self.onClose = onClose
@@ -560,14 +564,15 @@ private struct BiliDynamicImageLightbox: View {
             Color.black.ignoresSafeArea()
 
             TabView(selection: $currentIndex) {
-                ForEach(Array(images.enumerated()), id: \.offset) { idx, url in
-                    ZoomableDynamicImagePage(
-                        urlString: url,
-                        imageLoader: imageLoader,
-                        isActive: idx == currentIndex,
-                        shouldLoad: abs(idx - currentIndex) <= 1
-                    )
-                    .tag(idx)
+                ForEach(images.indices, id: \.self) { index in
+                    ZStack {
+                        if index == currentIndex {
+                            ZoomableDynamicImagePage(urlString: images[index], source: source, imageLoader: imageLoader)
+                        } else if abs(index - currentIndex) == 1 {
+                            CoverAsyncImage(urlString: images[index], source: source, loader: imageLoader, contentMode: .fit)
+                        }
+                    }
+                    .tag(index)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -585,7 +590,7 @@ private struct BiliDynamicImageLightbox: View {
 
                 Spacer()
 
-                Button(action: onClose) {
+                Button(action: { onClose(currentIndex) }) {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.white)
@@ -606,21 +611,19 @@ private struct BiliDynamicImageLightbox: View {
 
 private struct ZoomableDynamicImagePage: View {
     let urlString: String
+    let source: CoreMode
     let imageLoader: any CoverImageLoaderProtocol
-    let isActive: Bool
-    let shouldLoad: Bool
 
     @State private var image: UIImage?
-    @State private var loadedURL: String = ""
     @State private var loadFailed: Bool = false
 
     var body: some View {
         ZStack {
             Color.black
 
-            ZoomableImageScrollView(image: image, isActive: isActive)
+            ZoomableImageScrollView(image: image)
 
-            if shouldLoad && image == nil {
+            if image == nil {
                 if loadFailed {
                     VStack(spacing: 8) {
                         Image(systemName: "photo")
@@ -636,43 +639,24 @@ private struct ZoomableDynamicImagePage: View {
                 }
             }
         }
-        .task(id: "\(shouldLoad)|\(urlString)") {
-            guard shouldLoad else {
-                image = nil
-                loadedURL = ""
-                loadFailed = false
-                return
-            }
-            if loadedURL == urlString, image != nil {
-                loadFailed = false
-                return
-            }
-            if loadedURL != urlString {
-                image = nil
-            }
+        .task(id: urlString) {
+            image = nil
             loadFailed = false
             let loaded = await imageLoader.loadImage(
                 rawURL: urlString,
-                source: .bili,
+                source: source,
                 maxPixelSize: CGFloat(CoverImageLoader.maxLightboxPixelSize)
             )
-            if !Task.isCancelled {
-                image = loaded
-                loadedURL = loaded != nil ? urlString : ""
-                loadFailed = (loaded == nil)
-            }
+            guard !Task.isCancelled else { return }
+            image = loaded
+            loadFailed = loaded == nil
         }
-        .onDisappear {
-            image = nil
-            loadedURL = ""
-            loadFailed = false
-        }
+        .onDisappear { image = nil }
     }
 }
 
 private struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage?
-    let isActive: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -687,9 +671,6 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
 
     func updateUIView(_ scrollView: CenteringZoomScrollView, context: Context) {
         scrollView.setImage(image)
-        if !isActive && scrollView.zoomScale != scrollView.minimumZoomScale {
-            scrollView.resetZoom(animated: false)
-        }
     }
 
     @MainActor
@@ -767,17 +748,7 @@ private final class CenteringZoomScrollView: UIScrollView {
         guard currentImage !== image else { return }
         currentImage = image
         imageView.image = image
-        reconfigureLayout(resetZoom: true)
-    }
-
-    func resetZoom(animated: Bool) {
-        if zoomScale != minimumZoomScale {
-            setZoomScale(minimumZoomScale, animated: animated)
-        }
-        if !animated {
-            centerContent()
-            updatePanGestureState()
-        }
+        reconfigureLayout()
     }
 
     override func layoutSubviews() {
@@ -786,20 +757,18 @@ private final class CenteringZoomScrollView: UIScrollView {
         guard size.width > 0, size.height > 0 else { return }
         if size != lastLayoutSize {
             lastLayoutSize = size
-            reconfigureLayout(resetZoom: true)
+            reconfigureLayout()
         } else {
             centerContent()
         }
     }
 
-    private func reconfigureLayout(resetZoom shouldResetZoom: Bool) {
+    private func reconfigureLayout() {
         let size = bounds.size
         guard size.width > 0, size.height > 0 else { return }
 
-        if shouldResetZoom {
-            zoomScale = minimumZoomScale
-            contentOffset = .zero
-        }
+        zoomScale = minimumZoomScale
+        contentOffset = .zero
 
         let fittedSize: CGSize
         if let img = currentImage, img.size.width > 0, img.size.height > 0 {

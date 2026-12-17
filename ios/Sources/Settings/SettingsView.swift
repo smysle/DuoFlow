@@ -1923,7 +1923,7 @@ public struct SettingsView: View {
             return status.canQr
         }
         if info?.isPlugin == true || !CoreMode.allBuiltins.contains(mode) {
-            return info?.capabilities.contains { ["qr_login", "qr_auth"].contains($0.lowercased()) } == true
+            return info?.hasCapability("qr_login") == true || info?.hasCapability("qr_auth") == true
         }
         switch mode {
         case .bili, .youtube, .douyin, .hongguo, .renren, .ximalaya:

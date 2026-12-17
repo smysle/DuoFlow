@@ -24,7 +24,11 @@ final class BrowseAuditTests: XCTestCase {
     func testPluginAudioUsesCapabilitiesBeforeGroup() {
         let mode = CoreMode("custom")
         XCTAssertTrue(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, capabilities: ["audio"])]))
-        XCTAssertFalse(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, group: "read_listen", capabilities: ["reader"])]))
+        let reader = ModeInfo(id: mode, group: "read_listen", capabilities: [" Reader "], isPlugin: true)
+        let book = MediaCard(source: mode, id: "b", isVertical: true)
+        XCTAssertFalse(mode.isAudioMode(modeInfos: [reader]))
+        XCTAssertTrue(book.isBook(in: [reader]))
+        XCTAssertFalse(mode.supportsVerticalShortStage(card: book, modeInfo: reader))
         XCTAssertTrue(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, group: "read_listen")]))
     }
 

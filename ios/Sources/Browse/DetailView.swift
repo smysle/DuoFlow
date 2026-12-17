@@ -128,6 +128,7 @@ public struct DetailView: View {
     @State private var synopsisExpanded: Bool = false
     @State private var galleryIndex = 0
     @State private var showingGallery = false
+    @State private var loadedGalleryKey: String?
     @State private var loadGeneration: Int = 0
     @State private var lastScrolledChunkKey: String?
 
@@ -182,11 +183,11 @@ public struct DetailView: View {
     }
 
     private var isBook: Bool {
-        displayCard.source.isReaderMode
+        displayCard.isBook(in: modeInfos)
     }
 
     private var isAudio: Bool {
-        displayCard.source.isAudioMode
+        displayCard.source.isAudioMode(modeInfos: modeInfos)
     }
 
     private var activeRoute: Route? {
@@ -262,14 +263,18 @@ public struct DetailView: View {
         .duoEdgeSwipeBack(onDismiss: onClose)
         .environment(\.colorScheme, .dark)
         .fullScreenCover(isPresented: $showingGallery) {
-            if let images = detail?.postBody?.images {
-                gallery(images, fullScreen: true)
-                    .background(DuoTheme.oledBackground.ignoresSafeArea())
+            if let images = detail?.postBody?.images, !images.isEmpty {
+                PostImageLightbox(
+                    images: images, source: displayCard.source, initialIndex: galleryIndex, imageLoader: imageLoader
+                ) { index in
+                    galleryIndex = index
+                    showingGallery = false
+                }
             }
         }
         .task(id: card.uniqueKey) {
             // 关闭全屏大图时，保留同一篇图文的页码和互动状态。
-            if let detail, detail.isGallery, detail.card.uniqueKey == card.uniqueKey { return }
+            if loadedGalleryKey == card.uniqueKey { return }
             await loadDetail(for: card)
         }
     }
@@ -415,8 +420,8 @@ public struct DetailView: View {
     private func detailContent(detail: Detail) -> some View {
         if detail.isGallery {
             if let images = detail.postBody?.images, !images.isEmpty {
-                gallery(images, fullScreen: false)
-                    .aspectRatio(max(0.75, displayCard.aspectRatioValue), contentMode: .fit)
+                gallery(images)
+                    .aspectRatio(displayCard.pluginPosterRatio ?? max(0.75, displayCard.aspectRatioValue), contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             if !detail.description.isEmpty {
@@ -434,14 +439,11 @@ public struct DetailView: View {
         relatedSection(detail: detail)
     }
 
-    // 折叠、展开和全屏共用页码。仅保留相邻页的预览，全屏当前页才加载大图。
-    private func gallery(_ images: [String], fullScreen: Bool) -> some View {
+    private func gallery(_ images: [String]) -> some View {
         TabView(selection: $galleryIndex) {
             ForEach(images.indices, id: \.self) { index in
                 ZStack {
-                    if fullScreen && index == galleryIndex {
-                        DetailPhoto(url: images[index], source: displayCard.source, loader: imageLoader)
-                    } else if abs(index - galleryIndex) <= 1 {
+                    if abs(index - galleryIndex) <= 1 {
                         CoverAsyncImage(urlString: images[index], source: displayCard.source,
                                         loader: imageLoader, contentMode: .fit)
                             .onTapGesture {
@@ -467,10 +469,10 @@ public struct DetailView: View {
                         .background(.black.opacity(0.6), in: Capsule())
                 }
                 PlayerCircleIconButton(
-                    systemName: fullScreen ? "xmark" : "arrow.up.left.and.arrow.down.right",
-                    accessibilityLabel: fullScreen ? "关闭大图" : "查看大图"
+                    systemName: "arrow.up.left.and.arrow.down.right",
+                    accessibilityLabel: "查看大图"
                 ) {
-                    showingGallery = !fullScreen
+                    showingGallery = true
                 }
             }
             .padding(8)
@@ -1047,6 +1049,8 @@ public struct DetailView: View {
         isLoading = true
         error = nil
         detail = nil
+        loadedGalleryKey = nil
+        isInteracting = false
         synopsisExpanded = false
         galleryIndex = 0
         showingGallery = false
@@ -1062,6 +1066,7 @@ public struct DetailView: View {
             }
             guard !Task.isCancelled, generation == loadGeneration else { return }
             detail = fetched
+            if fetched.isGallery { loadedGalleryKey = targetCard.uniqueKey }
             if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
                 selectedRouteId = fetched.resumeRouteId
             } else {
@@ -1091,7 +1096,7 @@ public struct DetailView: View {
         let route = activeRoute
         let episode = route?.episodes.first(where: { $0.index == index })
 
-        if targetCard.source.isReaderMode {
+        if isBook {
             if targetCard.source == .weread {
                 // 目录（包括标记为上次阅读的那一章）和从头读都明确从所选章首打开。
                 guard let episode, !episode.id.isEmpty else {
@@ -1138,8 +1143,9 @@ public struct DetailView: View {
             }
         }()
 
+        let generation = loadGeneration
         isInteracting = true
-        defer { isInteracting = false }
+        defer { if generation == loadGeneration { isInteracting = false } }
 
         do {
             let result = try await client.interact(
@@ -1151,7 +1157,7 @@ public struct DetailView: View {
                     authorId: targetCard.authorId
                 )
             )
-            guard var updated = detail, updated.card.uniqueKey == current.card.uniqueKey else { return }
+            guard !Task.isCancelled, generation == loadGeneration, var updated = detail else { return }
             switch action {
             case .collect:
                 updated.collected = result.collected
@@ -1179,57 +1185,12 @@ public struct DetailView: View {
             }()
             onToast?(message)
         } catch {
+            guard generation == loadGeneration, !isCancellationError(error) else { return }
             onToast?(browseErrorDetail(from: error).message)
         }
     }
 
     private func modeLabel(for mode: CoreMode) -> String {
         modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
-    }
-}
-
-private struct DetailPhoto: View {
-    let url: String
-    let source: CoreMode
-    let loader: any CoverImageLoaderProtocol
-    @State private var image: UIImage?
-    @State private var failed = false
-    @State private var scale: CGFloat = 1
-    @GestureState private var magnification: CGFloat = 1
-
-    var body: some View {
-        ZStack {
-            if let image {
-                GeometryReader { proxy in
-                    let zoom = min(4, max(1, scale * magnification))
-                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: proxy.size.width * zoom, height: proxy.size.height * zoom)
-                    }
-                    .defaultScrollAnchor(.center)
-                    .scrollDisabled(zoom == 1)
-                    .onTapGesture(count: 2) { scale = scale > 1 ? 1 : 2.5 }
-                    .simultaneousGesture(MagnifyGesture()
-                        .updating($magnification) { value, state, _ in state = value.magnification }
-                        .onEnded { scale = min(4, max(1, scale * $0.magnification)) })
-                }
-            } else if failed {
-                Text("图片加载失败").foregroundStyle(DuoTheme.textSecondary)
-            } else {
-                ProgressView().tint(DuoTheme.textPrimary)
-            }
-        }
-        .task(id: url) {
-            failed = false
-            let loaded = await loader.loadImage(
-                rawURL: url, source: source, maxPixelSize: CGFloat(CoverImageLoader.maxLightboxPixelSize)
-            )
-            guard !Task.isCancelled else { return }
-            image = loaded
-            failed = loaded == nil
-        }
-        .onDisappear { image = nil }
     }
 }
