@@ -345,7 +345,7 @@ func (c *Core) modeProgress(r *http.Request) (any, error) {
 // fillResume puts the hub's record of the item into a detail the site
 // gave no resume point for.
 func (c *Core) fillResume(m Mode, d *Detail) {
-	if d.ResumePositionSec > 0 || d.Card.ID == "" || (m == ModeHongguo && d.Card.Episode > 0) {
+	if d.PostBody != nil || d.ResumePositionSec > 0 || d.Card.ID == "" || (m == ModeHongguo && d.Card.Episode > 0) {
 		return
 	}
 	it, ok := c.env.hub.Get(hubSource(m), d.Card.ID)
@@ -689,6 +689,20 @@ func (c *Core) sessionScope(id string) *PlayScope {
 	return found
 }
 
+func (p ProgressReport) historyItem() hub.Item {
+	it := hub.Item{
+		Source: hubSource(p.Source), ID: p.ID, Episode: p.EpisodeIndex + 1, TotalEpisodes: p.Card.TotalEpisodes, Ref: p.Ref,
+		Title: p.Card.Title, Author: p.Card.Author, UID: p.Card.AuthorID, Cover: rawCover(p.Card.Cover),
+		Live: p.Card.IsLive, Duration: time.Duration(p.DurationSec) * time.Second,
+		Progress: time.Duration(p.PositionSec) * time.Second, WatchedAt: time.Now(),
+	}
+	if p.Card.ID != "" || p.Card.Title != "" || p.Card.Aspect != "" || p.Card.IsVertical {
+		v := p.Card.IsVertical
+		it.Vertical = &v
+	}
+	return it
+}
+
 func (c *Core) progress(r *http.Request) (any, error) {
 	var p ProgressReport
 	if err := decodeBody(r, &p); err != nil {
@@ -703,16 +717,7 @@ func (c *Core) progress(r *http.Request) (any, error) {
 	if _, ok := c.parseMode(string(p.Source)); !ok || p.ID == "" {
 		return nil, errBadRequest("缺少 source 或 id")
 	}
-	it := hub.Item{
-		Source: hubSource(p.Source), ID: p.ID, Episode: p.EpisodeIndex + 1, TotalEpisodes: p.Card.TotalEpisodes, Ref: p.Ref,
-		Title: p.Card.Title, Author: p.Card.Author, UID: p.Card.AuthorID, Cover: rawCover(p.Card.Cover),
-		Live: p.Card.IsLive, Duration: time.Duration(p.DurationSec) * time.Second,
-		Progress: time.Duration(p.PositionSec) * time.Second, WatchedAt: time.Now(),
-	}
-	if p.Card.ID != "" || p.Card.Title != "" || p.Card.Aspect != "" || p.Card.IsVertical {
-		v := p.Card.IsVertical
-		it.Vertical = &v
-	}
+	it := p.historyItem()
 	c.profileMu.RLock()
 	var loadedAdapter adapter
 	if l := c.lazyModeOf(p.Source); l != nil {
@@ -732,7 +737,17 @@ func (c *Core) progress(r *http.Request) (any, error) {
 		it.TotalEpisodes = p.Card.TotalEpisodes
 		loadedAdapter = nil // Already recorded locally and queued for upload.
 	}
+	if p.Source == ModeYouTube {
+		normalizeYTProgress(c.env.hub, &it, p.Finished)
+		// 无会话上报同样只写一次；普通播放心跳交给历史记录的延迟落盘。
+		if p.SessionID == "" || (!p.Flush && !p.Finished) {
+			loadedAdapter = nil
+		}
+	}
 	c.env.hub.Record(it)
+	if p.Source == ModeYouTube && p.SessionID == "" {
+		_ = c.env.hub.Flush()
+	}
 	if loadedAdapter != nil {
 		go func(a adapter) {
 			defer c.profileMu.RUnlock()

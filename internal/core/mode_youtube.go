@@ -304,35 +304,35 @@ func (m *ytMode) progress(id string, duration, percent int) (int, int) {
 	return 0, duration
 }
 
+// 在写入观看历史前统一视频 ID、时长与完播位置，避免异步补写覆盖回拖或恢复已删记录。
+func normalizeYTProgress(log *hub.Log, item *hub.Item, finished bool) {
+	if item.Live {
+		return
+	}
+	if id := yt.ExtractVideoID(item.ID); id != "" {
+		item.ID = id
+	}
+	if item.Duration <= 0 {
+		old, _ := log.Get(item.Source, item.ID)
+		item.Duration = old.Duration
+	}
+	if item.Duration > 0 && (finished || item.Progress > item.Duration) {
+		item.Progress = item.Duration
+	}
+}
+
 func (m *ytMode) Report(_ context.Context, r ProgressReport) error {
-	id := yt.ExtractVideoID(r.ID)
-	if id == "" || r.Card.IsLive || r.PositionSec < 0 || r.DurationSec < 0 {
-		return nil
-	}
 	log := m.e.hub
-	src := hubSource(ModeYouTube)
-	it, found := log.Get(src, id)
-	pos, duration := r.PositionSec, r.DurationSec
-	if duration == 0 {
-		duration = int(it.Duration / time.Second)
-	}
-	if duration > 0 && (r.Finished || pos > duration) {
-		pos = duration
-	}
-	// Core.progress records player sessions before dispatching Report asynchronously.
-	// A delayed callback must not move a newer seek back to the old position.
-	if r.SessionID != "" && found && r.PositionSec > 0 && int(it.Progress/time.Second) != r.PositionSec {
-		return nil
-	}
-	if pos > 0 && (int(it.Progress/time.Second) != pos || int(it.Duration/time.Second) != duration) {
-		record := hub.Item{
-			Source: src, ID: id, Title: r.Card.Title, Author: r.Card.Author, Cover: rawCover(r.Card.Cover),
-			Progress: time.Duration(pos) * time.Second, Duration: time.Duration(duration) * time.Second,
+	// 播放会话的进度已经由 Core.progress 同步记入。直接上报仍支持无会话的本地记录。
+	if r.SessionID == "" && !r.Card.IsLive && r.PositionSec >= 0 && r.DurationSec >= 0 {
+		if id := yt.ExtractVideoID(r.ID); id != "" {
+			r.Source, r.ID = ModeYouTube, id
+			item := r.historyItem()
+			normalizeYTProgress(log, &item, r.Finished)
+			if item.Progress > 0 {
+				log.Record(item)
+			}
 		}
-		if r.SessionID != "" {
-			record.WatchedAt = it.WatchedAt
-		}
-		log.Record(record)
 	}
 	if r.Flush || r.Finished || r.SessionID == "" {
 		return log.Flush()

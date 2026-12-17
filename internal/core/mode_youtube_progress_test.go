@@ -95,6 +95,9 @@ func TestYTProgressSurvivesRestart(t *testing.T) {
 	}
 	play(32)
 	c.env.hub.Clear(hubSource(ModeYouTube))
+	if err := m.Report(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
 	play(0)
 	if got := m.card(v).ProgressSec; got != 140 {
 		t.Errorf("server progress after clearing history = %d, want 140", got)
