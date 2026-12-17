@@ -823,6 +823,7 @@ func (a *app) pluginStopPlayerFor(p *pluginApp) {
 	if p.player != nil {
 		a.pluginCheckpointFor(p, true)
 		pl := p.player
+		pl.comments.stopLoading()
 		pl.releasePlayer()
 		pl.detailGen++
 		pl.dmGen++

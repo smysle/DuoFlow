@@ -139,13 +139,14 @@ func (a *app) pluginWaterfallEnsure(p *pluginApp) {
 
 func (a *app) pluginWaterfallLoadChannels(p *pluginApp, st int8) {
 	p.wf.chansBusy = true
+	gen := p.authGen
 	inst := p.inst
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		specs, err := inst.Channels(ctx)
 		cancel()
 		a.post(func() {
-			if !a.pluginAlive(p) {
+			if !a.pluginAlive(p) || p.authGen != gen {
 				return
 			}
 			p.wf.chansBusy = false
@@ -158,46 +159,11 @@ func (a *app) pluginWaterfallLoadChannels(p *pluginApp, st int8) {
 }
 
 func (a *app) pluginWaterfallLoad(p *pluginApp, ch plugin.ChannelSpec, more bool) {
-	l := p.waterfallList(ch)
-	if l.loading || p.inst == nil {
-		return
-	}
-	reqPage := 1
-	if more {
-		if !l.hasMore {
-			return
-		}
-		reqPage = max(1, l.page)
-	} else {
-		l.reset()
-	}
-	l.loading = true
-	l.err = ""
-	gen := l.gen
-	q := plugin.BrowseQuery{Kind: ch.ID, Page: reqPage, Limit: pluginCatalogPageLimit}
+	q := plugin.BrowseQuery{Kind: ch.ID}
 	if key, _ := waterfallTabs(ch); key != "" {
 		q.Filters = map[string]string{key: p.waterfallTab(ch)}
 	}
-	inst := p.inst
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
-		res, err := inst.BrowseCatalog(ctx, q)
-		cancel()
-		a.post(func() {
-			if !a.pluginAlive(p) || l.gen != gen {
-				return
-			}
-			l.loading = false
-			if err != nil {
-				l.err = err.Error()
-				return
-			}
-			l.loaded = true
-			added := l.appendUnique(res.Cards)
-			l.page = reqPage + 1
-			l.hasMore = res.HasMore && added > 0
-		})
-	}()
+	a.pluginLoadCards(p, p.waterfallList(ch), q, more)
 }
 
 // pluginWaterfallSelect shows a channel, from the sidebar.
@@ -380,7 +346,8 @@ func (a *app) pluginNoteCard(c *ui.Context, p *pluginApp, key string, card plugi
 			cover.Shadow(0, 10, 24, -8, pal.cardShadow)
 		}
 		cover.Children(func() {
-			if p.img != nil && card.PosterURL != "" {
+			// 只标记视口附近的封面为使用中，离屏项才可按图片预算淘汰。
+			if p.img != nil && card.PosterURL != "" && cover.InViewMargin(w+autoLoadMargin) {
 				if bmp := p.img.getSized(card.PosterURL, coverEdge); bmp != nil {
 					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
 				}
@@ -416,14 +383,7 @@ func (a *app) pluginNoteCard(c *ui.Context, p *pluginApp, key string, card plugi
 // pluginNoteCardAuthor is a card's author: their avatar and name.
 func (a *app) pluginNoteCardAuthor(c *ui.Context, p *pluginApp, card plugin.CatalogCard, author string, hovered bool) {
 	ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
-		ui.Box(c).Size(20, 20).Radius(10).Clip().Background(pal.well).Children(func() {
-			if p.img != nil && card.AvatarURL != "" {
-				// the key and size pluginAvatar loads it at, for one copy across the note's page
-				if bmp := p.img.getKeyed("@cmav:"+card.AvatarURL, card.AvatarURL, 96); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
-				}
-			}
-		})
+		a.pluginAvatar(c, p, card.AvatarURL, author, 20)
 		rawText(c, author).FontSize(12.5).TextColor(onOff(hovered, pal.text, pal.muted)).SingleLine().Shrink(1).MinWidth(0)
 	})
 }

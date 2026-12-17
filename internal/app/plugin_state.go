@@ -498,6 +498,7 @@ func (l *pluginCardList) reset() {
 	l.loading = false
 	l.err = ""
 	l.scroll = ui.ScrollState{}
+	l.auto = autoPager{}
 }
 
 func (l *pluginCardList) appendUnique(cards []plugin.CatalogCard) int {
@@ -577,7 +578,8 @@ type pluginApp struct {
 	proxyURL string
 	img      *images
 
-	bookSource *pluginBookSource // a reader plugin's books in MyFanqie's reader
+	bookSource     *pluginBookSource
+	progressWrites map[string]*pluginProgressWrite
 
 	root  pluginRootKind
 	stack []*pluginPage
@@ -634,6 +636,7 @@ type pluginApp struct {
 	sugSeq        int
 	suggestDelay  time.Duration
 
+	authGen     int
 	authChecked bool
 	authLoading bool
 	authInfo    plugin.AuthInfo
@@ -968,6 +971,7 @@ func (a *app) pluginSuspend(id string) {
 		return
 	}
 	if p := a.plugins[id]; p != nil {
+		a.pluginStopQR(p)
 		p.closeWebLogin()
 		p.authOpen = false
 		if p.ai.cancel != nil {
@@ -1043,8 +1047,11 @@ func (a *app) pluginPopFor(p *pluginApp) bool {
 	top := p.stack[len(p.stack)-1]
 	p.stack[len(p.stack)-1] = nil
 	p.stack = p.stack[:len(p.stack)-1]
-	if top.gallery != nil && top.gallery.cancel != nil {
-		top.gallery.cancel()
+	if top.gallery != nil {
+		if top.gallery.cancel != nil {
+			top.gallery.cancel()
+		}
+		top.gallery.comments.stopLoading()
 	}
 	if top.kind == pluginPagePlayer {
 		a.pluginStopPlayerFor(p)
@@ -1166,6 +1173,36 @@ func (a *app) pluginAlive(p *pluginApp) bool {
 	return a != nil && p != nil && a.plugins != nil && a.plugins[p.id] == p
 }
 
+func (p *pluginApp) resetHome() {
+	p.homeGen++
+	p.homeSections = nil
+	p.homeSecIndex = map[string]int{}
+	p.homeCursor = ""
+	p.homeHasMore = false
+	p.homeLoaded = false
+	p.homeScroll = ui.ScrollState{}
+	p.homeAuto = autoPager{}
+	p.homePreload = pluginHomePreload{}
+	p.homeLoading = false
+	p.homeErr = ""
+}
+
+// 登录态切换后，旧频道、书架与正在返回的账号查询都不能覆盖新账号。
+func (p *pluginApp) resetAccountViews() {
+	for _, write := range p.progressWrites {
+		write.cancel()
+	}
+	p.progressWrites = nil
+	p.authGen++
+	p.authLoading = false
+	p.authChecked = false
+	p.authInfo = plugin.AuthInfo{}
+	p.wf = pluginWaterfall{}
+	p.readingFilled = false
+	p.homeBatch, p.homeExpand = nil, nil
+	p.resetHome()
+}
+
 func (a *app) pluginLoadHomeFor(p *pluginApp, more bool) {
 	if p == nil || p.inst == nil || p.homeLoading {
 		return
@@ -1177,15 +1214,7 @@ func (a *app) pluginLoadHomeFor(p *pluginApp, more bool) {
 		}
 		cursor = p.homeCursor
 	} else {
-		p.homeGen++
-		p.homeSections = nil
-		p.homeSecIndex = map[string]int{}
-		p.homeCursor = ""
-		p.homeHasMore = false
-		p.homeLoaded = false
-		p.homeScroll = ui.ScrollState{}
-		p.homeAuto = autoPager{}
-		p.homePreload = pluginHomePreload{}
+		p.resetHome()
 	}
 	p.homeLoading = true
 	p.homeErr = ""
@@ -1249,22 +1278,9 @@ func (a *app) pluginLoadHomeFor(p *pluginApp, more bool) {
 }
 
 func (a *app) pluginLoadCatalogFor(p *pluginApp, more bool) {
-	if p == nil || p.inst == nil || p.catalog == nil || p.catalog.loading {
+	if p == nil {
 		return
 	}
-	l := p.catalog
-	reqPage := 1
-	if more {
-		if !l.hasMore {
-			return
-		}
-		reqPage = max(1, l.page)
-	} else {
-		l.reset()
-	}
-	l.loading = true
-	l.err = ""
-	gen := l.gen
 	var customFilters map[string]string
 	for k, v := range p.catFilters {
 		switch k {
@@ -1284,10 +1300,29 @@ func (a *app) pluginLoadCatalogFor(p *pluginApp, more bool) {
 		Area:    p.catFilters["area"],
 		Year:    p.catFilters["year"],
 		Sort:    p.catFilters["sort"],
-		Page:    reqPage,
-		Limit:   pluginCatalogPageLimit,
 		Filters: customFilters,
 	}
+	a.pluginLoadCards(p, p.catalog, q, more)
+}
+
+// 目录、搜索结果与瀑布流共用翻页、去重和过期请求检查。
+func (a *app) pluginLoadCards(p *pluginApp, l *pluginCardList, q plugin.BrowseQuery, more bool) {
+	if p == nil || p.inst == nil || l == nil || l.loading {
+		return
+	}
+	reqPage := 1
+	if more {
+		if !l.hasMore {
+			return
+		}
+		reqPage = max(1, l.page)
+	} else {
+		l.reset()
+	}
+	l.loading = true
+	l.err = ""
+	gen := l.gen
+	q.Page, q.Limit = reqPage, pluginCatalogPageLimit
 	inst := p.inst
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
@@ -1303,7 +1338,6 @@ func (a *app) pluginLoadCatalogFor(p *pluginApp, more bool) {
 				return
 			}
 			l.loaded = true
-			l.err = ""
 			added := l.appendUnique(res.Cards)
 			l.page = reqPage + 1
 			l.hasMore = res.HasMore && added > 0
@@ -1455,48 +1489,14 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 }
 
 func (a *app) pluginLoadSearchPage(p *pluginApp, pg *pluginPage, more bool) {
-	if p == nil || p.inst == nil || pg == nil || pg.search == nil || pg.search.loading {
+	if pg == nil {
 		return
 	}
-	l := pg.search
-	reqPage := 1
-	if more {
-		if !l.hasMore {
-			return
-		}
-		reqPage = max(1, l.page)
-	} else {
-		l.reset()
+	q := plugin.BrowseQuery{Query: pg.query}
+	if pg.list != "" {
+		q = plugin.BrowseQuery{Filters: map[string]string{"list": pg.list}}
 	}
-	l.loading = true
-	l.err = ""
-	gen := l.gen
-	query, list := pg.query, pg.list
-	inst := p.inst
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
-		bq := plugin.BrowseQuery{Query: query, Page: reqPage, Limit: pluginCatalogPageLimit}
-		if list != "" {
-			bq = plugin.BrowseQuery{Page: reqPage, Limit: pluginCatalogPageLimit, Filters: map[string]string{"list": list}}
-		}
-		res, err := inst.BrowseCatalog(ctx, bq)
-		cancel()
-		a.post(func() {
-			if !a.pluginAlive(p) || l.gen != gen {
-				return
-			}
-			l.loading = false
-			if err != nil {
-				l.err = err.Error()
-				return
-			}
-			l.loaded = true
-			l.err = ""
-			added := l.appendUnique(res.Cards)
-			l.page = reqPage + 1
-			l.hasMore = res.HasMore && added > 0
-		})
-	}()
+	a.pluginLoadCards(p, pg.search, q, more)
 }
 
 func (a *app) pluginSuggestFor(p *pluginApp) {
@@ -1627,13 +1627,14 @@ func (a *app) pluginRefreshAuthFor(p *pluginApp) {
 		return
 	}
 	p.authLoading = true
+	gen := p.authGen
 	inst := p.inst
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		info, err := inst.AuthStatus(ctx)
 		cancel()
 		a.post(func() {
-			if !a.pluginAlive(p) {
+			if !a.pluginAlive(p) || p.authGen != gen {
 				return
 			}
 			p.authLoading = false
@@ -1717,6 +1718,7 @@ func (a *app) pluginImportCookieFor(p *pluginApp, raw string) {
 				return
 			}
 			p.cookieDraft = ""
+			p.resetAccountViews()
 			p.authChecked = true
 			if statusErr == nil {
 				p.authInfo = info
@@ -1750,7 +1752,7 @@ func (a *app) pluginLogoutFor(p *pluginApp) {
 				p.authErr = err.Error()
 				return
 			}
-			p.authInfo = plugin.AuthInfo{}
+			p.resetAccountViews()
 			p.authOpen = false
 			a.toast = fmt.Sprintf("已退出 %s 会话", label)
 			a.pluginRefreshAuthFor(p)

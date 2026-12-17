@@ -35,12 +35,11 @@ type pluginComments struct {
 }
 
 type pluginReplyState struct {
-	items     []plugin.CommentReplyItem
-	cursor    string
-	hasMore   bool
-	loading   bool
-	err       string
-	remaining int64
+	items   []plugin.CommentReplyItem
+	cursor  string
+	hasMore bool
+	loading bool
+	err     string
 }
 
 func (p *pluginApp) commentsCapable() (plugin.Commenter, bool) {
@@ -63,13 +62,16 @@ func newPluginComments(workID string) *pluginComments {
 	return &pluginComments{workID: workID, expanded: map[string]*pluginReplyState{}}
 }
 
+func (cm *pluginComments) stopLoading() {
+	if cm != nil && cm.cancel != nil {
+		cm.cancel()
+	}
+}
+
 func (a *app) pluginLoadComments(p *pluginApp, cm *pluginComments, reset bool) {
 	cmer, ok := p.commentsCapable()
 	if !ok || cm.loading {
 		return
-	}
-	if cm.cancel != nil {
-		cm.cancel()
 	}
 	cursor := ""
 	if !reset {
@@ -91,10 +93,12 @@ func (a *app) pluginLoadComments(p *pluginApp, cm *pluginComments, reset bool) {
 			}
 			if reset {
 				cm.items = nil
+				clear(cm.expanded)
+				cm.auto = autoPager{}
 			}
-			cm.items = append(cm.items, page.Comments...)
+			cm.items = appendCommentRows(cm.items, page.Comments, func(c *plugin.CommentItem) string { return c.ID })
 			cm.cursor = page.Cursor
-			cm.hasMore = page.HasMore
+			cm.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
 			cm.loaded = true
 		})
 	}()
@@ -107,7 +111,7 @@ func (a *app) pluginLoadReplies(p *pluginApp, cm *pluginComments, root plugin.Co
 	}
 	rs := cm.expanded[root.ID]
 	if rs == nil {
-		rs = &pluginReplyState{remaining: root.ReplyCount}
+		rs = &pluginReplyState{}
 		cm.expanded[root.ID] = rs
 	}
 	if rs.loading {
@@ -117,16 +121,18 @@ func (a *app) pluginLoadReplies(p *pluginApp, cm *pluginComments, root plugin.Co
 	rs.err = ""
 	cursor := rs.cursor
 	go func() {
-		page, err := cmer.Comments(context.Background(), cm.workID, "", root.ID, cursor)
+		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
+		defer cancel()
+		page, err := cmer.Comments(ctx, cm.workID, "", root.ID, cursor)
 		a.post(func() {
 			rs.loading = false
 			if err != nil {
 				rs.err = err.Error()
 				return
 			}
-			rs.items = append(rs.items, page.Replies...)
+			rs.items = appendCommentRows(rs.items, page.Replies, func(r *plugin.CommentReplyItem) string { return r.ID })
 			rs.cursor = page.ReplyCursor
-			rs.hasMore = page.ReplyHasMore
+			rs.hasMore = page.ReplyHasMore && page.ReplyCursor != "" && page.ReplyCursor != cursor
 		})
 	}()
 }
@@ -136,7 +142,8 @@ func (a *app) pluginPostComment(p *pluginApp, cm *pluginComments) {
 	if !ok || cm.sending {
 		return
 	}
-	text := strings.TrimSpace(cm.draft)
+	draft := cm.draft
+	text := strings.TrimSpace(draft)
 	if text == "" {
 		return
 	}
@@ -144,7 +151,9 @@ func (a *app) pluginPostComment(p *pluginApp, cm *pluginComments) {
 	cm.postErr = ""
 	target := cm.replyTo
 	go func() {
-		item, err := poster.PostComment(context.Background(), plugin.CommentPostInput{
+		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
+		defer cancel()
+		item, err := poster.PostComment(ctx, plugin.CommentPostInput{
 			WorkID:          cm.workID,
 			Text:            text,
 			TargetCommentID: target,
@@ -155,9 +164,9 @@ func (a *app) pluginPostComment(p *pluginApp, cm *pluginComments) {
 				cm.postErr = err.Error()
 				return
 			}
-			cm.draft = ""
-			cm.replyTo = ""
-			cm.replyName = ""
+			if cm.draft == draft && cm.replyTo == target {
+				cm.draft, cm.replyTo, cm.replyName = "", "", ""
+			}
 			if target == "" {
 				cm.items = append([]plugin.CommentItem{item}, cm.items...)
 			} else {
@@ -334,7 +343,7 @@ func (a *app) pluginAvatar(c *ui.Context, p *pluginApp, avatarURL, author string
 	key := "@cmav:" + avatarURL
 	box := ui.Box(c.Key("cmav:"+avatarURL+":"+author)).Size(size, size).Radius(size / 2).Clip().Background(pal.pillBg).Center()
 	box.Children(func() {
-		if avatarURL != "" {
+		if avatarURL != "" && box.InViewMargin(autoLoadMargin) {
 			if bmp := p.img.getKeyed(key, avatarURL, 96); bmp != nil {
 				ui.Image(c, bmp).Absolute().Top(0).Bottom(0).Left(0).Right(0).Fit(ui.Cover).PassThrough()
 				return
@@ -357,8 +366,11 @@ func (a *app) pluginCommentImages(c *ui.Context, p *pluginApp, it plugin.Comment
 		for i, u := range it.Images {
 			key := fmt.Sprintf("@cmimg:%s:%d", it.ID, i)
 			box := ui.Box(c.Key(key)).Size(72, 72).Radius(8).Clip().Background(pal.well).Center()
+			if !box.InViewMargin(autoLoadMargin) {
+				continue
+			}
 			box.Children(func() {
-				if bmp := p.img.getKeyed(key, u, 200); bmp != nil {
+				if bmp := p.img.getSized(u, 200); bmp != nil {
 					ui.Image(c, bmp).Absolute().Top(0).Bottom(0).Left(0).Right(0).Fit(ui.Cover).PassThrough()
 				}
 			})

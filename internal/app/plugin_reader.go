@@ -210,6 +210,7 @@ func (a *app) pluginOpenReaderWork(p *pluginApp, card plugin.CatalogCard) {
 		p.push(pg)
 	}
 
+	gen := p.authGen
 	saved, hasSaved := f.shelfLookup(src, bookID)
 	hasSaved = hasSaved && saved.LastItemID != ""
 	go func() {
@@ -223,17 +224,22 @@ func (a *app) pluginOpenReaderWork(p *pluginApp, card plugin.CatalogCard) {
 		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
 		ch, err := cr.ReadChapter(ctx, bookID, "")
 		cancel()
-		if err == nil {
-			bs.mu.Lock()
-			bs.last = ch
-			bs.mu.Unlock()
-		}
 		a.post(func() {
 			if !a.pluginAlive(p) || p.top() != pg {
 				return
 			}
+			if p.authGen != gen {
+				pg.readerErr = tl("账号已切换，请重新打开书籍")
+				return
+			}
+			useSaved := hasSaved && (err != nil || !pluginRecordNewer(ch, saved))
+			if err == nil && (!useSaved || saved.LastItemID == ch.ItemID) {
+				bs.mu.Lock()
+				bs.last = ch
+				bs.mu.Unlock()
+			}
 			switch {
-			case hasSaved && (err != nil || !pluginRecordNewer(ch, saved)):
+			case useSaved:
 				pg.readerOpening = false
 				a.fqOpenChapter(src, bookID, saved.LastItemID, saved.LastOrder)
 			case err != nil:
@@ -299,7 +305,7 @@ func (a *app) pluginReaderView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 				if ui.Button(c.Key("pl-"+p.id+"-tr-back"), tl("返回")).Clicked() {
 					a.pluginPopFor(p)
 				}
-				if p.authInfo.SignedIn == false && (pluginQRCapable(p) || p.hasCap(plugin.CapCookieAuth)) {
+				if !p.authInfo.SignedIn && (pluginQRCapable(p) || p.hasCap(plugin.CapCookieAuth)) {
 					if ui.Button(c.Key("pl-"+p.id+"-tr-login"), tl("登录")).Clicked() {
 						a.pluginOpenAuth(p)
 					}
@@ -338,25 +344,44 @@ func (a *app) pluginCloseReader(p *pluginApp) {
 	}
 }
 
-// pluginUploadReadProgress sends the reader's position in a plugin's book to
-// the plugin (weread.qq.com's reading progress), on chapter switch and exit.
+type pluginProgressWrite struct {
+	cancel context.CancelFunc
+	next   plugin.ChapterProgress
+}
+
+// 同一本书只允许一次在途写入。快速换章或退出时，随后只补写最新位置。
 func (a *app) pluginUploadReadProgress(sourceID, bookID, itemID string, paragraph int) {
-	id := strings.TrimPrefix(sourceID, fq.ExternalSourcePrefix)
-	var p *pluginApp
-	if a.plugins != nil {
-		p = a.plugins[id]
-	}
+	p := a.pluginOfSource(sourceID)
 	cr := pluginReaderOf(p)
 	if cr == nil || bookID == "" || itemID == "" {
 		return
 	}
+	progress := plugin.ChapterProgress{BookID: bookID, ItemID: itemID, Paragraph: max(0, paragraph)}
+	if active := p.progressWrites[bookID]; active != nil {
+		active.next = progress
+		return
+	}
+	if p.progressWrites == nil {
+		p.progressWrites = make(map[string]*pluginProgressWrite)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	write := &pluginProgressWrite{cancel: cancel}
+	p.progressWrites[bookID] = write
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		err := cr.SaveChapterProgress(ctx, plugin.ChapterProgress{BookID: bookID, ItemID: itemID, Paragraph: max(0, paragraph)})
+		err := cr.SaveChapterProgress(ctx, progress)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("%s: reading progress upload: %v", id, err)
+			log.Printf("%s: 阅读进度上传失败：%v", sourceID, err)
 		}
+		a.post(func() {
+			if !a.pluginAlive(p) || p.progressWrites[bookID] != write {
+				return
+			}
+			delete(p.progressWrites, bookID)
+			if next := write.next; next.ItemID != "" && (err != nil || next != progress) {
+				a.pluginUploadReadProgress(sourceID, bookID, next.ItemID, next.Paragraph)
+			}
+		})
 	}()
 }
 

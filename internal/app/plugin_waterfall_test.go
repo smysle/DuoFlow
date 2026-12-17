@@ -476,6 +476,12 @@ func TestWaterfallKeepsCoversAcrossANote(t *testing.T) {
 	}
 	env.wait(t, "covers", func() bool { return shown() >= 12 })
 	before := shown()
+	mu.Lock()
+	lastFetches := fetches["https://sns-webpic-qc.xhscdn.com/cover23.jpg"]
+	mu.Unlock()
+	if lastFetches != 0 {
+		t.Fatal("首屏不应加载远离视口的末行封面")
+	}
 
 	if err := env.tt.Click("封面笔记0"); err != nil {
 		t.Fatal(err)

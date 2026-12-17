@@ -6,6 +6,7 @@ func init() {
 	enText["登录状态暂时无法确认"] = "Could not verify sign-in"
 	enText["无法打开登录页"] = "Could not open sign-in page"
 	enText["正在验证登录…"] = "Checking sign-in…"
+	enText["账号已切换，请重新打开书籍"] = "Account changed. Reopen the book to continue."
 	enText["退出登录失败"] = "Sign-out failed"
 	enText["重试退出"] = "Retry sign-out"
 	enText["MyDongpian"] = "MyDongpian"

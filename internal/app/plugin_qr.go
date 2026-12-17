@@ -121,8 +121,12 @@ func (a *app) pluginStartQR(p *pluginApp) {
 			}
 			if perr != nil {
 				if failures++; failures < 3 {
-					time.Sleep(interval)
-					continue
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(interval):
+						continue
+					}
 				}
 				res = plugin.QRSessionPoll{Status: qrFailed, Message: "扫码登录失败：" + perr.Error()}
 			}
@@ -163,9 +167,11 @@ func (a *app) pluginQRSignedIn(p *pluginApp, account string) {
 	} else {
 		a.toast = "已登录" + label
 	}
-	p.authLoading = false
+	p.resetAccountViews()
 	a.pluginRefreshAuthFor(p)
-	a.pluginLoadHomeFor(p, false)
+	if p.root == pluginRootHome && p.hasCap(plugin.CapHome) {
+		a.pluginLoadHomeFor(p, false)
+	}
 }
 
 // pluginQRDialog is the sign-in dialog of a QR plugin: the code, or the
