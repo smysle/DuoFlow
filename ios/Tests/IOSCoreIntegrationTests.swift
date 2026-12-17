@@ -47,9 +47,8 @@ final class IOSCoreIntegrationTests: XCTestCase {
             ChannelTab(id: "discover", title: "推荐", kind: "grid")
         ])
         let readingChannels = try await client.channels(mode: .weread)
-        XCTAssertEqual(readingChannels.first, ChannelTab(id: "shelf", title: "书架", kind: "shelves"))
-        let signedOutBooks = try await client.feed(mode: .weread, channel: "shelf")
-        XCTAssertTrue(signedOutBooks.shelves.isEmpty && signedOutBooks.items.isEmpty)
+        XCTAssertEqual(readingChannels.first, ChannelTab(id: "shelf", title: "首页", kind: "shelves"))
+        XCTAssertTrue(modes.contains { $0.id == .weread && $0.capabilities.contains("qr_login") })
 
         // Settings decode with valid defaults.
         let settings = try await client.settings()

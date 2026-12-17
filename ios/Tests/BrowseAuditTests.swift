@@ -2,6 +2,32 @@ import XCTest
 @testable import DuoFlow
 
 final class BrowseAuditTests: XCTestCase {
+    func testPluginLayoutAndWaterfallPagination() throws {
+        let data = Data(#"{"id":"notes","isPlugin":true,"layout":"waterfall"}"#.utf8)
+        let info = try JSONDecoder().decode(ModeInfo.self, from: data)
+        XCTAssertEqual(info.layout, "waterfall")
+        let cards = [0.01, 2, 1.5, 0.75, 0].enumerated().map { index, ratio in
+            MediaCard(source: info.id, id: String(index), extra: ["posterAspect": .double(ratio)])
+        }
+        XCTAssertEqual(cards[0].pluginPosterRatio, 0.5)
+        XCTAssertNil(cards[4].pluginPosterRatio)
+        let entries = stableCardEntries(cards)
+        let initial = waterfallColumns(Array(entries.prefix(3)), count: 2)
+        XCTAssertEqual(initial.map { $0.map(\.index) }, [[0], [1, 2]])
+        let next = waterfallColumns(entries, count: 2)
+        for column in initial.indices {
+            XCTAssertTrue(next[column].map(\.id).starts(with: initial[column].map(\.id)))
+        }
+        XCTAssertEqual(next.flatMap { $0.map(\.index) }.sorted(), Array(cards.indices))
+    }
+
+    func testPluginAudioUsesCapabilitiesBeforeGroup() {
+        let mode = CoreMode("custom")
+        XCTAssertTrue(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, capabilities: ["audio"])]))
+        XCTAssertFalse(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, group: "read_listen", capabilities: ["reader"])]))
+        XCTAssertTrue(mode.isAudioMode(modeInfos: [ModeInfo(id: mode, group: "read_listen")]))
+    }
+
     private func position(_ paragraph: Int) -> ReadProgress {
         ReadProgress(bookId: "book", itemId: "chapter", paragraph: paragraph)
     }

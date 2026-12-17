@@ -427,6 +427,97 @@ final class FanqieAudioPlayerTests: XCTestCase {
         await waitUntil { backend.closedSessions.contains("sess-off") }
     }
 
+    func testMissingChapterAudioStreamsFromRequestedParagraphWithoutRetryingChapter() async {
+        let backend = FakeFanqieAudioBackend()
+        backend.playHandler = { _, _, _ in
+            throw CoreAPIError(status: 404, detail: ErrorDetail(code: "no_chapter_audio"))
+        }
+        backend.streamHandler = { _ in Self.streamBatch([1, 2], isEnd: true) }
+        let stream = FakeStreamPlayback()
+        let system = FakeSystemSpeech()
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: system, defaults: makeDefaults()
+        )
+        var notices: [String] = []
+        player.onNotice = { notices.append($0) }
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"], fromParagraph: 1)
+        await waitUntil { !stream.playedURLs.isEmpty }
+        XCTAssertEqual(stream.playedURLs.map(\.lastPathComponent), ["2"])
+        XCTAssertEqual(player.spokenParagraph, 1)
+        XCTAssertFalse(player.preferStreamTTS)
+        XCTAssertTrue(system.spokenFrom.isEmpty)
+        XCTAssertTrue(notices.isEmpty)
+
+        // 定位回首段后播放失败，也不能重新请求已确认缺失的整章音频。
+        player.stepParagraph(-1)
+        stream.emitFailed()
+        XCTAssertEqual(system.spokenFrom, [0])
+        XCTAssertEqual(backend.playCalls.count, 1)
+        XCTAssertEqual(backend.streamRequests.count, 1)
+        XCTAssertEqual(notices, ["官方朗读播放中断，已切换系统离线语音"])
+        player.stop()
+    }
+
+    func testOnlyMissingChapterAudioTriesStreamOnceBeforeSystem() async {
+        for (status, code, preferStream, expectedStreams) in [
+            (404, "no_chapter_audio", false, 1),
+            (404, "not_found", false, 0),
+            (502, "no_chapter_audio", false, 0),
+            (404, "no_chapter_audio", true, 1),
+        ] {
+            let backend = FakeFanqieAudioBackend()
+            backend.playHandler = { _, _, _ in
+                throw CoreAPIError(status: status, detail: ErrorDetail(code: code))
+            }
+            backend.streamHandler = { _ in throw URLError(.timedOut) }
+            let system = FakeSystemSpeech()
+            let player = FanqieAudioPlayer(
+                backend: backend, streamPlayer: FakeStreamPlayback(), systemPlayer: system, defaults: makeDefaults()
+            )
+            var notices: [String] = []
+            player.onNotice = { notices.append($0) }
+            player.setPreferStreamTTS(preferStream)
+            player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"], fromParagraph: 1)
+            await waitUntil { player.activeMode == .system }
+            XCTAssertEqual(backend.playCalls.count, 1)
+            XCTAssertEqual(backend.streamRequests.count, expectedStreams)
+            XCTAssertEqual(system.spokenFrom, [1])
+            if !preferStream {
+                XCTAssertEqual(notices, ["官方朗读暂不可用，已切换系统离线语音"])
+            }
+            player.stop()
+        }
+    }
+
+    func testMissingChapterAudioPollFailureKeepsPauseAndRequestedParagraph() async {
+        let backend = FakeFanqieAudioBackend()
+        backend.playHandler = { _, _, _ in
+            throw CoreAPIError(status: 404, detail: ErrorDetail(code: "no_chapter_audio"))
+        }
+        backend.streamHandler = { req in
+            if req.sessionId.isEmpty { return Self.streamBatch([1]) }
+            throw CoreAPIError(status: 401, detail: ErrorDetail(code: "need_login", action: .login))
+        }
+        let system = FakeSystemSpeech()
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: FakeStreamPlayback(), systemPlayer: system,
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        var notices: [String] = []
+        player.onNotice = { notices.append($0) }
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"], fromParagraph: 1)
+        player.pause()
+        await waitUntil { player.activeMode == .system && backend.closedSessions.contains("sess") }
+        XCTAssertEqual(backend.playCalls.count, 1)
+        XCTAssertEqual(backend.streamRequests.map(\.sessionId), ["", "sess"])
+        XCTAssertEqual(notices, ["官方朗读暂不可用，已切换系统离线语音"])
+        XCTAssertTrue(player.isPaused)
+        XCTAssertTrue(system.spokenFrom.isEmpty)
+        player.resume()
+        XCTAssertEqual(system.spokenFrom, [1])
+        player.stop()
+    }
+
     func testThreeTierFallbackStreamToPlayToSystemAndExclusivity() async {
         let backend = FakeFanqieAudioBackend()
         backend.streamHandler = { _ in

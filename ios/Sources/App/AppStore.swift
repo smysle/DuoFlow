@@ -742,8 +742,8 @@ public final class AppStore: ObservableObject {
         let normalizedPaginationChannelId = Self.normalizedNonEmpty(paginationChannelId)
         let modeInfo = modeInfos.first(where: { $0.id == card.source })
 
-        // Reader (Fanqie novels): always open Detail unless jumping directly to chapter.
-        if card.source.isReaderMode {
+        // 图文即使来自竖屏插件，也和书籍一样先打开详情。
+        if card.source.isReaderMode || Detail.isGalleryCard(card) {
             return .detail(card)
         }
 
@@ -863,6 +863,7 @@ public final class AppStore: ObservableObject {
             let filtered = queue.filter {
                 $0.source == card.source
                     && $0.isVertical
+                    && !Detail.isGalleryCard($0)
                     && !$0.isLive
                     && !$0.isCollection
                     && !$0.isReservationOnly

@@ -38,6 +38,58 @@ internal struct IdentifiableMediaCard: Identifiable {
     let card: MediaCard
 }
 
+extension MediaCard {
+    var pluginPosterRatio: CGFloat? {
+        let ratio: Double
+        switch extra["posterAspect"] {
+        case .double(let value): ratio = value
+        case .int(let value): ratio = Double(value)
+        default: return nil
+        }
+        guard ratio.isFinite, ratio > 0 else { return nil }
+        return CGFloat(min(2, max(0.5, ratio)))
+    }
+}
+
+// 按封面高宽比估算列高。依次追加到最短的一列，翻页时已有卡片保持原位。
+func waterfallColumns(_ entries: [IdentifiableMediaCard], count: Int) -> [[IdentifiableMediaCard]] {
+    var columns = Array(repeating: [IdentifiableMediaCard](), count: max(1, count))
+    var heights = Array(repeating: CGFloat.zero, count: columns.count)
+    for entry in entries {
+        let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+        columns[column].append(entry)
+        let ratio = entry.card.pluginPosterRatio ?? entry.card.aspectRatioValue
+        heights[column] += 1 / ratio + 0.4 // 标题、作者和间距约占卡片宽度的四成。
+    }
+    return columns
+}
+
+private struct FeedCardGrid<Tile: View>: View {
+    let entries: [IdentifiableMediaCard]
+    let count: Int
+    let waterfall: Bool
+    @ViewBuilder let tile: (IdentifiableMediaCard) -> Tile
+
+    var body: some View {
+        if waterfall {
+            let columns = waterfallColumns(entries, count: count)
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(columns.indices, id: \.self) { index in
+                    LazyVStack(spacing: 16) {
+                        ForEach(columns[index], content: tile)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        } else {
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: count)
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(entries, content: tile)
+            }
+        }
+    }
+}
+
 /// Produces stable, deduplicated SwiftUI `ForEach` IDs for `MediaCard` lists so diffing
 /// and `CoverAsyncImage` tasks stay anchored across pagination, filtering, and refresh.
 internal func stableCardEntries(_ cards: [MediaCard]) -> [IdentifiableMediaCard] {
@@ -1289,7 +1341,7 @@ public struct MediaCardTile: View {
     }
 
     private var ratio: CGFloat {
-        MediaCard.aspectRatio(for: aspect, isVertical: card.isVertical)
+        card.pluginPosterRatio ?? MediaCard.aspectRatio(for: aspect, isVertical: card.isVertical)
     }
 
     private var metaLine: String {
@@ -2098,79 +2150,76 @@ public struct FeedGridView: View {
         }()
 
         let columnsCount = metrics.gridColumns(forAspect: gridAspect)
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnsCount)
         let entries = stableCardEntries(items)
 
         return VStack(spacing: 16) {
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(entries) { entry in
-                    let tileAspect = isDouyinPicks ? "16:9" : browseCardAspect(for: entry.card)
-                    let showReservationMenu = entry.card.isHongguoReservation
-                    let showRecentDeleteMenu = isHongguoRecent && entry.card.source == .hongguo
-                    let showDouyinDislikeMenu = onDislikeDouyinCard != nil
-                        && Self.canDislikeCard(entry.card, mode: mode, channelId: channel.id)
-                    let isDeleting = deletingKeys.contains(entry.card.uniqueKey)
-                    let tile = MediaCardTile(
-                        card: entry.card,
-                        aspect: tileAspect,
-                        accent: accent,
-                        imageLoader: imageLoader,
-                        onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: [modeInfo])
-                    ) {
-                        handleCardTap(entry.card, context: items)
-                    }
-                    Group {
-                        if showReservationMenu || showRecentDeleteMenu || showDouyinDislikeMenu {
-                            tile.contextMenu {
-                                if showReservationMenu {
-                                    if !entry.card.isReservationOnly {
-                                        Button {
-                                            handleCardTap(entry.card, context: items)
-                                        } label: {
-                                            Label("查看详情", systemImage: "play.rectangle")
-                                        }
-                                    }
-                                    Button(role: .destructive) {
-                                        Task { await deleteHongguoReservation(entry.card) }
-                                    } label: {
-                                        Label(
-                                            entry.card.hongguoReservationOnline ? "从「已上线」移除" : "取消预约",
-                                            systemImage: "trash"
-                                        )
-                                    }
-                                    .disabled(isDeleting)
-                                } else if showRecentDeleteMenu {
+            FeedCardGrid(entries: entries, count: columnsCount, waterfall: modeInfo.layout == "waterfall") { entry in
+                let tileAspect = isDouyinPicks ? "16:9" : browseCardAspect(for: entry.card)
+                let showReservationMenu = entry.card.isHongguoReservation
+                let showRecentDeleteMenu = isHongguoRecent && entry.card.source == .hongguo
+                let showDouyinDislikeMenu = onDislikeDouyinCard != nil
+                    && Self.canDislikeCard(entry.card, mode: mode, channelId: channel.id)
+                let isDeleting = deletingKeys.contains(entry.card.uniqueKey)
+                let tile = MediaCardTile(
+                    card: entry.card,
+                    aspect: tileAspect,
+                    accent: accent,
+                    imageLoader: imageLoader,
+                    onAccentColor: DuoTheme.onAccentColor(for: entry.card.source, modeInfos: [modeInfo])
+                ) {
+                    handleCardTap(entry.card, context: items)
+                }
+                Group {
+                    if showReservationMenu || showRecentDeleteMenu || showDouyinDislikeMenu {
+                        tile.contextMenu {
+                            if showReservationMenu {
+                                if !entry.card.isReservationOnly {
                                     Button {
                                         handleCardTap(entry.card, context: items)
                                     } label: {
-                                        Label("继续观看", systemImage: "play.fill")
+                                        Label("查看详情", systemImage: "play.rectangle")
                                     }
-                                    Button(role: .destructive) {
-                                        Task { await deleteHongguoRecentHistory(entry.card) }
-                                    } label: {
-                                        Label("删除观看记录", systemImage: "trash")
-                                    }
-                                    .disabled(isDeleting)
-                                } else if showDouyinDislikeMenu, let onDislikeDouyinCard {
-                                    Button(role: .destructive) {
-                                        Task { await dislikeDouyinCard(entry.card, handler: onDislikeDouyinCard) }
-                                    } label: {
-                                        Label("不感兴趣", systemImage: "hand.thumbsdown")
-                                    }
-                                    .disabled(isDeleting)
                                 }
+                                Button(role: .destructive) {
+                                    Task { await deleteHongguoReservation(entry.card) }
+                                } label: {
+                                    Label(
+                                        entry.card.hongguoReservationOnline ? "从「已上线」移除" : "取消预约",
+                                        systemImage: "trash"
+                                    )
+                                }
+                                .disabled(isDeleting)
+                            } else if showRecentDeleteMenu {
+                                Button {
+                                    handleCardTap(entry.card, context: items)
+                                } label: {
+                                    Label("继续观看", systemImage: "play.fill")
+                                }
+                                Button(role: .destructive) {
+                                    Task { await deleteHongguoRecentHistory(entry.card) }
+                                } label: {
+                                    Label("删除观看记录", systemImage: "trash")
+                                }
+                                .disabled(isDeleting)
+                            } else if showDouyinDislikeMenu, let onDislikeDouyinCard {
+                                Button(role: .destructive) {
+                                    Task { await dislikeDouyinCard(entry.card, handler: onDislikeDouyinCard) }
+                                } label: {
+                                    Label("不感兴趣", systemImage: "hand.thumbsdown")
+                                }
+                                .disabled(isDeleting)
                             }
-                        } else {
-                            tile
                         }
+                    } else {
+                        tile
                     }
-                    .onAppear {
-                        // 刷剧播放器和下层网格共用游标，首屏补页交给播放器。
-                        guard !mode.isHongguoDramaFeed(channelId: channel.id) else { return }
-                        if hasMore && loadMoreError == nil && !isLoadingMore && entry.index >= max(0, items.count - 4) {
-                            Task {
-                                await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)
-                            }
+                }
+                .onAppear {
+                    // 刷剧播放器和下层网格共用游标，首屏补页交给播放器。
+                    guard !mode.isHongguoDramaFeed(channelId: channel.id) else { return }
+                    if hasMore && loadMoreError == nil && !isLoadingMore && entry.index >= max(0, items.count - 4) {
+                        Task {
+                            await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)
                         }
                     }
                 }

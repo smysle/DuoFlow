@@ -651,6 +651,7 @@ private final class PaginationCancellationFlag: @unchecked Sendable {
 struct WeReadBookmark: Codable, Equatable {
     let progress: ReadProgress
     let charOffset: Int
+    var savedAt: Int64?
 
     static func capture(
         bookId: String, chapter: ReadChapter, paragraph: Int, charOffset: Int, confirmed: Bool
@@ -658,7 +659,14 @@ struct WeReadBookmark: Codable, Equatable {
         guard confirmed, !chapter.locked, chapter.bookId == bookId, !chapter.itemId.isEmpty,
               chapter.paragraphs.indices.contains(paragraph) else { return nil }
         let progress = ReadProgress(bookId: bookId, itemId: chapter.itemId, paragraph: paragraph)
-        return WeReadBookmark(progress: progress, charOffset: charOffset)
+        return WeReadBookmark(progress: progress, charOffset: charOffset, savedAt: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    func shouldRestore(over remote: ReadChapter) -> Bool {
+        guard remote.bookId == progress.bookId else { return false }
+        // 云端只记录段落。同一段落继续使用本机精确到字符的书签。
+        if remote.itemId == progress.itemId && remote.paragraph == progress.paragraph { return true }
+        return remote.progressAt <= 0 || (savedAt ?? 0) >= remote.progressAt
     }
 
     func position(in chapter: ReadChapter) -> (paragraph: Int, offset: Int)? {
@@ -686,6 +694,7 @@ struct WeReadResumeStore {
     private let key: String
     private let bookId: String
     private let defaults: UserDefaults
+    let accountId: String
 
     init?(book: MediaCard, auth: AuthStatus?, defaults: UserDefaults = .standard) {
         guard book.source == .weread, !book.id.isEmpty,
@@ -693,6 +702,7 @@ struct WeReadResumeStore {
         let account = status.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !account.isEmpty else { return nil }
         self.defaults = defaults
+        accountId = account
         bookId = book.id
         key = "duoflow.weread.resume.v1.\(Data(account.utf8).base64EncodedString()).\(book.id)"
     }
@@ -724,6 +734,7 @@ final class ReaderProgressWriter {
         let client: ObjectIdentifier
         let source: CoreMode
         let bookId: String
+        var accountId: String?
     }
 
     private struct WeakWriter {
@@ -1231,23 +1242,24 @@ public struct ReaderView: View {
         }
         .task(id: "\(book.source.id)|\(book.id)|\(initialItemId)") {
             guard !Task.isCancelled, !isClosing else { return }
-            let key = ReaderProgressWriter.Key(client: ObjectIdentifier(client), source: book.source, bookId: book.id)
-            let writer = ReaderProgressWriter.open(key) { [client, source = book.source] progress in
-                _ = try await client.saveReadProgress(progress, mode: source)
-            }
-            progressWriter = writer
             if book.source == .weread {
                 let store = await WeReadResumeStore.resolve(book: book, cachedAuth: cachedAuth, client: client)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isClosing else { return }
                 weReadStore = store
                 pendingWeReadBookmark = weReadStore?.bookmark(for: initialItemId)
             }
-            let target = pendingWeReadBookmark?.progress.itemId ?? initialItemId
-            if target.isEmpty {
+            let key = ReaderProgressWriter.Key(
+                client: ObjectIdentifier(client), source: book.source, bookId: book.id, accountId: weReadStore?.accountId
+            )
+            let writer = ReaderProgressWriter.open(key) { [client, source = book.source] progress in
+                try await client.saveReadProgress(progress, mode: source)
+            }
+            progressWriter = writer
+            if initialItemId.isEmpty {
                 await writer.task?.value
                 guard !Task.isCancelled, !isClosing else { return }
             }
-            await loadChapter(itemId: target, atEnd: false)
+            await loadChapter(itemId: initialItemId, atEnd: false)
         }
         .onChange(of: continuingNarration || (narration.isActive && !narration.isPaused)) { _, active in
             onNarrationActivity(active)
@@ -3040,6 +3052,25 @@ public struct ReaderView: View {
         return result
     }
 
+    private func openingChapter(itemId: String) async throws -> ReadChapter {
+        guard itemId.isEmpty, let bookmark = pendingWeReadBookmark else {
+            return try await fetchChapter(bookId: book.id, itemId: itemId)
+        }
+        let remote = try? await fetchChapter(bookId: book.id, itemId: "")
+        try Task.checkCancellation()
+        if let remote, !bookmark.shouldRestore(over: remote) || remote.itemId == bookmark.progress.itemId {
+            return remote
+        }
+        do {
+            return try await fetchChapter(bookId: book.id, itemId: bookmark.progress.itemId)
+        } catch {
+            try Task.checkCancellation()
+            // 旧书签指向已下架的章节时，仍可从服务端记录继续。
+            if let remote, remote.progressAt > 0 { return remote }
+            throw error
+        }
+    }
+
     private func loadChapter(itemId: String, atEnd: Bool) async {
         guard !Task.isCancelled, !isClosing else { return }
         // 保存进度会挂起，先登记请求顺序，防止早先的重试覆盖后选章节。
@@ -3072,7 +3103,7 @@ public struct ReaderView: View {
         }
 
         do {
-            let fetched = try await fetchChapter(bookId: book.id, itemId: itemId)
+            let fetched = try await openingChapter(itemId: itemId)
             guard gen == loadGeneration, !Task.isCancelled else { return }
             await applyLoadedChapter(fetched, atEnd: atEnd, generation: gen)
         } catch {
@@ -3111,10 +3142,11 @@ public struct ReaderView: View {
         currentParagraph = atEnd ? max(0, loaded.paragraphs.count - 1) : max(0, loaded.paragraph)
         currentParagraphCharOffset = 0
         if book.source == .weread {
-            // 无书签的默认入口可能只拿到适配器兜底的首章，等实际翻页后再写进度。
+            // 默认打开时先恢复位置，用户实际翻页后再写进度，避免覆盖另一台设备的新记录。
             unconfirmedWeReadStart = pendingTargetItemId.isEmpty
             scrollBox.userScrolled = false
-            if !atEnd, let position = pendingWeReadBookmark?.position(in: loaded) {
+            if !atEnd, pendingTargetItemId.isEmpty, let bookmark = pendingWeReadBookmark,
+               bookmark.shouldRestore(over: loaded), let position = bookmark.position(in: loaded) {
                 currentParagraph = position.paragraph
                 currentParagraphCharOffset = position.offset
             }

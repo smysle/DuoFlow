@@ -65,6 +65,30 @@ final class WeReadResumeTests: XCTestCase {
         XCTAssertEqual(detail.resumeEpisodeIndex, 0)
     }
 
+    func testResumeComparesCloudTimeAndKeepsLocalCharacterOffset() throws {
+        let old = #"{"progress":{"bookId":"book","itemId":"910","paragraph":2},"charOffset":3}"#
+        var local = try JSONDecoder().decode(WeReadBookmark.self, from: Data(old.utf8))
+        XCTAssertNil(local.savedAt)
+        var remote = try chapter()
+        XCTAssertTrue(local.shouldRestore(over: remote))
+
+        let json = #"{"bookId":"book","itemId":"911","paragraph":5,"progressAt":1797492077000}"#
+        remote = try JSONDecoder().decode(ReadChapter.self, from: Data(json.utf8))
+        XCTAssertFalse(local.shouldRestore(over: remote))
+        local.savedAt = 1797492076000
+        XCTAssertFalse(local.shouldRestore(over: remote))
+        local.savedAt = 1797492078000
+        XCTAssertTrue(local.shouldRestore(over: remote))
+
+        remote.itemId = "910"
+        remote.progressAt = 1797492079000
+        XCTAssertFalse(local.shouldRestore(over: remote))
+        remote.paragraph = 2
+        XCTAssertTrue(local.shouldRestore(over: remote))
+        remote.bookId = "other"
+        XCTAssertFalse(local.shouldRestore(over: remote))
+    }
+
     func testRejectsUnconfirmedFallbackWrongChapterAndLockedContent() throws {
         var loaded = try chapter()
         let progress = ReadProgress(bookId: book.id, itemId: "910", paragraph: 99)

@@ -296,6 +296,59 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(withOmittedCard.year, "2026")
     }
 
+    func testPluginGalleryDetailDecodesImagesAndSocialState() throws {
+        let data = Data(#"""
+        {
+          "card":{"source":"xhs","id":"n1","authorId":"u1","extra":{"contentKind":"gallery"}},
+          "description":"第一行\n\n第二行",
+          "postBody":{
+            "images":["/api/v1/image?url=a","  "," /api/v1/image?url=b "],
+            "blocks":[{"kind":"image","ratio":0.75},{"kind":"paragraph","runs":[{"text":"第一行"}]}]
+          },
+          "canCollect":true,"collected":true,"canFollow":true,"followed":false
+        }
+        """#.utf8)
+        let detail = try JSONDecoder().decode(Detail.self, from: data)
+        XCTAssertTrue(detail.isGallery)
+        XCTAssertEqual(detail.postBody?.images, ["/api/v1/image?url=a", "/api/v1/image?url=b"])
+        XCTAssertEqual(detail.description, "第一行\n\n第二行")
+        XCTAssertEqual(detail.card.authorId, "u1")
+        XCTAssertTrue(detail.canCollect && detail.collected)
+        XCTAssertTrue(detail.canFollow)
+        XCTAssertFalse(detail.followed)
+    }
+
+    func testPluginGalleryDetectionWithMissingFields() throws {
+        let decoder = JSONDecoder()
+        let textOnly = try decoder.decode(Detail.self, from: Data(
+            #"{"card":{"extra":{"contentKind":"gallery"}},"postBody":{"blocks":[]},"description":"只有正文"}"#.utf8
+        ))
+        XCTAssertTrue(textOnly.isGallery)
+        XCTAssertEqual(textOnly.postBody?.images, [])
+
+        let imagesOnly = try decoder.decode(Detail.self, from: Data(
+            #"{"card":{"source":"notes"},"postBody":{"images":["/a.jpg"]}}"#.utf8
+        ))
+        XCTAssertTrue(imagesOnly.isGallery)
+
+        let video = try decoder.decode(Detail.self, from: Data(
+            #"{"card":{"source":"xhs","extra":{"contentKind":"video"}}}"#.utf8
+        ))
+        XCTAssertNil(video.postBody)
+        XCTAssertFalse(video.isGallery)
+    }
+
+    @MainActor
+    func testVerticalPluginGalleryOpensDetailAndStaysOutOfVideoQueue() {
+        let mode = CoreMode("notes")
+        let note = MediaCard(source: mode, id: "n1", isVertical: true, extra: ["contentKind": .string("gallery")])
+        let video = MediaCard(source: mode, id: "v1", isVertical: true)
+        let queue = [note, video]
+        XCTAssertEqual(AppStore.resolveCardDestination(note, queue: queue, modeInfos: []), .detail(note))
+        XCTAssertEqual(AppStore.resolveCardDestination(video, queue: queue, modeInfos: []),
+                       .shortFeed(cards: [video], startIndex: 0))
+    }
+
     func testCoreEventParsing() throws {
         let handoffJSON = """
         {"type":"companion.handoff","payload":{"card":{"source":"bili","id":"BV1xx","title":"测试视频"},"positionSec":42,"episode":2}}

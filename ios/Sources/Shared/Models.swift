@@ -75,7 +75,10 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     public func isAudioMode(modeInfos: [ModeInfo]) -> Bool {
         if isAudioMode { return true }
         guard !isReaderMode else { return false }
-        let group = modeInfos.first(where: { $0.id == self })?.group
+        guard let info = modeInfos.first(where: { $0.id == self }) else { return false }
+        if info.capabilities.contains("audio") { return true }
+        if info.capabilities.contains("reader") { return false }
+        let group = info.group
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return group == "read_listen"
@@ -94,10 +97,12 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
     /// - Dynamic or built-in plugin vertical dramas (e.g. `dongpian` `short_drama`, or plugins with `isVertical`)
     /// Never routes live rooms, books, audio modes, folders, or unreleased reservations to `ShortFeedStage`.
     public func supportsVerticalShortStage(card: MediaCard, modeInfo: ModeInfo? = nil) -> Bool {
-        let isDynamicAudio = !isReaderMode
-            && modeInfo?.group.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "read_listen"
+        let isDynamicAudio = modeInfo?.capabilities.contains("audio") == true
+            || modeInfo?.group.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "read_listen"
         guard !card.isLive
             && !card.isCollection
+            && !Detail.isGalleryCard(card)
+            && modeInfo?.capabilities.contains("reader") != true
             && !isReaderMode
             && !isAudioMode
             && !isDynamicAudio
@@ -368,6 +373,7 @@ public struct ModeInfo: Codable, Equatable, Identifiable, Sendable {
     public var capabilities: [String]
     public var iconUrl: String
     public var isPlugin: Bool
+    public var layout: String
 
     public init(
         id: CoreMode,
@@ -382,7 +388,8 @@ public struct ModeInfo: Codable, Equatable, Identifiable, Sendable {
         needsProxy: Bool = false,
         capabilities: [String] = [],
         iconUrl: String = "",
-        isPlugin: Bool = false
+        isPlugin: Bool = false,
+        layout: String = ""
     ) {
         self.id = id
         self.name = name
@@ -397,10 +404,11 @@ public struct ModeInfo: Codable, Equatable, Identifiable, Sendable {
         self.capabilities = capabilities
         self.iconUrl = iconUrl
         self.isPlugin = isPlugin
+        self.layout = layout
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, label, group, accentColor, isVertical, ready, signedIn, needsLogin, needsProxy, capabilities, iconUrl, isPlugin
+        case id, name, label, group, accentColor, isVertical, ready, signedIn, needsLogin, needsProxy, capabilities, iconUrl, isPlugin, layout
     }
 
     public init(from decoder: Decoder) throws {
@@ -418,6 +426,7 @@ public struct ModeInfo: Codable, Equatable, Identifiable, Sendable {
         capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         iconUrl = try c.decodeIfPresent(String.self, forKey: .iconUrl) ?? ""
         isPlugin = try c.decodeIfPresent(Bool.self, forKey: .isPlugin) ?? false
+        layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? ""
     }
 }
 
@@ -978,8 +987,28 @@ public struct Route: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct Detail: Codable, Equatable, Sendable {
+    /// 插件图文的文字已在 description 中，只保留按顺序展示的图片地址。
+    public struct PostBody: Codable, Equatable, Sendable {
+        public let images: [String]
+
+        public init(images: [String] = []) {
+            self.images = images.compactMap {
+                let url = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return url.isEmpty ? nil : url
+            }
+        }
+
+        enum CodingKeys: String, CodingKey { case images }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(images: try c.decodeIfPresent([String].self, forKey: .images) ?? [])
+        }
+    }
+
     public var card: MediaCard
     public var description: String
+    public var postBody: PostBody?
     public var tags: [String]
     public var year: String
     public var area: String
@@ -994,9 +1023,19 @@ public struct Detail: Codable, Equatable, Sendable {
     public var canFollow: Bool
     public var followed: Bool
 
+    static func isGalleryCard(_ card: MediaCard) -> Bool {
+        card.extra["contentKind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gallery"
+    }
+
+    // 插件也可只返回图片，不显式标注 gallery。B 站动态沿用原有阅读入口。
+    public var isGallery: Bool {
+        Self.isGalleryCard(card) || (card.source != .bili && postBody?.images.isEmpty == false)
+    }
+
     public init(
         card: MediaCard = MediaCard(source: CoreMode(""), id: ""),
         description: String = "",
+        postBody: PostBody? = nil,
         tags: [String] = [],
         year: String = "",
         area: String = "",
@@ -1013,6 +1052,7 @@ public struct Detail: Codable, Equatable, Sendable {
     ) {
         self.card = card
         self.description = description
+        self.postBody = postBody
         self.tags = tags
         self.year = year
         self.area = area
@@ -1029,7 +1069,7 @@ public struct Detail: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case card, description, tags, year, area, actors, routes
+        case card, description, postBody, tags, year, area, actors, routes
         case resumeRouteId, resumeEpisodeIndex, resumePositionSec, related
         case canCollect, collected, canFollow, followed
     }
@@ -1038,6 +1078,7 @@ public struct Detail: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         card = (try? c.decodeIfPresent(MediaCard.self, forKey: .card)) ?? MediaCard(source: CoreMode(""), id: "")
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        postBody = try c.decodeIfPresent(PostBody.self, forKey: .postBody)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         year = try c.decodeIfPresent(String.self, forKey: .year) ?? ""
         area = try c.decodeIfPresent(String.self, forKey: .area) ?? ""
@@ -1881,11 +1922,12 @@ public struct ReadChapter: Codable, Equatable, Sendable {
     public var nextId: String
     public var paragraphs: [String]
     public var paragraph: Int
+    public var progressAt: Int64
     public var locked: Bool
     public var notice: String
 
     enum CodingKeys: String, CodingKey {
-        case bookId, bookTitle, itemId, title, index, total, prevId, nextId, paragraphs, paragraph, locked, notice
+        case bookId, bookTitle, itemId, title, index, total, prevId, nextId, paragraphs, paragraph, progressAt, locked, notice
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1899,6 +1941,7 @@ public struct ReadChapter: Codable, Equatable, Sendable {
         nextId = try c.decodeIfPresent(String.self, forKey: .nextId) ?? ""
         paragraphs = try c.decodeIfPresent([String].self, forKey: .paragraphs) ?? []
         paragraph = try c.decodeIfPresent(Int.self, forKey: .paragraph) ?? 0
+        progressAt = try c.decodeIfPresent(Int64.self, forKey: .progressAt) ?? 0
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
         notice = try c.decodeIfPresent(String.self, forKey: .notice) ?? ""
     }

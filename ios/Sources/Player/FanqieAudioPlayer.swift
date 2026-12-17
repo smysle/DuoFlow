@@ -707,7 +707,7 @@ final class FanqieAudioPlayer: ObservableObject {
         fromParagraph: Int
     ) async {
         guard let backend else {
-            fallbackToSystem(token: token, paragraphs: paragraphs, fromParagraph: fromParagraph, notice: "官方朗读暂不可用，已切换系统离线语音")
+            fallbackToSystem(token: token, paragraphs: paragraphs, fromParagraph: fromParagraph)
             return
         }
 
@@ -772,8 +772,7 @@ final class FanqieAudioPlayer: ObservableObject {
                 ) {
                     return true
                 }
-                closeActiveSession()
-                onNotice?("逐句流式合成返回地址无效，已切换整章官方朗读")
+                closeFailedStream(chapterNotice: "逐句流式合成返回地址无效，已切换整章官方朗读")
                 return false
             }
 
@@ -787,8 +786,7 @@ final class FanqieAudioPlayer: ObservableObject {
             appendStreamBatch(first, paragraphs: paragraphs)
 
             if (first.isEnd && streamSegments.isEmpty) || (!first.isEnd && taskId.isEmpty) {
-                closeActiveSession()
-                onNotice?("逐句流式合成暂不可用，已切换整章官方朗读")
+                closeFailedStream(chapterNotice: "逐句流式合成暂不可用，已切换整章官方朗读")
                 return false
             }
 
@@ -815,10 +813,15 @@ final class FanqieAudioPlayer: ObservableObject {
             return true
         } catch {
             guard token == generation, !Task.isCancelled else { return true }
-            closeActiveSession()
-            onNotice?(streamFallbackNotice(for: error))
+            closeFailedStream(chapterNotice: streamFallbackNotice(for: error))
             return false
         }
+    }
+
+    // 切换偏好会重新开始播放。同一次播放中，只有优先逐句时才有整章可回退。
+    private func closeFailedStream(chapterNotice: String) {
+        closeActiveSession()
+        if preferStreamTTS { onNotice?(chapterNotice) }
     }
 
     private func pollStreamLoop(
@@ -888,8 +891,11 @@ final class FanqieAudioPlayer: ObservableObject {
                 if let startIdx = resolveStreamStartIndex(fromParagraph: streamStartParagraph) {
                     startStreamPlayback(at: startIdx)
                 } else if streamPollState != .polling {
-                    closeActiveSession()
-                    onNotice?(fallbackNotice)
+                    closeFailedStream(chapterNotice: fallbackNotice)
+                    guard preferStreamTTS else {
+                        fallbackToSystem(token: token, paragraphs: paragraphs, fromParagraph: streamStartParagraph)
+                        return
+                    }
                     await loadWholeChapterAudio(
                         token: token,
                         backend: backend,
@@ -928,22 +934,25 @@ final class FanqieAudioPlayer: ObservableObject {
                 fallbackToneTitle: ""
             ) {
                 closeActiveSession()
-                fallbackToSystem(
-                    token: token,
-                    paragraphs: paragraphs,
-                    fromParagraph: fromParagraph,
-                    notice: "官方朗读暂不可用，已切换系统离线语音"
-                )
+                fallbackToSystem(token: token, paragraphs: paragraphs, fromParagraph: fromParagraph)
             }
         } catch {
             guard token == generation, !Task.isCancelled else { return }
             closeActiveSession()
-            fallbackToSystem(
-                token: token,
-                paragraphs: paragraphs,
-                fromParagraph: fromParagraph,
-                notice: "官方朗读暂不可用，已切换系统离线语音"
-            )
+            // 仅在当前音色缺少整章音频且尚未尝试逐句时，补试一次流式合成。
+            if !preferStreamTTS, let api = error as? CoreAPIError,
+               api.status == 404, api.detail.code == "no_chapter_audio" {
+                let started = await tryStartStreamTTS(
+                    token: token,
+                    backend: backend,
+                    bookId: bookId,
+                    itemId: itemId,
+                    paragraphs: paragraphs,
+                    fromParagraph: fromParagraph
+                )
+                if started { return }
+            }
+            fallbackToSystem(token: token, paragraphs: paragraphs, fromParagraph: fromParagraph)
         }
     }
 
@@ -1109,15 +1118,19 @@ final class FanqieAudioPlayer: ObservableObject {
         } else if streamPollState == .ended, !isPaused {
             finishCurrentChapter()
         } else if streamPollState == .interrupted {
+            if !preferStreamTTS {
+                handleStreamFailed()
+                return
+            }
             // 已播过的句子无法精确映射到整章音频，播完缓存后停在当前段落。
             stop()
             onNotice?("逐句朗读中断，请点击「朗读」重试")
         }
     }
 
-    private func fallbackToSystem(token: Int, paragraphs: [String], fromParagraph: Int, notice: String) {
+    private func fallbackToSystem(token: Int, paragraphs: [String], fromParagraph: Int) {
         guard token == generation, !Task.isCancelled else { return }
-        onNotice?(notice)
+        onNotice?("官方朗读暂不可用，已切换系统离线语音")
         startSystemPlayback(paragraphs: paragraphs, from: fromParagraph)
     }
 
@@ -1239,7 +1252,7 @@ final class FanqieAudioPlayer: ObservableObject {
         }
         switch activeMode {
         case .officialStream:
-            if streamIndex == 0, let backend {
+            if preferStreamTTS, streamIndex == 0, let backend {
                 let resumePara = spokenParagraph
                 tearDownPlayback(keepChapter: true, preservePause: true)
                 generation += 1

@@ -119,7 +119,6 @@ public struct DetailView: View {
     private let onClose: () -> Void
 
     @State private var detail: Detail?
-    @State private var hasWeReadBookmark = false
     @State private var isLoading: Bool = true
     @State private var error: ErrorDetail?
     @State private var selectedRouteId: String = ""
@@ -127,6 +126,8 @@ public struct DetailView: View {
     @State private var episodesReversed: Bool = false
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
+    @State private var galleryIndex = 0
+    @State private var showingGallery = false
     @State private var loadGeneration: Int = 0
     @State private var lastScrolledChunkKey: String?
 
@@ -189,7 +190,7 @@ public struct DetailView: View {
     }
 
     private var activeRoute: Route? {
-        guard let detail else { return nil }
+        guard let detail, !detail.isGallery else { return nil }
         return detail.routes.first(where: { $0.id == selectedRouteId }) ?? detail.routes.first
     }
 
@@ -260,7 +261,15 @@ public struct DetailView: View {
         }
         .duoEdgeSwipeBack(onDismiss: onClose)
         .environment(\.colorScheme, .dark)
+        .fullScreenCover(isPresented: $showingGallery) {
+            if let images = detail?.postBody?.images {
+                gallery(images, fullScreen: true)
+                    .background(DuoTheme.oledBackground.ignoresSafeArea())
+            }
+        }
         .task(id: card.uniqueKey) {
+            // 关闭全屏大图时，保留同一篇图文的页码和互动状态。
+            if let detail, detail.isGallery, detail.card.uniqueKey == card.uniqueKey { return }
             await loadDetail(for: card)
         }
     }
@@ -363,12 +372,12 @@ public struct DetailView: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: showsTwoPanes ? 18 : 20) {
                 posterHeader(detail: detail, compact: !metrics.supportsSideBySide)
-                actionButtons(detail: detail)
+                if !detail.isGallery || detail.canCollect || detail.canFollow {
+                    actionButtons(detail: detail)
+                }
                 metadataDetailsSection(detail: detail)
                 if !showsTwoPanes {
-                    routesSection(detail: detail)
-                    episodesSection(detail: detail)
-                    relatedSection(detail: detail)
+                    detailContent(detail: detail)
                 }
             }
             .padding(showsTwoPanes ? 18 : 16)
@@ -379,12 +388,10 @@ public struct DetailView: View {
     private func secondaryDetailPane(detail: Detail) -> some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 20) {
-                routesSection(detail: detail)
-                episodesSection(detail: detail)
-                relatedSection(detail: detail)
+                detailContent(detail: detail)
 
                 let showsEpisodes = episodes.count > 1 || (isBook && !episodes.isEmpty)
-                if detail.routes.count <= 1 && !showsEpisodes && detail.related.isEmpty {
+                if !detail.isGallery && detail.routes.count <= 1 && !showsEpisodes && detail.related.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: ModeGroup.symbolName(for: displayCard.source))
                             .font(.title)
@@ -402,6 +409,72 @@ public struct DetailView: View {
             .padding(.bottom, 28)
         }
         .background(DuoTheme.surface.opacity(0.42))
+    }
+
+    @ViewBuilder
+    private func detailContent(detail: Detail) -> some View {
+        if detail.isGallery {
+            if let images = detail.postBody?.images, !images.isEmpty {
+                gallery(images, fullScreen: false)
+                    .aspectRatio(max(0.75, displayCard.aspectRatioValue), contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            if !detail.description.isEmpty {
+                Text(detail.description)
+                    .font(.body)
+                    .foregroundStyle(DuoTheme.textPrimary)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            routesSection(detail: detail)
+            episodesSection(detail: detail)
+        }
+        relatedSection(detail: detail)
+    }
+
+    // 折叠、展开和全屏共用页码。仅保留相邻页的预览，全屏当前页才加载大图。
+    private func gallery(_ images: [String], fullScreen: Bool) -> some View {
+        TabView(selection: $galleryIndex) {
+            ForEach(images.indices, id: \.self) { index in
+                ZStack {
+                    if fullScreen && index == galleryIndex {
+                        DetailPhoto(url: images[index], source: displayCard.source, loader: imageLoader)
+                    } else if abs(index - galleryIndex) <= 1 {
+                        CoverAsyncImage(urlString: images[index], source: displayCard.source,
+                                        loader: imageLoader, contentMode: .fit)
+                            .onTapGesture {
+                                galleryIndex = index
+                                showingGallery = true
+                            }
+                            .accessibilityLabel("查看第 \(index + 1) 张图片，共 \(images.count) 张")
+                            .accessibilityAddTraits(.isButton)
+                    }
+                }
+                .tag(index)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .overlay(alignment: .topTrailing) {
+            HStack {
+                if images.count > 1 {
+                    Text("\(galleryIndex + 1) / \(images.count)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.6), in: Capsule())
+                }
+                PlayerCircleIconButton(
+                    systemName: fullScreen ? "xmark" : "arrow.up.left.and.arrow.down.right",
+                    accessibilityLabel: fullScreen ? "关闭大图" : "查看大图"
+                ) {
+                    showingGallery = !fullScreen
+                }
+            }
+            .padding(8)
+        }
     }
 
     // MARK: - Poster Header & Metadata
@@ -510,7 +583,9 @@ public struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
 
         return Group {
-            if stackLandscapeVertically {
+            if detail.isGallery && !showsTwoPanes && detail.postBody?.images.isEmpty == false {
+                headerMeta
+            } else if stackLandscapeVertically {
                 VStack(alignment: .leading, spacing: 12) {
                     posterArtwork
                         .frame(maxWidth: .infinity)
@@ -598,17 +673,16 @@ public struct DetailView: View {
     // MARK: - Actions (Play / Resume / Collect / Follow)
 
     private func actionButtons(detail: Detail) -> some View {
-        let labels = Self.playActionLabels(
+        let labels = detail.isGallery ? nil : Self.playActionLabels(
             detail: detail,
             fallbackCard: card,
             episodes: episodes,
             isBook: isBook
         )
-        let primaryTitle = labels.primaryTitle
         let primarySymbol = isBook ? "book.pages.fill" : "play.fill"
 
         return VStack(alignment: .leading, spacing: 10) {
-            if isReservationOnly {
+            if isReservationOnly && !detail.isGallery {
                 HStack(spacing: 8) {
                     Image(systemName: "clock.badge.exclamationmark")
                         .font(.subheadline.weight(.semibold))
@@ -629,10 +703,10 @@ public struct DetailView: View {
                                 .stroke(DuoTheme.warning.opacity(0.42), lineWidth: 1)
                         )
                 )
-            } else {
+            } else if let labels {
                 Button {
-                    // 空值只表示默认打开，阅读器会按当前账户解析本地书签。
-                    if displayCard.source == .weread, hasWeReadBookmark || !canResume {
+                    // 默认打开时由阅读器核对本机和云端进度。目录选章始终指定章节。
+                    if displayCard.source == .weread {
                         onRead(displayCard, "")
                         return
                     }
@@ -641,7 +715,7 @@ public struct DetailView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: primarySymbol)
-                        Text(primaryTitle)
+                        Text(labels.primaryTitle)
                             .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
@@ -656,7 +730,7 @@ public struct DetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    if let restartTitle = labels.secondaryRestartTitle, !isReservationOnly {
+                    if let restartTitle = labels?.secondaryRestartTitle, !isReservationOnly {
                         Button {
                             launchEpisode(index: episodes.first?.index ?? 0, resume: false)
                         } label: {
@@ -665,7 +739,7 @@ public struct DetailView: View {
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
                     }
 
-                    if !isReservationOnly && !isBook {
+                    if !detail.isGallery && !isReservationOnly && !isBook {
                         let ep = resumeEpisode ?? episodes.first
                         let target = PlayRequest(source: displayCard.source, id: displayCard.id,
                                                  routeId: activeRoute?.id ?? "", episodeIndex: ep?.index ?? 0,
@@ -689,6 +763,7 @@ public struct DetailView: View {
 
                     if detail.canFollow {
                         let followLabel: String = {
+                            if detail.isGallery { return detail.followed ? "已关注" : "关注作者" }
                             if displayCard.source == .live {
                                 return detail.followed ? "已关注" : "关注主播"
                             }
@@ -731,7 +806,7 @@ public struct DetailView: View {
                 }
             }
 
-            if !detail.actors.isEmpty {
+            if !detail.isGallery && !detail.actors.isEmpty {
                 let roleTitle = isAudio ? "主播" : "主演"
                 HStack(alignment: .top, spacing: 6) {
                     Text("\(roleTitle)：")
@@ -744,7 +819,7 @@ public struct DetailView: View {
                 }
             }
 
-            if !detail.description.isEmpty {
+            if !detail.isGallery && !detail.description.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("简介")
                         .font(.subheadline.weight(.semibold))
@@ -973,20 +1048,19 @@ public struct DetailView: View {
         error = nil
         detail = nil
         synopsisExpanded = false
+        galleryIndex = 0
+        showingGallery = false
         selectedChunk = 0
         episodesReversed = false
         lastScrolledChunkKey = nil
 
         do {
             var fetched = try await client.detail(card: targetCard)
-            var bookmark: WeReadBookmark?
             if fetched.card.source == .weread {
                 let store = await WeReadResumeStore.resolve(book: fetched.card, cachedAuth: cachedAuth, client: client)
-                bookmark = store?.bookmark()
-                bookmark?.apply(to: &fetched)
+                store?.bookmark()?.apply(to: &fetched)
             }
             guard !Task.isCancelled, generation == loadGeneration else { return }
-            hasWeReadBookmark = bookmark != nil
             detail = fetched
             if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
                 selectedRouteId = fetched.resumeRouteId
@@ -1111,5 +1185,51 @@ public struct DetailView: View {
 
     private func modeLabel(for mode: CoreMode) -> String {
         modeInfos.first(where: { $0.id == mode })?.label ?? mode.fallbackLabel
+    }
+}
+
+private struct DetailPhoto: View {
+    let url: String
+    let source: CoreMode
+    let loader: any CoverImageLoaderProtocol
+    @State private var image: UIImage?
+    @State private var failed = false
+    @State private var scale: CGFloat = 1
+    @GestureState private var magnification: CGFloat = 1
+
+    var body: some View {
+        ZStack {
+            if let image {
+                GeometryReader { proxy in
+                    let zoom = min(4, max(1, scale * magnification))
+                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: proxy.size.width * zoom, height: proxy.size.height * zoom)
+                    }
+                    .defaultScrollAnchor(.center)
+                    .scrollDisabled(zoom == 1)
+                    .onTapGesture(count: 2) { scale = scale > 1 ? 1 : 2.5 }
+                    .simultaneousGesture(MagnifyGesture()
+                        .updating($magnification) { value, state, _ in state = value.magnification }
+                        .onEnded { scale = min(4, max(1, scale * $0.magnification)) })
+                }
+            } else if failed {
+                Text("图片加载失败").foregroundStyle(DuoTheme.textSecondary)
+            } else {
+                ProgressView().tint(DuoTheme.textPrimary)
+            }
+        }
+        .task(id: url) {
+            failed = false
+            let loaded = await loader.loadImage(
+                rawURL: url, source: source, maxPixelSize: CGFloat(CoverImageLoader.maxLightboxPixelSize)
+            )
+            guard !Task.isCancelled else { return }
+            image = loaded
+            failed = loaded == nil
+        }
+        .onDisappear { image = nil }
     }
 }
