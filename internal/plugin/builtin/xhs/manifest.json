@@ -37,7 +37,9 @@
     "search",
     "suggest",
     "cookie_auth",
-    "qr_login"
+    "qr_login",
+    "comments",
+    "comment_post"
   ],
   "channels": [
     { "id": "home", "title": "推荐", "kind": "grid" },

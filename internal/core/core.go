@@ -864,7 +864,8 @@ func (c *Core) signInMode(m Mode) adapter {
 		return a
 	}
 	if pm, ok := c.pluginManifest(m); ok {
-		if _, err := os.Stat(filepath.Join(c.env.profileDir, pm.SessionFileName())); err != nil {
+		if _, err := os.Stat(filepath.Join(c.env.profileDir, pm.SessionFileName())); err != nil &&
+			(m != ModeWeread || legacyWereadProfile(c.env.profileDir) == "") {
 			return nil
 		}
 		a, _ := c.modeLocked(m)

@@ -954,6 +954,9 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		return
 	}
 
+	// A series followed or synced comes in above the cards shown: keep the
+	// offset, so it shows, rather than the card at the top (#841).
+	h.trackList.KeepOffset = true
 	h.trackList.Key = func(row int) any {
 		if row < len(groups) {
 			g := groups[row]
@@ -1017,14 +1020,20 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 				}
 			}
 		}
-		a.hgListCard(c, h, "track", s, s.Title, true, meta, e.UpdatedAt, actions)
+		a.hgListCard(c, h, "track", s, s.Title, func() { a.hgOpenTrackCard(tab, e) }, meta, e.UpdatedAt, actions)
 	}).Grow(1).Padding(4, 0, 12, 0)
 }
 
-// hgListCard is one row of 追剧's lists: cover, title, a line of tags, when,
-// and the row's buttons. Clicking the cover or title opens the series
-// unless openable is false.
-func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title string, openable bool, meta func(), when time.Time, actions func()) {
+func (a *app) hgOpenTrackCard(tab int, e hgTrackEntry) {
+	if tab == 0 && e.EpisodeIndex > 0 {
+		a.hgOpenPlayer(e.series(), nil, 0)
+		return
+	}
+	a.hgOpenDetail(e.series())
+}
+
+func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title string, open func(), meta func(), when time.Time, actions func()) {
+	openable := open != nil
 	ui.Box(c).Padding(5, 24+barGutter, 5, 24).Children(func() {
 		ui.Row(c.Key(key+"-item:"+s.ID)).FillWidth().Padding(12, 14).Gap(14).Radius(12).
 			AlignItems(ui.Center).Background(pal.raised).Border(1, pal.hairline).Children(func() {
@@ -1048,7 +1057,7 @@ func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title
 				})
 			})
 			if openable && openBtn.Clicked() {
-				a.hgOpenDetail(s)
+				open()
 			}
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(actions)
 		})

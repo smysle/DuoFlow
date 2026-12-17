@@ -34,16 +34,16 @@ func TestWereadChannelsShelfFirst(t *testing.T) {
 }
 
 func TestWereadModeRegistered(t *testing.T) {
-	found := false
-	for _, m := range builtinModes {
-		if m == ModeWeread {
-			found = true
-		}
+	c := startCore(t, Config{})
+	mode, err := c.modeLocked(ModeWeread)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !found {
-		t.Fatal("ModeWeread missing from builtinModes")
+	if _, ok := mode.(*pluginMode); !ok {
+		t.Fatalf("新安装应使用微信读书插件，实际是 %T", mode)
 	}
-	if constructors[ModeWeread] == nil {
-		t.Fatal("constructor not registered")
+	tabs, err := mode.Channels(t.Context())
+	if err != nil || len(tabs) < 1 || tabs[0].ID != wrChShelf || tabs[0].Kind != "shelves" {
+		t.Fatalf("插件书架入口异常 %v %v", tabs, err)
 	}
 }

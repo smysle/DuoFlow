@@ -29,7 +29,7 @@ const (
 )
 
 // builtinModes are the 10 compiled-in Go modes before dynamic plugins.
-var builtinModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeWeread}
+var builtinModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya}
 
 // AllModes is the default mode order (built-ins plus built-in dongpian plugin).
 var AllModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeWeread, ModeDongpian}

@@ -101,8 +101,11 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/tvbox/disk/list", c.tvDiskList)
 	mode("GET /api/v1/tvbox/live/groups", c.tvLiveGroups)
 	mode("GET /api/v1/fanqie/chapter", c.fqChapter)
-	mode("GET /api/v1/weread/chapter", c.wrChapter)
-	mode("POST /api/v1/weread/progress", c.wrProgress)
+	// 保留旧版 iOS 和 TV 的路径。两种入口都在当前账号的读锁内完成章节操作。
+	mode("GET /api/v1/weread/chapter", c.legacyWeReadChapter)
+	mode("POST /api/v1/weread/progress", c.legacyWeReadProgress)
+	mode("GET /api/v1/modes/{mode}/chapter", c.modeChapter)
+	mode("POST /api/v1/modes/{mode}/progress", c.modeProgress)
 	mode("POST /api/v1/fanqie/progress", c.fqProgress)
 	mode("GET /api/v1/fanqie/audio/tones", c.fqAudioTones)
 	mode("GET /api/v1/fanqie/audio/play", c.fqAudioPlay)
@@ -280,6 +283,57 @@ func (c *Core) detail(r *http.Request) (any, error) {
 	}
 	c.fillResume(m, &d)
 	return d, nil
+}
+
+// chapterServer is implemented by adapters serving long-form text chapters
+// (fanqie/weread built-ins and reader-capable plugins).
+type chapterServer interface {
+	Chapter(ctx context.Context, bookID, itemID string) (ReadChapter, error)
+	SaveProgress(ctx context.Context, p ReadProgress) error
+}
+
+func (c *Core) legacyWeReadChapter(r *http.Request) (any, error) {
+	r.SetPathValue("mode", string(ModeWeread))
+	return c.modeChapter(r)
+}
+
+func (c *Core) legacyWeReadProgress(r *http.Request) (any, error) {
+	r.SetPathValue("mode", string(ModeWeread))
+	return c.modeProgress(r)
+}
+
+// modeChapter serves GET /api/v1/modes/{mode}/chapter for any text mode.
+func (c *Core) modeChapter(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	cs, ok := a.(chapterServer)
+	if !ok {
+		return nil, ErrUnsupported("该模式不支持章节阅读")
+	}
+	q := r.URL.Query()
+	return cs.Chapter(r.Context(), q.Get("book"), q.Get("item"))
+}
+
+// modeProgress serves POST /api/v1/modes/{mode}/progress for text modes.
+func (c *Core) modeProgress(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	cs, ok := a.(chapterServer)
+	if !ok {
+		return nil, ErrUnsupported("该模式不支持章节阅读")
+	}
+	var p ReadProgress
+	if err := decodeBody(r, &p); err != nil {
+		return nil, err
+	}
+	if err := cs.SaveProgress(r.Context(), p); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 // fillResume puts the hub's record of the item into a detail the site

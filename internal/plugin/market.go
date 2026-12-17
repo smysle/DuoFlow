@@ -108,6 +108,18 @@ func SeedMarketItems() []MarketItem {
 			}
 		}
 	}
+	var wxrPNG []byte
+	var wxrCaps []string
+	wxrVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/weread"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			wxrPNG = m.PNGBytes
+			wxrCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				wxrVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
 	return []MarketItem{
 		{
 			ID:            "dongpian",
@@ -180,6 +192,24 @@ func SeedMarketItems() []MarketItem {
 			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/xhs-" + xhsVer + ".mdp",
 			Official:      true,
 			IconPNG:       xhsPNG,
+		},
+		{
+			ID:            "weread",
+			Name:          "MyWXRead",
+			Label:         "微信读书",
+			LabelEn:       "WeRead",
+			Version:       wxrVer,
+			Author:        "MyDouyin Official",
+			Description:   "微信读书：书架同步、书籍搜索与详情目录、EPUB/TXT 章节正文解密阅读与阅读进度回传，Cookie 导入登录",
+			DescriptionEn: "WeChat Read: shelf sync, book search, table of contents, encrypted EPUB/TXT chapter decryption, reading progress upload, cookie sign-in",
+			Group:         GroupReadListen,
+			AccentColor:   "#1B6FF2",
+			Capabilities:  wxrCaps,
+			Tags:          []string{"官方精选", "微信读书", "电子书", "书架同步", "章节阅读"},
+			TagsEn:        []string{"Official", "WeRead", "Ebooks", "Shelf Sync", "Chapter Reader"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/weread-" + wxrVer + ".mdp",
+			Official:      true,
+			IconPNG:       wxrPNG,
 		},
 	}
 }

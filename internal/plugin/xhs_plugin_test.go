@@ -168,6 +168,17 @@ func TestXHSWireSearchAndDetail(t *testing.T) {
 			]}}`))
 		case "/api/sns/web/v1/feed":
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"items":[{"note_card":{"type":"video","title":"feed title","desc":"d","video":{"media":{"stream":{"h264":[{"master_url":"https://sns-video-qc.xhscdn.com/feed","height":720}]}}},"user":{"nickname":"nu"},"interact_info":{"liked_count":"1.2w","comment_count":"34"}}}]}}`))
+		case "/api/sns/web/v2/comment/page":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor":"c2","has_more":true,"comments":[
+				{"id":"cm1","content":"第一条评论","create_time":1797400000000,"ip_location":"上海","like_count":"12","sub_comment_count":"3","user_info":{"nickname":"评论者A","avatar":"https://img/av1.png"},"pictures":[{"url_default":"https://sns-webpic-qc.xhscdn.com/2026/x/notes_pre_post/1040gAAA!nc_n_webp_mw_1"}]},
+				{"id":"cm2","content":"第二条","create_time":1797300000000,"user_info":{"nickname":"评论者B"}}
+			]}}`))
+		case "/api/sns/web/v2/comment/sub/page":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor":"sc2","has_more":false,"comments":[
+				{"id":"rp1","content":"楼中楼回复","create_time":1797410000000,"like_count":"2","user_info":{"nickname":"回复者"},"target_comment":{"user_info":{"nickname":"评论者A"}}}
+			]}}`))
+		case "/api/sns/web/v1/comment/post":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"comment":{"id":"new1","content":"我发的","user_info":{"nickname":"me"}}}}`))
 		case "/api/sns/web/v1/search/recommend":
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"sug_items":[{"text":"xhs tip"},{"text":"xhs tip2"}]}}`))
 		case "/api/sns/web/v2/user/me":
@@ -251,6 +262,35 @@ func TestXHSWireSearchAndDetail(t *testing.T) {
 	}
 	if len(sugs) != 2 {
 		t.Fatalf("suggest=%v", sugs)
+	}
+
+	// comments: root page + sub page + post
+	cpage, err := inst.Comments(ctx, page.Cards[0].ID, "", "", "")
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	if len(cpage.Comments) != 2 || cpage.Comments[0].Author != "评论者A" {
+		t.Fatalf("comments=%+v", cpage.Comments)
+	}
+	if len(cpage.Comments[0].Images) != 1 {
+		t.Fatalf("comment images=%v", cpage.Comments[0].Images)
+	}
+	if !cpage.HasMore || cpage.Cursor != "c2" {
+		t.Fatalf("cursor=%q hasMore=%v", cpage.Cursor, cpage.HasMore)
+	}
+	subpage, err := inst.Comments(ctx, page.Cards[0].ID, "", "cm1", "")
+	if err != nil {
+		t.Fatalf("sub comments: %v", err)
+	}
+	if len(subpage.Replies) != 1 || subpage.Replies[0].ReplyTo != "评论者A" {
+		t.Fatalf("replies=%+v", subpage.Replies)
+	}
+	posted, err := inst.PostComment(ctx, CommentPostInput{WorkID: page.Cards[0].ID, Text: "我发的"})
+	if err != nil {
+		t.Fatalf("PostComment: %v", err)
+	}
+	if posted.ID != "new1" {
+		t.Fatalf("posted=%+v", posted)
 	}
 }
 

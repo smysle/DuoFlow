@@ -275,10 +275,38 @@ function firstStreamURL(obj: any): string {
   return "";
 }
 
-function imageTraceToken(img: any): string {
-  const url = trimStr(img?.url_default || img?.url || img?.info_list?.[0]?.url);
-  const m = /spectrum\/([^!?/]+)/.exec(url) || /\/([^/!?]+)(?:!|\.jpg|\?)/.exec(url);
-  return m ? m[1] : "";
+// imageTraceToken 提取 ci.xiaohongshu.com 无签名原图 token 路径。
+// 与上游 Spider_XHS get_note_no_water_img 对齐：
+//   notes_pre_post/<id>!spec → notes_pre_post/<id>（保留目录段）
+//   spectrum/<hash>/<id>     → <hash>/<id>（保留最后两段）
+//   其他                     → 文件名（去 !spec 与 ?query）
+function imageTraceToken(rawURL: string): string {
+  const url = trimStr(rawURL);
+  if (!url) return "";
+  const cut = (s: string): string => s.split("!")[0].split("?")[0];
+  if (url.includes("notes_pre_post/")) {
+    const rest = url.split("notes_pre_post/")[1] || "";
+    const id = cut(rest);
+    return id ? "notes_pre_post/" + id : "";
+  }
+  if (url.includes("/spectrum/")) {
+    const segs = url.split("?")[0].split("!")[0].split("/");
+    if (segs.length >= 2) {
+      const tail = cut(segs[segs.length - 1]);
+      const pre = segs[segs.length - 2];
+      if (pre && tail) return pre + "/" + tail;
+    }
+  }
+  if (url.includes(".jpg")) {
+    const segs = url.split("?")[0].split("!")[0].split("/");
+    if (segs.length >= 3) {
+      const tail = segs.slice(-3).join("/");
+      return cut(tail);
+    }
+  }
+  const segs = url.split("/");
+  const last = cut(segs[segs.length - 1] || "");
+  return last.includes(".") || last.length > 8 ? last : "";
 }
 
 function noteToCard(idRaw: unknown, item: any): CatalogCard | null {
@@ -540,9 +568,15 @@ function imageListOf(nc: any): GalleryImage[] {
         if (u) { url = u; break; }
       }
     }
-    const token = imageTraceToken(img);
-    if (token) {
-      url = `https://ci.xiaohongshu.com/${token}?imageView2/format/jpeg`;
+    // 已知形状重建为 ci.xiaohongshu.com 无水印永久链（notes_pre_post/spectrum/.jpg 三段）；
+    // 其他形状直接保留原始 url_default（浏览器同款签名 webp），避免裸 token 重建 404。
+    const srcURL = url || trimStr(img?.info_list?.[0]?.url);
+    const rebuildable = /notes_pre_post\/|\/spectrum\/|\.jpg/.test(srcURL);
+    if (rebuildable) {
+      const token = imageTraceToken(srcURL);
+      if (token) {
+        url = `https://ci.xiaohongshu.com/${token}?imageView2/format/jpeg`;
+      }
     }
     if (!url && stream) url = stream;
     if (!url) continue;
@@ -817,6 +851,171 @@ export async function qrPoll(sessionID: string): Promise<{ status: string; messa
     return { status: "waiting", message: "轮询失败（可能人机验证），重试中…" };
   }
   return { status: "waiting", message: "等待扫码…" };
+}
+
+// ---------- 评论 ----------
+
+export interface CommentItem {
+  id: string;
+  author: string;
+  avatar?: string;
+  text: string;
+  time_text?: string;
+  location?: string;
+  like_count?: number;
+  liked?: boolean;
+  reply_count?: number;
+  pinned?: boolean;
+  is_author?: boolean;
+  images?: string[];
+}
+
+export interface CommentReplyItem extends CommentItem {
+  reply_to?: string;
+}
+
+export interface CommentsPage {
+  comments: CommentItem[];
+  cursor?: string;
+  has_more?: boolean;
+  root_id?: string;
+  replies?: CommentReplyItem[];
+  reply_cursor?: string;
+  reply_has_more?: boolean;
+}
+
+function fmtCommentTime(ms: number): string {
+  if (!ms) return "";
+  const sec = ms > 1e12 ? ms / 1000 : ms;
+  const d = new Date(sec * 1000);
+  const now = Date.now();
+  const diffDays = Math.floor((now - d.getTime()) / 86400000);
+  const yyyy = d.getFullYear(), mm = String(d.getMonth() + 1).padStart(2, "0"), dd = String(d.getDate()).padStart(2, "0");
+  if (diffDays <= 0) {
+    const hh = String(d.getHours()).padStart(2, "0"), mi = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mi}`;
+  }
+  if (diffDays < 7) return `${diffDays} 天前`;
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function commentImagesOf(c: any): string[] | undefined {
+  const out: string[] = [];
+  const pics: any[] = Array.isArray(c?.pictures) ? c.pictures : [];
+  for (const p of pics) {
+    const u = trimStr(p?.url_default || p?.url || p?.info_list?.[0]?.url);
+    if (!u) continue;
+    const src = u;
+    if (/notes_pre_post\/|\/spectrum\/|\.jpg/.test(src)) {
+      const token = imageTraceToken(src);
+      if (token) {
+        out.push(`https://ci.xiaohongshu.com/${token}?imageView2/format/jpeg`);
+        continue;
+      }
+    }
+    out.push(u);
+  }
+  return out.length ? out : undefined;
+}
+
+function mapComment(c: any): CommentItem | null {
+  if (!c || typeof c !== "object") return null;
+  const id = trimStr(c.id);
+  if (!id) return null;
+  const ui = c.user_info || {};
+  const out: CommentItem = {
+    id,
+    author: trimStr(ui.nickname) || "小红书用户",
+    avatar: trimStr(ui.avatar || ui.image) || undefined,
+    text: trimStr(c.content),
+    time_text: fmtCommentTime(parseFlexibleInt(c.create_time)),
+    location: trimStr(c.ip_location) || undefined,
+    like_count: parseCount(c.like_count) || undefined,
+    liked: c.liked === true || undefined,
+    reply_count: parseCount(c.sub_comment_count) || undefined,
+    pinned: c.sticky === true || undefined,
+    is_author: false,
+    images: commentImagesOf(c),
+  };
+  return out;
+}
+
+// comments：rootCommentID 为空取一级评论分页；非空取该楼中楼分页。
+export async function comments(
+  workID: string, cursor: string, rootCommentID: string, replyCursor: string,
+): Promise<CommentsPage> {
+  const { noteID, xsecToken } = decodeNoteID(workID);
+  const formats = IMAGE_FORMATS.join(",");
+  if (rootCommentID) {
+    const data = await signedJSON("GET", "/api/sns/web/v2/comment/sub/page", {
+      query: {
+        note_id: noteID,
+        root_comment_id: rootCommentID,
+        num: "10",
+        cursor: replyCursor || "",
+        image_formats: formats,
+        top_comment_id: "",
+        xsec_token: xsecToken || "",
+      },
+    }).catch((e) => { throw mapErr(e); });
+    const list: any[] = Array.isArray(data?.comments) ? data.comments : [];
+    const replies: CommentReplyItem[] = [];
+    for (const c of list) {
+      const m = mapComment(c);
+      if (!m) continue;
+      const target = c.target_comment?.user_info?.nickname;
+      replies.push({ ...m, reply_to: trimStr(target) || undefined });
+    }
+    return {
+      comments: [],
+      root_id: rootCommentID,
+      replies,
+      reply_cursor: trimStr(data?.cursor) || undefined,
+      reply_has_more: data?.has_more === true,
+    };
+  }
+  const data = await signedJSON("GET", "/api/sns/web/v2/comment/page", {
+    query: {
+      note_id: noteID,
+      cursor: cursor || "",
+      top_comment_id: "",
+      image_formats: formats,
+      xsec_token: xsecToken || "",
+    },
+  }).catch((e) => { throw mapErr(e); });
+  const list: any[] = Array.isArray(data?.comments) ? data.comments : [];
+  const items: CommentItem[] = [];
+  for (const c of list) {
+    const m = mapComment(c);
+    if (m) items.push(m);
+  }
+  return {
+    comments: items,
+    cursor: trimStr(data?.cursor) || undefined,
+    has_more: data?.has_more === true,
+  };
+}
+
+// postComment：发表一级评论或回复（需登录态）。
+export async function postComment(workID: string, text: string, targetCommentID: string): Promise<CommentItem> {
+  const { noteID, xsecToken } = decodeNoteID(workID);
+  const body: Record<string, unknown> = {
+    note_id: noteID,
+    content: trimStr(text),
+    at_users: [],
+  };
+  if (targetCommentID) body.target_comment_id = targetCommentID;
+  if (xsecToken) {
+    // post 接口的 xsec_token 走 query
+  }
+  const data = await signedJSON("POST", "/api/sns/web/v1/comment/post", {
+    data: body,
+    query: xsecToken ? { xsec_token: xsecToken } : undefined,
+  }).catch((e) => { throw mapErr(e); });
+  const c = data?.comment || data;
+  const m = mapComment(c);
+  if (m) return m;
+  return { id: trimStr(c?.id) || "", author: "我", text: trimStr(text) };
 }
 
 // ---------- 测试导出（供 Go 测试通过 moejs Hook 调；线上无调用方） ----------

@@ -432,6 +432,7 @@ func (a *app) view(c *ui.Context) {
 	giftOpen := a.isShortVideo() && a.liveChat != nil && a.liveChat.gifts.open
 	a.mainVideo.begin(a.win)
 	a.videoRotation.show(a.rotationVideo())
+	a.unzoomLiveRooms(a.shownVideo())
 	a.mainVideo.rotation = &a.videoRotation
 	defer a.mainVideo.end()
 	switch a.mode {
@@ -450,6 +451,8 @@ func (a *app) view(c *ui.Context) {
 	case modeLive:
 		a.mainVideo.off = true
 	case modeXimalaya:
+		a.mainVideo.off = true
+	case modeWeread:
 		a.mainVideo.off = true
 	default:
 		if a.mode.isPlugin() {
@@ -495,15 +498,16 @@ func (a *app) view(c *ui.Context) {
 	fqInputFocused := (a.mode == modeFanqie || (a.fqBeside() && !a.split.detached)) && a.fq != nil && a.fq.inputFocused(c)
 	mlInputFocused := a.mode == modeLive && a.ml != nil && a.ml.inputFocused(c)
 	xmInputFocused := a.mode == modeXimalaya && a.xm != nil && a.xm.inputFocused(c)
+	wrInputFocused := a.mode == modeWeread && a.wr != nil && a.wr.inputFocused(c)
 	pluginInputFocused := a.mode.isPlugin() && a.activePlugin() != nil && a.activePlugin().inputFocused(c)
 	collectFolderInput := a.collectFolders != nil && a.collectFolders.open && a.collectFolders.newOpen
-	modalOpen := a.quitConfirmOpen || a.settingsOpen || a.upd.dialogOpen || a.loginOpen || a.group.open || a.relations.open || a.picViewer.open || a.dyPreview.open || giftOpen || a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.liveModalOpen() || a.xmModalOpen() || a.pluginModalOpen() || a.hubUI.open || a.dl.open || a.lv.modalOpen() && a.isShortVideo()
+	modalOpen := a.quitConfirmOpen || a.settingsOpen || a.upd.dialogOpen || a.loginOpen || a.group.open || a.relations.open || a.picViewer.open || a.dyPreview.open || giftOpen || a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.liveModalOpen() || a.xmModalOpen() || a.wrModalOpen() || a.pluginModalOpen() || a.hubUI.open || a.dl.open || a.lv.modalOpen() && a.isShortVideo()
 	pageSearch := c.Focused(a.searchBox) || hgSearchFocused || biliSearchFocused || ytSearchFocused ||
 		rrInputFocused && c.Focused(a.rr.searchBox) || tvInputFocused && c.Focused(a.tv.searchBox) ||
 		a.mode == modeFanqie && fqInputFocused && c.Focused(a.fq.searchBox) || mlInputFocused && c.Focused(a.ml.searchBox) ||
-		xmInputFocused && c.Focused(a.xm.searchBox) || pluginInputFocused && c.Focused(a.activePlugin().searchBox)
+		xmInputFocused && c.Focused(a.xm.searchBox) || wrInputFocused && c.Focused(a.wr.searchBox) || pluginInputFocused && c.Focused(a.activePlugin().searchBox)
 	composerFocused := liveInputFocused || dmInputFocused || commentInputFocused || settingsInputFocused || biliPlayerInputFocused || c.Focused(a.shareBox) || c.Focused(a.dmBox) || collectFolderInput || c.Focused(a.lv.catBox) || c.Focused(a.split.picker.searchBox) || c.Focused(a.subPanel.box)
-	otherInput := !pageSearch && (rrInputFocused || tvInputFocused || fqInputFocused || mlInputFocused || xmInputFocused || pluginInputFocused)
+	otherInput := !pageSearch && (rrInputFocused || tvInputFocused || fqInputFocused || mlInputFocused || xmInputFocused || wrInputFocused || pluginInputFocused)
 	textFocused := composerFocused || pageSearch || otherInput
 	if !modalOpen && !composerFocused && !otherInput {
 		groups := a.visibleModeGroups()
@@ -660,6 +664,10 @@ func (a *app) view(c *ui.Context) {
 		}
 		if a.mode == modeXimalaya {
 			a.xmView(c)
+			return
+		}
+		if a.mode == modeWeread {
+			a.wrView(c)
 			return
 		}
 		if a.mode.isPlugin() {
@@ -3646,8 +3654,9 @@ func (a *app) redraw() {
 // vertical drama can take a window as narrow as itself (#12).
 const (
 	minWinW, minWinH         = 960, 620
-	fqMinWinW                = 500      // MyFanqie reading/browsing shrinks narrower than video modes (#433)
-	theaterMinW, theaterMinH = 400, 200 // a side panel, 360, floats in it
+	launchWinW, launchWinH   = 1280, 820 // a first launch's, before window-state.json has one
+	fqMinWinW                = 500       // MyFanqie reading/browsing shrinks narrower than video modes (#433)
+	theaterMinW, theaterMinH = 400, 200  // a side panel, 360, floats in it
 )
 
 // theaterSide is a panel w wide in 网页全屏, the comments or the episodes: beside
@@ -4033,7 +4042,7 @@ func (a *app) fitFor(c *ui.Context, vp videoPlayer, sw, base float32, side theat
 		return nil
 	}
 	vw, vh := vp.Size()
-	vw, vh = rotatedVideoSize(vw, vh, a.videoRotation.angle(vp))
+	vw, vh = rotatedVideoSize(vw, vh, a.videoRotation.of(vp).turns)
 	return a.fitSize(c, vw, vh, sw, base, side)
 }
 

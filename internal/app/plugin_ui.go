@@ -213,6 +213,8 @@ func (a *app) pluginView(c *ui.Context) {
 						a.pluginPlayerView(c, p, top)
 					case pluginPageGallery:
 						a.pluginGalleryView(c, p, top)
+					case pluginPageReader:
+						a.pluginReaderView(c, p, top)
 					}
 					return
 				}

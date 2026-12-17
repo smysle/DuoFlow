@@ -53,7 +53,7 @@ func run(ctx context.Context) error {
 	}
 	defer ln.Close()
 	engine, err := core.Start(data, filepath.Join(data, "cache"), core.Config{
-		DeviceName: "MyDouyin Web", SystemProxy: proxy, EnableRemoteWeb: false,
+		DeviceName: "MyDouyin Web", AppVersion: webclient.Version, SystemProxy: proxy, EnableRemoteWeb: false,
 	})
 	if err != nil {
 		return fmt.Errorf("start core: %w", err)

@@ -410,6 +410,7 @@ const (
 	pluginPageSearch pluginPageKind = iota
 	pluginPagePlayer
 	pluginPageGallery
+	pluginPageReader
 )
 
 var defaultPluginKindOptions = []plugin.FilterOption{
@@ -537,6 +538,7 @@ type pluginPage struct {
 	search  *pluginCardList
 	player  *pluginPlayer
 	gallery *pluginGallery
+	reader  *pluginReader
 }
 
 type pluginApp struct {
@@ -928,6 +930,11 @@ func (a *app) pluginSuspend(id string) {
 			p.ai.loading = false
 		}
 		a.pluginCheckpointFor(p, true)
+		for _, pg := range p.stack {
+			if pg != nil && pg.kind == pluginPageReader {
+				a.pluginCheckpointReader(p, pg)
+			}
+		}
 		if pl := p.player; pl != nil {
 			if pl.pl.vp != nil && !pl.finished {
 				pl.resume = pl.currentPos()
@@ -996,6 +1003,9 @@ func (a *app) pluginPopFor(p *pluginApp) bool {
 	if top.kind == pluginPagePlayer {
 		a.pluginStopPlayerFor(p)
 	}
+	if top.kind == pluginPageReader {
+		a.pluginCheckpointReader(p, top)
+	}
 	return true
 }
 
@@ -1016,6 +1026,12 @@ func (a *app) pluginEscape() {
 	if a.theater || a.fullScreen() {
 		a.setFullScreen(false)
 		return
+	}
+	if p != nil {
+		if top := p.top(); top != nil && top.kind == pluginPageReader && top.reader != nil && top.reader.rd != nil && top.reader.rd.tocOpen {
+			top.reader.rd.tocOpen = false
+			return
+		}
 	}
 	if a.pluginPlayerEscape(p) {
 		return
@@ -1346,7 +1362,7 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 	if a.hub != nil {
 		a.hub.RecordSearch(q, p.hubSource())
 	}
-	if top := p.top(); top != nil && (top.kind == pluginPagePlayer || top.kind == pluginPageGallery) {
+	if top := p.top(); top != nil && (top.kind == pluginPagePlayer || top.kind == pluginPageGallery || top.kind == pluginPageReader) {
 		a.pluginPopFor(p)
 	}
 	if top := p.top(); top != nil && top.kind == pluginPageSearch {

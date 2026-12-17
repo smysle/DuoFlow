@@ -387,7 +387,12 @@ func TestModePluginDongpianVerticalSliceAndEndpoints(t *testing.T) {
 	if l := c.lazyModeOf(ModeDongpian); l == nil || l.loaded() != nil || fake.built {
 		t.Fatal("ModeDongpian built before first mode request")
 	}
-	dpInfo := modesResp.Modes[len(modesResp.Modes)-1]
+	var dpInfo ModeInfo
+	for _, mi := range modesResp.Modes {
+		if mi.ID == ModeDongpian {
+			dpInfo = mi
+		}
+	}
 	if dpInfo.ID != ModeDongpian || !dpInfo.IsPlugin || dpInfo.Group != plugin.GroupVODDrama || dpInfo.IconURL != "/api/v1/modes/dongpian/icon" {
 		t.Fatalf("unexpected dongpian ModeInfo: %+v", dpInfo)
 	}
@@ -994,6 +999,7 @@ export async function browseCatalog() { return { cards: [], page: 1, has_more: f
 export async function detail(id: string) {
   return {
     card: { id, title: id === "st_hls" ? "新闻广播 HLS" : "爵士直播台", content_kind: "radio", remarks: "AAC · 320k" },
+    description: "今日节目单",
     episode_progress_text: "正在直播",
   };
 }
@@ -1048,6 +1054,9 @@ export async function resolvePlayable(token: string) {
 		Source: Mode("radio_test"),
 		ID:     "st_aac",
 	})
+	if !radioFeed.Shelves[0].Items[0].IsLive || sess.Description != "今日节目单" {
+		t.Fatal("radio should open directly and keep its program guide")
+	}
 	if sawRange {
 		t.Fatal("live radio stream unexpectedly sent a Range header to upstream Icecast server")
 	}

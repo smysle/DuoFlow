@@ -16,6 +16,18 @@ func requireWebConfig(t *testing.T, name, text string, fragments ...string) {
 	}
 }
 
+func TestDuoFlowReleaseBadges(t *testing.T) {
+	for _, name := range []string{"README.md", "README.en.md"} {
+		readme := readRepoFile(t, "../"+name)
+		requireWebConfig(t, name, readme, "![iOS 17+ / iPhone Duo]", "docs/screenshots/duoflow-hero.webp", "./scripts/build-ios.sh --test --ipa")
+		for _, link := range []string{"github/v/release/margbug01/MyDouyin", "github.com/margbug01/MyDouyin/releases/download/"} {
+			if strings.Contains(readme, link) {
+				t.Errorf("%s 将 DuoFlow 用户引向上游发行包 %s", name, link)
+			}
+		}
+	}
+}
+
 func TestWebDockerfile(t *testing.T) {
 	preamble, stages := parseDockerfile(t, readRepoFile(t, "../Dockerfile.web"))
 	if len(stages) != 2 {
@@ -29,6 +41,7 @@ func TestWebDockerfile(t *testing.T) {
 	builder, runtime := stages[0], stages[1]
 	requireWebConfig(t, "builder", builder.from, "--platform=$BUILDPLATFORM")
 	requireWebConfig(t, "builder", strings.Join(builder.instructions, "\n"), "ARG GOPROXY=", "ENV GOPROXY=${GOPROXY}",
+		"ARG WEB_VERSION=", "COPY mygo.json", "-X douyin/internal/webclient.Version=${WEB_VERSION}",
 		"CGO_ENABLED=0", "GOOS=${TARGETOS", "GOARCH=${TARGETARCH", "go build", "-tags mydouyin_web", "-o /out/mydouyin-web ./cmd/mydouyin-web")
 	requireWebConfig(t, "runtime", strings.Join(runtime.instructions, "\n"), "ARG APT_MIRROR=", "MYDOUYIN_DATA_DIR=/data",
 		"COPY --from=builder /out/mydouyin-web /usr/local/bin/mydouyin-web", `VOLUME ["/data"]`, "MYDOUYIN_WEB_ADDR=0.0.0.0:8080",
@@ -62,7 +75,8 @@ func TestWebComposeAndPublishing(t *testing.T) {
 		t.Fatal("the default web deployment must run independently from a prebuilt image")
 	}
 	workflow := readRepoFile(t, filepath.Join("..", ".github", "workflows", "web-docker.yml"))
-	requireWebConfig(t, "web workflow", workflow, "packages: write", "images: ghcr.io/${{ steps.image.outputs.owner }}/mydouyin-web",
+	requireWebConfig(t, "web workflow", workflow, "packages: write", "WEB_VERSION=${{ steps.ver.outputs.version }}",
+		"images: ghcr.io/${{ steps.image.outputs.owner }}/mydouyin-web",
 		"org.opencontainers.image.source=https://github.com/${{ github.repository }}", "file: Dockerfile.web",
 		"platforms: linux/amd64,linux/arm64", "push: true", "type=raw,value=latest")
 }

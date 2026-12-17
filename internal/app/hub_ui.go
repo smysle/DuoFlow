@@ -77,6 +77,8 @@ func modeHubSource(m appMode) hub.Source {
 		return hub.Live
 	case modeXimalaya:
 		return hub.Ximalaya
+	case modeWeread:
+		return hub.Weread
 	}
 	return hub.Douyin
 }
@@ -99,6 +101,7 @@ var builtinHubSources = []hub.Source{
 	hub.Fanqie,
 	hub.Live,
 	hub.Ximalaya,
+	hub.Weread,
 }
 
 func (a *app) allHubSources() []hub.Source {
@@ -616,6 +619,17 @@ func (a *app) hubImages(src hub.Source) *images {
 		if a.xm != nil {
 			return a.xm.img
 		}
+	case hub.Weread:
+		// The preinstalled weread plugin shares this source key with the
+		// built-in mode; the active surface owns the cache.
+		if a.plugins != nil {
+			if pa := a.plugins["weread"]; pa != nil && pa.img != nil {
+				return pa.img
+			}
+		}
+		if a.wr != nil {
+			return a.wr.img
+		}
 	default:
 		if a.plugins != nil {
 			if pa := a.plugins[string(src)]; pa != nil && pa.img != nil {
@@ -684,6 +698,8 @@ func (a *app) hubOpenItem(it hub.Item) {
 		a.switchMainMode(modeLive)
 	case hub.Ximalaya:
 		a.switchMainMode(modeXimalaya)
+	case hub.Weread:
+		a.switchMainMode(modeWeread)
 	default:
 		if m, ok := a.lookupPluginManifest(string(it.Source)); ok {
 			a.switchMainMode(pluginMode(m.ID))

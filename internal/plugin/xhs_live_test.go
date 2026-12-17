@@ -83,6 +83,31 @@ func TestXHSLiveSmoke(t *testing.T) {
 		} else {
 			t.Logf("suggest=0")
 		}
+
+		// comments on the first feed card (video or gallery)
+		card := feed.Sections[0].Cards[0]
+		cmer, ok := inst.(Commenter)
+		if !ok {
+			t.Fatal("instance is not a Commenter")
+		}
+		cp, err := cmer.Comments(ctx, card.ID, "", "", "")
+		if err != nil {
+			t.Logf("Comments(live) err (may need login): %v", err)
+		} else {
+			t.Logf("comments=%d hasMore=%v", len(cp.Comments), cp.HasMore)
+			for i, cm := range cp.Comments {
+				if i >= 3 { break }
+				t.Logf("  [%d] %s: %.40q replies=%d", i, cm.Author, cm.Text, cm.ReplyCount)
+			}
+			if len(cp.Comments) > 0 && cp.Comments[0].ReplyCount > 0 {
+				sub, err := cmer.Comments(ctx, card.ID, "", cp.Comments[0].ID, "")
+				if err != nil {
+					t.Logf("sub comments err: %v", err)
+				} else {
+					t.Logf("replies=%d", len(sub.Replies))
+				}
+			}
+		}
 		return
 	}
 	t.Logf("search cards=%d first=%q id=%q", len(page.Cards), page.Cards[0].Title, page.Cards[0].ID)
@@ -98,4 +123,5 @@ func TestXHSLiveSmoke(t *testing.T) {
 		t.Fatalf("Suggest(live): %v", err)
 	}
 	t.Logf("suggest=%d first=%q", len(sugs), sugs[0].Label)
+
 }

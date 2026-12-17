@@ -7,7 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,8 +16,6 @@ import (
 
 	"douyin/internal/weread"
 )
-
-func init() { constructors[ModeWeread] = newWereadMode }
 
 const (
 	wrChShelf    = "shelf"
@@ -42,18 +40,33 @@ var newWereadClient = func(opts weread.Options) (*weread.Client, error) {
 	return weread.NewClient(opts)
 }
 
-func newWereadMode(e *env) (adapter, error) {
-	dir := ""
-	if e.profileDir != "" {
-		dir = filepath.Join(e.profileDir, "weread")
+// 0.3.14 的原生阅读器与新版插件使用不同的账号存储格式。
+// 不复制账号资料。有旧登录时继续走原实现，新安装或已使用插件的用户走插件。
+func legacyWereadProfile(dir string) string {
+	if dir == "" {
+		return ""
 	}
-	profilePath := ""
-	if dir != "" {
-		profilePath = filepath.Join(dir, "weread-session.json")
+	path := filepath.Join(dir, "weread", "weread-session.json")
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return ""
 	}
-	cl, err := newWereadClient(weread.Options{ProfilePath: profilePath})
+	return path
+}
+
+func openLegacyWeread(e *env, pluginFile string) (*wereadMode, error) {
+	path := legacyWereadProfile(e.profileDir)
+	if path == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(e.profileDir, pluginFile)); !os.IsNotExist(err) {
+		return nil, nil
+	}
+	cl, err := newWereadClient(weread.Options{ProfilePath: path})
 	if err != nil {
 		return nil, err
+	}
+	if _, signedIn := cl.AuthState(); !signedIn {
+		return nil, nil
 	}
 	return &wereadMode{e: e, client: cl}, nil
 }
@@ -328,42 +341,4 @@ func (w *wereadMode) SaveProgress(ctx context.Context, p ReadProgress) error {
 		return errBadRequest("itemId 不是章节号")
 	}
 	return w.client.ReadProgressUpload(ctx, p.BookID, uid, 0, 0, p.Paragraph)
-}
-
-// --- API wiring (mirrors fqChapter/fqProgress) ---
-
-func (c *Core) weread() (*wereadMode, error) {
-	a, err := c.modeLocked(ModeWeread)
-	if err != nil {
-		return nil, err
-	}
-	w, ok := a.(*wereadMode)
-	if !ok {
-		return nil, ErrUnsupported("微信读书尚未接入")
-	}
-	return w, nil
-}
-
-func (c *Core) wrChapter(r *http.Request) (any, error) {
-	w, err := c.weread()
-	if err != nil {
-		return nil, err
-	}
-	q := r.URL.Query()
-	return w.Chapter(r.Context(), q.Get("book"), q.Get("item"))
-}
-
-func (c *Core) wrProgress(r *http.Request) (any, error) {
-	var p ReadProgress
-	if err := decodeBody(r, &p); err != nil {
-		return nil, err
-	}
-	w, err := c.weread()
-	if err != nil {
-		return nil, err
-	}
-	if err := w.SaveProgress(r.Context(), p); err != nil {
-		return nil, err
-	}
-	return map[string]bool{"ok": true}, nil
 }

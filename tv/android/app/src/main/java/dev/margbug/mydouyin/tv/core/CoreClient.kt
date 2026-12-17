@@ -111,7 +111,7 @@ class CoreClient(
 
     // --- app update (#304) ---
 
-    /** [abis] is Build.SUPPORTED_ABIS, preferred first; the core picks the APK for them. */
+    /** Request only the running ABI. The core falls back to universal without switching bitness. */
     suspend fun checkUpdate(abis: List<String>): TvUpdate = get(v1("update").addQueryParameter("abis", abis.joinToString(",")))
     suspend fun startUpdateDownload(asset: String): TvDownload = post(v1("update", "download"), mapOf("asset" to asset))
     suspend fun updateDownload(): TvDownload = get(v1("update", "download"))
@@ -275,17 +275,10 @@ class CoreClient(
     /** An empty [item] is where the book was left, else its first chapter. Literal
      * segments keep TestCoreRoutesCoverKotlinClientPaths able to see both families. */
     suspend fun readChapter(book: String, item: String = "", source: Mode = Mode.FANQIE): ReadChapter =
-        if (source == Mode.WEREAD) {
-            get(v1("weread", "chapter").addQueryParameter("book", book).addQueryParameter("item", item))
-        } else {
-            get(v1("fanqie", "chapter").addQueryParameter("book", book).addQueryParameter("item", item))
-        }
+        get(v1("modes", source.id, "chapter").addQueryParameter("book", book).addQueryParameter("item", item))
+
     suspend fun saveReadProgress(p: ReadProgress, source: Mode = Mode.FANQIE) {
-        if (source == Mode.WEREAD) {
-            post<ReadProgress, Map<String, Boolean>>(v1("weread", "progress"), p)
-        } else {
-            post<ReadProgress, Map<String, Boolean>>(v1("fanqie", "progress"), p)
-        }
+        post<ReadProgress, Map<String, Boolean>>(v1("modes", source.id, "progress"), p)
     }
     suspend fun fanqieAudioTones(book: String): FanqieAudioTones =
         get(v1("fanqie", "audio", "tones").addQueryParameter("book", book))
