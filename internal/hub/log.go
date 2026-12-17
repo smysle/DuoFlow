@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"douyin/internal/atomicfile"
 )
 
 const (
@@ -84,7 +86,7 @@ func OpenLog(path string) (*Log, error) {
 	if path == "" {
 		return l, nil
 	}
-	l.baseDir = existingAncestorDir(filepath.Dir(path))
+	l.baseDir = atomicfile.ExistingAncestorDir(filepath.Dir(path))
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return l, nil
@@ -482,20 +484,6 @@ func (l *Log) pruneLocked() {
 	for _, drop := range items[maxWatched:] {
 		delete(l.watched, drop.Key())
 	}
-}
-
-func existingAncestorDir(dir string) string {
-	for cur := filepath.Clean(dir); cur != ""; {
-		if info, err := os.Stat(cur); err == nil && info.IsDir() {
-			return cur
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return ""
 }
 
 func writeAtomic(path string, data []byte) error {

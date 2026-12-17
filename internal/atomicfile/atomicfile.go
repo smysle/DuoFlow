@@ -11,6 +11,21 @@ import (
 	"time"
 )
 
+// ExistingAncestorDir 返回当前存在的最近一级目录，供延迟写入前核对保存位置。
+func ExistingAncestorDir(dir string) string {
+	for cur := filepath.Clean(dir); cur != ""; {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
 // Write replaces path with data, making its directory if need be. It writes
 // a temp file of its own beside path, so writers of the same file never
 // share one (#941), and renames it over path.

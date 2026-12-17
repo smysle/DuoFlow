@@ -1180,20 +1180,6 @@ type settingsWriter struct {
 	biliWindowSize        [2]int
 }
 
-func existingAncestorDir(dir string) string {
-	for cur := filepath.Clean(dir); cur != ""; {
-		if info, err := os.Stat(cur); err == nil && info.IsDir() {
-			return cur
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return ""
-}
-
 func (w *settingsWriter) setPathLocked(path string) {
 	if w.path == path && w.baseDir != "" {
 		return
@@ -1203,7 +1189,7 @@ func (w *settingsWriter) setPathLocked(path string) {
 		w.baseDir = ""
 		return
 	}
-	w.baseDir = existingAncestorDir(filepath.Dir(path))
+	w.baseDir = atomicfile.ExistingAncestorDir(filepath.Dir(path))
 }
 
 func (w *settingsWriter) setPath(path string) {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"douyin/internal/atomicfile"
 )
 
 const (
@@ -45,26 +47,12 @@ type Store struct {
 func NewStore(profileDir string) *Store {
 	s := &Store{dir: profileDir}
 	if profileDir != "" {
-		s.baseDir = existingAncestorDir(profileDir)
+		s.baseDir = atomicfile.ExistingAncestorDir(profileDir)
 		readJSON(filepath.Join(profileDir, stateFile), &s.state)
 		readJSON(filepath.Join(profileDir, historyFile), &s.history)
 		readJSON(filepath.Join(profileDir, favoritesFile), &s.favorites)
 	}
 	return s
-}
-
-func existingAncestorDir(dir string) string {
-	for cur := filepath.Clean(dir); cur != ""; {
-		if info, err := os.Stat(cur); err == nil && info.IsDir() {
-			return cur
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return ""
 }
 
 func (s *Store) LoadState() State {
