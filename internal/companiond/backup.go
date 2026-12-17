@@ -99,9 +99,25 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.restoreBackup(w, archive)
+}
+
+func (s *Server) restoreBackup(w http.ResponseWriter, archive BackupArchive) {
 	restored, err := s.applyBackupArchive(archive)
 	if err != nil {
-		writeAdminErr(w, err)
+		if len(restored) == 0 {
+			writeAdminErr(w, err)
+			return
+		}
+		status := http.StatusBadGateway
+		var ae *apiError
+		if errors.As(err, &ae) {
+			status = ae.status
+		}
+		writeAdminJSON(w, status, map[string]any{
+			"error":    "备份仅部分恢复，已完成的更改仍然保留。" + err.Error(),
+			"restored": restored,
+		})
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
@@ -224,32 +240,45 @@ func (s *Server) buildBackupArchive(now time.Time) (BackupArchive, error) {
 }
 
 func (s *Server) applyBackupArchive(ar BackupArchive) ([]string, error) {
+	// 在写入设置之前解析结构化分项，避免格式错误导致仅恢复了前面的设置。
+	var state *tvbox.State
+	if len(bytes.TrimSpace(ar.TVBoxState)) > 0 {
+		if err := json.Unmarshal(ar.TVBoxState, &state); err != nil {
+			return nil, errBadInput("tvbox 状态备份格式错误：" + err.Error())
+		}
+	}
+	var albums []xm.Album
+	if len(bytes.TrimSpace(ar.XimalayaSubs)) > 0 {
+		if err := json.Unmarshal(ar.XimalayaSubs, &albums); err != nil {
+			return nil, errBadInput("喜马拉雅订阅备份格式无效：" + err.Error())
+		}
+	}
 	var restored []string
 
 	if len(bytes.TrimSpace(ar.Settings)) > 0 && string(bytes.TrimSpace(ar.Settings)) != "null" {
 		if _, err := s.settings.MergeBackupSettings(ar.Settings); err != nil {
-			return nil, err
+			return restored, err
 		}
 		restored = append(restored, "settings")
 	}
 
-	if len(bytes.TrimSpace(ar.TVBoxState)) > 0 && string(bytes.TrimSpace(ar.TVBoxState)) != "null" {
-		if err := s.restoreTVBoxStateBackup(ar.TVBoxState); err != nil {
-			return nil, err
+	if state != nil {
+		if err := s.restoreTVBoxStateBackup(*state); err != nil {
+			return restored, err
 		}
 		restored = append(restored, "tvbox")
 	}
 
 	if len(bytes.TrimSpace(ar.LiveFollows)) > 0 && string(bytes.TrimSpace(ar.LiveFollows)) != "null" {
 		if err := s.restoreLiveFollowsBackup(ar.LiveFollows); err != nil {
-			return nil, err
+			return restored, err
 		}
 		restored = append(restored, "liveFollows")
 	}
 
 	if len(bytes.TrimSpace(ar.FanqieShelf)) > 0 || len(bytes.TrimSpace(ar.FanqieSources)) > 0 {
 		if err := s.restoreFanqieBackup(ar.FanqieShelf, ar.FanqieSources); err != nil {
-			return nil, err
+			return restored, err
 		}
 		if len(bytes.TrimSpace(ar.FanqieShelf)) > 0 {
 			restored = append(restored, "fanqieShelf")
@@ -259,9 +288,9 @@ func (s *Server) applyBackupArchive(ar BackupArchive) ([]string, error) {
 		}
 	}
 
-	if len(bytes.TrimSpace(ar.XimalayaSubs)) > 0 && string(bytes.TrimSpace(ar.XimalayaSubs)) != "null" {
-		if err := s.restoreXimalayaBackup(ar.XimalayaSubs); err != nil {
-			return nil, err
+	if albums != nil {
+		if err := s.restoreXimalayaBackup(albums); err != nil {
+			return restored, err
 		}
 		restored = append(restored, "ximalayaSubs")
 	}
@@ -271,7 +300,7 @@ func (s *Server) applyBackupArchive(ar BackupArchive) ([]string, error) {
 			continue
 		}
 		if err := s.restorePluginHistoryBackup(id, payload); err != nil {
-			return nil, err
+			return restored, err
 		}
 		restored = append(restored, "pluginHistory:"+id)
 	}
@@ -281,7 +310,7 @@ func (s *Server) applyBackupArchive(ar BackupArchive) ([]string, error) {
 			continue
 		}
 		if err := s.restorePluginSessionBackup(id, payload); err != nil {
-			return nil, err
+			return restored, err
 		}
 		restored = append(restored, "pluginSession:"+id)
 	}
@@ -307,11 +336,7 @@ func (s *Server) tvboxStateBackupPayload() ([]byte, error) {
 	return json.MarshalIndent(st, "", "  ")
 }
 
-func (s *Server) restoreTVBoxStateBackup(payload []byte) error {
-	var incoming tvbox.State
-	if err := json.Unmarshal(payload, &incoming); err != nil {
-		return errBadInput("tvbox 状态备份格式错误：" + err.Error())
-	}
+func (s *Server) restoreTVBoxStateBackup(incoming tvbox.State) error {
 	cur := s.tvbox.store.LoadState()
 
 	// Additive + LWW merge of subscriptions by URL (never wipe local sources).
@@ -544,14 +569,7 @@ func (s *Server) ximalayaBackupPayload() ([]byte, error) {
 	return json.MarshalIndent(list, "", "  ")
 }
 
-func (s *Server) restoreXimalayaBackup(payload []byte) error {
-	if len(bytes.TrimSpace(payload)) == 0 {
-		return nil
-	}
-	var incoming []xm.Album
-	if err := json.Unmarshal(payload, &incoming); err != nil {
-		return errBadInput("喜马拉雅订阅备份格式无效：" + err.Error())
-	}
+func (s *Server) restoreXimalayaBackup(incoming []xm.Album) error {
 	path := s.ximalayaSubsPath()
 	var existing []xm.Album
 	if raw, err := os.ReadFile(path); err == nil {

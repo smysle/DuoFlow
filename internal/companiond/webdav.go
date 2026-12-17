@@ -391,17 +391,7 @@ func (s *Server) handleWebDAVPull(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	restored, err := s.applyBackupArchive(ar)
-	if err != nil {
-		writeAdminErr(w, err)
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"restored":   restored,
-		"exportedAt": env.ExportedAt,
-		"platform":   env.Platform,
-	})
+	s.restoreBackup(w, ar)
 }
 
 func davDirSegments(dir string) ([]string, error) {
