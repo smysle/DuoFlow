@@ -150,6 +150,13 @@ public final class FeedCacheStore: ObservableObject {
         }
     }
 
+    static func hongguoDramaCards(_ cards: [MediaCard]) -> [MediaCard] {
+        var seen = Set<String>()
+        return filterShortFeedCards(cards).filter {
+            $0.source == .hongguo && !$0.id.isEmpty && !$0.isRadioCard && seen.insert($0.id).inserted
+        }
+    }
+
     public func feedKey(mode: CoreMode, channelId: String) -> String {
         "\(mode.id)/\(channelId)"
     }
@@ -712,6 +719,11 @@ public final class FeedCacheStore: ObservableObject {
             return ShortFeedPageResult(cards: [], nextCursor: page.nextCursor, hasMore: page.hasMore, error: error)
         }
         let rawItems = page.items.isEmpty ? page.shelves.flatMap(\.items) : page.items
+        if mode.isHongguoDramaFeed(channelId: resolvedChannel) {
+            return ShortFeedPageResult(
+                cards: Self.hongguoDramaCards(rawItems), nextCursor: page.nextCursor, hasMore: page.hasMore, error: nil
+            )
+        }
         let cards = Self.filterShortFeedCards(rawItems).filter { card in
             if mode == .youtube {
                 return card.isVertical
@@ -1028,11 +1040,12 @@ internal struct MediaCardCoverView: View {
         return nil
     }
 
-    private var bottomLeadingEpisodeBadge: String? {
+    var bottomLeadingEpisodeBadge: String? {
         guard showBottomLeadingBadge,
               showTopTrailingBadge,
               card.score.isEmpty,
-              effectiveTopBadge != nil else {
+              let topBadge = effectiveTopBadge,
+              let episodeTag, topBadge != episodeTag else {
             return nil
         }
         return episodeTag
@@ -1549,8 +1562,11 @@ public struct FeedGridView: View {
                 && channel.kind != "grid"
                 && channel.kind != "short_feed"
                 && channel.kind != "live"
-            let isShortChannel = showShortFeedBanner || channel.kind == "short_feed"
-            let launchableShortItems = isShortChannel ? FeedCacheStore.filterShortFeedCards(flattenedItems) : []
+            let isDramaFeed = mode.isHongguoDramaFeed(channelId: channel.id)
+            let isShortChannel = isDramaFeed || showShortFeedBanner || channel.kind == "short_feed"
+            let launchableShortItems = isDramaFeed
+                ? FeedCacheStore.hongguoDramaCards(flattenedItems)
+                : (isShortChannel ? FeedCacheStore.filterShortFeedCards(flattenedItems) : [])
 
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 18) {
@@ -1560,7 +1576,7 @@ public struct FeedGridView: View {
                     }
 
                     if isShortChannel && !launchableShortItems.isEmpty {
-                        shortFeedLaunchBanner(items: launchableShortItems)
+                        shortFeedLaunchBanner(items: launchableShortItems, isDramaFeed: isDramaFeed)
                             .padding(.horizontal, 14)
                     }
 
@@ -1652,6 +1668,7 @@ public struct FeedGridView: View {
                 await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client)
             }
             .task(id: "\(mode.id)|\(channel.id)|\(page.nextCursor)|\(flattenedItems.count)") {
+                if isDramaFeed && !launchableShortItems.isEmpty { return }
                 if page.hasMore && !page.nextCursor.isEmpty && flattenedItems.count < 6 && !state.isLoadingMore && state.loadMoreError == nil {
                     await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)
                 }
@@ -1709,18 +1726,18 @@ public struct FeedGridView: View {
         )
     }
 
-    private func shortFeedLaunchBanner(items: [MediaCard]) -> some View {
+    private func shortFeedLaunchBanner(items: [MediaCard], isDramaFeed: Bool) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Image(systemName: "play.rectangle.on.rectangle.fill")
                         .foregroundStyle(accent)
-                    Text("沉浸短视频流")
+                    Text(isDramaFeed ? "刷剧" : "沉浸短视频流")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textPrimary)
                         .lineLimit(1)
                 }
-                Text("已就绪 \(items.count) 条 · 上下滑切全屏播放")
+                Text(isDramaFeed ? "上下滑换剧，点选集追看本剧" : "已就绪 \(items.count) 条 · 上下滑切全屏播放")
                     .font(.caption)
                     .foregroundStyle(DuoTheme.textSecondary)
                     .lineLimit(2)
@@ -1734,7 +1751,7 @@ public struct FeedGridView: View {
                     onOpenCard(first, items)
                 }
             } label: {
-                Label("沉浸刷", systemImage: "flame.fill")
+                Label(isDramaFeed ? "开始刷剧" : "沉浸刷", systemImage: "flame.fill")
             }
             .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
             .fixedSize(horizontal: true, vertical: false)
@@ -2149,6 +2166,8 @@ public struct FeedGridView: View {
                         }
                     }
                     .onAppear {
+                        // 刷剧播放器和下层网格共用游标，首屏补页交给播放器。
+                        guard !mode.isHongguoDramaFeed(channelId: channel.id) else { return }
                         if hasMore && loadMoreError == nil && !isLoadingMore && entry.index >= max(0, items.count - 4) {
                             Task {
                                 await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)
@@ -2235,6 +2254,11 @@ public struct FeedGridView: View {
                     )
             )
             .padding(.horizontal, 14)
+        } else if hasMore && mode.isHongguoDramaFeed(channelId: channel.id) {
+            Button("加载更多短剧") {
+                Task { await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client) }
+            }
+            .buttonStyle(DuoPillButtonStyle(accent: accent))
         } else if !hasMore && hasContent {
             Text("已经到底啦")
                 .font(.caption)

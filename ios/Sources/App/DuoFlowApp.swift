@@ -403,6 +403,7 @@ private struct RootContentView: View {
                     let paginationChannelId = store.feedCache.selectedChannel(for: store.currentMode)?.id
                     store.launchShortFeed(cards: cards, startIndex: idx, paginationChannelId: paginationChannelId)
                 },
+                onEnterHongguoFeed: { store.enterHongguoFeed() },
                 onDislikeDouyinCard: { card in
                     await store.dislikeDouyinCard(card)
                 },
@@ -616,12 +617,7 @@ private struct RootContentView: View {
                 guard let channelId = paginationChannelId,
                       !channelId.isEmpty,
                       let mode = cards.first?.source,
-                      initialRequest == nil else {
-                    return nil
-                }
-                let isDouyinRecommend = cards.first?.source == .douyin
-                    && (channelId == "recommend" || channelId == "picks")
-                guard cards.count > 1 || (isDouyinRecommend && !cards.isEmpty) else {
+                      AppStore.supportsShortFeedQueue(cards: cards, initialRequest: initialRequest, channelId: channelId) else {
                     return nil
                 }
                 return {
@@ -631,6 +627,7 @@ private struct RootContentView: View {
             ShortFeedStage(
                 cards: cards,
                 startIndex: startIndex,
+                paginationChannelId: paginationChannelId,
                 initialRequest: initialRequest,
                 restoredRequest: store.shortFeedPiPRequest,
                 startAtSec: startAtSec,
@@ -642,6 +639,9 @@ private struct RootContentView: View {
                 onClose: { store.closeStage() },
                 onSelectCard: { selected in
                     store.openDetailFromShortFeed(selected)
+                },
+                onSelectHongguoEpisode: { card, request in
+                    store.openHongguoEpisodeFromFeed(card, request: request)
                 },
                 onSettingsChange: { store.saveInlineSettings($0) },
                 onLoadMoreCards: loadMoreCards,

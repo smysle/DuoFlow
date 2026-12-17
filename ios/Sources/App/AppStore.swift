@@ -252,6 +252,9 @@ public final class AppStore: ObservableObject {
                 controller.onPiPRestoreRequested = { [weak self] in
                     self?.restorePiPPlayerStage()
                 }
+                controller.onHongguoProgressFlushed = { [weak self] in
+                    await self?.refreshHongguoTrackAfterPlayback(client: coreClient)
+                }
                 controller.onDidInteract = { [weak self] source, action, authorId, followed in
                     self?.handlePlaybackInteraction(
                         source: source,
@@ -618,6 +621,13 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    // 追剧页在播放器下方保持挂载。跨季进度落盘后再取回内核合并的新卡片。
+    func refreshHongguoTrackAfterPlayback(client: any CoreClientProtocol) async {
+        guard !isPlayerDestination(destination), activeTab == .discover, currentMode == .hongguo,
+              feedCache.selectedChannel(for: .hongguo)?.id == "track", !isInBackground else { return }
+        await feedCache.refreshFeed(mode: .hongguo, channelId: "track", client: client)
+    }
+
     public func handlePlaybackInteraction(
         source: CoreMode,
         action: InteractAction,
@@ -633,6 +643,8 @@ public final class AppStore: ObservableObject {
             }
         } else if source == .ximalaya && action == .collect {
             feedCache.invalidate(mode: .ximalaya)
+        } else if source == .hongguo && action == .collect {
+            feedCache.invalidateFeed(mode: .hongguo, channelId: "track")
         }
     }
 
@@ -657,14 +669,18 @@ public final class AppStore: ObservableObject {
         if destination != .browse {
             // Replace player-to-player directly so Back returns cleanly to Detail or Browse.
             if !(isPlayerDestination(destination) && isPlayerDestination(next)) {
-                destinationStack.append(destination)
-                if destinationStack.count > Self.maxNavigationStackDepth {
-                    destinationStack.removeFirst(destinationStack.count - Self.maxNavigationStackDepth)
-                }
+                saveReturnDestination(destination)
             }
         }
         destinationTransitionID &+= 1
         destination = next
+    }
+
+    private func saveReturnDestination(_ target: AppDestination) {
+        destinationStack.append(target)
+        if destinationStack.count > Self.maxNavigationStackDepth {
+            destinationStack.removeFirst(destinationStack.count - Self.maxNavigationStackDepth)
+        }
     }
 
     public func popDestination() {
@@ -787,12 +803,17 @@ public final class AppStore: ObservableObject {
             )
         }
 
-        // Hongguo dramas:
-        // - History resume items (`progressSec > 0 || episodeIndex > 0`): single-drama stage so swipe steps episodes,
-        //   respecting landscape (`!isVertical`) vs vertical (`isVertical`).
-        // - Feed / Search items: always open Detail (Hongguo items are multi-episode dramas).
+        // 刷剧从点中的剧开始，追剧和历史只续播内核返回的那一季。
         if card.source == .hongguo {
-            if card.progressSec > 0 || card.episodeIndex > 0 {
+            if card.source.isHongguoDramaFeed(channelId: normalizedPaginationChannelId) {
+                let selection = resolveQueueSelection(for: card, in: FeedCacheStore.hongguoDramaCards(queue))
+                return .shortFeed(
+                    cards: selection.cards, startIndex: selection.startIndex,
+                    startAtSec: startSec, paginationChannelId: normalizedPaginationChannelId
+                )
+            }
+            let trackedEpisode = normalizedPaginationChannelId == "track" && card.episode > 0
+            if card.progressSec > 0 || card.episodeIndex > 0 || trackedEpisode {
                 let req = PlayRequest(source: .hongguo, id: card.id, episodeIndex: card.episodeIndex, extra: card.extra)
                 if card.isVertical {
                     return .shortFeed(
@@ -894,9 +915,23 @@ public final class AppStore: ObservableObject {
         pushDestination(target)
     }
 
+    func enterHongguoFeed() {
+        guard activeTab == .discover, destination == .browse, !isInBackground,
+              loginSheet == nil, activeDynamicPost == nil,
+              playbackController?.isPiPActive != true, playbackController?.isAudioBackgroundActive != true,
+              let channel = feedCache.selectedChannel(for: currentMode),
+              currentMode.isHongguoDramaFeed(channelId: channel.id),
+              let page = feedCache.feedState(mode: currentMode, channelId: channel.id).page else { return }
+        let dramas = FeedCacheStore.hongguoDramaCards(page.items)
+        guard let first = dramas.first else { return }
+        openCard(first, queue: dramas, paginationChannelId: channel.id)
+    }
+
     public func launchShortFeed(cards: [MediaCard], startIndex: Int, paginationChannelId: String? = nil) {
         let targetCard = (startIndex >= 0 && startIndex < cards.count) ? cards[startIndex] : nil
-        let filtered = FeedCacheStore.filterShortFeedCards(cards)
+        let normalizedChannelId = Self.normalizedNonEmpty(paginationChannelId)
+        let isDramaFeed = (targetCard ?? cards.first)?.source.isHongguoDramaFeed(channelId: normalizedChannelId) == true
+        let filtered = isDramaFeed ? FeedCacheStore.hongguoDramaCards(cards) : FeedCacheStore.filterShortFeedCards(cards)
         guard !filtered.isEmpty else {
             showToast("当前列表暂无可连续刷播的视频")
             return
@@ -907,7 +942,6 @@ public final class AppStore: ObservableObject {
         } else {
             resolvedIdx = min(max(0, startIndex), filtered.count - 1)
         }
-        let normalizedChannelId = Self.normalizedNonEmpty(paginationChannelId)
         pushDestination(
             .shortFeed(
                 cards: filtered,
@@ -941,7 +975,24 @@ public final class AppStore: ObservableObject {
         pushDestination(.reader(book: book, initialItemId: itemId))
     }
 
+    private func hongguoFeedPosition(at card: MediaCard) -> AppDestination? {
+        guard case .shortFeed(let cards, _, nil, _, let channel) = destination,
+              card.source.isHongguoDramaFeed(channelId: channel),
+              let index = cards.firstIndex(where: { $0.source == card.source && $0.id == card.id })
+        else { return nil }
+        return .shortFeed(cards: cards, startIndex: index, paginationChannelId: channel)
+    }
+
+    func openHongguoEpisodeFromFeed(_ card: MediaCard, request: PlayRequest) {
+        guard request.source == card.source, request.id == card.id,
+              let feed = hongguoFeedPosition(at: card) else { return }
+        // 选集切入单剧，返回时仍停在刚才那部剧，保留已翻到的页。
+        saveReturnDestination(feed)
+        pushDestination(.shortFeed(cards: [card], startIndex: 0, initialRequest: request))
+    }
+
     public func openDetailFromShortFeed(_ card: MediaCard) {
+        if let feed = hongguoFeedPosition(at: card) { destination = feed }
         pushDestination(.detail(card))
     }
 
@@ -992,6 +1043,13 @@ public final class AppStore: ObservableObject {
         scheduleHistoryRefresh()
     }
 
+    // 单卡首屏和画中画恢复都要保留频道分页。单剧选集始终带有明确请求。
+    static func supportsShortFeedQueue(cards: [MediaCard], initialRequest: PlayRequest?, channelId: String?) -> Bool {
+        guard initialRequest == nil, let first = cards.first else { return false }
+        return cards.count > 1 || first.source.isHongguoDramaFeed(channelId: channelId)
+            || (first.source == .douyin && first.totalEpisodes <= 1 && (channelId == "recommend" || channelId == "picks"))
+    }
+
     static func resolveRestoredShortFeed(
         savedCards: [MediaCard],
         savedStartIndex: Int,
@@ -1020,14 +1078,10 @@ public final class AppStore: ObservableObject {
             resolvedIdx = savedCards.isEmpty ? 0 : min(max(0, savedStartIndex), savedCards.count - 1)
         }
 
-        // Preserve `initialRequest == nil` and scoped `paginationChannelId` on multi-card feeds
-        // (and single-card Douyin recommend/picks feeds) so `onLoadMoreCards` remains enabled after PiP restore.
         let trimmedChannel = normalizedNonEmpty(paginationChannelId)
-        let isSingleCardDouyinRecommend = restoredCards.count == 1
-            && restoredCards.first?.source == .douyin
-            && (restoredCards.first?.totalEpisodes ?? 0) <= 1
-            && (trimmedChannel == "recommend" || trimmedChannel == "picks")
-        let canPreservePagination = savedRequest == nil && (restoredCards.count > 1 || isSingleCardDouyinRecommend)
+        let canPreservePagination = supportsShortFeedQueue(
+            cards: restoredCards, initialRequest: savedRequest, channelId: trimmedChannel
+        )
         let restoredReq: PlayRequest? = canPreservePagination
             ? nil
             : (lastRequest ?? savedRequest)

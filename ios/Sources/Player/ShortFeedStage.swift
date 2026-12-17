@@ -10,6 +10,7 @@ public struct ShortFeedStage: View {
     public let cards: [MediaCard]
     public let startIndex: Int
     public let initialRequest: PlayRequest?
+    private let isDramaFeed: Bool
     private let restoredRequest: PlayRequest?
     public let startAtSec: Double?
     @ObservedObject public var controller: PlaybackController
@@ -19,6 +20,7 @@ public struct ShortFeedStage: View {
     public let settings: CoreSettings
     public let onClose: () -> Void
     public let onSelectCard: (MediaCard) -> Void
+    private let onSelectHongguoEpisode: ((MediaCard, PlayRequest) -> Void)?
     public let onSettingsChange: (CoreSettings) -> Void
     public let onLoadMoreCards: (@MainActor () async -> ShortFeedPageResult?)?
     public let onOpenLogin: ((CoreMode) -> Void)?
@@ -66,6 +68,11 @@ public struct ShortFeedStage: View {
     }
 
     private static let maxSessionDislikedKeys: Int = 500
+    private static let splitRatio: CGFloat = 0.56
+
+    static func splitGeometry(for metrics: DuoLayoutMetrics) -> DuoSplitGeometry {
+        DuoSplitGeometry.resolve(metrics: metrics, containerSize: metrics.containerSize, splitRatio: splitRatio)
+    }
 
     @State private var stageOwnerID = UUID()
     @State private var feedCards: [MediaCard]
@@ -74,6 +81,7 @@ public struct ShortFeedStage: View {
     @State private var hasConsumedInitialRequest: Bool = false
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
+    @State private var pendingNextDrama = false
     @State private var paginationTask: Task<Void, Never>?
     @State private var paginationGeneration: UInt64 = 0
     @State private var sessionDislikedKeys: Set<String> = []
@@ -106,6 +114,7 @@ public struct ShortFeedStage: View {
     public init(
         cards: [MediaCard],
         startIndex: Int,
+        paginationChannelId: String? = nil,
         initialRequest: PlayRequest? = nil,
         restoredRequest: PlayRequest? = nil,
         startAtSec: Double? = nil,
@@ -116,6 +125,7 @@ public struct ShortFeedStage: View {
         settings: CoreSettings,
         onClose: @escaping () -> Void,
         onSelectCard: @escaping (MediaCard) -> Void,
+        onSelectHongguoEpisode: ((MediaCard, PlayRequest) -> Void)? = nil,
         onSettingsChange: @escaping (CoreSettings) -> Void,
         onLoadMoreCards: (@MainActor () async -> ShortFeedPageResult?)? = nil,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
@@ -128,6 +138,8 @@ public struct ShortFeedStage: View {
         self.cards = cards
         self.startIndex = startIndex
         self.initialRequest = initialRequest
+        let isDramaFeed = initialRequest == nil && cards.first?.source.isHongguoDramaFeed(channelId: paginationChannelId) == true
+        self.isDramaFeed = isDramaFeed
         self.restoredRequest = restoredRequest
         self.startAtSec = startAtSec
         self.controller = controller
@@ -137,6 +149,7 @@ public struct ShortFeedStage: View {
         self.settings = settings
         self.onClose = onClose
         self.onSelectCard = onSelectCard
+        self.onSelectHongguoEpisode = onSelectHongguoEpisode
         self.onSettingsChange = onSettingsChange
         self.onLoadMoreCards = onLoadMoreCards
         self.onOpenLogin = onOpenLogin
@@ -148,7 +161,8 @@ public struct ShortFeedStage: View {
         let clamped = cards.isEmpty ? 0 : min(max(startIndex, 0), cards.count - 1)
         _feedCards = State(initialValue: cards)
         _currentIndex = State(initialValue: clamped)
-        let preferEpisodes = cards.count <= 1 && ((cards.first?.totalEpisodes ?? 0) > 1 || (initialRequest?.episodeIndex ?? 0) > 0)
+        let preferEpisodes = !isDramaFeed && cards.count <= 1
+            && ((cards.first?.totalEpisodes ?? 0) > 1 || (initialRequest?.episodeIndex ?? 0) > 0)
         _selectedSideTab = State(initialValue: preferEpisodes ? .episodes : .comments)
         _foldedDrawerTab = State(initialValue: preferEpisodes ? .episodes : .comments)
     }
@@ -213,11 +227,7 @@ public struct ShortFeedStage: View {
 
     public var body: some View {
         let metrics = postureStore.effectiveMetrics
-        let baseSplitShowsSecondary = DuoSplitGeometry.resolve(
-            metrics: metrics,
-            containerSize: metrics.containerSize,
-            splitRatio: 0.56
-        ).showsSecondary
+        let baseSplitShowsSecondary = Self.splitGeometry(for: metrics).showsSecondary
         let isFolded = !baseSplitShowsSecondary && !metrics.isTabletop
         let isFoldedLandscape = metrics.posture == .folded
             && metrics.containerSize.width > metrics.containerSize.height
@@ -250,7 +260,7 @@ public struct ShortFeedStage: View {
                 // never resizes `AVPlayerSurface`/`DanmakuOverlay` or shifts `SpatialTapGesture` coordinates.
                 DuoSplitContainer(
                     metrics: metrics,
-                    splitRatio: 0.56,
+                    splitRatio: Self.splitRatio,
                     hideSecondaryInSplit: canToggleFullCinema && isFullCinema
                 ) {
                     videoSurfaceStage(
@@ -282,8 +292,10 @@ public struct ShortFeedStage: View {
             )
         )
         .task(id: "\(feedReloadNonce)|\(currentCard?.uniqueKey ?? "")") {
+            // 展开时的评论加载可能较慢，刷剧补页不等待评论。
+            if isDramaFeed { triggerPaginationIfNeeded() }
             await loadCurrentCard()
-            triggerPaginationIfNeeded()
+            if !isDramaFeed { triggerPaginationIfNeeded() }
         }
         .onAppear {
             wireControllerCallbacks()
@@ -1231,6 +1243,7 @@ public struct ShortFeedStage: View {
                             .background(Circle().fill(DuoTheme.surfaceElevated))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(previousLabel)
                     .disabled(!canStepPrevious)
                     .opacity(canStepPrevious ? 1.0 : 0.4)
 
@@ -1254,6 +1267,7 @@ public struct ShortFeedStage: View {
                             .background(Circle().fill(DuoTheme.surfaceElevated))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(nextLabel)
                     .disabled(!canStepNext)
                     .opacity(canStepNext ? 1.0 : 0.4)
                 }
@@ -1670,7 +1684,7 @@ public struct ShortFeedStage: View {
                 Button {
                     stepCard(by: -1)
                 } label: {
-                    Label(isEpisodeStepping ? "上一集" : "上一条", systemImage: "chevron.up")
+                    Label(previousLabel, systemImage: "chevron.up")
                 }
                 .buttonStyle(DuoPillButtonStyle(accent: accent))
                 .disabled(!canStepPrevious)
@@ -1685,7 +1699,7 @@ public struct ShortFeedStage: View {
                 Button {
                     stepCard(by: 1)
                 } label: {
-                    Label(isEpisodeStepping ? "下一集" : "下一条", systemImage: "chevron.down")
+                    Label(nextLabel, systemImage: "chevron.down")
                 }
                 .buttonStyle(DuoPillButtonStyle(accent: accent))
                 .disabled(!canStepNext)
@@ -1813,7 +1827,12 @@ public struct ShortFeedStage: View {
                                 minimumItemWidth: 82,
                                 numbered: controller.session?.source == .hongguo
                             ) { index in
-                                Task { await controller.selectEpisode(index) }
+                                if isDramaFeed, let card = currentCard, let request = controller.episodeRequest(index),
+                                   let onSelectHongguoEpisode {
+                                    onSelectHongguoEpisode(card, request)
+                                } else {
+                                    Task { await controller.selectEpisode(index) }
+                                }
                                 activeSheet = nil
                             }
                         }
@@ -1821,7 +1840,7 @@ public struct ShortFeedStage: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("短视频列表 (\(currentIndex + 1)/\(feedCards.count))")
+                            Text("\(isDramaFeed ? "短剧列表" : "短视频列表") (\(currentIndex + 1)/\(feedCards.count))")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(DuoTheme.textSecondary)
                             Spacer()
@@ -2020,7 +2039,7 @@ public struct ShortFeedStage: View {
                         set: { newVal in settingsActions.immediate { $0.autoNext = newVal } }
                     )
                 ) {
-                    Text("播完自动连播下一条")
+                    Text(isDramaFeed ? "播完自动换下一部" : "播完自动连播下一条")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textPrimary)
                 }
@@ -2326,6 +2345,7 @@ public struct ShortFeedStage: View {
         paginationTask?.cancel()
         paginationTask = nil
         isLoadingMoreCards = false
+        pendingNextDrama = false
     }
 
     private func cancelDouyinActionTask() {
@@ -2577,34 +2597,56 @@ public struct ShortFeedStage: View {
         (controller.session?.episodes.count ?? 0) > 1 || (currentCard?.totalEpisodes ?? 0) > 1
     }
 
-    private var isEpisodeStepping: Bool {
-        let episodeCount = controller.session?.episodes.count ?? 0
-        guard episodeCount > 1 else { return false }
-        return feedCards.count <= 1 || controller.session?.isCollectionSession == true
+    // 手势、桌面姿态按钮、遥控和片尾使用同一套目标规则。
+    struct Navigation {
+        enum Target: Equatable {
+            case card(Int)
+            case episode(Int)
+            case continuation(MediaCard)
+        }
+
+        let isDramaFeed: Bool
+        let feedCount: Int
+        let currentIndex: Int
+        let session: PlaySession?
+
+        var isEpisodeStepping: Bool {
+            !isDramaFeed && (session?.episodes.count ?? 0) > 1
+                && (feedCount <= 1 || session?.isCollectionSession == true)
+        }
+
+        var episodePosition: Int? {
+            guard let session else { return nil }
+            return session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex })
+        }
+
+        func target(by delta: Int, automatic: Bool = false) -> Target? {
+            if isEpisodeStepping, let session, let pos = episodePosition {
+                if session.episodes.indices.contains(pos + delta) {
+                    return .episode(session.episodes[pos + delta].index)
+                }
+            } else if (0..<feedCount).contains(currentIndex + delta) {
+                return .card(currentIndex + delta)
+            }
+            // 红果的 nextCard 是本剧下一集或下一季，不能用它替换刷剧队列。
+            guard delta > 0, !isDramaFeed, let session else { return nil }
+            if automatic, let next = PlaybackController.nextEpisodeIndex(in: session) {
+                return .episode(next)
+            }
+            return session.nextCard.map(Target.continuation)
+        }
     }
 
-    private var currentEpisodePosition: Int? {
-        guard let session = controller.session else { return nil }
-        return session.episodes.firstIndex(where: { $0.index == session.currentEpisodeIndex })
+    private var navigation: Navigation {
+        Navigation(isDramaFeed: isDramaFeed, feedCount: feedCards.count, currentIndex: currentIndex, session: controller.session)
     }
 
-    private var canStepPrevious: Bool {
-        if isEpisodeStepping {
-            return (currentEpisodePosition ?? 0) > 0
-        }
-        return currentIndex > 0
-    }
-
-    private var canStepNext: Bool {
-        if isEpisodeStepping, let pos = currentEpisodePosition, let count = controller.session?.episodes.count {
-            if pos + 1 < count { return true }
-            return controller.session?.nextCard != nil
-        }
-        if currentIndex + 1 < feedCards.count {
-            return true
-        }
-        return controller.session?.nextCard != nil || canLoadMoreCards
-    }
+    private var isEpisodeStepping: Bool { navigation.isEpisodeStepping }
+    private var currentEpisodePosition: Int? { navigation.episodePosition }
+    private var previousLabel: String { isDramaFeed ? "上一部" : (isEpisodeStepping ? "上一集" : "上一条") }
+    private var nextLabel: String { isDramaFeed ? "下一部" : (isEpisodeStepping ? "下一集" : "下一条") }
+    private var canStepPrevious: Bool { navigation.target(by: -1) != nil }
+    private var canStepNext: Bool { navigation.target(by: 1) != nil || canLoadMoreCards }
 
     private func preferredQualityForCard(_ card: MediaCard) -> String {
         if let sessionPreferredQuality, !sessionPreferredQuality.isEmpty {
@@ -2651,8 +2693,10 @@ public struct ShortFeedStage: View {
         isEpisodeStepping: Bool,
         hasEpisodes: Bool,
         hasInitialRequest: Bool,
-        allowSingleCard: Bool = false
+        allowSingleCard: Bool = false,
+        isDramaFeed: Bool = false
     ) -> Bool {
+        if isDramaFeed { return feedCount > 0 && !hasInitialRequest && !isEpisodeStepping }
         let hasPaginatableCount = feedCount > 1 || (allowSingleCard && feedCount == 1)
         return !isEpisodeStepping && !hasEpisodes && !hasInitialRequest && hasPaginatableCount
     }
@@ -2664,7 +2708,8 @@ public struct ShortFeedStage: View {
                 isEpisodeStepping: isEpisodeStepping,
                 hasEpisodes: hasEpisodes,
                 hasInitialRequest: initialRequest != nil,
-                allowSingleCard: currentCard?.source == .douyin && onRefreshDouyinRecommend != nil
+                allowSingleCard: currentCard?.source == .douyin && onRefreshDouyinRecommend != nil,
+                isDramaFeed: isDramaFeed
             )
     }
 
@@ -2684,6 +2729,8 @@ public struct ShortFeedStage: View {
                 if paginationGeneration == gen {
                     isLoadingMoreCards = false
                     paginationTask = nil
+                    pendingNextDrama = false
+                    if isDramaFeed { controller.refreshRemoteCommandStates() }
                 }
             }
             guard let page = await onLoadMoreCards(),
@@ -2699,11 +2746,16 @@ public struct ShortFeedStage: View {
             if !fresh.isEmpty {
                 feedCards.append(contentsOf: fresh)
             }
+            // 末卡上滑时可能仍在预取，补页后只兑现一次。用户已切走则取消。
+            if pendingNextDrama && currentIndex + 1 < feedCards.count {
+                selectFeedIndex(currentIndex + 1)
+            }
         }
     }
 
     private func selectFeedIndex(_ idx: Int, forceReload: Bool = false) {
         guard feedCards.indices.contains(idx) else { return }
+        pendingNextDrama = false
         let previousKey = currentCard?.uniqueKey
         cancelDouyinMixSwitch()
         currentIndex = idx
@@ -2719,33 +2771,22 @@ public struct ShortFeedStage: View {
         selectFeedIndex(0, forceReload: sameKey)
     }
 
+    private func go(to target: Navigation.Target) {
+        switch target {
+        case .card(let index): selectFeedIndex(index)
+        case .episode(let index): Task { await controller.selectEpisode(index) }
+        case .continuation(let card): advanceToNextSeason(card)
+        }
+    }
+
     private func stepCard(by delta: Int) {
-        if isEpisodeStepping,
-           let session = controller.session,
-           let pos = currentEpisodePosition
-        {
-            let targetPos = pos + delta
-            if session.episodes.indices.contains(targetPos) {
-                let targetIndex = session.episodes[targetPos].index
-                Task { await controller.selectEpisode(targetIndex) }
-                return
-            }
-            if delta > 0, let nextSeason = session.nextCard {
-                advanceToNextSeason(nextSeason)
-            } else {
-                controller.showToast(delta > 0 ? "已经是最后一集" : "已经是第一集")
-            }
-            return
-        }
-        let next = currentIndex + delta
-        if feedCards.indices.contains(next) {
-            selectFeedIndex(next)
-            return
-        }
-        if delta > 0, let nextSeason = controller.session?.nextCard {
-            advanceToNextSeason(nextSeason)
+        if let target = navigation.target(by: delta) {
+            go(to: target)
+        } else if isEpisodeStepping {
+            controller.showToast(delta > 0 ? "已经是最后一集" : "已经是第一集")
         } else if delta > 0 {
             // 末卡上滑不会改变播放索引，需主动重试上次失败或全重复的分页。
+            if isDramaFeed { pendingNextDrama = isLoadingMoreCards || canLoadMoreCards }
             triggerPaginationIfNeeded()
         }
     }
@@ -2812,11 +2853,7 @@ public struct ShortFeedStage: View {
         } else {
             controller.applySettings(effectiveSettings)
         }
-        let splitShowsSecondary = DuoSplitGeometry.resolve(
-            metrics: postureStore.effectiveMetrics,
-            containerSize: postureStore.effectiveMetrics.containerSize,
-            splitRatio: 0.56
-        ).showsSecondary
+        let splitShowsSecondary = Self.splitGeometry(for: postureStore.effectiveMetrics).showsSecondary
         if splitShowsSecondary
             && !postureStore.effectiveMetrics.isTabletop
             && selectedSideTab == .comments
@@ -2846,21 +2883,9 @@ public struct ShortFeedStage: View {
         controller.registerStageCallbacks(
             ownerID: stageOwnerID,
             onPlaybackEnded: {
-                if controller.currentSettings.autoNext {
-                    if !isEpisodeStepping && currentIndex + 1 < feedCards.count {
-                        selectFeedIndex(currentIndex + 1)
-                        return
-                    }
-                    if let session = controller.session,
-                       let nextEp = PlaybackController.nextEpisodeIndex(in: session)
-                    {
-                        Task { await controller.selectEpisode(nextEp) }
-                        return
-                    }
-                    if let nextSeason = controller.session?.nextCard {
-                        advanceToNextSeason(nextSeason)
-                        return
-                    }
+                if controller.currentSettings.autoNext, let target = navigation.target(by: 1, automatic: true) {
+                    go(to: target)
+                    return
                 }
                 // Race-free loop from 0:00 when auto-next is disabled or at end of feed.
                 controller.replayFromStart()

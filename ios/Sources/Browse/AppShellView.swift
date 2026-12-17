@@ -50,6 +50,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     private let onOpenWebLoginWithQuery: ((CoreMode, String?) -> Void)?
     private let onOpenSettingsTab: () -> Void
     private let onLaunchShortFeed: (([MediaCard], Int) -> Void)?
+    private let onEnterHongguoFeed: (() -> Void)?
     private let onDislikeDouyinCard: ((MediaCard) async -> Bool)?
     private let settingsContent: () -> SettingsContent
     private let sourcesContent: () -> SourcesContent
@@ -84,6 +85,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         onOpenWebLoginWithQuery: ((CoreMode, String?) -> Void)? = nil,
         onOpenSettingsTab: @escaping () -> Void = {},
         onLaunchShortFeed: (([MediaCard], Int) -> Void)? = nil,
+        onEnterHongguoFeed: (() -> Void)? = nil,
         onDislikeDouyinCard: ((MediaCard) async -> Bool)? = nil,
         @ViewBuilder settingsContent: @escaping () -> SettingsContent,
         @ViewBuilder sourcesContent: @escaping () -> SourcesContent,
@@ -112,6 +114,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         self.onOpenWebLoginWithQuery = onOpenWebLoginWithQuery
         self.onOpenSettingsTab = onOpenSettingsTab
         self.onLaunchShortFeed = onLaunchShortFeed
+        self.onEnterHongguoFeed = onEnterHongguoFeed
         self.onDislikeDouyinCard = onDislikeDouyinCard
         self.settingsContent = settingsContent
         self.sourcesContent = sourcesContent
@@ -253,6 +256,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         onConsumeRequestedChannelKind: onConsumeRequestedChannelKind,
                         onOpenCard: onOpenCard,
                         onLaunchShortFeed: onLaunchShortFeed,
+                        onEnterHongguoFeed: activeTab == .discover ? onEnterHongguoFeed : nil,
                         onOpenLogin: onOpenLogin,
                         onOpenSettings: openSettings,
                         onHistoryChanged: onHistoryChanged,
@@ -667,6 +671,7 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
     let onConsumeRequestedChannelKind: (() -> Void)?
     let onOpenCard: (MediaCard, [MediaCard]) -> Void
     let onLaunchShortFeed: (([MediaCard], Int) -> Void)?
+    let onEnterHongguoFeed: (() -> Void)?
     let onOpenLogin: (CoreMode) -> Void
     let onOpenSettings: () -> Void
     let onHistoryChanged: (() -> Void)?
@@ -682,6 +687,8 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
         let isLoadingChannels = feedCache.loadingChannelsModes.contains(currentMode)
         let channelsNotLoadedYet = feedCache.channelsByMode[currentMode] == nil
         let channelError = feedCache.channelErrors[currentMode]
+        let dramaFeedReady = onEnterHongguoFeed != nil && currentMode.isHongguoDramaFeed(channelId: activeChannel?.id)
+            && feedCache.feedState(mode: .hongguo, channelId: "recommend").page?.items.isEmpty == false
 
         VStack(spacing: 0) {
             if !tabs.isEmpty {
@@ -755,6 +762,10 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
         }
         .onChange(of: feedCache.channels(for: currentMode)) { _, _ in
             applyRequestedChannelKindIfNeeded()
+        }
+        // 只在进入频道且首屏就绪时打开一次，分页、折叠和从播放器返回都不重新打开。
+        .onChange(of: dramaFeedReady, initial: true) { _, ready in
+            if ready { onEnterHongguoFeed?() }
         }
     }
 

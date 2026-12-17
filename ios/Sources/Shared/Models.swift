@@ -63,6 +63,11 @@ public struct CoreMode: Hashable, Codable, Identifiable, Sendable {
         id == "douyin" || id == "tiktok" || id == "hongguo"
     }
 
+    // 旧内核将同一入口标为 grid，新内核将推荐海报独立到 discover。
+    func isHongguoDramaFeed(channelId: String?) -> Bool {
+        self == .hongguo && channelId == "recommend"
+    }
+
     public var isAudioMode: Bool {
         id == "ximalaya" || id == "radio"
     }

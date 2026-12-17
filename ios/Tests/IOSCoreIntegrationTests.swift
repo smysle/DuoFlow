@@ -38,6 +38,18 @@ final class IOSCoreIntegrationTests: XCTestCase {
         XCTAssertTrue(modes.contains(where: { $0.id == .bili }))
         XCTAssertTrue(modes.contains(where: { $0.id == .fanqie }))
         XCTAssertTrue(modes.contains(where: { $0.id == .ximalaya }))
+        XCTAssertEqual(modes.filter { $0.id == .weread }.count, 1)
+
+        // 从实际嵌入的 Go 内核读取频道，避免仅靠模拟数据通过测试。
+        let dramaChannels = try await client.channels(mode: .hongguo)
+        XCTAssertEqual(Array(dramaChannels.prefix(2)), [
+            ChannelTab(id: "recommend", title: "刷剧", kind: "short_feed"),
+            ChannelTab(id: "discover", title: "推荐", kind: "grid")
+        ])
+        let readingChannels = try await client.channels(mode: .weread)
+        XCTAssertEqual(readingChannels.first, ChannelTab(id: "shelf", title: "书架", kind: "shelves"))
+        let signedOutBooks = try await client.feed(mode: .weread, channel: "shelf")
+        XCTAssertTrue(signedOutBooks.shelves.isEmpty && signedOutBooks.items.isEmpty)
 
         // Settings decode with valid defaults.
         let settings = try await client.settings()
@@ -67,6 +79,8 @@ final class IOSCoreIntegrationTests: XCTestCase {
 
         // Plugins list decodes cleanly (built-in plugins carry non-empty IDs).
         let plugins = try await client.plugins()
+        let reader = try XCTUnwrap(plugins.first { $0.id == "weread" })
+        XCTAssertTrue(reader.builtin && reader.capabilities.contains("reader"))
         for plugin in plugins {
             XCTAssertFalse(plugin.id.isEmpty)
         }
@@ -97,6 +111,10 @@ final class IOSCoreIntegrationTests: XCTestCase {
         XCTAssertFalse(postResumeHealth.version.isEmpty)
 
         runtime.trimMemory(level: 1)
+        let channelsAfterTrim = try await client.channels(mode: .hongguo)
+        XCTAssertEqual(channelsAfterTrim, dramaChannels)
+        let booksAfterTrim = try await client.channels(mode: .weread)
+        XCTAssertEqual(booksAfterTrim, readingChannels)
         let postTrimSettings = try await client.settings()
         XCTAssertFalse(postTrimSettings.theme.isEmpty)
     }

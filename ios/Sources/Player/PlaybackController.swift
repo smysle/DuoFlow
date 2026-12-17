@@ -270,16 +270,19 @@ public final class PlaybackController: ObservableObject {
     public var onRemoteNextTrack: (() -> Void)?
     public var onRemotePreviousTrack: (() -> Void)?
     public var onDidInteract: ((CoreMode, InteractAction, String, Bool) -> Void)?
+    var onHongguoProgressFlushed: (@MainActor () async -> Void)?
 
     /// True when a real next episode, chapter, `nextCard`, or stage queue item is available for remote Next Track.
     public var canRemoteNextTrack: Bool {
         guard let currentSession = session, !needsExternalPlayer else { return false }
+        if currentSession.source == .hongguo, let canAutoAdvanceNext { return canAutoAdvanceNext() }
         return hasNextBuiltInItem(for: currentSession) || (canAutoAdvanceNext?() ?? false)
     }
 
     /// True when a real previous episode, chapter, or stage queue item is available for remote Previous Track.
     public var canRemotePreviousTrack: Bool {
         guard let currentSession = session, !needsExternalPlayer else { return false }
+        if currentSession.source == .hongguo, let canAutoAdvancePrevious { return canAutoAdvancePrevious() }
         return hasPreviousBuiltInItem(for: currentSession) || (canAutoAdvancePrevious?() ?? false)
     }
     public var onToast: ((String) -> Void)?
@@ -1465,7 +1468,8 @@ public final class PlaybackController: ObservableObject {
 
     public func selectEpisode(_ index: Int) async {
         guard let req = episodeRequest(index), let card = currentCard else { return }
-        await play(card: card, request: req, settings: currentSettings, startAtSec: 0)
+        // 红果内核按分集返回可续播秒数，已看完的集数会自行归零。
+        await play(card: card, request: req, settings: currentSettings, startAtSec: req.source == .hongguo ? nil : 0)
     }
 
     /// Advances to the next (`delta = +1`) or previous (`delta = -1`) episode using active session or
@@ -3735,8 +3739,10 @@ public final class PlaybackController: ObservableObject {
         )
 
         let apiClient = client
+        let onFlushed = flush && report.source == .hongguo ? onHongguoProgressFlushed : nil
         return Task {
-            try? await apiClient.reportProgress(report)
+            guard (try? await apiClient.reportProgress(report)) != nil else { return }
+            await onFlushed?()
         }
     }
 
