@@ -89,6 +89,22 @@ func TestRecentNewestFirst(t *testing.T) {
 	}
 }
 
+func TestMergeTVBoxPrefersRecentSeek(t *testing.T) {
+	old := Item{Source: TVBox, ID: "站点::剧", Episode: 2, Progress: time.Minute, WatchedAt: at(1)}
+	for _, pos := range []time.Duration{0, 20 * time.Second} {
+		cur := old
+		cur.Progress, cur.WatchedAt = pos, at(2)
+		got := Merge([]Item{cur}, []Item{old})
+		want := pos
+		if pos == 0 {
+			want = old.Progress
+		}
+		if len(got) != 1 || got[0].Progress != want {
+			t.Fatalf("同集应取最新已知进度 %v，得到 %+v", want, got)
+		}
+	}
+}
+
 func TestMergeKeepsBothSides(t *testing.T) {
 	local := []Item{
 		{Source: Douyin, ID: "a", Title: "标题", Progress: 20 * time.Second, WatchedAt: at(5)},
@@ -629,6 +645,27 @@ func TestRecordBatchRespectsHistoryDeletion(t *testing.T) {
 				t.Fatal("删除后的新观看应可见")
 			}
 		})
+	}
+}
+
+func TestClearIgnoresPausedCheckpoint(t *testing.T) {
+	for _, src := range []Source{TVBox, ""} {
+		l, err := OpenLog("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		it := Item{Source: TVBox, ID: "剧", Episode: 2, Progress: time.Minute}
+		l.Record(it)
+		l.Clear(src)
+		l.Record(it)
+		if len(l.Recent(0)) != 0 {
+			t.Fatalf("清空 %q 后原位置被回写", src)
+		}
+		it.Episode++
+		l.Record(it)
+		if got, ok := l.Get(TVBox, it.ID); !ok || got.Episode != it.Episode {
+			t.Fatal("新一集应允许从相同位置继续观看")
+		}
 	}
 }
 

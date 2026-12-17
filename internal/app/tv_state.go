@@ -3382,9 +3382,14 @@ func (a *app) tvHubOpen(it hub.Item) {
 	epIdx, route, pos := max(0, it.Episode-1), "", it.Progress
 	if t.store != nil {
 		if h, ok := t.store.LookupHistory(siteKey, vodID); ok {
-			epIdx, route = h.EpisodeIdx, h.RouteFlag
-			if pos == 0 {
-				pos = h.Position
+			// 搜索结果和较旧的历史沿用本地记录。伴侣的新进度只能配合同一集的线路。
+			if it.Episode <= 0 || it.WatchedAt.IsZero() || h.UpdatedAt.After(it.WatchedAt) {
+				epIdx, route, pos = h.EpisodeIdx, h.RouteFlag, h.Position
+			} else if epIdx == h.EpisodeIdx {
+				route = h.RouteFlag
+				if pos == 0 {
+					pos = h.Position
+				}
 			}
 		}
 	}

@@ -248,9 +248,15 @@ func (l *Log) Clear(src Source) {
 	if src != "" {
 		l.cleared[src] = now
 	}
+	// 只保留本轮清空时的播放位置，不累积历次清空的记录。
+	for k := range l.forgottenAt {
+		if src == "" || strings.HasPrefix(k, string(src)+":") {
+			delete(l.forgottenAt, k)
+		}
+	}
 	for k, it := range l.watched {
 		if src == "" || it.Source == src {
-			delete(l.watched, k)
+			l.dropWatchedLocked(k)
 		}
 	}
 	for k := range l.hidden {
@@ -258,12 +264,15 @@ func (l *Log) Clear(src Source) {
 			delete(l.hidden, k)
 		}
 	}
-	for k := range l.forgottenAt {
-		if src == "" || strings.HasPrefix(k, string(src)+":") {
-			delete(l.forgottenAt, k)
-		}
-	}
 	l.scheduleLocked()
+}
+
+// 单删和清空都应忽略暂停播放器在原位置的被动回写。
+func (l *Log) dropWatchedLocked(key string) {
+	if old, ok := l.watched[key]; ok && old.Progress > 0 {
+		l.forgottenAt[key] = forgottenPos{episode: old.Episode, progress: old.Progress}
+	}
+	delete(l.watched, key)
 }
 
 // Forget removes one item from the local timeline and records a tombstone so
@@ -276,12 +285,7 @@ func (l *Log) Forget(src Source, id string) bool {
 	key := Item{Source: src, ID: id}.Key()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if old, ok := l.watched[key]; ok && old.Progress > 0 {
-		l.forgottenAt[key] = forgottenPos{episode: old.Episode, progress: old.Progress}
-	} else {
-		delete(l.forgottenAt, key)
-	}
-	delete(l.watched, key)
+	l.dropWatchedLocked(key)
 	l.hidden[key] = l.now()
 	l.scheduleLocked()
 	return true

@@ -245,7 +245,10 @@ async function render() {
       case 'history': return await watchHistory(root, signal)
       case 'search': return await search(root, mode, args.get('q'), signal)
       case 'disk': return await disk(root, args, signal)
-      case 'item': return await openItem(root, history.state?.item || {source: selected, id: args.get('id')}, signal)
+      case 'item': {
+        const item = history.state?.item || {source: selected, id: args.get('id')}
+        return await openItem(root, item, signal, modes.get(item.source))
+      }
       default: return await discover(root, selected, args, signal)
     }
   } catch (e) {

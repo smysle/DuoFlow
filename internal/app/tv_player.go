@@ -62,6 +62,8 @@ type tvPlayer struct {
 	routeIdx      int
 	epIdx         int
 	epGroup       int
+	pickRoute     *int // 未匹配到同集时，只切换选集列表，保留正在播放的线路
+	wantMatch     *tvEpisodeTarget
 	wantRoute     string
 	pendingRoute  string // selected before the spider returned its episodes
 	wantEp        int
@@ -162,6 +164,7 @@ type tvPlayer struct {
 
 	hintDismissed bool
 	lastSave      time.Time
+	lastSavedPos  time.Duration
 }
 
 func (tp *tvPlayer) failed() bool {
@@ -523,8 +526,8 @@ func (a *app) tvEnsurePlayerResumed() {
 		a.tvOpenStream(tp, tp.resume)
 	case !tp.detailLoaded:
 		a.tvLoadDetail(tp)
-	default: // suspended while the address was resolving
-		a.tvPlayEpisode(tp.routeIdx, max(0, tp.epIdx), tp.resume)
+	case tp.epIdx >= 0:
+		a.tvPlayEpisode(tp.routeIdx, tp.epIdx, tp.resume)
 	}
 }
 
@@ -556,11 +559,15 @@ func (a *app) tvCheckpoint(force bool) {
 	if pos <= 0 && tp.ext != tvExtHanded {
 		return
 	}
+	// 暂停时已保存。退出时重复写两个历史库会让刚清空的记录再次出现。
+	if tp.paused && !tp.lastSave.IsZero() && (pos-tp.lastSavedPos).Abs() < time.Second {
+		return
+	}
 	now := time.Now()
 	if !force && !tp.lastSave.IsZero() && now.Sub(tp.lastSave) < tvSaveEvery {
 		return
 	}
-	tp.lastSave = now
+	tp.lastSave, tp.lastSavedPos = now, pos
 	route, _ := tp.route()
 	dur := tp.duration()
 	epIdx := tp.vodEpisodeIndex()
@@ -817,11 +824,14 @@ func (a *app) tvSwitchAltSource(tp *tvPlayer, idx int) {
 	}
 	alts, v := tp.altSources, tp.altSources[idx]
 	ep, pos := max(0, tp.epIdx), tp.currentPos()
+	target := tp.episodeTarget()
 	if tp.epIdx < 0 {
 		ep, pos = max(0, tp.wantEp), tp.resume
+		target = tp.wantMatch
 	}
 	a.tvOpenVodAt(v.SiteKey, v, ep, "", pos)
 	if nt := t.player; nt != nil && nt != tp {
+		nt.wantMatch = target
 		nt.altSources, nt.altIdx = alts, idx
 		nt.drawerOpen, nt.drawerInit, nt.drawerTab = tp.drawerOpen, true, tvDrawerEpisodes
 	}
@@ -854,13 +864,25 @@ func tvEpisodeNumbers(name string) (season, episode int) {
 	return season, episode
 }
 
-// Transcoded episodes can arrive in a different order, or omit a file.
-func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
+// 切换片源时只保留匹配所需的信息，避免异步加载期间持有旧播放器。
+type tvEpisodeTarget struct {
+	name   string
+	series bool
+}
+
+func (tp *tvPlayer) episodeTarget() *tvEpisodeTarget {
 	current, ok := tp.episode()
 	if !ok {
+		return nil
+	}
+	return &tvEpisodeTarget{name: tvCleanEpisodeRaw(current.Name), series: tp.series()}
+}
+
+func (target *tvEpisodeTarget) match(eps []tvbox.Episode) int {
+	if target == nil {
 		return -1
 	}
-	name := tvCleanEpisodeRaw(current.Name)
+	name := target.name
 	match := -1
 	for i, ep := range eps {
 		if name == "" || !strings.EqualFold(tvCleanEpisodeRaw(ep.Name), name) {
@@ -887,7 +909,7 @@ func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
 		}
 		return match
 	}
-	if !tp.series() && len(eps) == 1 {
+	if !target.series && len(eps) == 1 {
 		// A single movie may be labelled 正片 on one route and by title on the other.
 		for _, s := range []string{name, tvCleanEpisodeRaw(eps[0].Name)} {
 			if tvEpShortEpRe.MatchString(s) || tvEpSeasonEpRe.MatchString(s) || tvEpLeadNumRe.MatchString(s) {
@@ -897,6 +919,25 @@ func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
 		return 0
 	}
 	return match
+}
+
+func (tp *tvPlayer) episodeList() (int, []tvbox.Episode) {
+	if tp.pickRoute != nil && *tp.pickRoute >= 0 && *tp.pickRoute < len(tp.detail.Routes) {
+		return *tp.pickRoute, tp.detail.Routes[*tp.pickRoute].Episodes
+	}
+	return tp.routeIdx, tp.episodes()
+}
+
+func (a *app) tvSelectRoute(tp *tvPlayer, route int) {
+	if route == tp.routeIdx && tp.epIdx >= 0 {
+		tp.pickRoute, tp.epGroup = nil, tp.epIdx/tvEpisodeGroupSize
+		return
+	}
+	if ep := tp.episodeTarget().match(tp.detail.Routes[route].Episodes); ep >= 0 {
+		a.tvPlayEpisode(route, ep, tp.currentPos())
+		return
+	}
+	tp.pickRoute, tp.epGroup = &route, 0
 }
 
 var tvOriginalRoute = regexp.MustCompile(`原[画畫]|直[链鏈连連]`)
@@ -917,6 +958,7 @@ func (a *app) tvTryTranscode(tp *tvPlayer, resume time.Duration) bool {
 	name, group, _ := strings.Cut(src.Flag, "#")
 	bare := strings.Trim(tvOriginalRoute.ReplaceAllString(name, ""), " /、-_") == ""
 	route, episode := -1, -1
+	current := tp.episodeTarget()
 	for i, r := range tp.detail.Routes {
 		if tp.triedRoutes[i] || !tvTranscodeRoute(r.Flag) {
 			continue
@@ -928,7 +970,7 @@ func (a *app) tvTryTranscode(tp *tvPlayer, resume time.Duration) bool {
 		if !bare && !tvMatchesPanApp(target, name) {
 			continue
 		}
-		if match := tp.transcodeEpisode(r.Episodes); match >= 0 {
+		if match := current.match(r.Episodes); match >= 0 {
 			if route >= 0 { // A bare direct link must have a unique counterpart.
 				return false
 			}
@@ -950,14 +992,16 @@ func (a *app) tvFallbackVOD(tp *tvPlayer, resume time.Duration) bool {
 	if tp == nil || tp.remoteLib != nil {
 		return false
 	}
+	current := tp.episodeTarget()
 	for i, r := range tp.detail.Routes {
 		if i == tp.routeIdx || tp.triedRoutes[i] || tvTranscodeRoute(r.Flag) {
 			continue
 		}
-		if tp.epIdx < 0 || tp.epIdx >= len(r.Episodes) || !tvbox.IsDirectMediaURL(r.Episodes[tp.epIdx].URL) {
+		ep := current.match(r.Episodes)
+		if ep < 0 || !tvbox.IsDirectMediaURL(r.Episodes[ep].URL) {
 			continue
 		}
-		a.tvSwitchFallback(tp, i, tp.epIdx, resume)
+		a.tvSwitchFallback(tp, i, ep, resume)
 		return true
 	}
 	if len(tp.altSources) <= 1 {
@@ -1101,7 +1145,15 @@ func (a *app) tvLoadDetail(tp *tvPlayer) {
 					a.toast = "片源未返回剧集。若是网盘资源，请在配置中心登录对应网盘后重试。"
 					return
 				}
-				tp.resume = tp.currentPos()
+				// 刷新后线路可能重排，保留当前播放上下文，只更新待选线路。
+				i := slices.IndexFunc(tp.detail.Routes, func(r tvbox.PlayRoute) bool { return r.Flag == want })
+				if i >= 0 {
+					tp.detailLoading = false
+					tp.detail.Routes = slices.Clone(tp.detail.Routes)
+					tp.detail.Routes[i] = d.Routes[tvbox.PickDefaultRoute(d.Routes, want)]
+					a.tvSelectRoute(tp, i)
+					return
+				}
 			}
 			if want != "" {
 				tp.wantRoute = want
@@ -1122,7 +1174,7 @@ func (a *app) tvShowDetail(tp *tvPlayer, d *tvbox.VodDetail, err error) {
 		tp.detailErr = tvErrorText(err)
 		return
 	}
-	tp.detail = *d
+	tp.detail, tp.pickRoute = *d, nil
 	tp.vod = tvMergeVod(tp.vod, d.Vod)
 	if tp.meta == nil && a.tv != nil {
 		tp.meta = a.tv.lookupTMDBHint(tp.title(), tp.year(), tp.series())
@@ -1137,8 +1189,16 @@ func (a *app) tvShowDetail(tp *tvPlayer, d *tvbox.VodDetail, err error) {
 		return
 	}
 	epIdx, resume := tp.wantEp, tp.resume
-	if epIdx < 0 || epIdx >= len(d.Routes[routeIdx].Episodes) {
+	episodes := d.Routes[routeIdx].Episodes
+	if tp.wantMatch != nil {
+		epIdx = tp.wantMatch.match(episodes)
+	} else if epIdx < 0 {
 		epIdx, resume = 0, 0
+	}
+	if epIdx < 0 || epIdx >= len(episodes) {
+		tp.routeIdx, tp.epIdx, tp.resume = routeIdx, -1, 0
+		tp.pickRoute, tp.drawerOpen, tp.drawerInit, tp.drawerTab = &routeIdx, true, true, tvDrawerEpisodes
+		return
 	}
 	a.tvPlayEpisode(routeIdx, epIdx, resume)
 }
@@ -1201,7 +1261,7 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 		tp.detailGen++
 		tp.detailLoading = false
 	}
-	tp.pendingRoute = ""
+	tp.pendingRoute, tp.pickRoute, tp.wantMatch = "", nil, nil
 	tp.routeIdx, tp.epIdx = routeIdx, epIdx
 	tp.epGroup = epIdx / tvEpisodeGroupSize
 	tp.wantRoute, tp.wantEp = tp.detail.Routes[routeIdx].Flag, epIdx
@@ -1814,8 +1874,8 @@ func (a *app) tvRetry(tp *tvPlayer) {
 		a.tvOpenStream(tp, 0)
 	case !tp.detailLoaded:
 		a.tvLoadDetail(tp)
-	default:
-		a.tvPlayEpisode(tp.routeIdx, max(0, tp.epIdx), tp.resume)
+	case tp.epIdx >= 0:
+		a.tvPlayEpisode(tp.routeIdx, tp.epIdx, tp.resume)
 	}
 }
 
@@ -3152,8 +3212,8 @@ func (a *app) tvDrawer(c *ui.Context, t *tvApp, tp *tvPlayer, width float32) {
 		}
 		ui.Row(c.Key("tv-drawer-tabs")).Height(42).PaddingX(14).Gap(16).AlignItems(ui.Center).Children(func() {
 			epLbl := "选集"
-			if n := len(tp.episodes()); n > 0 {
-				epLbl = fmt.Sprintf("选集 %d", n)
+			if _, eps := tp.episodeList(); len(eps) > 0 {
+				epLbl = fmt.Sprintf("选集 %d", len(eps))
 			}
 			if a.rrUnderlineTab(c, "tv-dtab:ep", epLbl, tp.drawerTab == tvDrawerEpisodes) {
 				tp.drawerTab = tvDrawerEpisodes
@@ -3279,6 +3339,7 @@ func (a *app) tvEpisodesBody(c *ui.Context, tp *tvPlayer) {
 	ui.Scroll(c.Key("tv-ep-scroll")).Grow(1).MinHeight(0).TrackScroll(&tp.epScroll).Padding(0, 0, 12, 0).Children(func() {
 		a.tvMovyRow(c, tp)
 		a.tvAltSources(c, tp)
+		selected, _ := tp.episodeList()
 		if len(tp.detail.Routes) > 1 || (tp.site.Type == tvbox.SiteSpider && len(tp.detail.Routes) == 1) {
 			ui.Column(c.Key("tv-routes")).Padding(10, 14, 6, 14).Gap(6).Children(func() {
 				ui.Text(c, tl("线路")).FontSize(11.5).FontWeight(600).TextColor(pal.faint)
@@ -3292,15 +3353,17 @@ func (a *app) tvEpisodesBody(c *ui.Context, tp *tvPlayer) {
 							}
 							continue
 						}
-						if a.rrPill(c, fmt.Sprintf("tv-route:%d", i), fmt.Sprintf("%s · %d", label, len(r.Episodes)), i == tp.routeIdx) && i != tp.routeIdx {
-							ep := min(max(0, tp.epIdx), max(0, len(r.Episodes)-1))
-							a.tvPlayEpisode(i, ep, tp.currentPos())
+						if a.rrPill(c, fmt.Sprintf("tv-route:%d", i), fmt.Sprintf("%s · %d", label, len(r.Episodes)), i == selected) && i != selected {
+							a.tvSelectRoute(tp, i)
 						}
 					}
 				})
 			})
 		}
-		eps := tp.episodes()
+		route, eps := tp.episodeList()
+		if tp.pickRoute != nil {
+			ui.Text(c, tl("未匹配到同一集，请手动选集")).Padding(4, 14).FontSize(12.5).TextColor(pal.muted)
+		}
 		if len(eps) == 0 {
 			ui.Column(c.Key("tv-ep-empty")).Center().Padding(20).Children(func() {
 				switch {
@@ -3356,7 +3419,7 @@ func (a *app) tvEpisodesBody(c *ui.Context, tp *tvPlayer) {
 							ui.Box(c).Grow(1).Basis(0)
 							continue
 						}
-						active := idx == tp.epIdx
+						active := route == tp.routeIdx && idx == tp.epIdx
 						label := labels[idx]
 						btn := ui.ButtonBase(c.Key(fmt.Sprintf("tv-ep:%d", idx))).Height(34).PaddingX(6).Radius(8).Grow(1).Basis(0).MinWidth(0).
 							Center().FocusRing(false).Label(tl(label))
@@ -3373,7 +3436,7 @@ func (a *app) tvEpisodesBody(c *ui.Context, tp *tvPlayer) {
 								TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
 						})
 						if btn.Clicked() && !active {
-							a.tvPlayEpisode(tp.routeIdx, idx, 0)
+							a.tvPlayEpisode(route, idx, 0)
 						}
 					}
 				})

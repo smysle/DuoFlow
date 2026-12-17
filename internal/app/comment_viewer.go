@@ -334,13 +334,16 @@ func (a *app) picViewerDialogFor(c *ui.Context, v *picViewer, parent *mygo.Windo
 // PNG of its picture: the file keeps an animated GIF or WebP whole, where
 // the PNG, the only form the clipboard took before, showed one frame.
 func (a *app) copyCommentPic(im *images, rawURL string, setToast func(string)) {
-	if im == nil || rawURL == "" {
+	if im == nil || rawURL == "" || im.copying {
 		return
 	}
+	im.copying = true
 	go func() {
 		data, err := im.fetch(rawURL)
 		if err == nil {
+			im.decoding <- struct{}{}
 			moved := a.pictureData(rawURL, data)
+			<-im.decoding
 			if len(moved.Formats()) == 0 {
 				err = errors.New(tl("图片无法转换"))
 			} else {
@@ -348,6 +351,7 @@ func (a *app) copyCommentPic(im *images, rawURL string, setToast func(string)) {
 			}
 		}
 		a.post(func() {
+			im.copying = false
 			if err != nil {
 				setToast("复制图片失败：" + err.Error())
 			} else {
@@ -425,7 +429,16 @@ func picturePNG(data []byte) ([]byte, error) {
 	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
 		return data, nil
 	}
-	img, _, err := image.Decode(bytes.NewReader(webPPreview(data)))
+	// 超出显示像素预算时只提供原文件，避免为剪贴板展开整张大图。
+	data = webPPreview(data)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPictureSize(cfg); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}

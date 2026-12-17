@@ -348,8 +348,8 @@ func mergeItemWith(a, b Item, keepMaxProgress bool) Item {
 	if m.Duration == 0 {
 		m.Duration = a.Duration
 	}
-	// Hongguo has already reconciled cloud history. A newer seek, including zero, wins.
-	if m.Source == Hongguo {
+	// 红果已协调云端进度。TVBox 同集以较新的已知位置为准，避免旧记录覆盖回拖。
+	if m.Source == Hongguo || m.Source == TVBox && m.Progress > 0 {
 		return m
 	}
 	if keepMaxProgress {

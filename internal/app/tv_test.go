@@ -705,6 +705,57 @@ func TestTVNetdiskCannotOpen(t *testing.T) {
 	}
 }
 
+func TestTVRouteKeepsOnlyMatchingEpisode(t *testing.T) {
+	tp := &tvPlayer{epIdx: 1, resume: time.Minute}
+	tp.detail.Routes = []tvbox.PlayRoute{
+		{Flag: "原画", Episodes: []tvbox.Episode{{Name: "第1集"}, {Name: "第2集"}}},
+		{Flag: "缺集", Episodes: []tvbox.Episode{{Name: "第1集", URL: "https://cdn.test/1.mp4"}}},
+		{Flag: "重名", Episodes: []tvbox.Episode{{Name: "EP02"}, {Name: "EP02"}}},
+		{Flag: "倒序", Episodes: []tvbox.Episode{{Name: "EP02.mkv", URL: "https://cdn.test/2.mp4"}, {Name: "EP01"}}},
+	}
+	a := &app{tv: &tvApp{player: tp}}
+	for _, i := range []int{1, 2} {
+		a.tvSelectRoute(tp, i)
+		if route, _ := tp.episodeList(); route != i || tp.routeIdx != 0 || tp.epIdx != 1 || tp.resume != time.Minute {
+			t.Fatalf("线路 %d 应等待选集，并保留原播放位置", i)
+		}
+	}
+	a.tvSelectRoute(tp, 3)
+	if tp.routeIdx != 3 || tp.epIdx != 0 || tp.resume != time.Minute || tp.pickRoute != nil {
+		t.Fatal("倒序线路没有续播第 2 集")
+	}
+	a.tvSelectRoute(tp, 0)
+	if !a.tvFallbackVOD(tp, time.Minute) || tp.routeIdx != 3 || tp.epIdx != 0 {
+		t.Fatal("自动切线未选择同集直链")
+	}
+}
+
+func TestTVPausedCheckpointAfterClear(t *testing.T) {
+	log, err := hub.OpenLog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := &tvPlayer{site: tvbox.Site{Key: "站点"}, vod: tvbox.Vod{ID: "剧"}, paused: true, resume: time.Minute}
+	tp.detail.Routes = []tvbox.PlayRoute{{Episodes: []tvbox.Episode{{Name: "第1集"}}}}
+	a := &app{hub: log, tv: &tvApp{player: tp, store: tvbox.NewStore("")}}
+	a.tvCheckpoint(true)
+	before, ok := a.tv.store.LookupHistory("站点", "剧")
+	if !ok || len(log.Recent(0)) != 1 {
+		t.Fatal("暂停时没有记录进度")
+	}
+	log.Clear(hub.TVBox)
+	a.tvCheckpoint(true)
+	after, _ := a.tv.store.LookupHistory("站点", "剧")
+	if !before.UpdatedAt.Equal(after.UpdatedAt) || len(log.Recent(0)) != 0 {
+		t.Fatal("退出时重复保存已清空的暂停记录")
+	}
+	tp.resume += 5 * time.Second
+	a.tvCheckpoint(true)
+	if it, ok := log.Get(hub.TVBox, tvHubEncodeID("站点", "剧")); !ok || it.Progress != tp.resume {
+		t.Fatal("暂停后主动拖动应保存新位置")
+	}
+}
+
 func TestTVNetdiskTranscodeAfterPlayerError(t *testing.T) {
 	svc := newFakeTVService()
 	svc.detail.Routes = append(svc.detail.Routes,
@@ -853,6 +904,16 @@ func TestTVHubProviderAndOpenItem(t *testing.T) {
 	}
 	if len(fp.seeks) == 0 || fp.seeks[0] != 5*time.Minute {
 		t.Fatalf("seeks = %v", fp.seeks)
+	}
+
+	remote := recent[0]
+	remote.Episode, remote.Progress = 1, 2*time.Minute
+	remote.WatchedAt = remote.WatchedAt.Add(time.Hour)
+	a.tvHubOpen(remote)
+	waitTV(t, a, tt, "伴侣续播", func() bool { return a.tv.player != tp && a.tv.player.pl.vp != nil })
+	_, _, _, resumed := opened.last()
+	if a.tv.player.epIdx != 0 || resumed.Position() != remote.Progress {
+		t.Fatal("伴侣进度套用了本地旧集号")
 	}
 }
 

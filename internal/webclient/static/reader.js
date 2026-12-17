@@ -1,6 +1,7 @@
 import { api, el, button, toast } from './ui.js'
 
-export function openBook(root, detail, signal) {
+export function openBook(root, detail, signal, source) {
+  const endpoint = source === 'fanqie' ? '/fanqie' : '/modes/' + encodeURIComponent(source)
   const book = detail.card.id, chapters = detail.routes?.[0]?.episodes || []
   const article = el('article', { class: 'reader panel' })
   const contents = el('select', { 'aria-label': '章节目录', onchange: () => read(contents.value) },
@@ -30,7 +31,7 @@ export function openBook(root, detail, signal) {
     if (index === saved) return
     saved = index
     const body = { bookId: book, itemId: chapter.itemId, paragraph: index }
-    api('/fanqie/progress', { method: 'POST', body, keepalive: true }).catch(() => {
+    api(endpoint + '/progress', { method: 'POST', body, keepalive: true }).catch(() => {
       saved = -1
       if (!signal.aborted) toast('阅读进度保存失败')
     })
@@ -49,7 +50,7 @@ export function openBook(root, detail, signal) {
     contents.disabled = prev.disabled = next.disabled = true
     article.textContent = '正在载入章节…'
     try {
-      const data = await api('/fanqie/chapter?' + new URLSearchParams({ book, item }), { signal })
+      const data = await api(endpoint + '/chapter?' + new URLSearchParams({ book, item }), { signal })
       if (signal.aborted) return
       chapter = data
       contents.value = data.itemId
@@ -61,7 +62,9 @@ export function openBook(root, detail, signal) {
       article.append(...paragraphs)
       if (data.paragraph > 0) paragraphs[data.paragraph]?.scrollIntoView()
       else if (item) tools.scrollIntoView()
-      report()
+      // 阅读插件可能默认返回首章，打开书籍本身不应覆盖已有进度。
+      if (source !== 'fanqie' && !item) saved = data.paragraph || 0
+      else report()
     } catch (err) {
       if (!signal.aborted) article.replaceChildren(el('p', {}, err.message), button('重试', () => read(item)))
     } finally {

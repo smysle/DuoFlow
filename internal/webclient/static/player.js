@@ -2,8 +2,31 @@ import { api, back, button, el, image, toast } from './ui.js'
 import { danmakuButton, mountMedia } from './media.js'
 import { openBook } from './reader.js'
 
-export async function openItem(root, item, signal) {
+// TVBox 的分集 ID 是线路内下标。只在标题或季集号能唯一对应时续播。
+export function matchTVEpisode(current, episodes) {
+  const clean = ep => ep?.title?.trim().replace(/\.(mp4|mkv|avi|ts|mov|flv|wmv|rmvb|webm|m4v|iso)$/i, '').trim().toLowerCase()
+  const name = clean(current)
+  if (!name) return
+  const exact = episodes.filter(ep => clean(ep) === name)
+  if (exact.length) return exact.length === 1 ? exact[0] : undefined
+  function numbers(title) {
+    const season = title?.match(/(?:^|[.\s_-])s(\d{1,2})e(\d{1,4})(?:$|[.\s_-])/)
+    if (season) return [Number(season[1]), Number(season[2])]
+    const ep = title?.match(/^(?:ep?|第)?\s*(\d{1,3})(?:\s*集)?(?:$|[.\s_-])/)
+    return [0, Number(ep?.[1])]
+  }
+  const [season, number] = numbers(name)
+  if (!number) return
+  const matches = episodes.filter(ep => {
+    const [s, n] = numbers(clean(ep))
+    return n === number && (!s || !season || s === season)
+  })
+  if (matches.length === 1) return matches[0]
+}
+
+export async function openItem(root, item, signal, mode) {
   const { source, id, extra } = item
+  const reader = source === 'fanqie' || mode?.capabilities?.includes('reader')
   const title = el('h1', {}, item.title || '正在打开…')
   const heading = el('div', { class: 'row play-heading' }, button('返回', back), title)
   root.replaceChildren(heading, el('p', { class: 'muted' }, '正在加载详情…'))
@@ -13,7 +36,7 @@ export async function openItem(root, item, signal) {
     detail = await api(`/modes/${encodeURIComponent(source)}/detail?${query}`, { signal })
   } catch (err) {
     if (signal.aborted) return
-    if (source === 'fanqie') throw err
+    if (reader) throw err
     // Some live rooms and short videos can play even when metadata is unavailable.
     detail = { card: item, routes: [] }
     toast(err.message)
@@ -34,9 +57,9 @@ export async function openItem(root, item, signal) {
   const summary = el('details', { class: 'play-info' }, el('summary', {}, '简介'),
     el('p', { class: 'muted' }, [card.author, detail.year, detail.area, ...(detail.tags || [])].filter(Boolean).join(' · ')),
     el('p', {}, detail.description || card.subtitle || '暂无简介'))
-  if (source === 'fanqie') {
+  if (reader) {
     root.append(el('div', { class: 'row' }, interactionButtons(card, detail, signal), summary))
-    return openBook(root, detail, signal)
+    return openBook(root, detail, signal, source)
   }
 
   const stage = el('div', { class: 'play-stage' })
@@ -46,7 +69,8 @@ export async function openItem(root, item, signal) {
   const comments = el('section', { class: 'comments' })
   root.append(el('div', { class: 'play-layout' }, el('div', { class: 'play-main' }, stage, options, actions), choices), summary, comments)
   const route = detail.routes?.find(r => r.id === detail.resumeRouteId) || detail.routes?.[0]
-  const index = detail.resumeRouteId ? detail.resumeEpisodeIndex : Math.max(0, (item.episode || 1) - 1)
+  const tvHistory = source === 'tvbox' && !card.isLive && item.watchedAt && item.episode > 0
+  const index = detail.resumeRouteId && !tvHistory ? detail.resumeEpisodeIndex : Math.max(0, (item.episode || 1) - 1)
   const episode = route?.episodes?.find(ep => ep.index === index)
   let request = { source, id: card.id, extra: card.extra, routeId: route?.id, episodeIndex: index, episodeId: episode?.id }
   let current
@@ -75,6 +99,16 @@ export async function openItem(root, item, signal) {
     const episodes = session.episodes || []
     const episodeIndex = episodes.length ? session.currentEpisodeIndex : request.episodeIndex
     const ep = episodes.find(e => e.index === episodeIndex)
+    // 内核可能改用另一条直链，挂载播放器前再次核对实际返回的分集。
+    if (source === 'tvbox' && !session.isLive && active && request.routeId && active.id !== request.routeId) {
+      const original = detail.routes?.find(r => r.id === request.routeId)?.episodes || []
+      const wanted = original.find(e => e.index === request.episodeIndex)
+      if (!ep || matchTVEpisode(wanted, episodes) !== ep) {
+        release()
+        stage.replaceChildren(el('p', { role: 'status' }, '备用线路的剧集不一致，请重新选集'))
+        return showChoices(session.routes, original, -1, patch => play(patch, 0), { routeId: active.id, list: episodes })
+      }
+    }
     request = { ...request, routeId: active?.id || request.routeId, episodeIndex, episodeId: ep?.id || request.episodeId }
     title.textContent = session.title || card.title
     // Read the final position before tearing down the player resets currentTime.
@@ -105,33 +139,47 @@ export async function openItem(root, item, signal) {
     if (!session.isLive) showComments(comments, target, signal)
   }
 
-  function showChoices(routes, episodes, selected, switchRoute) {
+  function showChoices(routes, episodes, selected, switchRoute, picking) {
     choices.replaceChildren()
-    choices.hidden = routes.length <= 1 && episodes.length <= 1
+    choices.hidden = !picking && routes.length <= 1 && episodes.length <= 1
     if (routes.length > 1) {
-      choices.append(selector('线路', routes, request.routeId, routeId => {
+      choices.append(selector('线路', routes, picking?.routeId ?? request.routeId, routeId => {
+        if (routeId === request.routeId && selected >= 0) return showChoices(routes, episodes, selected, switchRoute)
         const list = routes.find(r => r.id === routeId)?.episodes || detail.routes?.find(r => r.id === routeId)?.episodes
+        if (source === 'tvbox' && !card.isLive) {
+          const ep = matchTVEpisode(episodes.find(e => e.index === selected), list || [])
+          if (!ep) return showChoices(routes, episodes, selected, switchRoute, { routeId, list: list || [] })
+          return switchRoute({ routeId, episodeIndex: ep.index, episodeId: ep.id })
+        }
         const ep = list?.find(e => e.index === selected) || list?.[0]
         switchRoute({ routeId, episodeIndex: ep?.index ?? selected, episodeId: ep?.id || '' })
       }))
     }
-    if (episodes.length <= 1) return
+    if (picking) {
+      choices.append(el('p', { class: 'muted', role: 'status' }, picking.list.length ? '未匹配到同一集，请手动选集' : '这条线路暂无选集'))
+      if (!picking.list.length) return
+    } else if (episodes.length <= 1) return
+    const displayed = picking?.list || episodes
     const list = el('div', { class: 'episode-list' })
-    for (const ep of episodes) {
+    for (const ep of displayed) {
       const item = button((ep.watched ? '已看 · ' : '') + (ep.title || `第 ${ep.index + 1} 集`),
-        () => play({ episodeIndex: ep.index, episodeId: ep.id }))
-      if (ep.index === selected) {
+        () => play({ routeId: picking?.routeId ?? request.routeId, episodeIndex: ep.index, episodeId: ep.id }, picking ? 0 : undefined))
+      if (!picking && ep.index === selected) {
         item.className = 'active'
         item.setAttribute('aria-current', 'true')
       }
       list.append(item)
     }
-    choices.append(el('h2', {}, `选集 · ${episodes.length}`), list)
+    choices.append(el('h2', {}, `选集 · ${displayed.length}`), list)
     const active = list.querySelector('.active')
     if (active) list.scrollTop = active.offsetTop - list.clientHeight / 2
   }
+  if (tvHistory && route && !episode) {
+    return showChoices(detail.routes, route.episodes || [], -1, patch => play(patch, 0), { routeId: route.id, list: route.episodes || [] })
+  }
   showChoices(detail.routes || [], route?.episodes || [], index, patch => play(patch))
   if (source === 'hongguo') return play({})
+  if (tvHistory) return play({}, item.progressSec ?? 0)
   return play({}, detail.resumePositionSec || item.progressSec || undefined)
 }
 

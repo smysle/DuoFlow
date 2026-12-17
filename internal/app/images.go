@@ -27,6 +27,7 @@ type images struct {
 	slots         chan struct{} // downloads at once
 	soft          chan struct{}
 	decoding      chan struct{} // full-size source images being decoded at once
+	copying       bool          // 同一图源的复制任务只允许一个在途
 	cacheDir      string        // optional bounded disk cache of scaled cover bytes
 	frame         int
 	bytes         int
@@ -216,6 +217,13 @@ func (im *images) picture(key, url string, maxEdge int, motion, across bool, lan
 }
 
 const maxPicturePixels = 16 << 20
+
+func checkPictureSize(cfg image.Config) error {
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxPicturePixels {
+		return fmt.Errorf("cover dimensions exceed limit: %dx%d", cfg.Width, cfg.Height)
+	}
+	return nil
+}
 
 // Bilibili can fit an oversized original inside a box without cropping it.
 // Copy and save still use fetch directly to get the original file.
@@ -408,8 +416,8 @@ func decodePictureBytes(data []byte, maxEdge int, across bool) (*ui.Bitmap, []by
 		}
 		return ui.NewBitmap(rgba), nil, nil
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxPicturePixels {
-		return nil, nil, fmt.Errorf("cover dimensions exceed limit: %dx%d", cfg.Width, cfg.Height)
+	if err := checkPictureSize(cfg); err != nil {
+		return nil, nil, err
 	}
 	w, h := fitPicture(cfg.Width, cfg.Height, maxEdge, across)
 	if w == cfg.Width && h == cfg.Height && format != "heic" {

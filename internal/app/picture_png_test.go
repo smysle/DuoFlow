@@ -102,6 +102,15 @@ func TestPicturePNGMakesAClipboardPNG(t *testing.T) {
 	}
 }
 
+func TestPicturePNGSkipsOversizedCanvas(t *testing.T) {
+	// 只放大 GIF 的逻辑画布到 4097×4096，保留 8×8 的首帧，测试无需分配大图。
+	data := copyGIF(t)
+	copy(data[6:10], []byte{1, 16, 0, 16})
+	if _, err := picturePNG(data); err == nil {
+		t.Fatal("超出像素预算的原图不应再转码为 PNG")
+	}
+}
+
 // The clipboard carries the picture's own file, so an animation keeps its
 // frames, and a PNG of its picture.
 func TestPictureDataOffersTheFileAndThePicture(t *testing.T) {
