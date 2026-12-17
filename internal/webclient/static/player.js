@@ -36,7 +36,7 @@ export async function openItem(root, item, signal, mode) {
     detail = await api(`/modes/${encodeURIComponent(source)}/detail?${query}`, { signal })
   } catch (err) {
     if (signal.aborted) return
-    if (reader) throw err
+    if (reader || extra?.contentKind === 'gallery') throw err
     // Some live rooms and short videos can play even when metadata is unavailable.
     detail = { card: item, routes: [] }
     toast(err.message)
@@ -47,8 +47,13 @@ export async function openItem(root, item, signal, mode) {
   root.replaceChildren(heading)
   if (detail.postBody) {
     const post = detail.postBody
+    const controls = interactionButtons(card, detail, signal)
+    if (controls.length) root.append(el('div', { class: 'row play-actions' }, controls))
     root.append(el('article', { class: 'reader panel' }, post.blocks.map(block => {
-      if (block.kind === 'image') return el('img', { src: image(post.images[block.imageIndex || 0], source), alt: '', loading: 'lazy' })
+      if (block.kind === 'image') {
+        const url = post.images?.[block.imageIndex ?? 0]
+        return url && el('img', { src: image(url, source), alt: '', loading: 'lazy' })
+      }
       const tag = { heading: 'h2', quote: 'blockquote' }[block.kind] || 'p'
       return el(tag, {}, block.runs?.map(run => run.text))
     })))

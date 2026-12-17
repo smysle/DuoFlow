@@ -43,8 +43,9 @@ function noPicture(codec) {
 }
 
 function playedSec(media) {
+  const ranges = media.played
   let sec = 0
-  for (let i = 0; i < media.played.length; i++) sec += media.played.end(i) - media.played.start(i)
+  for (let i = 0; i < ranges.length; i++) sec += ranges.end(i) - ranges.start(i)
   return sec
 }
 

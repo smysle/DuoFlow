@@ -222,7 +222,7 @@ func TestXHSVideoChannelFallsBackToRecommendVideos(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor_score":"r` + body.Cursor + `1","has_more":true,"items":[
 			{"id":"66f000000000000000000001","xsec_token":"T=","note_card":{"type":"normal","display_title":"图文"}},
-			{"id":"66f000000000000000000002","xsec_token":"T=","note_card":{"type":"video","display_title":"视频` + body.Cursor + `"}}]}}`))
+			{"id":"66f000000000000000000002","xsec_token":"T=","model_type":"note","note_card":{"type":"video","display_title":"视频` + body.Cursor + `"}}]}}`))
 	}))
 	ctx := context.Background()
 	for page, want := range []string{"视频", "视频r1"} {
@@ -233,6 +233,19 @@ func TestXHSVideoChannelFallsBackToRecommendVideos(t *testing.T) {
 	}
 	if got := strings.Join(seen, " "); got != "homefeed.video_v3@ homefeed_recommend@ homefeed_recommend@r1" {
 		t.Fatalf("requests = %s", got)
+	}
+
+	// 手机的短视频入口与桌面目录使用同一筛选规则，翻页时应继续请求推荐流。
+	cursor := ""
+	for _, want := range []string{"视频", "视频r1"} {
+		feed, err := inst.ShortDramaFeed(ctx, "", cursor, 20)
+		if err != nil || len(feed.Items) != 1 || feed.Items[0].Card.Title != want || !feed.HasMore || feed.NextCursor == "" {
+			t.Fatalf("视频流翻页异常：%+v，%v", feed, err)
+		}
+		cursor = feed.NextCursor
+	}
+	if len(seen) != 6 || seen[5] != "homefeed_recommend@r1" {
+		t.Fatalf("短视频回退后请求了错误的频道：%v", seen)
 	}
 }
 

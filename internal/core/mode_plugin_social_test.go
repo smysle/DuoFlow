@@ -392,6 +392,9 @@ func TestPluginNoteDetailAndPlayCarrySocialState(t *testing.T) {
 	if !d.CanCollect || !d.Collected || !d.CanFollow || !d.Followed {
 		t.Fatalf("detail social = collect %v/%v follow %v/%v", d.CanCollect, d.Collected, d.CanFollow, d.Followed)
 	}
+	if len(d.Routes) != 0 || d.Card.TotalEpisodes != 0 || d.ResumeRouteID != "" {
+		t.Fatalf("图文详情不应有播放线路、集数或续播入口：%+v", d)
+	}
 	body := d.PostBody
 	if body == nil || body.Title != "春日穿搭" || len(body.Images) != 2 {
 		t.Fatalf("postBody = %+v", body)
@@ -623,5 +626,36 @@ func TestModesListLegacyListenPluginAsAudio(t *testing.T) {
 	}
 	if slices.Contains(caps["notes_test"], plugin.CapAudio) {
 		t.Fatalf("notes_test capabilities = %v, want no audio", caps["notes_test"])
+	}
+}
+
+func TestPluginReaderCacheFollowsSession(t *testing.T) {
+	reader := &plugin.BaseInstance{M: plugin.Manifest{Capabilities: []string{plugin.CapReader}}}
+	p := &pluginMode{inst: reader, danmaku: newAdaptCache[[]plugin.DanmakuItem](1)}
+	cache := p.bundleCache()
+	cache.put("first", pluginWorkBundle{})
+	cache.put("second", pluginWorkBundle{})
+	if _, ok := cache.get("first"); ok {
+		t.Fatal("阅读插件不应保留上一本书的完整目录")
+	}
+	p.Trim()
+	cache.put("late", pluginWorkBundle{})
+	if _, ok := p.bundleCache().get("late"); ok {
+		t.Fatal("旧请求回填了新会话的缓存")
+	}
+}
+
+func TestPluginPlayMetadataBelongsToCurrentSession(t *testing.T) {
+	p := &pluginMode{activePlays: map[string]*pluginPlayMeta{}}
+	first, next := newScope(&env{}), newScope(&env{})
+	p.rememberPlay(first, "work", pluginPlayMeta{episodeNum: 1})
+	p.rememberPlay(next, "work", pluginPlayMeta{episodeNum: 2})
+	first.release()
+	if active := p.activePlays["work"]; active == nil || active.episodeNum != 2 {
+		t.Fatal("旧会话清理了新分集的播放信息")
+	}
+	next.release()
+	if len(p.activePlays) != 0 {
+		t.Fatal("会话结束后仍保留播放信息")
 	}
 }

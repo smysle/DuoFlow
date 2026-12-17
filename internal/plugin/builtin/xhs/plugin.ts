@@ -105,7 +105,6 @@ export interface WorkDetail {
   total_episode_count?: number;
   episode_progress_text?: string;
   images?: GalleryImage[];
-  variants?: Array<{ id: string; title: string; remarks?: string }>;
   social?: NoteSocial;
 }
 
@@ -349,7 +348,7 @@ function noteToCard(idRaw: unknown, item: any): CatalogCard | null {
   const cover = nc.cover || {};
   let shape = cover;
   if (isVideo) {
-    poster = firstStreamURL(nc.video || item.video) || trimStr(cover.url_default || cover.url);
+    poster = trimStr(cover.url_default || cover.url || cover.url_pre);
   } else {
     const img = (nc.image_list || [])[0];
     poster = trimStr(img?.url_default || img?.url) || trimStr(cover.url_default || cover.url);
@@ -418,50 +417,53 @@ function homefeedBody(category: string, cursor: string): Record<string, unknown>
   };
 }
 
-export async function homeFeed(cursor: string): Promise<HomeFeed> {
+async function feedCards(category: string, cursor: string): Promise<{ cards: CatalogCard[]; next: string }> {
   const raw = await signedJSON("POST", "/api/sns/web/v1/homefeed", {
-    data: homefeedBody(HOME_CATEGORIES.home, cursor),
+    data: homefeedBody(category, cursor),
   }).catch((e) => { throw mapErr(e); });
-  const items: any[] = Array.isArray(raw?.items) ? raw.items : [];
   const cards: CatalogCard[] = [];
-  for (const it of items) {
-    const c = noteToCard(it.id, it);
-    if (c) cards.push(c);
+  for (const item of Array.isArray(raw?.items) ? raw.items : []) {
+    const card = noteToCard(item?.id, item);
+    if (card) cards.push(card);
   }
+  const next = trimStr(raw?.cursor_score);
+  return { cards, next: raw?.has_more !== false && next !== cursor ? next : "" };
+}
+
+export async function homeFeed(cursor: string): Promise<HomeFeed> {
+  const { cards, next } = await feedCards(HOME_CATEGORIES.home, cursor);
   return {
     sections: cards.length ? [{ id: "home", title: "推荐", cards }] : [],
-    next_cursor: trimStr(raw?.cursor_score) || undefined,
-    has_more: raw?.has_more !== false,
+    next_cursor: next || undefined,
+    has_more: !!next,
   };
 }
 
-// ---------- 短 feed（视频流） ----------
+// 视频频道首屏为空时，从推荐中筛出视频。游标携带来源，独立于「发现」的翻页位置。
+async function videoCards(cursor: string): Promise<{ cards: CatalogCard[]; next: string }> {
+  const prefix = "home:";
+  const fromHome = cursor.startsWith(prefix);
+  if (!fromHome) {
+    const page = await feedCards(HOME_CATEGORIES.video, cursor);
+    const cards = page.cards.filter((card) => card.content_kind !== "gallery");
+    if (cards.length || cursor) return { cards, next: page.next };
+  }
+  const page = await feedCards(HOME_CATEGORIES.home, cursor.slice(prefix.length));
+  return {
+    cards: page.cards.filter((card) => card.content_kind !== "gallery"),
+    next: page.next ? prefix + page.next : "",
+  };
+}
 
 export async function shortDramaFeed(_sort: string, cursor: string, limit: number): Promise<ShortDramaFeed> {
-  const raw = await signedJSON("POST", "/api/sns/web/v1/homefeed", {
-    data: homefeedBody(HOME_CATEGORIES.video, cursor),
-  }).catch((e) => { throw mapErr(e); });
-  const items: any[] = Array.isArray(raw?.items) ? raw.items : [];
-  const out: ShortDramaItem[] = [];
-  for (const it of items) {
-    const type = trimStr(it.model_type || it?.note_card?.type);
-    if (type !== "video") continue;
-    const c = noteToCard(it.id, it);
-    if (!c) continue;
-    out.push({
-      card: c,
-      playback_entry: {
-        episode_id: c.id,
-        token: c.id,
-        display_name: c.title,
-        episode_number: 1,
-      },
-    });
-  }
+  const { cards, next } = await videoCards(cursor);
   return {
-    items: out.slice(0, Math.max(1, limit)),
-    next_cursor: trimStr(raw?.cursor_score) || undefined,
-    has_more: raw?.has_more !== false,
+    items: cards.slice(0, Math.max(1, limit)).map((card) => ({
+      card,
+      playback_entry: { episode_id: card.id, token: card.id, display_name: card.title, episode_number: 1 },
+    })),
+    next_cursor: next || undefined,
+    has_more: !!next,
   };
 }
 
@@ -516,23 +518,27 @@ function newSessionUUID(): string {
   return u;
 }
 
-// 无关键词的目录页（「频道」tab）：按 filters.category 取对应 homefeed。
-// 目录契约只回传整数页码，所以每页的 cursor_score 存进 kv（各 worker 共享），
-// 下一页按页码取回；取不到（实例重建）就停在这里，不拿首页冒充下一页。
+// 目录只传整数页码。每个列表保留相邻两页的游标供重试，页码不符时不重放首页。
+function pageCursor(key: string, page: number): string {
+  if (page <= 1) return "";
+  const cached = kvGet(key + ":" + (page % 2));
+  const prefix = page + ":";
+  return cached.startsWith(prefix) ? cached.slice(prefix.length) : "";
+}
+
+function saveCursor(key: string, page: number, next: string): void {
+  const target = page + 1;
+  host.kvSet(key + ":" + (target % 2), next ? target + ":" + next : null);
+}
+
 async function categoryFeedPage(categoryKey: string, page: number): Promise<BrowsePage> {
   const category = HOME_CATEGORIES[categoryKey] || HOME_CATEGORIES.home;
-  const cursorKey = (p: number) => `xhs_feed_cursor:${category}:${p}`;
-  const cursor = page > 1 ? kvGet(cursorKey(page)) : "";
+  const key = "xhs_feed_cursor:" + category;
+  const cursor = pageCursor(key, page);
   if (page > 1 && !cursor) return { cards: [], page, has_more: false };
-  const raw = await signedJSON("POST", "/api/sns/web/v1/homefeed", {
-    data: homefeedBody(category, cursor),
-  }).catch((e) => { throw mapErr(e); });
-  const cards = (Array.isArray(raw?.items) ? raw.items : [])
-    .map((it: any) => noteToCard(it.id, it))
-    .filter((c: CatalogCard | null): c is CatalogCard => !!c);
-  const next = trimStr(raw?.cursor_score);
-  if (next) kvSet(cursorKey(page + 1), next);
-  return { cards, page, has_more: raw?.has_more !== false && !!next };
+  const result = categoryKey === "video" ? await videoCards(cursor) : await feedCards(category, cursor);
+  saveCursor(key, page, result.next);
+  return { cards: result.cards, page, has_more: !!result.next };
 }
 
 // 频道（左侧栏）：发现（顶部按 category 分频道）、视频，登录后多一个「我」
@@ -574,8 +580,8 @@ async function myNotesPage(tab: string, page: number): Promise<BrowsePage> {
   let uid = kvGet("sess_user_id");
   if (!uid) uid = (await apiAuthStatus()).userId || "";
   if (!uid) throw new Error("xhs: 请先登录小红书");
-  const cursorKey = (p: number) => `xhs_me_cursor:${api}:${p}`;
-  const cursor = page > 1 ? kvGet(cursorKey(page)) : "";
+  const key = "xhs_me_cursor:" + uid + ":" + api;
+  const cursor = pageCursor(key, page);
   if (page > 1 && !cursor) return { cards: [], page, has_more: false };
   const data = await signedJSON("GET", api, {
     query: { num: 30, cursor, user_id: uid, image_formats: IMAGE_FORMATS.join(",") },
@@ -584,23 +590,8 @@ async function myNotesPage(tab: string, page: number): Promise<BrowsePage> {
     .map((n: any) => noteToCard(n.note_id || n.id, n))
     .filter((c: CatalogCard | null): c is CatalogCard => !!c);
   const next = trimStr(data?.cursor);
-  if (next) kvSet(cursorKey(page + 1), next);
+  saveCursor(key, page, next);
   return { cards, page, has_more: !!data?.has_more && !!next };
-}
-
-// 「视频」：网页的 homefeed.video_v3。访客拿到过空列表（2026-12-17 开发版实测，没有报错），
-// 这时改从推荐流里挑视频笔记，之后几页也接着翻推荐流（kv 记住走的是哪条）。
-const VIDEO_FROM_HOME = "xhs_video_from_home";
-
-async function videoFeedPage(page: number): Promise<BrowsePage> {
-  if (page === 1) kvSet(VIDEO_FROM_HOME, "");
-  if (kvGet(VIDEO_FROM_HOME) !== "1") {
-    const pg = await categoryFeedPage("video", page);
-    if (pg.cards.length || page > 1) return pg;
-    kvSet(VIDEO_FROM_HOME, "1");
-  }
-  const pg = await categoryFeedPage("home", page);
-  return { ...pg, cards: pg.cards.filter((c) => c.content_kind !== "gallery") };
 }
 
 // 别人的主页：list 是 user:<id>:<xsec_token>，网页同款 user_posted（xsec_source=pc_note），
@@ -608,8 +599,8 @@ async function videoFeedPage(page: number): Promise<BrowsePage> {
 async function userPostedPage(list: string, page: number): Promise<BrowsePage> {
   const [, uid, token] = list.split(":");
   if (!uid) return { cards: [], page, has_more: false };
-  const cursorKey = (p: number) => `xhs_user_cursor:${uid}:${p}`;
-  const cursor = page > 1 ? kvGet(cursorKey(page)) : "";
+  const key = "xhs_user_cursor:" + uid;
+  const cursor = pageCursor(key, page);
   if (page > 1 && !cursor) return { cards: [], page, has_more: false };
   const data = await signedJSON("GET", "/api/sns/web/v1/user_posted", {
     query: { num: 30, cursor, user_id: uid, image_formats: IMAGE_FORMATS.join(","), xsec_token: token || "", xsec_source: "pc_note" },
@@ -618,7 +609,7 @@ async function userPostedPage(list: string, page: number): Promise<BrowsePage> {
     .map((n: any) => noteToCard(n.note_id || n.id, n))
     .filter((c: CatalogCard | null): c is CatalogCard => !!c);
   const next = trimStr(data?.cursor);
-  if (next) kvSet(cursorKey(page + 1), next);
+  saveCursor(key, page, next);
   return { cards, page, has_more: !!data?.has_more && !!next };
 }
 
@@ -662,8 +653,7 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
   const list = trimStr(q.filters?.list);
   if (!query && list.startsWith("user:")) return userPostedPage(list, page);
   if (!query && q.kind === "me") return myNotesPage(trimStr(q.filters?.tab), page);
-  if (!query && q.kind === "video") return videoFeedPage(page);
-  if (!query) return categoryFeedPage(trimStr(q.filters?.category), page);
+  if (!query) return categoryFeedPage(q.kind === "video" ? "video" : trimStr(q.filters?.category), page);
   const data = await signedJSON("POST", "/api/sns/web/v2/search/notes", {
     host: SO,
     data: searchBody(q),
@@ -706,9 +696,10 @@ const NOTE_CACHE_KEY = "xhs_last_note";
 const NOTE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 async function fetchNoteCard(noteID: string, xsecToken?: string): Promise<any> {
+  const account = kvGet("sess_user_id");
   try {
     const hit = JSON.parse(kvGet(NOTE_CACHE_KEY) || "null");
-    if (hit && hit.id === noteID && Date.now() - hit.at < NOTE_CACHE_TTL_MS) return hit.nc;
+    if (hit && hit.account === account && hit.id === noteID && Date.now() - hit.at < NOTE_CACHE_TTL_MS) return hit.nc;
   } catch { /* 缓存坏了就当没命中 */ }
   const body: Record<string, unknown> = {
     source_note_id: noteID,
@@ -721,7 +712,9 @@ async function fetchNoteCard(noteID: string, xsecToken?: string): Promise<any> {
     .catch((e) => { throw mapErr(e); });
   const item = Array.isArray(data?.items) ? data.items[0] : null;
   const nc = item?.note_card || item || null;
-  if (nc) kvSet(NOTE_CACHE_KEY, JSON.stringify({ id: noteID, at: Date.now(), nc }));
+  if (nc && kvGet("sess_user_id") === account) {
+    kvSet(NOTE_CACHE_KEY, JSON.stringify({ id: noteID, account, at: Date.now(), nc }));
+  }
   return nc;
 }
 
@@ -783,7 +776,6 @@ export async function detail(workID: string): Promise<WorkDetail> {
       const ss = dur % 60;
       detail.episode_progress_text = `${mm}:${String(ss).padStart(2, "0")}`;
     }
-    detail.variants = [{ id: "video", title: "视频", remarks: "原画" }];
   } else {
     detail.images = imageListOf(nc);
     if (!detail.images.length) {
@@ -972,10 +964,13 @@ export async function authStatus(): Promise<AuthInfo> {
 
 export function importCookie(raw: string): void {
   apiImportCookie(raw);
+  host.kvSet(NOTE_CACHE_KEY, null);
 }
 
 export function logout(): void {
   logoutSession();
+  host.kvSet(NOTE_CACHE_KEY, null);
+  clearQR();
 }
 
 // ---------- 扫码登录（qr_login 契约） ----------
@@ -1032,6 +1027,7 @@ export async function qrPoll(sessionID: string): Promise<{ status: string; messa
     if (!ok) {
       return { status: "failed", message: "登录确认后换 session 失败，请重试或改用 Cookie 导入" };
     }
+    host.kvSet(NOTE_CACHE_KEY, null);
     const a = await apiAuthStatus();
     return { status: "confirmed", account: a.nickname || a.userId || "已登录" };
   }

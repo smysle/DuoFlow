@@ -220,7 +220,7 @@ type pluginMode struct {
 	danmaku *adaptCache[[]plugin.DanmakuItem]
 
 	mu          sync.Mutex
-	activePlays map[string]pluginPlayMeta
+	activePlays map[string]*pluginPlayMeta
 }
 
 func newPluginMode(e *env, reg *plugin.Registry, id string) (adapter, error) {
@@ -247,9 +247,8 @@ func newPluginMode(e *env, reg *plugin.Registry, id string) (adapter, error) {
 		reg:         reg,
 		mode:        Mode(id),
 		inst:        inst,
-		bundles:     newAdaptCache[pluginWorkBundle](24),
 		danmaku:     newAdaptCache[[]plugin.DanmakuItem](8),
-		activePlays: map[string]pluginPlayMeta{},
+		activePlays: map[string]*pluginPlayMeta{},
 	}, nil
 }
 
@@ -292,10 +291,24 @@ func (p *pluginMode) SetProxy(raw string) error {
 	})
 }
 
+// 切换账号或释放内存时替换整个缓存，旧请求完成后只会写回原来的实例。
+func (p *pluginMode) bundleCache() *adaptCache[pluginWorkBundle] {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bundles == nil {
+		size := 24
+		if p.inst.Manifest().HasCapability(plugin.CapReader) {
+			size = 1
+		}
+		p.bundles = newAdaptCache[pluginWorkBundle](size)
+	}
+	return p.bundles
+}
+
 func (p *pluginMode) Trim() {
-	p.bundles.clear()
 	p.danmaku.clear()
 	p.mu.Lock()
+	p.bundles = nil
 	clear(p.activePlays)
 	p.mu.Unlock()
 }
@@ -727,7 +740,8 @@ func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWo
 	if variantID == "" {
 		return pluginWorkBundle{}, errBadRequest("缺少 id")
 	}
-	if cached, ok := p.bundles.get(variantID); ok {
+	cache := p.bundleCache()
+	if cached, ok := cache.get(variantID); ok {
 		return cached, nil
 	}
 	var (
@@ -752,7 +766,8 @@ func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWo
 		go func() { defer wg.Done(); det, detErr = p.inst.Detail(ctx, variantID) }()
 		go func() { defer wg.Done(); eps, epsErr = p.inst.AllEpisodes(ctx, variantID) }()
 		wg.Wait()
-		if detErr != nil && epsErr != nil {
+		// 图文和视频笔记共用占位剧集，详情失败时不能把占位项当成可播放内容。
+		if detErr != nil && (epsErr != nil || len(eps) == 0 || p.manifest().Layout == plugin.LayoutWaterfall) {
 			return pluginWorkBundle{}, detErr
 		}
 	}
@@ -760,8 +775,8 @@ func (p *pluginMode) loadBundle(ctx context.Context, variantID string) (pluginWo
 		det.Card.ID = variantID
 	}
 	bundle := pluginWorkBundle{Detail: det, Episodes: eps}
-	if len(eps) > 0 {
-		p.bundles.put(variantID, bundle)
+	if detErr == nil && epsErr == nil && len(eps) > 0 && ctx.Err() == nil {
+		cache.put(variantID, bundle)
 	}
 	return bundle, nil
 }
@@ -906,7 +921,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	}
 
 	resumeRoute := p.routeSpecs()[0].ID
-	if p.mode == ModeWeread {
+	if p.manifest().HasCapability(plugin.CapReader) {
 		// 默认目录不代表已经读过第一章。
 		resumeRoute = ""
 	}
@@ -950,7 +965,11 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 			out.CanFollow, out.Followed = s.AuthorID != "", s.Following
 		}
 	}
-	if strings.EqualFold(det.Card.ContentKind, plugin.ContentKindGallery) || len(det.Images) > 0 {
+	if strings.EqualFold(strings.TrimSpace(det.Card.ContentKind), plugin.ContentKindGallery) || len(det.Images) > 0 {
+		card.Extra["contentKind"] = plugin.ContentKindGallery
+		card.TotalEpisodes = 0
+		out.Routes = []Route{}
+		out.ResumeRouteID, out.ResumeEpisodeIndex, out.ResumePositionSec = "", 0, 0
 		out.PostBody = p.galleryPostBody(det)
 	}
 	out.Card, out.Tags = card, tags
@@ -1253,13 +1272,21 @@ func pickPluginDirectLine(lines []plugin.LineOption) (plugin.LineOption, bool) {
 	return plugin.LineOption{}, false
 }
 
-func (p *pluginMode) rememberPlay(variantID string, meta pluginPlayMeta) {
+func (p *pluginMode) rememberPlay(scope *PlayScope, variantID string, meta pluginPlayMeta) {
 	if variantID == "" {
 		return
 	}
 	p.mu.Lock()
-	p.activePlays[variantID] = meta
+	p.activePlays[variantID] = &meta
 	p.mu.Unlock()
+	scope.OnRelease(func() {
+		p.mu.Lock()
+		// 同一作品可能已经切换线路，旧会话只释放自己的播放信息。
+		if p.activePlays[variantID] == &meta {
+			delete(p.activePlays, variantID)
+		}
+		p.mu.Unlock()
+	})
 }
 
 func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx int) int {
@@ -1313,7 +1340,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		rawCoverURL := pluginExtraString(req.Extra, "cover")
 
 		isLive := res.IsLiveStream()
-		p.rememberPlay(variantID, pluginPlayMeta{
+		p.rememberPlay(scope, variantID, pluginPlayMeta{
 			title:        title,
 			posterURL:    rawCoverURL,
 			contentKind:  "short_drama",
@@ -1411,7 +1438,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 	}
 
 	isLive := res.IsLiveStream()
-	p.rememberPlay(variantID, pluginPlayMeta{
+	p.rememberPlay(scope, variantID, pluginPlayMeta{
 		title:        title,
 		posterURL:    rawCoverURL,
 		contentKind:  card.ContentKind,
@@ -1660,8 +1687,12 @@ func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
 	}
 	epNum := max(r.EpisodeIndex+1, 1)
 
+	var meta pluginPlayMeta
 	p.mu.Lock()
-	meta := p.activePlays[variantID]
+	if active := p.activePlays[variantID]; active != nil {
+		meta = *active
+	}
+	cache := p.bundles
 	p.mu.Unlock()
 
 	prev, _ := hStore.Get(variantID)
@@ -1672,8 +1703,8 @@ func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
 		epTitle = meta.episodeTitle
 		providerID = meta.providerID
 	}
-	if (epID == "" || epToken == "") && p.bundles != nil {
-		if b, ok := p.bundles.get(variantID); ok && r.EpisodeIndex >= 0 && r.EpisodeIndex < len(b.Episodes) {
+	if (epID == "" || epToken == "") && cache != nil {
+		if b, ok := cache.get(variantID); ok && r.EpisodeIndex >= 0 && r.EpisodeIndex < len(b.Episodes) {
 			ep := b.Episodes[r.EpisodeIndex]
 			epID = adaptFirst(epID, ep.ID)
 			epToken = adaptFirst(epToken, ep.Token)
@@ -1795,6 +1826,7 @@ func (p *pluginMode) QRPoll(ctx context.Context, sessionID string) (QRPoll, erro
 	}
 	switch strings.ToLower(strings.TrimSpace(r.Status)) {
 	case QRConfirmed:
+		p.Trim()
 		return QRPoll{Status: QRConfirmed, Account: r.Account, Message: r.Message}, nil
 	case QRScanned:
 		return QRPoll{Status: QRScanned, Message: adaptFirst(r.Message, "已扫码，请在手机上确认")}, nil
@@ -1896,7 +1928,7 @@ func extractPluginCookie(raw []byte) (string, error) {
 }
 
 func (p *pluginMode) Logout(ctx context.Context) error {
-	p.Trim()
+	defer p.Trim()
 	return p.inst.Logout(ctx)
 }
 
@@ -2222,7 +2254,7 @@ func (p *pluginMode) Comments(ctx context.Context, id, cursor string) (CommentPa
 	_, canPost := p.commentPoster()
 	out := CommentPage{
 		Items: make([]Comment, 0, len(page.Comments)), NextCursor: page.Cursor,
-		HasMore: page.HasMore && page.Cursor != "", CanPost: canPost,
+		HasMore: page.HasMore && page.Cursor != "" && page.Cursor != cursor, CanPost: canPost,
 	}
 	for _, c := range page.Comments {
 		out.Items = append(out.Items, p.comment(c))
@@ -2244,7 +2276,7 @@ func (p *pluginMode) CommentReplies(ctx context.Context, id, replyID, cursor str
 	_, canPost := p.commentPoster()
 	out := CommentPage{
 		Items: make([]Comment, 0, len(page.Replies)), NextCursor: page.ReplyCursor,
-		HasMore: page.ReplyHasMore && page.ReplyCursor != "", CanPost: canPost,
+		HasMore: page.ReplyHasMore && page.ReplyCursor != "" && page.ReplyCursor != cursor, CanPost: canPost,
 	}
 	for _, r := range page.Replies {
 		c := p.comment(r.CommentItem)
@@ -2346,7 +2378,8 @@ func (p *pluginMode) Interact(ctx context.Context, in Interaction) (PlayActions,
 // applied over a site that has not caught up yet. A cached bundle keeps it.
 func (p *pluginMode) noteSocialAfter(ctx context.Context, id string, in Interaction) plugin.NoteSocial {
 	var s plugin.NoteSocial
-	b, cached := p.bundles.get(id)
+	cache := p.bundleCache()
+	b, cached := cache.get(id)
 	if cached && b.Detail.Social != nil {
 		s = *b.Detail.Social
 	}
@@ -2364,7 +2397,7 @@ func (p *pluginMode) noteSocialAfter(ctx context.Context, id string, in Interact
 	}
 	if cached {
 		b.Detail.Social = &s
-		p.bundles.put(id, b)
+		cache.put(id, b)
 	}
 	return s
 }
