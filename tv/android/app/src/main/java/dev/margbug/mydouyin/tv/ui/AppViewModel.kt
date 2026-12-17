@@ -91,6 +91,7 @@ import dev.margbug.mydouyin.tv.player.mobileDataCap
 import dev.margbug.mydouyin.tv.player.onMobileData
 import dev.margbug.mydouyin.tv.player.AudioPlaybackService
 import dev.margbug.mydouyin.tv.player.AudioTrack
+import dev.margbug.mydouyin.tv.player.MultiLivePlayerPool
 import dev.margbug.mydouyin.tv.player.PhoneAudioManager
 import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.player.READER_AUDIO_DEFAULT_TONE_ID
@@ -142,7 +143,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,6 +298,8 @@ data class ReaderUi(
     val top: Int = 0,
     val topCharOffset: Int = 0,
     val gen: Int = 0,
+    val requestedItem: String = "",
+    val requestedEnd: Boolean = false,
 )
 
 /** In-reader chapter TOC state, preserving manual scroll offset and sort order within the same book session. */
@@ -1180,6 +1185,7 @@ class AppViewModel internal constructor(
         onSkip = ::skipFromNotification,
         onVodDecodeFailure = ::onVodDecodeFailure,
     )
+    internal var liveGrid: MultiLivePlayerPool? = null
     private val sleepPrefs = app.getSharedPreferences("sleep", Context.MODE_PRIVATE)
     internal var sleepSettings by mutableStateOf(SleepSettings.load(sleepPrefs))
         private set
@@ -1290,6 +1296,7 @@ class AppViewModel internal constructor(
     private var liveAutoDowngradeCount = 0
     private var liveFreshReconnectAttempted = false
     private var resolveJob: Job? = null
+    private val playbackSuspended = MutableStateFlow(false)
     private val douyinRecommendations = listOf("recommend", "picks").associateBy { feedKey(Mode.DOUYIN, it) }
     private val pendingDislikes = mutableSetOf<String>()
     private val prefetched = LinkedHashMap<String, PlaySession>()
@@ -2107,9 +2114,11 @@ class AppViewModel internal constructor(
     private var embeddedOwner: Any? = null
     private val embeddedIndex = HashMap<String, Int>()
 
+    private val playbackRoute: RemoteState get() = RemoteMachine.baseOf(remote)
+
     /** The vertical feed owns [playback]: the short-feed player, or a Discover channel's embedded feed. */
     private val inShortFeed: Boolean
-        get() = remote is RemoteState.ShortFeed || (embeddedFeedKey != null && remote !is RemoteState.LongPlayer)
+        get() = playbackRoute is RemoteState.ShortFeed || (embeddedFeedKey != null && playbackRoute !is RemoteState.LongPlayer)
 
     /**
      * The Discover channel's embedded feed is the one playing (iOS `.shortVideo` / `.dramaRecommend`): a
@@ -2176,7 +2185,7 @@ class AppViewModel internal constructor(
         val c = client ?: return
         viewModelScope.launch {
             val det = runCatching { c.detail(card) }.getOrNull()
-            if (remote !is RemoteState.LongPlayer || playOrigin != card) return@launch
+            if (playbackRoute !is RemoteState.LongPlayer || playOrigin != card) return@launch
             if (det == null) return@launch play(requestFor(card), live = false)
             val route = det.routes.firstOrNull { it.id == det.resumeRouteId } ?: det.routes.firstOrNull()
             val ep = route?.episodes?.firstOrNull { it.index == det.resumeEpisodeIndex }
@@ -2726,7 +2735,7 @@ class AppViewModel internal constructor(
         parkBackgroundAudio(request.source)
         if (audio.queue?.kind == AudioLaneKind.FEED) audio.stop()
         audioPlayerMinimized = false
-        if (remote !is RemoteState.LongPlayer) intent(UiIntent.PlayLong(live))
+        if (playbackRoute !is RemoteState.LongPlayer) intent(UiIntent.PlayLong(live))
         resolve(if (live) request else request.withDecodableQuality(), startAtSec)
     }
 
@@ -2761,12 +2770,15 @@ class AppViewModel internal constructor(
                 if (pending == null) {
                     // Removing a flight transfers its sole close/open responsibility to this job.
                     val flight = prefetchInFlight.remove(key)
-                    if (flight != null) {
-                        pending = withContext(NonCancellable) { flight.await() }
-                    } else {
-                        // Capture the result before dispatching back to a possibly cancelled UI job.
-                        withContext(Dispatchers.IO) { pending = c.play(request) }
-                    }
+                    if (flight != null) pending = withContext(NonCancellable) { flight.await() }
+                }
+                // 后台不保留晚到的播放会话。原任务等到前台再解析，退出或改选仍能取消它。
+                while (pending == null || playbackSuspended.value) {
+                    ensureActive()
+                    pending?.let { closeCorePlayAsync(it.sessionId) }
+                    pending = null
+                    playbackSuspended.first { !it }
+                    withContext(Dispatchers.IO) { pending = c.play(request) }
                 }
                 ensureActive()
             } catch (e: CancellationException) {
@@ -2778,7 +2790,10 @@ class AppViewModel internal constructor(
                 playback.diagnostics.record("play_resolve $code")
                 showError(e)
                 playback.failSwitch(errorOf(e).message)
-                if (playback.session == null) intent(UiIntent.ClosePlayer)
+                if (playback.session == null) {
+                    if ((remote as? RemoteState.Modal)?.kind == ModalKind.SLEEP_TIMER) intent(UiIntent.CloseModal)
+                    intent(UiIntent.ClosePlayer)
+                }
                 return@launch
             }
             if (inShortFeed) beforeOpen?.invoke()
@@ -2787,7 +2802,7 @@ class AppViewModel internal constructor(
     }
 
     private fun onSessionResolved(s: PlaySession, request: PlayRequest, startAtSec: Int?) {
-        if (remote is RemoteState.LongPlayer || inShortFeed) {
+        if (playbackRoute is RemoteState.LongPlayer || inShortFeed) {
             playback.open(s, request, startAtSec, playOrigin)
             // A short that looped ([onPlaybackEnded]) left its player repeating; each item starts plain.
             playback.player?.repeatMode = Player.REPEAT_MODE_OFF
@@ -2872,7 +2887,7 @@ class AppViewModel internal constructor(
         val ep = s.episodes.firstOrNull { it.index == index } ?: return
         val req = r.copy(episodeIndex = ep.index, episodeId = ep.id)
         val start = if (s.source == Mode.HONGGUO) null else 0
-        val cached = prefetched.remove(prefetchKey(req))
+        val cached = if (playbackSuspended.value) null else prefetched.remove(prefetchKey(req))
         if (cached != null) {
             resolveJob?.cancel()
             onSessionResolved(cached, req, startAtSec = start)
@@ -2945,6 +2960,7 @@ class AppViewModel internal constructor(
     fun dismissSleepExpired() {
         if (!sleepTimer.state.isExpired) return
         sleepTimer.dismissExpired()
+        liveGrid?.setPausedForSleep(false)
         when (remote) {
             is RemoteState.LongPlayer, is RemoteState.ShortFeed -> {
                 val reopen = playback.reopenRequestAfterSuspend()
@@ -2973,6 +2989,7 @@ class AppViewModel internal constructor(
         readerAudio.pause()
         audio.pause()
         playback.pauseForSleep()
+        liveGrid?.setPausedForSleep(true)
         if ((remote as? RemoteState.Modal)?.kind == ModalKind.SLEEP_TIMER) {
             intent(UiIntent.CloseModal)
         }
@@ -3063,8 +3080,7 @@ class AppViewModel internal constructor(
     internal fun openDramaBinge(episodeIndex: Int? = null) {
         val card = playbackQueue?.current ?: return
         playbackQueue = PlaybackQueue(listOf(card), 0, null)
-        // A drama that looped in the embedded feed left REPEAT_MODE_ONE on the reused player; clear it so binge auto-advances.
-        playback.player?.repeatMode = Player.REPEAT_MODE_OFF
+        playback.leaveRepeatOne()
         intent(UiIntent.PlayShort)
         // The feed's next card was warming; the binge's next page is the next episode.
         clearPrefetched()
@@ -4822,21 +4838,28 @@ class AppViewModel internal constructor(
         private set
     private var readerSaveJob: Job? = null
     private var readerNext: ReadChapter? = null
+    private var readerGeneration = 0
+    private var readerPositionConfirmed = false
 
     /** Opens [book] at [itemId], or where it was left when empty. */
     fun openReader(book: MediaCard, itemId: String = "") {
         continueReaderAudioAfterLoad = false
         readerAudio.stop()
-        if (readerToc?.bookId != book.id) readerToc = null
+        if (readerToc?.bookId != book.id || reader?.book?.source != book.source) readerToc = null
         intent(UiIntent.OpenReader)
         loadChapter(book, itemId, atEnd = false)
     }
 
     private fun loadChapter(book: MediaCard, itemId: String, atEnd: Boolean) {
         val c = client ?: return
-        val gen = (reader?.gen ?: 0) + 1
-        val ready = readerNext?.takeIf { itemId.isNotEmpty() && it.itemId == itemId }
+        readerSaveJob?.cancel()
+        val gen = ++readerGeneration
+        val ready = readerNext?.takeIf {
+            reader?.book?.source == book.source && it.bookId == book.id && itemId.isNotEmpty() && it.itemId == itemId
+        }
         readerNext = null
+        // 插件在章号为空时可能返回第一章。直到主动选章或移动阅读位置，再允许覆盖已有进度。
+        readerPositionConfirmed = book.source == Mode.FANQIE || itemId.isNotEmpty()
         if (ready != null) return showChapter(book, ready, atEnd, gen)
         reader = ReaderUi(book, Load.Loading, gen = gen)
         viewModelScope.launch {
@@ -4846,7 +4869,7 @@ class AppViewModel internal constructor(
                 { showChapter(book, it, atEnd, gen) },
                 {
                     continueReaderAudioAfterLoad = false
-                    reader = ReaderUi(book, Load.Failed(errorOf(it)), gen = gen)
+                    reader = ReaderUi(book, Load.Failed(errorOf(it)), gen = gen, requestedItem = itemId, requestedEnd = atEnd)
                 },
             )
         }
@@ -4886,7 +4909,7 @@ class AppViewModel internal constructor(
         val r = reader ?: return
         when (r.chapter) {
             is Load.Ready -> _readerPages.tryEmit(delta)
-            is Load.Failed -> loadChapter(r.book, "", atEnd = false)
+            is Load.Failed -> loadChapter(r.book, r.requestedItem, atEnd = r.requestedEnd)
             Load.Loading -> Unit
         }
     }
@@ -4914,7 +4937,7 @@ class AppViewModel internal constructor(
         intent(UiIntent.OpenReaderToc)
         val existing = readerToc
         if (existing != null && existing.bookId == book.id && existing.load is Load.Ready) return
-        val cachedEpisodes = detail?.takeIf { it.card.id == book.id }
+        val cachedEpisodes = detail?.takeIf { it.card.source == book.source && it.card.id == book.id }
             ?.load?.valueOrNull
             ?.routes?.firstOrNull()?.episodes
         if (!cachedEpisodes.isNullOrEmpty()) {
@@ -4935,7 +4958,7 @@ class AppViewModel internal constructor(
         readerToc = (prev ?: ReaderTocUi(bookId = book.id)).copy(load = Load.Loading)
         viewModelScope.launch {
             val r = runCatching { c.detail(book) }
-            if (reader?.book?.id != book.id) return@launch
+            if (reader?.book?.id != book.id || reader?.book?.source != book.source) return@launch
             val cur = readerToc?.takeIf { it.bookId == book.id } ?: ReaderTocUi(bookId = book.id)
             readerToc = r.fold(
                 { det -> cur.copy(load = Load.Ready(det.routes.firstOrNull()?.episodes.orEmpty())) },
@@ -4978,8 +5001,10 @@ class AppViewModel internal constructor(
 
     /** The reader settled on [paragraph] + [charOffset]; saved once it rests 1.5 s. */
     fun onReaderAt(paragraph: Int, charOffset: Int = 0) {
+        if (reader?.chapter?.valueOrNull == null) return
         val next = ReaderAnchor(paragraph.coerceAtLeast(0), charOffset.coerceAtLeast(0))
         if (next == readerAnchor) return
+        readerPositionConfirmed = true
         readerAnchor = next
         readerSaveJob?.cancel()
         readerSaveJob = viewModelScope.launch {
@@ -4990,12 +5015,16 @@ class AppViewModel internal constructor(
 
     private fun saveReading(): Job? {
         readerSaveJob?.cancel()
-        val ch = reader?.chapter?.valueOrNull ?: return null
+        val current = reader ?: return null
+        val ch = current.chapter.valueOrNull ?: return null
+        if (!readerPositionConfirmed || ch.locked || ch.paragraphs.isEmpty() || ch.itemId.isEmpty() ||
+            ch.bookId != current.book.id) return null
+        val source = current.book.source
         val anchor = readerAnchor
         saveReaderAnchor(readerPrefs, ch.bookId, ch.itemId, anchor)
         val c = client ?: return null
         val p = ReadProgress(ch.bookId, ch.itemId, anchor.paragraphIndex)
-        return viewModelScope.launch { runCatching { c.saveReadProgress(p, reader?.book?.source ?: dev.margbug.mydouyin.tv.core.Mode.FANQIE) } }
+        return viewModelScope.launch { runCatching { c.saveReadProgress(p, source) } }
     }
 
     fun setReaderFont(delta: Int) {
@@ -5135,10 +5164,10 @@ class AppViewModel internal constructor(
         readerNext = null
         viewModelScope.launch {
             saved?.join()
-            invalidateMode(Mode.FANQIE)
+            if (book != null) invalidateMode(book.source)
             refreshHistory()
             val d = detail
-            if (book != null && d != null && d.card.id == book.id) fetchDetail(d.card)
+            if (book != null && d != null && d.card.source == book.source && d.card.id == book.id) fetchDetail(d.card)
         }
     }
 
@@ -5267,6 +5296,10 @@ class AppViewModel internal constructor(
     fun onStart() {
         started = true
         scheduleDailySleep()
+        // 等待中的切集或首次解析优先，避免用上一个会话覆盖目标或重复开播。
+        val resolving = playback.player == null && resolveJob?.isActive == true
+        playbackSuspended.value = false
+        if (resolving) return
         val reopen = playback.reopenRequestAfterSuspend()
         if (reopen != null) {
             if (!sleepTimer.state.isExpired) resolve(reopen.first, reopen.second)
@@ -5277,6 +5310,8 @@ class AppViewModel internal constructor(
     fun onStop() {
         started = false
         playback.suspend()
+        // 已由播放器保留的后台音频仍可切集。
+        playbackSuspended.value = playback.player == null
     }
 
     /** 上一个 / 下一个 in the background-playback notification act as the media keys would in the player. */

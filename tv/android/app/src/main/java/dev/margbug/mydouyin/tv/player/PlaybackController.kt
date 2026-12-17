@@ -606,6 +606,8 @@ class PlaybackController(
     internal fun reopenRequestAfterSuspend(): Pair<PlayRequest, Int?>? {
         val s = session ?: return null
         val r = request ?: return null
+        // 下载项没有需要重建的内核会话，交给 resume 复用本地地址、毫秒进度和暂停状态。
+        if (s.sessionId.isBlank()) return null
         if (player != null || activeCoreSessionId != null) return null
         val startAtSec = if (s.isLive) null else (resumeAtMs / 1000).toInt()
         return r to startAtSec
@@ -1047,7 +1049,15 @@ class PlaybackController(
         }
     }
 
-    private fun fireEnded() {
+    /** 推荐页循环后沿用同一播放器追剧，下一次播完需要重新通知选集逻辑。 */
+    internal fun leaveRepeatOne() {
+        val p = player ?: return
+        if (p.repeatMode != Player.REPEAT_MODE_ONE) return
+        endedFired = false
+        p.repeatMode = Player.REPEAT_MODE_OFF
+    }
+
+    internal fun fireEnded() {
         if (endedFired) return
         endedFired = true
         markEpisodeWatched()

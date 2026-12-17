@@ -151,6 +151,26 @@ class HongguoRecommendFeed896Test {
         assertEquals(0, vm.playbackQueue?.index)
     }
 
+    @Test fun endAfterLeavingTheLoopAdvancesTheSameDrama() {
+        val vm = recommendFeed()
+        val sessionId = vm.playback.session?.sessionId
+        // 走播放器的结束去重逻辑，直接调用上层回调无法验证同一会话的第二次结束。
+        compose.runOnIdle { vm.playback.fireEnded() }
+        assertEquals(Player.REPEAT_MODE_ONE, vm.playback.player?.repeatMode)
+        compose.onNodeWithText("选集 · 全3集").performClick()
+        core.await { vm.remote is RemoteState.ShortFeed }
+        assertEquals(sessionId, vm.playback.session?.sessionId)
+        assertEquals(Player.REPEAT_MODE_OFF, vm.playback.player?.repeatMode)
+
+        compose.runOnIdle { vm.playback.fireEnded() }
+        core.await { episode(vm) == 1 }
+        assertEquals("h0", vm.playback.session?.id)
+        assertEquals(1, core.requests.count { (request, body) ->
+            request.requestUrl!!.encodedPath == "/api/v1/play" && request.method == "POST" &&
+                CoreJson.decodeFromString(PlayRequest.serializer(), body).let { it.id == "h0" && it.episodeIndex == 1 }
+        })
+    }
+
     @Test fun dramaBarOpensTheDramaAloneWhereSwipesStepEpisodesAndBackReturnsToTheFeed() {
         val vm = recommendFeed()
         compose.runOnIdle { vm.stepShortFeed(1) }

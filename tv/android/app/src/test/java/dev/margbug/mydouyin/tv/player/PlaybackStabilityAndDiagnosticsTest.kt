@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.pressKey
+import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -28,12 +29,14 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.Size
 import androidx.media3.exoplayer.ExoPlaybackException
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
 import dev.margbug.mydouyin.tv.core.DiagnosticsSnapshot
+import dev.margbug.mydouyin.tv.core.DownloadItem
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
@@ -41,7 +44,10 @@ import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QualityOption
 import dev.margbug.mydouyin.tv.remote.KeyInput
+import dev.margbug.mydouyin.tv.remote.ModalKind
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.remote.RemoteState
+import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.CoreUi
@@ -156,6 +162,120 @@ class PlaybackStabilityAndDiagnosticsTest {
         releaseB.countDown()
         if (::vm.isInitialized) vm.playback.close()
         server.shutdown()
+    }
+
+    @Test fun pausedDownloadResumesLocallyAtTheExactPosition() {
+        val url = server.url("/downloads/local.mp4").toString()
+        vm.onStart()
+        vm.openDownload(DownloadItem("local", Mode.BILI, id = "BV1", fileUrl = url, status = "completed"))
+        val original = checkNotNull(vm.playback.player)
+        original.seekTo(31_234L)
+        vm.playback.playWhenReady(false)
+        vm.onStop()
+        assertNull(vm.playback.player)
+        assertNull(vm.playback.reopenRequestAfterSuspend())
+
+        vm.onStart()
+        val restored = checkNotNull(vm.playback.player)
+        assertNotSame(original, restored)
+        assertEquals(url, restored.currentMediaItem?.localConfiguration?.uri.toString())
+        assertEquals(31_234L, restored.currentPosition)
+        assertFalse(restored.playWhenReady)
+        assertTrue(plays.isEmpty())
+    }
+
+    private fun startBlockedPlay() {
+        vm.play(PlayRequest(Mode.DOUYIN, "B"), live = false)
+        waitFor { "B" in plays }
+    }
+
+    @Test fun latePlayClosesInBackgroundAndResolvesOnceOnReturn() {
+        vm.onStart()
+        startBlockedPlay()
+        vm.onStop()
+        releaseB.countDown()
+        waitFor { "sid-B" in closed }
+        assertNull(vm.playback.player)
+        assertNull(vm.playback.session)
+        assertEquals(listOf("B"), plays.toList())
+
+        vm.onStart()
+        waitFor { vm.playback.session?.id == "B" }
+        assertEquals(listOf("B", "B"), plays.toList())
+        assertEquals(listOf("sid-B"), closed.toList())
+    }
+
+    @Test fun quickReturnKeepsPendingSwitchInsteadOfReopeningPreviousVideo() {
+        vm.onStart()
+        vm.play(PlayRequest(Mode.DOUYIN, "A"), live = false)
+        waitFor { vm.playback.session?.id == "A" }
+        startBlockedPlay()
+        vm.onStop()
+        vm.onStart()
+        releaseB.countDown()
+        waitFor { vm.playback.session?.id == "B" }
+        assertEquals(listOf("A", "B"), plays.toList())
+    }
+
+    @Test fun leavingWhileWaitingForForegroundCancelsReopen() {
+        vm.onStart()
+        startBlockedPlay()
+        vm.onStop()
+        releaseB.countDown()
+        waitFor { "sid-B" in closed }
+        vm.onKey(KeyInput(RemoteKey.BACK))
+        vm.onStart()
+        ShadowLooper.idleMainLooper()
+        assertNull(vm.playback.player)
+        assertEquals(RemoteState.BrowseContent, vm.remote)
+        assertEquals(listOf("B"), plays.toList())
+    }
+
+    @Test fun sleepTimerModalKeepsTheResolvingTvPlayer() {
+        vm.onStart()
+        startBlockedPlay()
+        vm.onKey(KeyInput(RemoteKey.MENU))
+        vm.openSleepTimerModal()
+        releaseB.countDown()
+        waitFor { vm.playback.session?.id == "B" }
+        assertEquals(ModalKind.SLEEP_TIMER, (vm.remote as? RemoteState.Modal)?.kind)
+        vm.onKey(KeyInput(RemoteKey.BACK))
+        assertTrue(vm.remote is RemoteState.LongPlayer)
+        assertEquals("sid-B", vm.playback.session?.sessionId)
+        assertTrue(closed.isEmpty())
+        assertEquals(listOf("B"), plays.toList())
+    }
+
+    @Test fun sleepPausesFocusedAndLateLiveTilesUntilContinue() {
+        vm.intent(UiIntent.PlayLong(live = true))
+        val pool = MultiLivePlayerPool(
+            scope = vm.viewModelScope,
+            core = { vm.client },
+            requestFor = { PlayRequest(Mode.LIVE, it.id) },
+            playerFor = { _, _ -> ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build() },
+            mainPlayer = { vm.playback.player },
+        )
+        vm.liveGrid = pool
+        try {
+            pool.setMode(LiveGridMode.ONE_PLUS_TWO, listOf("A", "B").map { MediaCard(Mode.LIVE, it, isLive = true) })
+            waitFor { pool.tiles.first().player != null && "B" in plays }
+            pool.focus(1)
+            val focused = checkNotNull(pool.tiles.first().player)
+            assertTrue(focused.playWhenReady)
+
+            vm.sleepTimer.expire()
+            assertFalse(focused.playWhenReady)
+            releaseB.countDown()
+            waitFor { pool.tiles.last().player != null }
+            assertTrue(pool.tiles.all { it.player?.playWhenReady == false })
+            vm.dismissSleepExpired()
+            assertTrue(pool.tiles.all { it.player?.playWhenReady == true })
+            assertEquals(1, pool.activeIndex)
+            assertEquals(listOf(1f, 0f), pool.tiles.map { it.player?.volume })
+        } finally {
+            vm.liveGrid = null
+            pool.release()
+        }
     }
 
     @Test fun downDuringPrefetchUsesOnePlayAndKeepsTheSessionOpen() {

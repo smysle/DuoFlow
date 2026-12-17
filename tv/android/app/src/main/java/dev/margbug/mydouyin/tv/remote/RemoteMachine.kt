@@ -394,7 +394,7 @@ object RemoteMachine {
             Transition(RemoteState.ModePicker(RemoteState.BrowseContent))
     }
 
-    private fun baseOf(state: RemoteState): RemoteState =
+    internal fun baseOf(state: RemoteState): RemoteState =
         if (state is RemoteState.Modal) baseOf(state.returnTo) else state
 
     private fun commitSeek(state: RemoteState.LongPlayer, phase: LongPhase.SeekPreview) =

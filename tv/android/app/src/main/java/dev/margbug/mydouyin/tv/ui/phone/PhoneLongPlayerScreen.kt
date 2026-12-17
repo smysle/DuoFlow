@@ -363,7 +363,14 @@ fun PhoneLongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
             mainPlayer = { pb.player },
         )
     }
-    DisposableEffect(pool) { onDispose { pool.release() } }
+    DisposableEffect(vm, pool) {
+        vm.liveGrid = pool
+        pool.setPausedForSleep(vm.sleepTimer.state.isExpired)
+        onDispose {
+            if (vm.liveGrid === pool) vm.liveGrid = null
+            pool.release()
+        }
+    }
     LaunchedEffect(state.live) { if (!state.live) pool.release() }
     LaunchedEffect(pb.player, pool.activeIndex) { pool.applyVolumes() }
     val grid = pool.mode != LiveGridMode.SINGLE

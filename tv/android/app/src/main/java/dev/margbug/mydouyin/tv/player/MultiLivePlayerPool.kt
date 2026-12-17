@@ -68,6 +68,7 @@ class MultiLivePlayerPool(
     /** 0 = the main room, 1.. = [tiles]: the one whose sound plays. */
     var activeIndex by mutableIntStateOf(0)
         private set
+    private var pausedForSleep = false
 
     val capacity: Int get() = mode.rooms - 1
     val canAdd: Boolean get() = mode != LiveGridMode.SINGLE && tiles.size < capacity
@@ -104,6 +105,13 @@ class MultiLivePlayerPool(
     fun applyVolumes() {
         mainPlayer()?.volume = if (activeIndex == 0) 1f else 0f
         tiles.forEachIndexed { i, t -> t.player?.volume = if (activeIndex == i + 1) 1f else 0f }
+    }
+
+    /** 定时暂停覆盖所有副画面，继续观看时保留原布局和主声道。 */
+    internal fun setPausedForSleep(paused: Boolean) {
+        if (pausedForSleep == paused) return
+        pausedForSleep = paused
+        tiles.forEach { it.player?.playWhenReady = !paused }
     }
 
     fun retry(tile: LiveTile) {
@@ -143,6 +151,8 @@ class MultiLivePlayerPool(
             tile.player?.release()
             tile.session = session
             tile.player = playerFor(c, session).also { p ->
+                // 解析或重连可能在定时到期后才完成。
+                p.playWhenReady = !pausedForSleep
                 p.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) = onTileError(tile)
                 })
@@ -198,7 +208,6 @@ class MultiLivePlayerPool(
                     volume = 0f
                     videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                     setMediaSource(buildMediaSource(core, session))
-                    playWhenReady = true
                     prepare()
                 }
         }

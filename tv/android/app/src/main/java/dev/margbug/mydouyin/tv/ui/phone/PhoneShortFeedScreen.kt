@@ -1068,19 +1068,22 @@ private fun rememberWarmPool(vm: AppViewModel, cards: List<MediaCard>?, index: I
         )
     }
     DisposableEffect(pool) { onDispose { pool.releaseAll() } }
-    val pages = remember(cards) {
-        cards?.map {
-            FeedPoolEntry(
-                PlayRequest(it.source, it.id, episodeIndex = it.episodeIndex, extra = it.extra),
-                isLive = it.isLive,
-                coverUrl = coverOf(it),
-                avatarUrl = avatarFor(vm, null, it),
-            )
+    LaunchedEffect(pool, cards, index, stepsEpisodes, coverOf) {
+        if (cards == null || index == null || stepsEpisodes) return@LaunchedEffect
+        // 预热池只访问相邻几页，按原下标取值，翻页时无需重新转换整个播放队列。
+        val pages = object : AbstractList<FeedPoolEntry>() {
+            override val size = cards.size
+            override fun get(index: Int): FeedPoolEntry {
+                val card = cards[index]
+                return FeedPoolEntry(
+                    PlayRequest(card.source, card.id, episodeIndex = card.episodeIndex, extra = card.extra),
+                    isLive = card.isLive,
+                    coverUrl = coverOf(card),
+                    avatarUrl = avatarFor(vm, null, card),
+                )
+            }
         }
-    }
-    // A drama steps through its episodes, not the queue: the controller's own seamless switch covers it.
-    LaunchedEffect(pool, pages, index, stepsEpisodes) {
-        if (pages != null && index != null && !stepsEpisodes) pool.activate(index, pages)
+        pool.activate(index, pages)
     }
     return pool
 }
