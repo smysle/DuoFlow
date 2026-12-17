@@ -21,6 +21,7 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
         let id: UUID
         let task: Task<UIImage?, Never>
         var waiterIDs: Set<UUID> = []
+        var shouldCache = true
 
         init(id: UUID, task: Task<UIImage?, Never>) {
             self.id = id
@@ -58,13 +59,7 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let effectiveMaxPixels: Int = {
-            guard let maxPixelSize, maxPixelSize.isFinite, maxPixelSize > 0 else {
-                return Self.maxThumbnailPixelSize
-            }
-            return max(1, Int(maxPixelSize.rounded()))
-        }()
-
+        let effectiveMaxPixels = Self.pixelLimit(maxPixelSize)
         let cacheKey = effectiveMaxPixels == Self.maxThumbnailPixelSize
             ? "\(source.id)|\(trimmed)"
             : "\(source.id)|\(effectiveMaxPixels)|\(trimmed)"
@@ -93,9 +88,9 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
                     bearerToken: isCoreHost ? bearerToken : nil,
                     maxPixelSize: effectiveMaxPixels
                 )
-                if let self, self.inFlight[cacheKey]?.id == entryID {
+                if let self, let pending = self.inFlight[cacheKey], pending.id == entryID {
                     self.inFlight.removeValue(forKey: cacheKey)
-                    if let decoded, !Task.isCancelled {
+                    if let decoded, pending.shouldCache, !Task.isCancelled {
                         self.cache.setObject(
                             decoded,
                             forKey: cacheKey as NSString,
@@ -128,6 +123,8 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
 
     public func trimMemory() {
         cache.removeAllObjects()
+        // 告警前的请求仍可交付给可见视图，完成时不再回填缓存。
+        for entry in inFlight.values { entry.shouldCache = false }
     }
 
     private func releaseWaiter(id waiterID: UUID, forKey cacheKey: String, entryID: UUID) {
@@ -190,7 +187,12 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
         }
     }
 
-    private nonisolated static func downsampleImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+    nonisolated static func pixelLimit(_ requested: CGFloat?) -> Int {
+        guard let requested, requested.isFinite, requested > 0 else { return maxThumbnailPixelSize }
+        return max(1, Int(min(requested, CGFloat(maxLightboxPixelSize)).rounded()))
+    }
+
+    nonisolated static func downsampleImage(from data: Data, maxPixelSize: Int) -> UIImage? {
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
         ]
@@ -199,49 +201,17 @@ public final class CoverImageLoader: CoverImageLoaderProtocol {
             return nil
         }
 
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let maxDimension = max(pixelWidth, pixelHeight)
-
-        if maxDimension > maxPixelSize {
-            let thumbnailOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
-                return UIImage(cgImage: cgImage)
-            }
-        }
-
-        let decodeOptions: [CFString: Any] = [
+        // 交给 ImageIO 同时处理方向和缩放。缩略失败时避免再全尺寸解码原图。
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
         ]
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        let orientation = uiImageOrientation(
-            fromEXIF: (properties?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
-        )
-        return UIImage(cgImage: cgImage, scale: 1.0, orientation: orientation)
-    }
-
-    private nonisolated static func uiImageOrientation(fromEXIF rawValue: UInt32?) -> UIImage.Orientation {
-        guard let rawValue, let exif = CGImagePropertyOrientation(rawValue: rawValue) else {
-            return .up
-        }
-        switch exif {
-        case .up: return .up
-        case .upMirrored: return .upMirrored
-        case .down: return .down
-        case .downMirrored: return .downMirrored
-        case .leftMirrored: return .leftMirrored
-        case .right: return .right
-        case .rightMirrored: return .rightMirrored
-        case .left: return .left
-        }
+        return UIImage(cgImage: image)
     }
 
     private nonisolated static func estimatedMemoryCost(of image: UIImage) -> Int {

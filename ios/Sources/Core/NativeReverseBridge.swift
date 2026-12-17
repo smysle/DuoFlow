@@ -54,7 +54,8 @@ public final class NativeReverseBridge: NSObject {
     private var activeBridgeSessionID: UUID?
     private var activeBridgeSocket: ActiveWebSocketBox?
     private var bridgeTask: Task<Void, Never>?
-    private var frameTasks: [UUID: Task<Void, Never>] = [:]
+    private static let maxPendingFrames = 16
+    private var frameTasks: [UUID: (task: Task<Void, Never>, bytes: Int)] = [:]
 
     /// Persistent direct pool (`WKWebsiteDataStore.default()`) for domestic platforms and unproxied loads.
     private let directSlot = WebViewSlot()
@@ -253,8 +254,17 @@ public final class NativeReverseBridge: NSObject {
         cancelAllFrameTasks()
     }
 
-    private func enqueueBridgeFrame(_ frameData: Data, on wsTask: URLSessionWebSocketTask, sessionID: UUID) {
+    private func enqueueBridgeFrame(_ frameData: Data, on wsTask: URLSessionWebSocketTask, sessionID: UUID) async {
         guard isRunning, activeBridgeSessionID == sessionID else { return }
+        // WebView 串行执行。按数量和总字节限制等待队列，超限时直接回复，避免拖到超时。
+        let pendingBytes = frameTasks.values.reduce(0) { $0 + $1.bytes }
+        guard frameTasks.count < Self.maxPendingFrames,
+              frameData.count <= CoreClient.bridgeMaxMessageBytes - pendingBytes else {
+            let envelope = try? JSONDecoder().decode(BridgeEnvelope.self, from: frameData)
+            let reply = BridgeReply(id: envelope?.id ?? "", result: nil, error: "网页处理繁忙，请稍后重试")
+            try? await wsTask.send(.string(encodeReply(reply)))
+            return
+        }
         let taskID = UUID()
         let frameTask = Task { [weak self, weak wsTask] in
             defer {
@@ -265,14 +275,14 @@ public final class NativeReverseBridge: NSObject {
             guard !Task.isCancelled, self.isRunning, self.activeBridgeSessionID == sessionID else { return }
             try? await wsTask.send(.string(replyJSON))
         }
-        frameTasks[taskID] = frameTask
+        frameTasks[taskID] = (frameTask, frameData.count)
     }
 
     private func cancelAllFrameTasks() {
         let tasks = frameTasks
         frameTasks.removeAll()
-        for task in tasks.values {
-            task.cancel()
+        for entry in tasks.values {
+            entry.task.cancel()
         }
     }
 

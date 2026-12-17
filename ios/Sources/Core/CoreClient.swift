@@ -20,7 +20,7 @@ public enum CoreClientError: LocalizedError, Equatable, Sendable {
 /// Typed HTTP & WebSocket client for the in-process Go core's loopback API (`/api/v1/*`).
 /// Always bypasses system/VPN proxies for loopback traffic and signs core requests with `Bearer <token>`.
 public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
-    private static let bridgeMaxMessageBytes = 16 * 1024 * 1024
+    static let bridgeMaxMessageBytes = 16 * 1024 * 1024
     public static let defaultRequestTimeoutInterval: TimeInterval = 45
     public static let defaultResourceTimeoutInterval: TimeInterval = 120
     public static let tvboxFeedTimeoutInterval: TimeInterval = 95
@@ -428,7 +428,8 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     }
 
     public func openDanmakuStream(wsEndpoint: String) -> AsyncStream<DanmakuItem> {
-        AsyncStream { continuation in
+        // 直播只展示最近的弹幕，主线程忙时淘汰过期消息。
+        AsyncStream(bufferingPolicy: .bufferingNewest(200)) { continuation in
             let trimmedEndpoint = wsEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialEndpoint = self.endpoint
             guard !trimmedEndpoint.isEmpty,
@@ -452,7 +453,7 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
                     },
                     onMessage: { payload, _ in
                         for item in Self.parseDanmakuFrame(payload) {
-                            continuation.yield(item)
+                            if case .terminated = continuation.yield(item) { return }
                         }
                     }
                 )

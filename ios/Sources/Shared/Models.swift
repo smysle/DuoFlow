@@ -2615,6 +2615,14 @@ public struct CompanionHandoffPayload: Codable, Equatable, Sendable {
         self.episode = episode
     }
 
+    func readerItemId(in detail: Detail) -> String? {
+        // 接力章号从 0 开始，空 ID 在阅读器中表示继续本地进度。
+        guard episode >= 0,
+              let chapter = detail.routes.first?.episodes.first(where: { $0.index == episode }),
+              !chapter.id.isEmpty else { return nil }
+        return chapter.id
+    }
+
     enum CodingKeys: String, CodingKey { case card, positionSec, episode }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

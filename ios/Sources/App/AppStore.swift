@@ -1749,21 +1749,21 @@ public final class AppStore: ObservableObject {
                 triggerHongguoCloudSync(force: false)
             }
         case .companionHandoff(let handoff):
-            if activeDynamicPost != nil {
-                activeDynamicPost = nil
-            }
             if handoff.card.source.isReaderMode {
-                var targetItemId = ""
-                if handoff.episode > 0, let client {
-                    if let detail = try? await client.detail(card: handoff.card),
-                       let episodes = detail.routes.first?.episodes,
-                       handoff.episode < episodes.count
-                    {
-                        targetItemId = episodes[handoff.episode].id
-                    }
+                let transition = destinationTransitionID
+                let postToken = activeDynamicPostToken
+                let detail = try? await client?.detail(card: handoff.card)
+                guard !Task.isCancelled, transition == destinationTransitionID,
+                      postToken == activeDynamicPostToken else { return }
+                guard let detail, let itemId = handoff.readerItemId(in: detail) else {
+                    showToast("未找到接力章节，请重试")
+                    return
                 }
-                openReader(book: handoff.card, itemId: targetItemId)
+                activeDynamicPost = nil
+                openReader(book: handoff.card, itemId: itemId)
+                showToast("已接力阅读：\(handoff.card.title)")
             } else {
+                activeDynamicPost = nil
                 // Go core emits 0-based episode index in `companion.handoff`.
                 let req = PlayRequest(
                     source: handoff.card.source,
@@ -1775,8 +1775,8 @@ public final class AppStore: ObservableObject {
                     ? nil
                     : (handoff.positionSec > 0 ? Double(handoff.positionSec) : nil)
                 playFromDetail(card: handoff.card, request: req, startAtSec: startSec)
+                showToast("已接力播放：\(handoff.card.title)")
             }
-            showToast("已接力播放：\(handoff.card.title)")
         case .remoteProxyUpdated:
             if let s = try? await client?.settings() {
                 settings = s
