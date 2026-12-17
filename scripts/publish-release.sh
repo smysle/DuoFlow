@@ -76,6 +76,13 @@ if [[ $r2_only -eq 1 && $github_only -eq 1 ]]; then
 fi
 [[ $r2_jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer: $r2_jobs"
 
+# 上游脚本保留了原项目的部署参数，DuoFlow 实际上传前需要明确目标。
+if [[ -f "$repo/ios/Sources/App/DuoFlowApp.swift" && $dry_run -eq 0 ]]; then
+  [[ $r2_only -eq 1 || -n ${GH_REPO:-} ]] || die "请通过 GH_REPO 明确指定 GitHub 仓库"
+  [[ $github_only -eq 1 || ( -n ${R2_BUCKET:-} && -n ${R2_PREFIX:-} && -n ${R2_PUBLIC_URL:-} ) ]] ||
+    die "请明确指定 R2_BUCKET、R2_PREFIX、R2_PUBLIC_URL，或使用 --github-only"
+fi
+
 if [[ -z $release_dir ]]; then
   release_dir=$(ls -dt "$build_root"/release-* 2>/dev/null | head -n 1 || true)
 fi

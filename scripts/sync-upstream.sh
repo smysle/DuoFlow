@@ -5,13 +5,14 @@
 # Usage:
 #   scripts/sync-upstream.sh          # fetch upstream & show new commits since .upstream-sync
 #   scripts/sync-upstream.sh --apply  # 3-way apply upstream code changes (skips README/NOTICE/ios/cmd/ioscore)
-#   scripts/sync-upstream.sh --bump   # record upstream/main HEAD into .upstream-sync after verifying tests
+#   scripts/sync-upstream.sh --bump   # 验证后仅记录本次 --apply 使用的上游提交
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/margbug01/MyDouyin.git}"
 UPSTREAM_REMOTE="${UPSTREAM_REMOTE:-upstream}"
 BASE_FILE="$ROOT/.upstream-sync"
+PENDING="$ROOT/build.noindex/upstream-sync.pending"
 MODE="preview"
 
 while [[ $# -gt 0 ]]; do
@@ -25,6 +26,31 @@ done
 
 cd "$ROOT"
 
+if [[ ! -f "$BASE_FILE" ]]; then
+	echo "ERROR: missing $BASE_FILE" >&2
+	exit 1
+fi
+BASE_SHA="$(tr -d '[:space:]' < "$BASE_FILE")"
+BASE_FULL="$(git rev-parse --verify "${BASE_SHA}^{commit}")"
+BRANCH="$(git symbolic-ref -q HEAD || git rev-parse HEAD)"
+
+if [[ "$MODE" == "bump" ]]; then
+	if [[ ! -s "$PENDING" ]] || ! read -r previous target branch < "$PENDING" ||
+	   [[ "$previous" != "$BASE_FULL" || "$branch" != "$BRANCH" || ! "$target" =~ ^[a-f0-9]{40}$ ]] ||
+	   ! git merge-base --is-ancestor "$BASE_FULL" "$target"; then
+		echo "当前分支和基线没有对应的同步记录，请先运行 --apply。" >&2
+		exit 1
+	fi
+	if [[ -n "$(git ls-files -u)" ]]; then
+		echo "请先解决并暂存所有冲突，再更新基线。" >&2
+		exit 1
+	fi
+	HEAD_SHA="$(git rev-parse --short "$target")"
+	echo "$HEAD_SHA" > "$BASE_FILE"
+	echo "==> Updated .upstream-sync: $BASE_SHA -> $HEAD_SHA"
+	exit 0
+fi
+
 if ! git remote get-url "$UPSTREAM_REMOTE" >/dev/null 2>&1; then
 	echo "==> Adding upstream remote ($UPSTREAM_REMOTE -> $UPSTREAM_URL)"
 	git remote add "$UPSTREAM_REMOTE" "$UPSTREAM_URL"
@@ -34,21 +60,10 @@ fi
 echo "==> Fetching $UPSTREAM_REMOTE/main..."
 git fetch "$UPSTREAM_REMOTE" main
 
-if [[ ! -f "$BASE_FILE" ]]; then
-	echo "ERROR: missing $BASE_FILE" >&2
-	exit 1
-fi
-BASE_SHA="$(tr -d '[:space:]' < "$BASE_FILE")"
-HEAD_SHA="$(git rev-parse --short "$UPSTREAM_REMOTE/main")"
-
-if [[ "$MODE" == "bump" ]]; then
-	echo "$HEAD_SHA" > "$BASE_FILE"
-	echo "==> Updated .upstream-sync: $BASE_SHA -> $HEAD_SHA"
-	exit 0
-fi
-
+HEAD_FULL="$(git rev-parse --verify "${UPSTREAM_REMOTE}/main^{commit}")"
+HEAD_SHA="$(git rev-parse --short "$HEAD_FULL")"
 echo "==> Upstream commits since $BASE_SHA ($UPSTREAM_REMOTE/main = $HEAD_SHA):"
-git log --oneline "${BASE_SHA}..${UPSTREAM_REMOTE}/main" || true
+git log --oneline "${BASE_FULL}..${HEAD_FULL}"
 
 if [[ "$MODE" == "preview" ]]; then
 	echo ""
@@ -58,18 +73,28 @@ fi
 
 # Upstream code pathspecs: keep Go module & desktop/TV paths aligned with upstream
 # while never clobbering DuoFlow docs, iOS app, or iOS scripts.
-BASE_FULL="$(git rev-parse "${BASE_SHA}^{commit}" 2>/dev/null || true)"
-HEAD_FULL="$(git rev-parse "${UPSTREAM_REMOTE}/main")"
-if [[ "$BASE_SHA" == "$HEAD_SHA" || ( -n "$BASE_FULL" && "$BASE_FULL" == "$HEAD_FULL" ) ]]; then
+if [[ "$BASE_FULL" == "$HEAD_FULL" ]]; then
 	echo "==> Already up to date with $UPSTREAM_REMOTE/main ($HEAD_SHA)."
 	exit 0
 fi
+
+if ! git merge-base --is-ancestor "$BASE_FULL" "$HEAD_FULL" || [[ -n "$(git ls-files -u)" ]]; then
+	echo "上游基线发生分叉或工作区尚有冲突，无法应用更新。" >&2
+	exit 1
+fi
+
+# 上游可能在验证期间前进，只允许确认这一次生成补丁的目标。
+mkdir -p "$(dirname "$PENDING")"
+: > "$PENDING"
+record_applied_commit() {
+	printf '%s %s %s\n' "$BASE_FULL" "$HEAD_FULL" "$BRANCH" > "$PENDING"
+}
 
 PATCH_FILE="$(mktemp "${TMPDIR:-/tmp}/duoflow-upstream.XXXXXX")"
 trap 'rm -f "$PATCH_FILE"' EXIT
 
 echo "==> Applying upstream code diff ($BASE_SHA..$UPSTREAM_REMOTE/main) with 3-way merge..."
-git diff --binary "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
+git diff --binary "${BASE_FULL}..${HEAD_FULL}" -- \
 	':(exclude)README.md' \
 	':(exclude)README.en.md' \
 	':(exclude)NOTICE' \
@@ -83,6 +108,7 @@ git diff --binary "${BASE_SHA}..${UPSTREAM_REMOTE}/main" -- \
 	> "$PATCH_FILE"
 
 if [[ ! -s "$PATCH_FILE" ]]; then
+	record_applied_commit
 	echo "==> No applicable upstream code changes in $BASE_SHA..$HEAD_SHA."
 	echo "    Run './scripts/sync-upstream.sh --bump' to advance .upstream-sync."
 	exit 0
@@ -91,6 +117,11 @@ fi
 rc=0
 git apply --3way --index "$PATCH_FILE" || rc=$?
 
+if [[ "$rc" -ne 0 && -z "$(git ls-files -u)" ]]; then
+	echo "应用补丁失败，未记录同步目标。" >&2
+	exit "$rc"
+fi
+record_applied_commit
 if [[ "$rc" -ne 0 ]]; then
 	echo "==> Upstream diff applied with conflicts (exit $rc). Next steps:"
 else

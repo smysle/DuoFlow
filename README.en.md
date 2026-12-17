@@ -72,7 +72,7 @@ go test -race -short ./internal/core ./internal/media ./internal/netproxy ./inte
 ```
 
 ### iOS / iPhone Duo Build, Tests & Unsigned IPA
-Requires macOS, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), and Go 1.24+:
+Requires macOS, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), and Go 1.27.3+:
 
 ```bash
 # Build DuoFlowCore.xcframework, generate DuoFlow.xcodeproj, run 39 XCTests on iPhone Duo simulator, and package unsigned IPA

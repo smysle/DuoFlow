@@ -284,7 +284,7 @@ jobs:
           fi
 
       - name: Run short unit tests across workspace
-        run: go test -short . ./cmd/hevcdiag ./cmd/hgdiag ./cmd/spike ./internal/...
+        run: go test -short . ./cmd/ioscore ./cmd/drama-preview ./cmd/hevcdiag ./cmd/hgdiag ./cmd/spike ./internal/...
 
       - name: Verify release scripts
         run: ./scripts/test-build-release.sh
@@ -337,7 +337,7 @@ jobs:
             exit 0
           fi
           if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- \
-            'tv/android/' 'internal/core/' 'mygo.json' '.github/workflows/pr-check.yml' | grep -q .; then
+            'tv/android/' 'cmd/tvcore/' 'internal/core/' 'mobile-version.txt' 'mygo.json' '.github/workflows/pr-check.yml' | grep -q .; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

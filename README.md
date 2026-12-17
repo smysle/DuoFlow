@@ -119,7 +119,7 @@ go test -race -short ./internal/core ./internal/media ./internal/netproxy ./inte
 ```
 
 ### 2. iOS / iPhone Duo 构建、测试与打 IPA
-需要 macOS + Xcode + [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）+ Go 1.24+：
+需要 macOS + Xcode + [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）+ Go 1.27.3+：
 
 ```bash
 # 一键编译 Go 核心 XCFramework + 生成 Xcode 工程 + 跑 iPhone Duo 模拟器 XCTest + 打包无签名 IPA
@@ -143,7 +143,7 @@ open ios/DuoFlow.xcodeproj
 # 2. 三方合并应用上游代码改动（自动排除 DuoFlow 的 README / NOTICE / ios / cmd/ioscore）
 ./scripts/sync-upstream.sh --apply
 
-# 3. 跑测试确认无回归后更新基线标记
+# 3. 通过验证后记录本次 --apply 的提交。若上游又有更新，留给下一次同步
 go test -short . ./internal/... ./cmd/ioscore && ./scripts/build-ios.sh --test
 ./scripts/sync-upstream.sh --bump
 ```

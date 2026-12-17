@@ -93,6 +93,32 @@ if [[ $r2_only -eq 1 && $github_only -eq 1 ]]; then
 fi
 [[ $r2_jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer: $r2_jobs"
 
+# DuoFlow 独立维护 iOS 版本和产物，不能套用上游移动版清单。
+if [[ -f "$repo/ios/Sources/App/DuoFlowApp.swift" && $only != android && -z ${BUILD_IOS_IPA_SCRIPT:-} ]]; then
+  [[ $only == ios && $no_upload -eq 1 ]] ||
+    die "DuoFlow 请使用 ./scripts/build-ios.sh --ipa 本地打包，或指定 --only ios --no-upload"
+  version=$(awk -F'"' '/^[[:space:]]*MARKETING_VERSION:/ {print $2; exit}' "$repo/ios/project.yml")
+  [[ -n $version && ( -z $version_override || ${version_override#v} == "$version" ) ]] ||
+    die "请使用 ios/project.yml 中配置的 DuoFlow 版本"
+  ios_args=(--ipa)
+  [[ $skip_core -eq 1 ]] && ios_args+=(--skip-core)
+  "$repo/scripts/build-ios.sh" "${ios_args[@]}"
+  if [[ -n $out_dir ]]; then
+    mkdir -p "$out_dir"
+    artifact="DuoFlow-$version-iOS-unsigned.ipa"
+    cp "$repo/build.noindex/DuoFlow-unsigned.ipa" "$out_dir/$artifact"
+    (cd "$out_dir" && shasum -a 256 "$artifact" > "$artifact.sha256")
+  fi
+  exit 0
+fi
+
+# 上游脚本保留了原项目的部署参数，DuoFlow 实际上传前需要明确目标。
+if [[ -f "$repo/ios/Sources/App/DuoFlowApp.swift" && $dry_run -eq 0 && $no_upload -eq 0 ]]; then
+  [[ $r2_only -eq 1 || -n ${GH_REPO:-} ]] || die "请通过 GH_REPO 明确指定 GitHub 仓库"
+  [[ $github_only -eq 1 || ( -n ${R2_BUCKET:-} && -n ${R2_PREFIX:-} && -n ${R2_PUBLIC_URL:-} ) ]] ||
+    die "请明确指定 R2_BUCKET、R2_PREFIX、R2_PUBLIC_URL，或使用 --github-only"
+fi
+
 if [[ -n $version_override ]]; then
   version=${version_override#mobile-v}
   version=${version#v}
