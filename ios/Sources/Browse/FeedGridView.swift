@@ -139,22 +139,22 @@ public final class FeedCacheStore: ObservableObject {
         lastClient = client
     }
 
+    private static func isShortFeedCard(_ card: MediaCard) -> Bool {
+        !card.isLive && !card.isCollection && !card.isReservationOnly
+            && !card.isFolder && !card.isUserCard && !card.isDynamicPostCard
+    }
+
     public static func filterShortFeedCards(_ cards: [MediaCard]) -> [MediaCard] {
-        cards.filter {
-            !$0.isLive
-                && !$0.isCollection
-                && !$0.isReservationOnly
-                && !$0.isFolder
-                && !$0.isUserCard
-                && !$0.isDynamicPostCard
-        }
+        cards.filter(isShortFeedCard)
+    }
+
+    static func isHongguoDramaCard(_ card: MediaCard) -> Bool {
+        card.source == .hongguo && !card.id.isEmpty && !card.isRadioCard && isShortFeedCard(card)
     }
 
     static func hongguoDramaCards(_ cards: [MediaCard]) -> [MediaCard] {
         var seen = Set<String>()
-        return filterShortFeedCards(cards).filter {
-            $0.source == .hongguo && !$0.id.isEmpty && !$0.isRadioCard && seen.insert($0.id).inserted
-        }
+        return cards.filter { isHongguoDramaCard($0) && seen.insert($0.id).inserted }
     }
 
     public func feedKey(mode: CoreMode, channelId: String) -> String {
@@ -1647,6 +1647,13 @@ public struct FeedGridView: View {
                         emptyFeedState(channel: channel)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 48)
+                        if isDramaFeed && page.hasMore {
+                            loadMoreFooter(
+                                hasMore: true, isLoadingMore: state.isLoadingMore,
+                                loadMoreError: state.loadMoreError, hasContent: false, channel: channel
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
                     } else {
                         adaptiveItemsGrid(
                             items: flattenedItems,
@@ -1667,7 +1674,8 @@ public struct FeedGridView: View {
                 }
                 await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client)
             }
-            .task(id: "\(mode.id)|\(channel.id)|\(page.nextCursor)|\(flattenedItems.count)") {
+            .task(id: isDramaFeed ? taskKey : "\(taskKey)|\(page.nextCursor)|\(flattenedItems.count)") {
+                // 刷剧首屏没有可播内容时只自动补一页，避免连续空页触发无限请求。
                 if isDramaFeed && !launchableShortItems.isEmpty { return }
                 if page.hasMore && !page.nextCursor.isEmpty && flattenedItems.count < 6 && !state.isLoadingMore && state.loadMoreError == nil {
                     await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)

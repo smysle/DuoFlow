@@ -922,9 +922,8 @@ public final class AppStore: ObservableObject {
               let channel = feedCache.selectedChannel(for: currentMode),
               currentMode.isHongguoDramaFeed(channelId: channel.id),
               let page = feedCache.feedState(mode: currentMode, channelId: channel.id).page else { return }
-        let dramas = FeedCacheStore.hongguoDramaCards(page.items)
-        guard let first = dramas.first else { return }
-        openCard(first, queue: dramas, paginationChannelId: channel.id)
+        guard let first = page.items.first(where: FeedCacheStore.isHongguoDramaCard) else { return }
+        openCard(first, queue: page.items, paginationChannelId: channel.id)
     }
 
     public func launchShortFeed(cards: [MediaCard], startIndex: Int, paginationChannelId: String? = nil) {
@@ -1717,7 +1716,15 @@ public final class AppStore: ObservableObject {
     public func handleMemoryWarning() {
         imageLoader?.trimMemory()
         reverseBridge?.trimMemory()
-        feedCache.trimMemory()
+        // 播放器和下层网格共用刷剧游标，清掉它会从第一页重新加载。
+        let activeFeedKey: String?
+        if activeTab == .discover, let channel = feedCache.selectedChannel(for: currentMode),
+           currentMode.isHongguoDramaFeed(channelId: channel.id) {
+            activeFeedKey = feedCache.feedKey(mode: currentMode, channelId: channel.id)
+        } else {
+            activeFeedKey = nil
+        }
+        feedCache.trimMemory(keepingActiveKey: activeFeedKey)
         let activeID = playbackController?.session?.sessionId ?? ""
         playbackController?.discardPrepared()
         Task.detached(priority: .utility) { [runtime] in

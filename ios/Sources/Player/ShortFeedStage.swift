@@ -67,6 +67,11 @@ public struct ShortFeedStage: View {
         }
     }
 
+    private enum DramaAdvance {
+        case manual
+        case automatic
+    }
+
     private static let maxSessionDislikedKeys: Int = 500
     private static let splitRatio: CGFloat = 0.56
 
@@ -81,7 +86,7 @@ public struct ShortFeedStage: View {
     @State private var hasConsumedInitialRequest: Bool = false
     @State private var isLoadingMoreCards: Bool = false
     @State private var paginationExhausted: Bool = false
-    @State private var pendingNextDrama = false
+    @State private var pendingNextDrama: DramaAdvance?
     @State private var paginationTask: Task<Void, Never>?
     @State private var paginationGeneration: UInt64 = 0
     @State private var sessionDislikedKeys: Set<String> = []
@@ -2039,7 +2044,7 @@ public struct ShortFeedStage: View {
                         set: { newVal in settingsActions.immediate { $0.autoNext = newVal } }
                     )
                 ) {
-                    Text(isDramaFeed ? "播完自动换下一部" : "播完自动连播下一条")
+                    Text("播完自动播放\(nextLabel)")
                         .font(.subheadline)
                         .foregroundStyle(DuoTheme.textPrimary)
                 }
@@ -2345,7 +2350,7 @@ public struct ShortFeedStage: View {
         paginationTask?.cancel()
         paginationTask = nil
         isLoadingMoreCards = false
-        pendingNextDrama = false
+        pendingNextDrama = nil
     }
 
     private func cancelDouyinActionTask() {
@@ -2646,7 +2651,9 @@ public struct ShortFeedStage: View {
     private var previousLabel: String { isDramaFeed ? "上一部" : (isEpisodeStepping ? "上一集" : "上一条") }
     private var nextLabel: String { isDramaFeed ? "下一部" : (isEpisodeStepping ? "下一集" : "下一条") }
     private var canStepPrevious: Bool { navigation.target(by: -1) != nil }
-    private var canStepNext: Bool { navigation.target(by: 1) != nil || canLoadMoreCards }
+    private var canStepNext: Bool {
+        navigation.target(by: 1) != nil || canLoadMoreCards || (isDramaFeed && isLoadingMoreCards)
+    }
 
     private func preferredQualityForCard(_ card: MediaCard) -> String {
         if let sessionPreferredQuality, !sessionPreferredQuality.isEmpty {
@@ -2685,9 +2692,7 @@ public struct ShortFeedStage: View {
         }
     }
 
-    /// Pure predicate deciding whether infinite Discover pagination is allowed for the current stage state.
-    /// Single-drama / episode-stepping launches (e.g. Hongguo or vertical multi-episode plugins from Detail/History)
-    /// must NEVER append unrelated dramas into `feedCards`.
+    // 只有刷剧频道允许多集卡片参与翻页，选集和历史续播保持单剧队列。
     public static func shouldAllowFeedPagination(
         feedCount: Int,
         isEpisodeStepping: Bool,
@@ -2725,37 +2730,37 @@ public struct ShortFeedStage: View {
         isLoadingMoreCards = true
         paginationTask?.cancel()
         paginationTask = Task { @MainActor in
-            defer {
-                if paginationGeneration == gen {
-                    isLoadingMoreCards = false
-                    paginationTask = nil
-                    pendingNextDrama = false
-                    if isDramaFeed { controller.refreshRemoteCommandStates() }
+            let page = await onLoadMoreCards()
+            guard !Task.isCancelled, paginationGeneration == gen else { return }
+            isLoadingMoreCards = false
+            paginationTask = nil
+            if let page, page.error == nil {
+                paginationExhausted = page.exhausted
+                var seen = Set(feedCards.map(Self.sourceScopedKey(for:)))
+                let fresh = page.cards.filter {
+                    !isCardDislikedInSession($0) && seen.insert(Self.sourceScopedKey(for: $0)).inserted
                 }
+                if !fresh.isEmpty { feedCards.append(contentsOf: fresh) }
             }
-            guard let page = await onLoadMoreCards(),
-                  !Task.isCancelled, paginationGeneration == gen, page.error == nil else { return }
-            paginationExhausted = page.exhausted
-            let existingKeys = Set(feedCards.map(Self.sourceScopedKey(for:)))
-            var seenNew = Set<String>()
-            let fresh = page.cards.filter { card in
-                guard !isCardDislikedInSession(card) else { return false }
-                let key = Self.sourceScopedKey(for: card)
-                return !existingKeys.contains(key) && seenNew.insert(key).inserted
-            }
-            if !fresh.isEmpty {
-                feedCards.append(contentsOf: fresh)
-            }
-            // 末卡上滑时可能仍在预取，补页后只兑现一次。用户已切走则取消。
-            if pendingNextDrama && currentIndex + 1 < feedCards.count {
+            guard isDramaFeed else { return }
+            controller.refreshRemoteCommandStates()
+            guard let pending = pendingNextDrama else { return }
+            pendingNextDrama = nil
+            // 等待补页时，手动重播或关闭连播应取消先前的自动换剧。
+            guard pending == .manual || (controller.endedFired && controller.currentSettings.autoNext) else { return }
+            if currentIndex + 1 < feedCards.count {
                 selectFeedIndex(currentIndex + 1)
+            } else if pending == .automatic {
+                controller.replayFromStart()
+            } else {
+                controller.showToast(paginationExhausted ? "已经是最后一部" : "暂未加载到新剧，请上滑重试")
             }
         }
     }
 
     private func selectFeedIndex(_ idx: Int, forceReload: Bool = false) {
         guard feedCards.indices.contains(idx) else { return }
-        pendingNextDrama = false
+        pendingNextDrama = nil
         let previousKey = currentCard?.uniqueKey
         cancelDouyinMixSwitch()
         currentIndex = idx
@@ -2786,7 +2791,13 @@ public struct ShortFeedStage: View {
             controller.showToast(delta > 0 ? "已经是最后一集" : "已经是第一集")
         } else if delta > 0 {
             // 末卡上滑不会改变播放索引，需主动重试上次失败或全重复的分页。
-            if isDramaFeed { pendingNextDrama = isLoadingMoreCards || canLoadMoreCards }
+            if isDramaFeed {
+                guard canStepNext else {
+                    controller.showToast("已经是最后一部")
+                    return
+                }
+                pendingNextDrama = .manual
+            }
             triggerPaginationIfNeeded()
         }
     }
@@ -2883,11 +2894,17 @@ public struct ShortFeedStage: View {
         controller.registerStageCallbacks(
             ownerID: stageOwnerID,
             onPlaybackEnded: {
-                if controller.currentSettings.autoNext, let target = navigation.target(by: 1, automatic: true) {
-                    go(to: target)
-                    return
+                if controller.currentSettings.autoNext {
+                    if let target = navigation.target(by: 1, automatic: true) {
+                        go(to: target)
+                        return
+                    }
+                    if isDramaFeed && canStepNext {
+                        if pendingNextDrama == nil { pendingNextDrama = .automatic }
+                        triggerPaginationIfNeeded()
+                        return
+                    }
                 }
-                // Race-free loop from 0:00 when auto-next is disabled or at end of feed.
                 controller.replayFromStart()
             },
             canAutoAdvanceNext: { canStepNext },

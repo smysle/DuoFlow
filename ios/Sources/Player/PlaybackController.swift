@@ -307,7 +307,7 @@ public final class PlaybackController: ObservableObject {
     private var playGeneration: UInt64 = 0
     private var seekRequestID: UInt64 = 0
     private var commentsRequestID: UInt64 = 0
-    private var endedFired: Bool = false
+    private(set) var endedFired: Bool = false
     private var pendingSeekSec: Double? {
         didSet { syncMiniBarMetadata() }
     }
@@ -3566,14 +3566,13 @@ public final class PlaybackController: ObservableObject {
 
         // Skip-outro check: only skip outro early when auto-advance is active AND a next item exists
         // so the final episode never cuts off prematurely or leaves video playing muted.
-        let hasNextItemForOutro = hasNextBuiltInItem(for: currentSession) || (canAutoAdvanceNext?() ?? false)
         let allowOutroAutoAdvance = currentSettings.autoNext
             || Self.shouldAutoAdvanceEpisodeAfterEnd(session: currentSession, autoNext: currentSettings.autoNext)
         if !currentSession.isLive,
            pendingSeekSec == nil,
            currentSettings.skipIntroOutro,
            allowOutroAutoAdvance,
-           hasNextItemForOutro,
+           canRemoteNextTrack,
            currentSession.skipOutroSec > 0,
            durationSec > Double(currentSession.skipOutroSec) + 2,
            currentTimeSec >= durationSec - Double(currentSession.skipOutroSec)

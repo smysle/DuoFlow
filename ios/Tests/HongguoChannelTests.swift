@@ -70,6 +70,33 @@ final class HongguoChannelTests: XCTestCase {
     }
 
     @MainActor
+    func testDramaEntrySkipsUnavailableCardsAndKeepsCursorUnderMemoryPressure() async {
+        let client = makeClient()
+        let store = AppStore()
+        store.currentMode = .hongguo
+        store.activeTab = .discover
+        let cache = store.feedCache
+        await cache.ensureChannels(mode: .hongguo, client: client)
+        await cache.ensureFeed(mode: .hongguo, channelId: "discover", client: client)
+        let invalid = MediaCard(source: .hongguo, id: "")
+        let drama = MediaCard(source: .hongguo, id: "a", totalEpisodes: 30)
+        cache.replaceFeedPage(mode: .hongguo, channelId: "recommend", page: FeedPage(items: [invalid]), filter: [:])
+        store.enterHongguoFeed()
+        XCTAssertEqual(store.destination, .browse)
+        cache.replaceFeedPage(
+            mode: .hongguo, channelId: "recommend",
+            page: FeedPage(items: [invalid, drama, drama], nextCursor: "p2", hasMore: true), filter: [:]
+        )
+        store.enterHongguoFeed()
+        XCTAssertEqual(store.destination, .shortFeed(cards: [drama], startIndex: 0, paginationChannelId: "recommend"))
+        store.handleMemoryWarning()
+        XCTAssertNil(cache.feedState(mode: .hongguo, channelId: "discover").page)
+        XCTAssertEqual(cache.feedState(mode: .hongguo, channelId: "recommend").page?.nextCursor, "p2")
+        let next = await store.loadShortFeedPage(mode: .hongguo, channelId: "recommend", client: client)
+        XCTAssertEqual(next?.cards.map(\.id), ["a", "b"])
+    }
+
+    @MainActor
     func testLegacyGridRecommendLaunchesFeedAndRestoresSingleCardPiP() async throws {
         let client = makeClient(legacy: true)
         let store = AppStore()

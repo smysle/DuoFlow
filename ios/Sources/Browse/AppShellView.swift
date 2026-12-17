@@ -688,7 +688,8 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
         let channelsNotLoadedYet = feedCache.channelsByMode[currentMode] == nil
         let channelError = feedCache.channelErrors[currentMode]
         let dramaFeedReady = onEnterHongguoFeed != nil && currentMode.isHongguoDramaFeed(channelId: activeChannel?.id)
-            && feedCache.feedState(mode: .hongguo, channelId: "recommend").page?.items.isEmpty == false
+            && feedCache.feedState(mode: .hongguo, channelId: "recommend").page?.items
+                .contains(where: FeedCacheStore.isHongguoDramaCard) == true
 
         VStack(spacing: 0) {
             if !tabs.isEmpty {
