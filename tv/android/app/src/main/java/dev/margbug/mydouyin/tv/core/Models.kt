@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -737,9 +738,12 @@ val MediaCard.episodeIndex: Int get() = (episode - 1).coerceAtLeast(0)
 val MediaCard.isUserCard: Boolean
     get() = extra["kind"]?.jsonPrimitive?.contentOrNull == "user" || id.startsWith("user:")
 
-/** True when this card represents a non-video dynamic post (picture, text, or forwarded post). */
+val MediaCard.isGalleryCard: Boolean
+    get() = (extra["contentKind"] as? JsonPrimitive)?.contentOrNull?.trim().equals("gallery", ignoreCase = true)
+
+// 插件图文和 B 站动态共用正文阅读器，不进入播放队列。
 val MediaCard.isDynamicPostCard: Boolean
-    get() = extra["kind"]?.jsonPrimitive?.contentOrNull == "dynamic" || id.startsWith("dyn:")
+    get() = isGalleryCard || (extra["kind"] as? JsonPrimitive)?.contentOrNull == "dynamic" || id.startsWith("dyn:")
 
 /** Creator identifier (`sec_uid` for Douyin) carried by a video, live, or user card. */
 val MediaCard.creatorAuthorId: String

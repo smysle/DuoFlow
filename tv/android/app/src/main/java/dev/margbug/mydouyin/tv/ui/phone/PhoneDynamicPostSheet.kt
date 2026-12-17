@@ -100,7 +100,7 @@ internal fun dynamicPlainText(post: DynamicPostContent): String = buildList {
     }
 }.joinToString("\n")
 
-/** Phone page for a Bilibili dynamic: author, text, forwarded post, article body and pictures. */
+/** 触屏设备的动态与图文正文。 */
 @Composable
 internal fun PhoneDynamicPostSheet(vm: AppViewModel) {
     val ui = vm.dynamicPost ?: return
@@ -286,7 +286,7 @@ private fun AuthorRow(vm: AppViewModel, post: DynamicPostContent) {
         }
         Column(Modifier.weight(1f)) {
             Text(
-                post.author.ifEmpty { "哔哩哔哩动态" },
+                post.author,
                 style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
                 color = tokens.textPrimary,
                 maxLines = 1,

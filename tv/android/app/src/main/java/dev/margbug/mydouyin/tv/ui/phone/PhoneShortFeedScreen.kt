@@ -482,7 +482,7 @@ private fun ShortFeedContent(vm: AppViewModel, host: ShortFeedHost, slots: Short
         if (options) {
             FeedSheet(host.embedded) {
                 PhoneShortMoreSheet(
-                    session = session!!,
+                    session = session,
                     speed = pb.speed,
                     scale = vm.settings.shortVideoScale,
                     clean = clean,
@@ -491,7 +491,7 @@ private fun ShortFeedContent(vm: AppViewModel, host: ShortFeedHost, slots: Short
                 )
             }
         } else if (drawer) {
-            FeedSheet(host.embedded) { ShortDrawerSheet(vm, session!!, host) }
+            FeedSheet(host.embedded) { ShortDrawerSheet(vm, session, host) }
         }
     }
 }
@@ -546,8 +546,8 @@ private fun Modifier.feedEdgeGestures(
             if (claimed) change.consume()
         }
         if (!claimed || pinched) return@awaitEachGesture
-        if (fromRight && dx < -swipe) onCreator?.invoke()
-        if (fromLeft && dx > swipe) onBack?.invoke()
+        if (fromRight && dx < -swipe) onCreator()
+        if (fromLeft && dx > swipe) onBack()
     }
 }
 

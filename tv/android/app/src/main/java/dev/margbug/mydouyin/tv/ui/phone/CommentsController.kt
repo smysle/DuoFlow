@@ -368,6 +368,8 @@ internal class CommentsController(
 
     fun toggleReplyLike(commentId: String, replyId: String) = likeOptimistically(commentId, replyId)
 
+    private val pendingLikes = mutableMapOf<Pair<CommentScope, String>, Boolean>()
+
     private fun likeOptimistically(commentId: String, replyId: String?) {
         val scope = activeScope
         val root = threads.getValue(scope).items.firstOrNull { it.id == commentId } ?: return
@@ -375,16 +377,29 @@ internal class CommentsController(
         setLiked(scope, commentId, replyId, !wasLiked)
         onMessage(if (wasLiked) "已取消评论赞" else "已赞评论")
         val likedId = replyId ?: commentId
+        val key = scope to likedId
+        if (pendingLikes.put(key, !wasLiked) != null) return
         this.scope.launch {
+            var confirmed = wasLiked
             try {
-                val result = core.likeComment(target.mode, target.idFor(scope), likedId, !wasLiked)
-                if (result.liked == wasLiked) setLiked(scope, commentId, replyId, result.liked)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                setLiked(scope, commentId, replyId, wasLiked)
-                val failed = if (wasLiked) "取消评论赞失败" else "评论点赞失败"
-                onMessage(e.message?.takeIf { it.isNotBlank() }?.let { "$failed：$it" } ?: failed)
+                while (true) {
+                    val desired = pendingLikes.getValue(key)
+                    if (desired == confirmed) break
+                    try {
+                        confirmed = core.likeComment(target.mode, target.idFor(scope), likedId, desired).liked
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (pendingLikes[key] == desired && scope == activeScope) {
+                            val failed = if (desired) "评论点赞失败" else "取消评论赞失败"
+                            onMessage(e.message?.takeIf { it.isNotBlank() }?.let { "$failed：$it" } ?: failed)
+                        }
+                    }
+                    if (pendingLikes[key] == desired) break
+                }
+                setLiked(scope, commentId, replyId, confirmed)
+            } finally {
+                pendingLikes.remove(key)
             }
         }
     }
@@ -418,7 +433,8 @@ internal class CommentsController(
 
     /** Posts the draft as a comment, or as a reply to [replyTarget]; true once it was handed to the core. */
     fun post(): Boolean {
-        val text = draft.text.trim()
+        val submitted = draft.text
+        val text = submitted.trim()
         if (text.isEmpty() || posting) return false
         val reply = replyTarget
         val scope = activeScope
@@ -426,8 +442,10 @@ internal class CommentsController(
         this.scope.launch {
             try {
                 val posted = core.postComment(target.mode, target.idFor(scope), text, reply?.parent?.id, reply?.replyToReplyId)
-                draft = TextFieldValue("")
-                replyTarget = null
+                if (activeScope == scope && draft.text == submitted && replyTarget == reply) {
+                    draft = TextFieldValue("")
+                    replyTarget = null
+                }
                 insertPosted(posted, reply, scope)
                 onMessage("评论已发布")
             } catch (e: CancellationException) {

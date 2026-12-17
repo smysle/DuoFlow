@@ -63,7 +63,7 @@ class InteractionFeedback967Test {
     private val messages = CopyOnWriteArrayList<String>()
     @Volatile private var site = PlayActions(canLike = true, canCollect = true, canFollow = true, likeCount = 10)
     @Volatile private var hold: CountDownLatch? = null
-    @Volatile private var fail = false
+    @Volatile private var failedAction: InteractAction? = null
     private var vm: AppViewModel? = null
 
     @Before fun setUp() {
@@ -73,7 +73,7 @@ class InteractionFeedback967Test {
                     val r = CoreJson.decodeFromString(InteractRequest.serializer(), request.body.readUtf8())
                     interacts += r
                     hold?.await(5, TimeUnit.SECONDS)
-                    if (fail) {
+                    if (r.action == failedAction) {
                         MockResponse().setResponseCode(500).setBody("""{"code":"upstream","message":"网络开小差"}""")
                     } else {
                         site = when (r.action) {
@@ -122,7 +122,7 @@ class InteractionFeedback967Test {
         toggle("已关注", "已取消关注", "关注")
 
         // A failed write rolls back and says which action failed.
-        fail = true
+        failedAction = InteractAction.COLLECT
         hold = CountDownLatch(1)
         compose.onNodeWithContentDescription("收藏").performClick()
         compose.onNodeWithText("已收藏").assertIsDisplayed()
@@ -131,6 +131,22 @@ class InteractionFeedback967Test {
         compose.onNodeWithText(vm.toast!!.message).assertIsDisplayed()
         compose.onNodeWithContentDescription("收藏").assertExists()
         assertEquals(false, vm.playback.session?.actions?.collected)
+    }
+
+    @Test fun rapidTogglesKeepLaterChoicesWhenAnEarlierWriteFails() {
+        val vm = openDouyin()
+        hold = CountDownLatch(1)
+        failedAction = InteractAction.LIKE
+        compose.runOnIdle {
+            vm.interact(InteractAction.LIKE)
+            vm.interact(InteractAction.COLLECT)
+            assertTrue(vm.playback.session!!.actions.liked)
+            assertTrue(vm.playback.session!!.actions.collected)
+        }
+        waitFor { interacts.isNotEmpty() }
+        hold?.countDown()
+        waitFor { interacts.size == 2 && site.collected && vm.playback.session?.actions == site }
+        assertEquals(listOf(InteractAction.LIKE, InteractAction.COLLECT), interacts.map { it.action })
     }
 
     @Test fun cleanScreenDoubleTapShowsTheHeartAndSaysLiked() {

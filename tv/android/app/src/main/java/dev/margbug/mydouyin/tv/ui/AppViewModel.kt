@@ -82,6 +82,7 @@ import dev.margbug.mydouyin.tv.core.hongguoReservationOnline
 import dev.margbug.mydouyin.tv.core.hongguoSubscribeItemId
 import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
+import dev.margbug.mydouyin.tv.core.isGalleryCard
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.core.pickId
@@ -2393,18 +2394,28 @@ class AppViewModel internal constructor(
         dynamicPost = DynamicPostUi(card)
         intent(UiIntent.OpenModal(ModalKind.DYNAMIC_POST))
         val c = client ?: return
-        val opusId = card.extra["opusId"] ?: return
-        val ref = buildJsonObject {
-            put("opusId", opusId)
-            card.extra["cvid"]?.let { put("cvid", it) }
+        val ref = if (card.isGalleryCard) {
+            card.extra
+        } else {
+            val opusId = card.extra["opusId"] ?: return
+            buildJsonObject {
+                put("opusId", opusId)
+                card.extra["cvid"]?.let { put("cvid", it) }
+            }
         }
         postJob = viewModelScope.launch {
-            val body = runCatching {
-                withContext(Dispatchers.Default) { c.detail(card.copy(extra = ref)).postBody }
-            }.getOrNull() ?: return@launch
-            val current = dynamicPost ?: return@launch
+            val result = runCatching { withContext(Dispatchers.Default) { c.detail(card.copy(extra = ref)) } }
+            ensureActive()
+            val current = dynamicPost?.takeIf { it.card == card } ?: return@launch
+            val detail = result.getOrElse {
+                if (it is CancellationException) throw it
+                if (card.isGalleryCard) showError(it)
+                return@launch
+            }
+            val body = detail.postBody ?: return@launch
             if (body.blocks.isEmpty()) return@launch
             dynamicPost = current.copy(
+                card = if (card.isGalleryCard) detail.card ?: card else card,
                 body = body,
                 selectedImageIndex = current.selectedImageIndex.coerceIn(0, body.images.lastIndex.coerceAtLeast(0)),
                 fullscreenImage = current.fullscreenImage && body.images.isNotEmpty(),
@@ -3596,52 +3607,78 @@ class AppViewModel internal constructor(
         }
     }
 
+    // 同一播放会话按顺序写入。每种操作只保留最后一次意图，较早的响应不能覆盖后续点击。
+    private val pendingActions = mutableMapOf<String, LinkedHashMap<InteractAction, InteractRequest>>()
+
     fun interact(action: InteractAction) {
         val s = playback.session ?: return
         val c = client ?: return
-        val current = s.actions
-        val target = current.stateOf(action)?.not() ?: true
-        // A toggle shows its new state and says so at once, clean screen included; the site's answer then
-        // confirms it, corrects it or rolls it back (#967).
-        val shown = current.toggled(action, target)
-        if (shown != null) {
+        val target = s.actions.stateOf(action)?.not() ?: true
+        val videoId = if (s.routes.any { it.id == "collection" && it.active }) commentTargetId(s) else s.id
+        val request = InteractRequest(s.source, videoId, action, target, authorIdOf(s))
+        s.actions.toggled(action, target)?.let { shown ->
             playback.updateActions(shown)
             showToast(actionToast(s.source, action, shown))
         }
-        // A later tap on the same video owns what shows; its own answer settles it.
-        fun stillShown() = playback.session?.sessionId == s.sessionId && (shown == null || playback.session?.actions == shown)
+        pendingActions[s.sessionId]?.let { queue ->
+            queue[action] = request
+            return
+        }
+        val queue = linkedMapOf(action to request)
+        pendingActions[s.sessionId] = queue
         viewModelScope.launch {
-            val videoId = if (s.routes.any { it.id == "collection" && it.active }) commentTargetId(s) else s.id
-            runCatching { c.interact(InteractRequest(s.source, videoId, action, target, authorIdOf(s))) }
-                .onSuccess { a ->
-                    val settles = stillShown()
-                    if (settles) playback.updateActions(a)
-                    detail?.load?.valueOrNull?.let { det ->
-                        val detCard = det.card ?: detail?.card
-                        if (detCard?.source == s.source && detCard.id == s.id) {
-                            detail = detail?.copy(load = Load.Ready(det.copy(collected = a.collected, followed = a.followed)))
+            var confirmed = s.actions
+            try {
+                while (queue.isNotEmpty()) {
+                    val next = queue.values.first()
+                    queue.remove(next.action)
+                    if (confirmed.stateOf(next.action) == next.on) continue
+                    val result = runCatching { c.interact(next) }
+                    ensureActive()
+                    val sameSession = playback.session?.sessionId == s.sessionId
+                    val latest = sameSession && next.action !in queue
+                    result.onSuccess { actions ->
+                        confirmed = actions
+                        interactionConfirmed(s, next.action, actions)
+                        if (latest && actions.stateOf(next.action) != next.on) {
+                            showToast(actionToast(s.source, next.action, actions))
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        if (latest) {
+                            val shown = confirmed.toggled(next.action, next.on)
+                            val prefix = shown?.let { actionToast(s.source, next.action, it).removePrefix("已") + "失败：" }
+                            showError(error, prefix.orEmpty())
                         }
                     }
-                    if (s.source == Mode.LIVE && action == InteractAction.FOLLOW) {
-                        invalidateMode(Mode.LIVE)
-                        if (mode == Mode.LIVE) loadChannels(Mode.LIVE)
+                    if (sameSession) {
+                        val shown = queue.values.fold(confirmed) { state, pending ->
+                            state.toggled(pending.action, pending.on) ?: state
+                        }
+                        playback.updateActions(shown)
                     }
-                    if (s.source == Mode.XIMALAYA && action == InteractAction.COLLECT) {
-                        invalidateMode(Mode.XIMALAYA)
-                    }
-                    if (s.source == Mode.DOUYIN && (action == InteractAction.FOLLOW || action == InteractAction.LIKE || action == InteractAction.COLLECT)) {
-                        feeds.remove(feedKey(Mode.DOUYIN, "mine"))
-                    }
-                    if (s.source == Mode.YOUTUBE && action == InteractAction.COLLECT) {
-                        feeds.remove(feedKey(Mode.YOUTUBE, "library"))
-                    }
-                    if (shown == null || settles && a.stateOf(action) != target) showToast(actionToast(s.source, action, a))
                 }
-                .onFailure { e ->
-                    if (shown != null && stillShown()) playback.updateActions(current)
-                    // 已点赞 → 点赞失败：, 已取消收藏 → 取消收藏失败：
-                    showError(e, prefix = shown?.let { actionToast(s.source, action, it).removePrefix("已") + "失败：" }.orEmpty())
-                }
+            } finally {
+                pendingActions.remove(s.sessionId)
+            }
+        }
+    }
+
+    private fun interactionConfirmed(s: PlaySession, action: InteractAction, actions: PlayActions) {
+        detail?.load?.valueOrNull?.let { det ->
+            val card = det.card ?: detail?.card
+            if (card?.source == s.source && card.id == s.id) {
+                detail = detail?.copy(load = Load.Ready(det.copy(collected = actions.collected, followed = actions.followed)))
+            }
+        }
+        when (s.source) {
+            Mode.LIVE -> if (action == InteractAction.FOLLOW) {
+                invalidateMode(Mode.LIVE)
+                if (mode == Mode.LIVE) loadChannels(Mode.LIVE)
+            }
+            Mode.XIMALAYA -> if (action == InteractAction.COLLECT) invalidateMode(Mode.XIMALAYA)
+            Mode.DOUYIN -> if (actions.stateOf(action) != null) feeds.remove(feedKey(Mode.DOUYIN, "mine"))
+            Mode.YOUTUBE -> if (action == InteractAction.COLLECT) feeds.remove(feedKey(Mode.YOUTUBE, "library"))
         }
     }
 

@@ -212,6 +212,19 @@ class BiliDynamicPostUiTest {
     }
 
     @Test
+    fun pluginGalleryUsesPostViewerAndStaysOutOfVideoQueue() {
+        val note = MediaCard(
+            source = Mode.of("xhs"), id = "n1", title = "笔记", isVertical = true,
+            extra = buildJsonObject { put("contentKind", "gallery") },
+        )
+        val video = note.copy(id = "v1", extra = buildJsonObject { put("contentKind", "video") })
+        assertEquals(OpenAction.DYNAMIC_POST, openActionFor(note))
+        assertEquals(PhoneCardRoute.DYNAMIC_POST, phoneCardRouteFor(note))
+        assertTrue(parseDynamicPost(note).dynamicId.isEmpty())
+        assertEquals(listOf(video), PlaybackQueue(listOf(video), 0, null).append(listOf(note)).cards)
+    }
+
+    @Test
     fun dynamicFeedFiltersAndOpensMultiImageViewerWithRemoteNavigation() {
         val vm = createReadyVm()
         composeRule.setContent {
