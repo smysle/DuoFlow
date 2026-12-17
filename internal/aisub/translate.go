@@ -392,12 +392,16 @@ const (
 	batchLines   = 40
 	batchChars   = 2400
 	batchWorkers = 3
+
+	// 长字幕逐条控制缓存，键和值的文本合计最多保留 8 MiB。
+	maxCachedLines     = 4096
+	maxCachedLineBytes = 2 << 10
 )
 
 // lineCache keeps translations across calls so reopening a video or
 // switching tracks doesn't bill the same lines again.
 var lineCache = struct {
-	sync.Mutex
+	sync.RWMutex
 	m map[string]string
 }{m: map[string]string{}}
 
@@ -419,22 +423,25 @@ func TranslateLines(ctx context.Context, cfg Config, targetLang string, lines []
 	prefix := strings.Join([]string{string(cfg.TranslateMode), cfg.LLMBaseURL, cfg.LLMModel, cfg.TranslationModel, cfg.TargetLang, ""}, "\x00")
 	var pending []string
 	at := map[string][]int{}
-	lineCache.Lock()
 	for i, line := range lines {
 		text := strings.TrimSpace(line)
 		if text == "" || alreadyInTarget(text, "", cfg.TargetLang) {
 			continue
 		}
-		if v, ok := lineCache.m[prefix+text]; ok {
-			out[i] = v
-			continue
+		if len(prefix)+len(text) <= maxCachedLineBytes {
+			lineCache.RLock()
+			v, ok := lineCache.m[prefix+text]
+			lineCache.RUnlock()
+			if ok {
+				out[i] = v
+				continue
+			}
 		}
 		if _, ok := at[text]; !ok {
 			pending = append(pending, text)
 		}
 		at[text] = append(at[text], i)
 	}
-	lineCache.Unlock()
 
 	var batches [][]string
 	for start := 0; start < len(pending); {
@@ -479,23 +486,25 @@ func TranslateLines(ctx context.Context, cfg Config, targetLang string, lines []
 	}
 	group.Wait()
 
-	lineCache.Lock()
-	if len(lineCache.m) > 4096 {
-		clear(lineCache.m)
-	}
 	for b, batch := range batches {
 		for k, value := range results[b] {
 			value = strings.TrimSpace(value)
 			if k >= len(batch) || value == "" {
 				continue
 			}
-			lineCache.m[prefix+batch[k]] = value
+			if len(prefix)+len(batch[k])+len(value) <= maxCachedLineBytes {
+				lineCache.Lock()
+				if len(lineCache.m) >= maxCachedLines {
+					clear(lineCache.m)
+				}
+				lineCache.m[prefix+batch[k]] = strings.Clone(value)
+				lineCache.Unlock()
+			}
 			for _, i := range at[batch[k]] {
 				out[i] = value
 			}
 		}
 	}
-	lineCache.Unlock()
 	for _, err := range errs {
 		if err != nil {
 			return out, err

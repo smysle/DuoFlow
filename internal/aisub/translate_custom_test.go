@@ -116,3 +116,21 @@ func TestTranslateLinesBatchesSkipsTargetAndCaches(t *testing.T) {
 		t.Fatal("TranslateLines without a custom or local translator must fail")
 	}
 }
+
+func TestOversizedTranslationIsReturnedWithoutCaching(t *testing.T) {
+	var requests, lines atomic.Int32
+	var auth atomic.Value
+	server := echoLLM(t, &requests, &lines, &auth)
+	defer server.Close()
+	cfg := Config{TranslateMode: TranslateLLM, LLMBaseURL: server.URL + "/v1", LLMModel: "local"}
+	long := strings.Repeat("a", maxCachedLineBytes)
+	for range 2 {
+		out, err := TranslateLines(t.Context(), cfg, "zh-CN", []string{long})
+		if err != nil || len(out) != 1 || out[0] != "译:"+long {
+			t.Fatalf("超长字幕翻译结果异常：%v", err)
+		}
+	}
+	if requests.Load() != 2 {
+		t.Fatal("超长字幕不应常驻缓存")
+	}
+}
