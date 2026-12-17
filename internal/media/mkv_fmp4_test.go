@@ -805,6 +805,21 @@ func TestMKVDolbyAudioConfigMatchesFFmpeg(t *testing.T) {
 	}
 }
 
+func TestMKVSegmentByteLimit(t *testing.T) {
+	const half = mkvMaxSegBytes / 2
+	cues := []mkvCue{
+		{absOffset: 0}, {absOffset: half, timeSec: 1},
+		{absOffset: 2 * half, timeSec: 2}, {absOffset: 3 * half, timeSec: 3},
+	}
+	segs := buildMKVSegments(cues, 4*half+1, 4)
+	if len(segs) != 3 || segs[0].end != 2*half || segs[1].end != 3*half || segs[2].end != 4*half+1 {
+		t.Fatalf("应在超限前按索引切段，实际为 %+v", segs)
+	}
+	if _, err := fetchMKVRange(context.Background(), nil, "", nil, nil, 0, mkvMaxSegBytes+1); err == nil {
+		t.Fatal("应在发起请求前拒绝超限区间")
+	}
+}
+
 // Each segment's video ends where the next one's starts, open GOPs included:
 // their leading B-frames come before the keyframe a cue names.
 func TestMKVSegmentsTimelineIsContinuous(t *testing.T) {

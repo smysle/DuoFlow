@@ -622,11 +622,16 @@ func (c *Core) play(r *http.Request) (any, error) {
 		capped := req
 		capped.Quality = q
 		next := newScope(c.env)
-		if cs, err := a.Play(r.Context(), next, capped); err == nil && r.Context().Err() == nil {
+		if cs, err := a.Play(r.Context(), next, capped); err == nil {
 			scope.release()
 			scope, s = next, cs
 		} else {
 			next.release()
+		}
+		// 二次选清晰度期间用户可能已经切走，原会话和降档会话都不能再登记。
+		if err := r.Context().Err(); err != nil {
+			scope.release()
+			return nil, err
 		}
 	}
 	if s.IsLive {

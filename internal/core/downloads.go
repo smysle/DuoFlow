@@ -228,6 +228,10 @@ func (d *downloads) retry(id string) (DownloadItem, error) {
 	if j, err = retryable(); err != nil {
 		return DownloadItem{}, err
 	}
+	if j.done != done {
+		// 等待期间另一次重试已经开始又被取消，旧请求不能覆盖新任务。
+		return DownloadItem{}, errBadRequest("下载任务已变更，请刷新后重试")
+	}
 	j.Item.Status, j.Item.Error, j.Item.Progress, j.Item.BytesDone, j.Item.BytesTotal = DownloadQueued, "", 0, 0, 0
 	d.startLocked(j)
 	return d.changedLocked(j), nil
@@ -280,10 +284,13 @@ func (d *downloads) startLocked(j *dlJob) {
 			return
 		}
 		d.mu.Lock()
-		if ctx.Err() == nil {
-			j.Item.Status = DownloadDownloading
-			d.changedLocked(j)
+		if err := ctx.Err(); err != nil {
+			d.mu.Unlock()
+			d.finish(j, dlResult{}, err)
+			return
 		}
+		j.Item.Status = DownloadDownloading
+		d.changedLocked(j)
 		d.mu.Unlock()
 		res, err := d.run(ctx, j)
 		d.finish(j, res, err)
@@ -301,6 +308,8 @@ type dlResult struct {
 func (d *downloads) finish(j *dlJob, res dlResult, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// 文件改名后可能已收到取消或删除请求，两条回收路径都需要最终文件名。
+	j.File = res.file
 	if d.jobLocked(j.Item.JobID) == nil {
 		return // deleted: remove cleans up once this worker is done
 	}
@@ -310,7 +319,7 @@ func (d *downloads) finish(j *dlJob, res dlResult, err error) {
 			err = context.Canceled
 		}
 	case err == nil:
-		j.File, j.Item.StreamType, j.Item.Status, j.Item.Progress = res.file, res.streamType, DownloadCompleted, 1
+		j.Item.StreamType, j.Item.Status, j.Item.Progress = res.streamType, DownloadCompleted, 1
 		if res.mediaType != "" {
 			j.Item.MediaType = res.mediaType
 		}
@@ -391,6 +400,7 @@ type dlRun struct {
 	ctx     context.Context
 	headers map[string]string
 	bytes   int64
+	buf     [64 << 10]byte // 同一个任务串行下载各分段，复用读写缓冲区。
 }
 
 var downloadClient = &http.Client{Transport: &http.Transport{
@@ -452,7 +462,7 @@ func checkHLSRange(resp *http.Response, off, n int64) error {
 
 // copy 累计下载进度。指定范围时，即使没有 Content-Length 也要核对实际长度。
 func (r *dlRun) copy(w io.Writer, body io.Reader, total, rangeLen int64, share func(done int64) float64) error {
-	buf := make([]byte, 64<<10)
+	buf := r.buf[:]
 	start := r.bytes
 	for {
 		n, err := body.Read(buf)

@@ -183,10 +183,19 @@ func (rc *vodRouteCache) put(offset int64, data []byte) {
 				// Overlapping or adjacent within the chunk: merge into one span.
 				newLo := min(lo, e.lo)
 				newHi := max(hi, e.hi)
-				merged := make([]byte, newHi-newLo)
-				copy(merged[e.lo-newLo:], e.data)
+				// 顺序读取时复用已分配空间，按容量计费，避免每次追加都复制整个前缀。
+				size := newHi - newLo
+				merged := e.data
+				if size > cap(merged) {
+					merged = make([]byte, size, min(int(cs), max(size, 2*cap(merged))))
+				} else {
+					merged = merged[:size]
+				}
+				if newLo != e.lo || cap(merged) != cap(e.data) {
+					copy(merged[e.lo-newLo:], e.data)
+				}
 				copy(merged[lo-newLo:], slice)
-				delta := int64(len(merged) - len(e.data))
+				delta := int64(cap(merged) - cap(e.data))
 				e.lo, e.hi, e.data = newLo, newHi, merged
 				rc.used += delta
 				p.used += delta
@@ -195,7 +204,7 @@ func (rc *vodRouteCache) put(offset int64, data []byte) {
 				// Disjoint range inside the same chunk: replace with latest access.
 				cp := make([]byte, take)
 				copy(cp, slice)
-				delta := int64(len(cp) - len(e.data))
+				delta := int64(cap(cp) - cap(e.data))
 				e.lo, e.hi, e.data = lo, hi, cp
 				rc.used += delta
 				p.used += delta
@@ -409,7 +418,7 @@ func (p *vodCachePool) evictLocked(e *vodCacheEntry) {
 	delete(rc.chunks, e.chunkIdx)
 	p.unlinkGlobalLocked(e)
 	p.unlinkRouteLocked(e)
-	n := int64(len(e.data))
+	n := int64(cap(e.data))
 	rc.used -= n
 	p.used -= n
 	if rc.used < 0 {

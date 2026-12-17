@@ -453,6 +453,11 @@ func newMKVPlanWithAudio(ctx, life context.Context, client *http.Client, source 
 	if len(segments) == 0 {
 		return nil, errors.New("media: MKV produced no playable segments")
 	}
+	for _, seg := range segments {
+		if seg.end-seg.start > mkvMaxSegBytes {
+			return nil, fmt.Errorf("%w: MKV 单个索引区间超过 %d MiB", ErrNeedsExternalPlayer, mkvMaxSegBytes>>20)
+		}
+	}
 
 	// dac3/dec3 describe the stream as its frames do (sub-streams, Atmos,
 	// blocks per frame), which only the first frame tells.
@@ -1347,8 +1352,12 @@ func buildMKVSegments(cues []mkvCue, mediaEnd int64, totalDurSec float64) []mkvS
 		j := i + 1
 		for j < len(cues) {
 			elapsed := cues[j].timeSec - startCue.timeSec
-			spanBytes := cues[j].absOffset - startCue.absOffset
-			if elapsed >= mkvTargetSegSec || spanBytes >= mkvMaxSegBytes {
+			// 纳入当前索引区间前，先检查它的结束位置，末段以媒体末尾为界。
+			nextEnd := mediaEnd
+			if j+1 < len(cues) {
+				nextEnd = cues[j+1].absOffset
+			}
+			if elapsed >= mkvTargetSegSec || nextEnd-startCue.absOffset > mkvMaxSegBytes {
 				break
 			}
 			j++
@@ -1392,6 +1401,10 @@ func fetchMKVRange(ctx context.Context, client *http.Client, source string, hdrs
 	if start < 0 || end <= start {
 		return nil, errors.New("media: invalid MKV byte range")
 	}
+	want := end - start
+	if want > mkvMaxSegBytes {
+		return nil, fmt.Errorf("MKV 读取范围超过 %d MiB", mkvMaxSegBytes>>20)
+	}
 	if end <= int64(len(head)) {
 		return head[start:end], nil
 	}
@@ -1411,14 +1424,10 @@ func fetchMKVRange(ctx context.Context, client *http.Client, source string, hdrs
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("media: upstream HTTP %d", resp.StatusCode)
 	}
-	want := end - start
 	if resp.StatusCode == http.StatusOK && start > 0 {
 		if _, err := io.CopyN(io.Discard, resp.Body, start); err != nil {
 			return nil, err
 		}
-	}
-	if want > mkvMaxSegBytes {
-		return io.ReadAll(io.LimitReader(resp.Body, want))
 	}
 	buf := make([]byte, want)
 	if _, err := io.ReadFull(resp.Body, buf); err != nil {

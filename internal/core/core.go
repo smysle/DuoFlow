@@ -319,8 +319,7 @@ func (c *Core) Suspend() {
 		_ = remote.Close()
 	}
 	media.SuspendLoopback()
-	closeDefaultIdleConnections()
-	closePluginCoreDirectIdleConnections()
+	closeCoreIdleConnections()
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}
@@ -353,8 +352,7 @@ func (c *Core) Resume() (Info, error) {
 	}
 	liveInvalidated := c.pendingLiveInvalidated || proxyLiveInvalidated
 	media.DropIdleConnections()
-	closeDefaultIdleConnections()
-	closePluginCoreDirectIdleConnections()
+	closeCoreIdleConnections()
 
 	prevAPIAddr := c.apiAddr
 	prevMediaURL := c.info.MediaBaseURL
@@ -571,10 +569,13 @@ func (c *Core) Info() Info {
 	return info
 }
 
-func closeDefaultIdleConnections() {
+func closeCoreIdleConnections() {
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
 		tr.CloseIdleConnections()
 	}
+	closePluginCoreDirectIdleConnections()
+	closeIdleImageConnections()
+	downloadClient.CloseIdleConnections()
 }
 
 // Plugins returns the core's dynamic plugin registry.
@@ -641,6 +642,7 @@ func (c *Core) Stop() {
 	}
 	c.profileMu.Unlock()
 	unregisterEnvCore(c.env)
+	closeCoreIdleConnections()
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}
@@ -813,8 +815,7 @@ func (c *Core) TrimKeeping(level int, playingID string) {
 	}
 	c.profileMu.RUnlock()
 	media.TrimCaches()
-	closeDefaultIdleConnections()
-	closePluginCoreDirectIdleConnections()
+	closeCoreIdleConnections()
 	if c.plugins != nil {
 		c.plugins.Trim()
 	}

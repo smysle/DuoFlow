@@ -279,6 +279,44 @@ func TestDownloadLivePlaylistFails(t *testing.T) {
 	}
 }
 
+func TestDownloadCanceledAfterRename(t *testing.T) {
+	for _, action := range []string{"取消", "删除"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			j := &dlJob{Item: DownloadItem{JobID: "dl-final", Status: DownloadDownloading}, cancel: cancel, done: make(chan struct{})}
+			d := &downloads{c: &Core{env: &env{events: &events{}}}, dir: t.TempDir(), jobs: []*dlJob{j}}
+			res := dlResult{file: j.Item.JobID + ".mp4", streamType: "progressive"}
+			file := filepath.Join(d.dir, res.file)
+			if err := os.WriteFile(file, []byte("视频"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// 模拟文件已改名，但工作协程还没来得及登记完成。
+			go func() {
+				<-ctx.Done()
+				d.finish(j, res, nil)
+				close(j.done)
+			}()
+			if action == "删除" {
+				if err := d.remove(j.Item.JobID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := d.cancel(j.Item.JobID); err != nil {
+					t.Fatal(err)
+				}
+				<-j.done
+				if j.Item.Status != DownloadCanceled || j.File != "" {
+					t.Fatalf("取消后状态为 %s，文件为 %q", j.Item.Status, j.File)
+				}
+			}
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatalf("任务结束后成品文件未回收，检查结果为 %v", err)
+			}
+		})
+	}
+}
+
 // A download running when the core stops is offered for a retry at the
 // next start, whose token the finished one's URL carries.
 func TestDownloadCancelRetryAndRestart(t *testing.T) {

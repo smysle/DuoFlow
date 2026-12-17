@@ -32,11 +32,22 @@ func (b *bridge) Connected() bool {
 	return b.conn != nil
 }
 
+func (b *bridge) failPendingLocked() {
+	for id, ch := range b.pending {
+		ch <- bridgeReply{ID: id, Error: errNoBridge.Error()}
+		delete(b.pending, id)
+	}
+}
+
 // serve runs one connection until it closes.
 func (b *bridge) serve(ctx context.Context, c *websocket.Conn) {
 	c.SetReadLimit(16 << 20)
 	b.mu.Lock()
 	old := b.conn
+	// 新连接不会回答旧连接上的请求，换线时及时唤醒旧调用方。
+	if old != nil {
+		b.failPendingLocked()
+	}
 	b.conn = c
 	if b.pending == nil {
 		b.pending = map[string]chan bridgeReply{}
@@ -49,10 +60,7 @@ func (b *bridge) serve(ctx context.Context, c *websocket.Conn) {
 		b.mu.Lock()
 		if b.conn == c {
 			b.conn = nil
-			for id, ch := range b.pending {
-				ch <- bridgeReply{ID: id, Error: errNoBridge.Error()}
-				delete(b.pending, id)
-			}
+			b.failPendingLocked()
 		}
 		b.mu.Unlock()
 		c.Close(websocket.StatusNormalClosure, "")
@@ -63,6 +71,10 @@ func (b *bridge) serve(ctx context.Context, c *websocket.Conn) {
 			return
 		}
 		b.mu.Lock()
+		if b.conn != c {
+			b.mu.Unlock()
+			return
+		}
 		ch := b.pending[r.ID]
 		delete(b.pending, r.ID)
 		b.mu.Unlock()

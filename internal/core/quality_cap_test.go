@@ -3,9 +3,33 @@ package core
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestCanceledQualityRetryReleasesBothScopes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	released := 0
+	a := &stubLiveAdapter{playFn: func(_ context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
+		scope.OnRelease(func() { released++ })
+		if req.Quality != "" {
+			cancel()
+			return PlaySession{}, context.Canceled
+		}
+		return PlaySession{Qualities: []Quality{
+			{ID: "80", Label: "1080P", Active: true}, {ID: "64", Label: "720P"},
+		}}, nil
+	}}
+	c := &Core{env: &env{}, modes: map[Mode]*lazyMode{ModeBili: {a: a}}}
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/play",
+		strings.NewReader(`{"source":"bili","id":"BV1","maxHeight":720}`))
+	if _, err := c.play(req); err != context.Canceled || released != 2 || len(c.sessions) != 0 {
+		t.Fatalf("取消降档后错误为 %v，释放 %d 个会话，残留 %d 个", err, released, len(c.sessions))
+	}
+}
 
 func TestQualityHeight(t *testing.T) {
 	for label, want := range map[string]int{

@@ -255,6 +255,26 @@ func TestVODProxyCacheCENCDecryptRewindHitsMemory(t *testing.T) {
 	}
 }
 
+func TestVODCacheGrowthAndAccounting(t *testing.T) {
+	pool := newVODCachePool(8, 8, 8)
+	r := pool.newRoute(16)
+	r.put(1, []byte("bc"))
+	r.put(3, []byte("d"))
+	if pool.usedBytes() != 4 || r.usedBytes() != 4 {
+		t.Fatal("预留容量未计入缓存预算")
+	}
+	first := &r.chunks[0].data[0]
+	r.put(0, []byte("a"))
+	if &r.chunks[0].data[0] != first || string(r.readPrefix(0, 4)) != "abcd" {
+		t.Fatal("向前扩展时应复用空间并保留原有内容")
+	}
+	r.put(4, []byte("e"))
+	r.put(8, []byte("i"))
+	if r.hasAt(0) || pool.usedBytes() != 1 || r.usedBytes() != 1 {
+		t.Fatal("超出预算后应按分配容量淘汰旧块")
+	}
+}
+
 func TestVODCachePoolLRUEvictionPerRouteAndGlobal(t *testing.T) {
 	t.Parallel()
 	const chunk = 64 << 10
