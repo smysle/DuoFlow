@@ -427,6 +427,33 @@ final class FanqieAudioPlayerTests: XCTestCase {
         await waitUntil { backend.closedSessions.contains("sess-off") }
     }
 
+    func testPollCanReturnWholeChapterBeforeRequestedParagraph() async {
+        let backend = FakeFanqieAudioBackend()
+        backend.streamHandler = { request in
+            if request.sessionId.isEmpty { return Self.streamBatch([1]) }
+            return CoreFanqieAudioStream(
+                sessionId: "sess",
+                offAudio: CoreFanqieAudioPlay(
+                    sessionId: "sess", streamUrl: "http://127.0.0.1:43211/whole", durationMs: 20_000
+                ),
+                isEnd: true
+            )
+        }
+        let stream = FakeStreamPlayback()
+        let player = FanqieAudioPlayer(
+            backend: backend, streamPlayer: stream, systemPlayer: FakeSystemSpeech(),
+            defaults: makeDefaults(), pollSleep: { _ in }
+        )
+        player.setPreferStreamTTS(true)
+        player.start(bookId: "b", itemId: "c", paragraphs: ["甲", "乙"], fromParagraph: 1)
+        await waitUntil { !stream.playedURLs.isEmpty }
+        XCTAssertEqual(stream.playedURLs.map(\.lastPathComponent), ["whole"])
+        XCTAssertEqual(stream.playedStartMs.last, 10_000)
+        XCTAssertTrue(backend.playCalls.isEmpty)
+        player.stop()
+        await waitUntil { backend.closedSessions.contains("sess") }
+    }
+
     func testMissingChapterAudioStreamsFromRequestedParagraphWithoutRetryingChapter() async {
         let backend = FakeFanqieAudioBackend()
         backend.playHandler = { _, _, _ in

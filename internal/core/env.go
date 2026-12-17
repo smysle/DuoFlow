@@ -177,6 +177,21 @@ func (s *PlayScope) invalidated() bool {
 // Stream exposes source through the loopback media proxy for as long as
 // the session lives, and returns the URL the player opens.
 func (s *PlayScope) Stream(ctx context.Context, source string, opts media.StreamOptions, vod bool) (string, error) {
+	return s.CachedStream(ctx, "", source, opts, vod)
+}
+
+// 同一章的累积轮询会重复返回旧片段。每个地址只注册一次，避免异常响应耗尽代理资源。
+const maxCachedStreams = 4096
+
+func (s *PlayScope) CachedStream(ctx context.Context, cacheKey, source string, opts media.StreamOptions, vod bool) (string, error) {
+	if cacheKey != "" {
+		s.mu.Lock()
+		existing, ok := s.streams[cacheKey]
+		s.mu.Unlock()
+		if ok {
+			return existing, nil
+		}
+	}
 	if s.muxed {
 		if opts.DASH != nil {
 			d := *opts.DASH
@@ -194,52 +209,34 @@ func (s *PlayScope) Stream(ctx context.Context, source string, opts media.Stream
 		return "", err
 	}
 	s.mu.Lock()
-	if !vod || (opts.SABR != nil && opts.SABR.Live) {
-		s.live = true
-	}
 	if s.released {
 		s.mu.Unlock()
 		release()
-		return u, nil
+		return "", context.Canceled
+	}
+	if cacheKey != "" {
+		// 暴露地址时没有持锁，另一条请求可能已注册相同片段。
+		if existing, ok := s.streams[cacheKey]; ok {
+			s.mu.Unlock()
+			release()
+			return existing, nil
+		}
+		if len(s.streams) >= maxCachedStreams {
+			s.mu.Unlock()
+			release()
+			return "", ErrUnsupported("本章音频片段过多，请切换朗读方式")
+		}
+		if s.streams == nil {
+			s.streams = make(map[string]string)
+		}
+		s.streams[cacheKey] = u
+	}
+	if !vod || (opts.SABR != nil && opts.SABR.Live) {
+		s.live = true
 	}
 	s.streamURLs = append(s.streamURLs, u)
 	s.releases = append(s.releases, release)
 	s.mu.Unlock()
-	return u, nil
-}
-
-// CachedStream reuses a previously exposed loopback proxy URL for cacheKey
-// within the same PlayScope so cumulative stream polls do not allocate
-// duplicate proxy routes or alter segment URLs across polls.
-func (s *PlayScope) CachedStream(ctx context.Context, cacheKey, source string, opts media.StreamOptions, vod bool) (string, error) {
-	if cacheKey != "" {
-		s.mu.Lock()
-		if !s.released && s.streams != nil {
-			if existing, ok := s.streams[cacheKey]; ok {
-				s.mu.Unlock()
-				return existing, nil
-			}
-		}
-		s.mu.Unlock()
-	}
-	u, err := s.Stream(ctx, source, opts, vod)
-	if err != nil {
-		return "", err
-	}
-	if cacheKey != "" {
-		s.mu.Lock()
-		if !s.released {
-			if s.streams == nil {
-				s.streams = make(map[string]string)
-			}
-			if existing, ok := s.streams[cacheKey]; ok {
-				s.mu.Unlock()
-				return existing, nil
-			}
-			s.streams[cacheKey] = u
-		}
-		s.mu.Unlock()
-	}
 	return u, nil
 }
 

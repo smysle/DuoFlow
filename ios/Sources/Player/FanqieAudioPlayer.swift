@@ -416,12 +416,18 @@ final class FanqieAudioPlayer: ObservableObject {
     private var tonesTask: Task<Void, Never>?
     private var tonesLoadingBookId = ""
 
-    private var streamSegments: [CoreFanqieAudioStreamSegment] = []
+    private struct StreamSegment {
+        let url: URL
+        let paragraph: Int?
+        var durationMs: Int64
+    }
+
+    private var streamSegments: [StreamSegment] = []
     private var streamSeenKeys: Set<String> = []
     private var streamIndex = 0
     private var streamPollState: StreamPollState = .polling
     private var streamToneTitle = ""
-    private var streamPredictDurationMs: Int64 = 0
+    private var streamDurationMs: Int64 = 0
     private var streamPrefixMs: Int64 = 0
     private var streamStartParagraph = 0
     private var waitingForNextSegment = false
@@ -611,9 +617,8 @@ final class FanqieAudioPlayer: ObservableObject {
             notifyChange()
         case .officialStream:
             guard let nextIdx = streamSegmentIndexForStep(targetPara: target, delta: delta) else { return }
-            streamIndex = nextIdx
             waitingForNextSegment = false
-            playCurrentStreamSegment()
+            playCurrentStreamSegment(at: nextIdx)
             if isPaused {
                 streamPlayer.pause()
             }
@@ -690,13 +695,15 @@ final class FanqieAudioPlayer: ObservableObject {
         return String(format: "%.2fx", rounded)
     }
 
-    static func streamSegmentKey(_ segment: CoreFanqieAudioStreamSegment) -> String? {
-        let trimmedURL = segment.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return nil }
-        if segment.partNo > 0 || segment.sentenceIndex > 0 {
-            return "p:\(segment.partNo):\(segment.sentenceIndex)"
-        }
-        return "u:\(trimmedURL)"
+    private static func audioURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
+    private static func addingDuration(_ ms: Int64, to elapsed: Int64) -> Int64 {
+        elapsed + min(max(0, ms), Int64.max - elapsed)
     }
 
     private func loadOfficialAudio(
@@ -762,8 +769,6 @@ final class FanqieAudioPlayer: ObservableObject {
 
             if let off = first.offAudio,
                !off.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let effectiveSessionId = off.sessionId.isEmpty ? first.sessionId : off.sessionId
-                activeSessionId = effectiveSessionId.isEmpty ? nil : effectiveSessionId
                 if beginOfficialChapterPlayback(
                     play: off,
                     paragraphs: paragraphs,
@@ -783,7 +788,7 @@ final class FanqieAudioPlayer: ObservableObject {
                 fallback: first.toneTitle
             )
             streamStartParagraph = fromParagraph
-            appendStreamBatch(first, paragraphs: paragraphs)
+            appendStreamBatch(first)
 
             if (first.isEnd && streamSegments.isEmpty) || (!first.isEnd && taskId.isEmpty) {
                 closeFailedStream(chapterNotice: "逐句流式合成暂不可用，已切换整章官方朗读")
@@ -862,11 +867,19 @@ final class FanqieAudioPlayer: ObservableObject {
                     }
                     return
                 }
+                // 有些音色在预热轮询后才返回整章。已经开播的逐句音频继续按原顺序播放。
+                if case .loading = activeMode, let off = batch.offAudio,
+                   beginOfficialChapterPlayback(
+                       play: off, paragraphs: paragraphs, fromParagraph: streamStartParagraph,
+                       fallbackToneTitle: batch.toneTitle
+                   ) {
+                    return
+                }
                 if !batch.taskId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     currentTaskId = batch.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 gapMs = Self.clampedPollGapMs(batch.reqGapMs)
-                appendStreamBatch(batch, paragraphs: paragraphs)
+                appendStreamBatch(batch)
             } catch {
                 guard token == generation, !Task.isCancelled else { return }
                 failures += 1
@@ -888,7 +901,7 @@ final class FanqieAudioPlayer: ObservableObject {
             }
 
             if case .loading = activeMode {
-                if let startIdx = resolveStreamStartIndex(fromParagraph: streamStartParagraph) {
+                if let startIdx = resolveStreamStartIndex(fromParagraph: streamStartParagraph, startingAt: previousCount) {
                     startStreamPlayback(at: startIdx)
                 } else if streamPollState != .polling {
                     closeFailedStream(chapterNotice: fallbackNotice)
@@ -963,9 +976,12 @@ final class FanqieAudioPlayer: ObservableObject {
         fromParagraph: Int,
         fallbackToneTitle: String
     ) -> Bool {
-        let trimmedURL = play.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty, let url = URL(string: trimmedURL) else { return false }
-
+        guard let url = Self.audioURL(play.streamUrl) else { return false }
+        if !play.sessionId.isEmpty, play.sessionId != activeSessionId {
+            closeActiveSession()
+            activeSessionId = play.sessionId
+        }
+        resetStreamQueue()
         let totalMs = max(0, play.durationMs)
         timeline = FanqieAudioTimeline(paragraphs: paragraphs, durationMs: totalMs)
         let startMs = fromParagraph > 0 ? timeline.startMs(forParagraph: fromParagraph) : 0
@@ -995,36 +1011,26 @@ final class FanqieAudioPlayer: ObservableObject {
     }
 
     private func startStreamPlayback(at index: Int) {
-        streamIndex = index
         currentToneTitle = streamToneTitle
         activeMode = .officialStream(toneTitle: streamToneTitle)
-        playCurrentStreamSegment()
+        playCurrentStreamSegment(at: index)
         if isPaused {
             streamPlayer.pause()
         }
         notifyChange()
     }
 
-    private func playCurrentStreamSegment() {
+    private func playCurrentStreamSegment(at index: Int? = nil) {
+        // 仅首次定位或跳段时重算前缀，连续播放在切段时累加。
+        if let index {
+            streamIndex = index
+            streamPrefixMs = streamSegments.prefix(index).reduce(0) { Self.addingDuration($1.durationMs, to: $0) }
+        }
         guard streamSegments.indices.contains(streamIndex), let chapter else { return }
         let segment = streamSegments[streamIndex]
-        let trimmedURL = segment.streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmedURL) else {
-            advanceStreamSegment()
-            return
-        }
-
-        streamPrefixMs = streamSegments.prefix(streamIndex).reduce(0) { $0 + max(0, $1.durationMs) }
         positionMs = streamPrefixMs
-
-        let nextPara: Int
-        if segment.hasParaIndex {
-            nextPara = min(max(0, segment.paraIndex), max(0, chapter.paragraphs.count - 1))
-        } else if !timeline.isEmpty {
-            nextPara = timeline.paragraph(atMs: streamPrefixMs)
-        } else {
-            nextPara = spokenParagraph
-        }
+        let nextPara = segment.paragraph.map { min(max(0, $0), max(0, chapter.paragraphs.count - 1)) }
+            ?? estimatedStreamParagraph()
         if !hasEmittedParagraph || nextPara != spokenParagraph {
             spokenParagraph = nextPara
             hasEmittedParagraph = true
@@ -1034,76 +1040,71 @@ final class FanqieAudioPlayer: ObservableObject {
         if !isPaused {
             claimOfficialAudioSession()
         }
-        streamPlayer.play(url: url, rate: speed, startAtMs: 0)
+        streamPlayer.play(url: segment.url, rate: speed, startAtMs: 0)
     }
 
-    private func appendStreamBatch(_ batch: CoreFanqieAudioStream, paragraphs: [String]) {
-        if batch.predictDurationMs > streamPredictDurationMs {
-            streamPredictDurationMs = batch.predictDurationMs
+    private func estimatedStreamParagraph() -> Int {
+        guard let chapter else { return spokenParagraph }
+        if timeline.durationMs != durationMs || timeline.isEmpty {
+            timeline = FanqieAudioTimeline(paragraphs: chapter.paragraphs, durationMs: durationMs)
         }
-        if !batch.toneTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            streamToneTitle = batch.toneTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        return timeline.isEmpty ? spokenParagraph : timeline.paragraph(atMs: positionMs)
+    }
+
+    private func appendStreamBatch(_ batch: CoreFanqieAudioStream) {
+        let title = batch.toneTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { streamToneTitle = title }
         for seg in batch.segments {
-            guard let key = Self.streamSegmentKey(seg), streamSeenKeys.insert(key).inserted else {
-                continue
-            }
-            streamSegments.append(seg)
+            guard let url = Self.audioURL(seg.streamUrl) else { continue }
+            let key = seg.partNo > 0 || seg.sentenceIndex > 0
+                ? "p:\(seg.partNo):\(seg.sentenceIndex)" : "u:\(url.absoluteString)"
+            guard streamSeenKeys.insert(key).inserted else { continue }
+            streamSegments.append(StreamSegment(
+                url: url, paragraph: seg.hasParaIndex ? seg.paraIndex : nil, durationMs: seg.durationMs
+            ))
+            streamDurationMs = Self.addingDuration(seg.durationMs, to: streamDurationMs)
         }
-        if batch.isEnd {
-            streamPollState = .ended
-        }
-        let summed = streamSegments.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
-        let updatedDuration = max(streamPredictDurationMs, summed)
-        if updatedDuration != durationMs {
-            durationMs = updatedDuration
-            timeline = FanqieAudioTimeline(paragraphs: paragraphs, durationMs: durationMs)
-        }
+        if batch.isEnd { streamPollState = .ended }
+        durationMs = max(durationMs, batch.predictDurationMs, streamDurationMs)
     }
 
-    private func resolveStreamStartIndex(fromParagraph: Int) -> Int? {
+    private func resolveStreamStartIndex(fromParagraph: Int, startingAt start: Int = 0) -> Int? {
         guard !streamSegments.isEmpty else { return nil }
         guard fromParagraph > 0 else { return 0 }
-        var hasAnyParaIndex = false
-        for (i, seg) in streamSegments.enumerated() where seg.hasParaIndex {
-            hasAnyParaIndex = true
-            if seg.paraIndex >= fromParagraph {
-                return i
-            }
+        var hasParagraph = start > 0
+        for i in streamSegments.indices.dropFirst(start) {
+            guard let paragraph = streamSegments[i].paragraph else { continue }
+            hasParagraph = true
+            if paragraph >= fromParagraph { return i }
         }
-        if !hasAnyParaIndex { return 0 }
+        if !hasParagraph { return 0 }
         return streamPollState == .ended ? streamSegments.count - 1 : nil
     }
 
     private func streamSegmentIndexForStep(targetPara: Int, delta: Int) -> Int? {
         guard !streamSegments.isEmpty else { return nil }
-        var hasAnyPara = false
-        for (i, seg) in streamSegments.enumerated() where seg.hasParaIndex {
-            hasAnyPara = true
-            if seg.paraIndex == targetPara { return i }
+        var before: Int?
+        var previousParagraph: Int?
+        var after: Int?
+        for (i, segment) in streamSegments.enumerated() {
+            guard let paragraph = segment.paragraph else { continue }
+            if paragraph == targetPara { return i }
+            if paragraph > targetPara {
+                if after == nil { after = i }
+            } else if previousParagraph != paragraph {
+                previousParagraph = paragraph
+                before = i
+            }
         }
-        if !hasAnyPara {
+        if before == nil && after == nil {
             return min(max(0, streamIndex + delta), streamSegments.count - 1)
         }
-        if delta > 0 {
-            if let idx = streamSegments.firstIndex(where: { $0.hasParaIndex && $0.paraIndex >= targetPara }) {
-                return idx
-            }
-            return streamSegments.count - 1
-        }
-        var lastBefore: Int?
-        var lastPara = -1
-        for (i, seg) in streamSegments.enumerated() where seg.hasParaIndex && seg.paraIndex <= targetPara {
-            if seg.paraIndex != lastPara {
-                lastPara = seg.paraIndex
-                lastBefore = i
-            }
-        }
-        return lastBefore ?? 0
+        return delta > 0 ? (after ?? streamSegments.count - 1) : (before ?? 0)
     }
 
     private func advanceStreamSegment() {
-        guard !waitingForNextSegment else { return }
+        guard !waitingForNextSegment, streamSegments.indices.contains(streamIndex) else { return }
+        streamPrefixMs = Self.addingDuration(streamSegments[streamIndex].durationMs, to: streamPrefixMs)
         streamIndex += 1
         waitingForNextSegment = true
         continueStreamIfReady()
@@ -1135,6 +1136,7 @@ final class FanqieAudioPlayer: ObservableObject {
     }
 
     private func startSystemPlayback(paragraphs: [String], from index: Int) {
+        resetStreamQueue()
         activeMode = .system
         currentToneTitle = ""
         positionMs = 0
@@ -1209,19 +1211,16 @@ final class FanqieAudioPlayer: ObservableObject {
             }
             notifyChange()
         case .officialStream:
-            positionMs = streamPrefixMs + max(0, posMs)
+            positionMs = Self.addingDuration(posMs, to: streamPrefixMs)
             if streamSegments.indices.contains(streamIndex) {
                 let seg = streamSegments[streamIndex]
                 if seg.durationMs <= 0, durMs > 0 {
                     streamSegments[streamIndex].durationMs = durMs
-                    let summed = streamSegments.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
-                    durationMs = max(streamPredictDurationMs, summed)
-                    if let chapter, durationMs > 0 {
-                        timeline = FanqieAudioTimeline(paragraphs: chapter.paragraphs, durationMs: durationMs)
-                    }
+                    streamDurationMs = Self.addingDuration(durMs, to: streamDurationMs)
+                    durationMs = max(durationMs, streamDurationMs)
                 }
-                if !seg.hasParaIndex, !timeline.isEmpty {
-                    let para = timeline.paragraph(atMs: positionMs)
+                if seg.paragraph == nil {
+                    let para = estimatedStreamParagraph()
                     if para != spokenParagraph {
                         spokenParagraph = para
                         onParagraphChanged?(para)
@@ -1342,7 +1341,7 @@ final class FanqieAudioPlayer: ObservableObject {
         streamIndex = 0
         streamPollState = .polling
         streamToneTitle = ""
-        streamPredictDurationMs = 0
+        streamDurationMs = 0
         streamPrefixMs = 0
         streamStartParagraph = 0
         waitingForNextSegment = false

@@ -1043,10 +1043,12 @@ func (c *Core) fqAudioStream(r *http.Request) (any, error) {
 		return nil, err
 	}
 	scope := c.sessionScope(req.SessionID)
-	created := false
-	if scope == nil {
+	created := scope == nil
+	if created {
+		if strings.TrimSpace(req.SessionID) != "" {
+			return nil, errNotFound("朗读会话已结束，请重新开始朗读")
+		}
 		scope = newScope(c.env)
-		created = true
 	}
 	res, err := f.AudioStream(r.Context(), scope, req)
 	if err != nil {

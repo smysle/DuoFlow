@@ -1116,6 +1116,11 @@ func TestFanqieOfficialAudioStream(t *testing.T) {
 		}
 	}
 
+	late := FanqieAudioStreamRequest{SessionID: page1.SessionID, BookID: bookID, ItemID: itemStream, TaskID: page1.TaskID}
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", late, nil); st != http.StatusNotFound {
+		t.Fatalf("迟到的轮询不能重建已关闭的会话，返回 HTTP %d", st)
+	}
+
 	// 3. off_audio_info response returns proxied offAudio.streamUrl and non-nil empty segments.
 	var offResp FanqieAudioStream
 	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
