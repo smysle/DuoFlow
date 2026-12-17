@@ -690,13 +690,11 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, 
 	return out, nil
 }
 
-// episodesElsewhere answers for a series whose video_detail listed no
-// episodes, which openhongguo calls ErrAnonymousLimited: the player's batch
-// detail, a separate endpoint, lists them or says there are none. Only when
-// it cannot answer does video_detail's own count decide, though that count
-// comes from the same kind of answer that listed none (#924). nil, nil is a
-// series with no episodes.
+// 分集为空时优先用批量详情区分待播与访问受限，批量详情不可用再查单剧。
 func episodesElsewhere(ctx context.Context, sc *sdk.Client, seriesID string, limited error) (*sdk.Page[model.Episode], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if details, err := sc.GetSeriesBatch(ctx, []string{seriesID}); err == nil && len(details) == 1 && details[0].Series != nil {
 		switch {
 		case len(details[0].Episodes) > 0:
@@ -706,8 +704,14 @@ func episodesElsewhere(ctx context.Context, sc *sdk.Client, seriesID string, lim
 		}
 		return nil, limited
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if series, err := sc.GetSeries(ctx, seriesID); err == nil && series != nil && series.EpisodeCount == 0 {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, limited
 }

@@ -60,16 +60,24 @@ func ReadCloudHistory(ctx context.Context, api interface {
 	at := map[string]int{}
 	for _, bookType := range []int{BookTypeSeries, BookTypeAlbum, BookTypeSingle} {
 		read := 0
-		for offset := 0; read < historyCap; {
+		// 过滤无效行后可能整页为空，仍要限制服务端翻页范围。
+		for offset := 0; read < historyCap && offset < historyCap; {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			page, err := api.CloudHistory(ctx, bookType, offset, pageSize)
+			if canceled := ctx.Err(); canceled != nil {
+				return nil, canceled
+			}
 			if err != nil {
 				if bookType == BookTypeSeries && read == 0 {
 					return nil, err
 				}
 				break
 			}
-			read += len(page.Items)
-			for _, p := range page.Items {
+			items := page.Items[:min(len(page.Items), historyCap-read)]
+			read += len(items)
+			for _, p := range items {
 				if i, ok := at[p.Series.ID]; !ok {
 					at[p.Series.ID] = len(out)
 					out = append(out, p)

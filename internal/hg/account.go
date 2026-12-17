@@ -356,6 +356,7 @@ func parseCloudProgress(row map[string]any) (CloudProgress, bool) {
 	return CloudProgress{
 		Series: Series{
 			ID:           id,
+			AlbumID:      relatedAlbumID(row),
 			Title:        stringField(row, "book_name"),
 			CoverURL:     stringField(row, "thumb_url"),
 			EpisodeCount: count,
@@ -583,6 +584,15 @@ func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, e
 	return favs, nil
 }
 
+func relatedAlbumID(rows ...map[string]any) string {
+	for _, row := range rows {
+		if id := stringField(row, "related_album_id"); id != "" && id != "0" {
+			return id
+		}
+	}
+	return ""
+}
+
 func parseCloudFavorites(obj map[string]any) ([]CloudFavorite, error) {
 	data := mapField(obj, "data")
 	if data == nil {
@@ -614,6 +624,7 @@ func parseCloudFavorites(obj map[string]any) ([]CloudFavorite, error) {
 		out = append(out, CloudFavorite{
 			Series: Series{
 				ID:           id,
+				AlbumID:      relatedAlbumID(video, row),
 				Title:        firstNonEmpty(stringField(row, "series_title"), stringField(video, "title"), stringField(row, "book_name")),
 				CoverURL:     firstNonEmpty(stringField(row, "series_cover_url"), stringField(video, "cover"), stringField(video, "cover_url"), stringField(video, "thumb_url"), stringField(row, "thumb_url")),
 				Abstract:     firstNonEmpty(stringField(row, "series_intro"), stringField(video, "video_desc"), stringField(row, "abstract")),
@@ -1005,6 +1016,9 @@ func hydrateSeries(ctx context.Context, c *Client, ids []string) (map[string]Ser
 }
 
 func fillSeries(base, meta Series) Series {
+	if base.AlbumID == "" || base.AlbumID == "0" {
+		base.AlbumID = meta.AlbumID
+	}
 	if base.Title == "" {
 		base.Title = meta.Title
 	}

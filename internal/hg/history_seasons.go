@@ -25,6 +25,17 @@ func FavoriteResumes(favorites, history []WatchEntry, cached func(string) []Seas
 		explicit bool
 	}
 	byTitle := map[string][]titleMatch{}
+	// 同名剧分属不同专辑时，不能靠标题把无专辑的历史同时归给多部收藏。
+	titleAlbums := map[string]string{}
+	noteAlbum := func(base, album string) {
+		if album == "" || album == "0" || len(byTitle[base]) == 0 {
+			return
+		}
+		if prev, ok := titleAlbums[base]; ok && prev != album {
+			album = "" // 已有冲突，后续同名条目不能恢复标题匹配。
+		}
+		titleAlbums[base] = album
+	}
 	linked := map[string][]string{}
 	for _, e := range history {
 		if e.EpisodeIndex <= 0 || e.SeriesID == "" {
@@ -37,11 +48,26 @@ func FavoriteResumes(favorites, history []WatchEntry, cached func(string) []Seas
 		}
 		if base, explicit := seasonBase(e.Title); base != "" {
 			byTitle[base] = append(byTitle[base], titleMatch{id, explicit})
+			noteAlbum(base, e.AlbumID)
 		}
 		if cached != nil {
 			for _, season := range cached(id) {
 				linked[season.SeriesID] = append(linked[season.SeriesID], id)
 			}
+		}
+	}
+	for _, f := range favorites {
+		if f.AlbumID == "" || f.AlbumID == "0" {
+			f.AlbumID = byID[f.SeriesID].AlbumID
+		}
+		if f.AlbumID != "" {
+			base, _ := seasonBase(f.Title)
+			noteAlbum(base, f.AlbumID)
+		}
+	}
+	for base, album := range titleAlbums {
+		if album == "" {
+			delete(byTitle, base)
 		}
 	}
 	out := map[string]WatchEntry{}

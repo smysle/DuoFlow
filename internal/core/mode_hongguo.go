@@ -64,6 +64,11 @@ type hgFavoriteShelf struct {
 	items []hg.CloudFavorite
 }
 
+type hgHistorySync struct {
+	done chan struct{}
+	err  error
+}
+
 // hongguoMode is MyHongguo: 红果短剧 through internal/hg, with the desktop's
 // local watch history (hongguo-history.json) and the official QR account.
 type hongguoMode struct {
@@ -86,8 +91,8 @@ type hongguoMode struct {
 	uploadRetries int
 	closed        bool
 	cloudSyncedAt time.Time
-	cloudSyncDone chan struct{}
-	cloudFavs     map[string]hg.Series
+	cloudSync     *hgHistorySync
+	cloudFavs     map[string]struct{}
 	cloudShelf    hgFavoriteShelf
 	favSeq        uint64
 	cloudRequests map[context.Context]context.CancelFunc
@@ -113,7 +118,7 @@ func newHongguoMode(e *env) (adapter, error) {
 		seasons:       newAdaptCache[[]hg.Season](32),
 		lastUpload:    map[string]time.Time{},
 		pendingUpload: map[string]hgPendingProgress{},
-		cloudFavs:     map[string]hg.Series{},
+		cloudFavs:     map[string]struct{}{},
 	}, nil
 }
 
@@ -157,9 +162,9 @@ func (h *hongguoMode) cancelCloudRequestsLocked() {
 		cancel()
 	}
 	clear(h.cloudRequests)
-	if h.cloudSyncDone != nil {
-		close(h.cloudSyncDone)
-		h.cloudSyncDone = nil
+	if h.cloudSync != nil {
+		close(h.cloudSync.done)
+		h.cloudSync = nil
 	}
 }
 
@@ -215,7 +220,7 @@ func (h *hongguoMode) syncCloudHistory(ctx context.Context, force bool) error {
 }
 
 // 同一账号的并发请求共用一次历史拉取。等待和网络请求都在锁外完成。
-func (h *hongguoMode) syncCloudHistoryFor(ctx context.Context, gen uint64, force bool) error {
+func (h *hongguoMode) syncCloudHistoryFor(ctx context.Context, gen uint64, force bool) (result error) {
 	h.mu.Lock()
 	if !h.sameAccountLocked(gen) {
 		h.mu.Unlock()
@@ -225,26 +230,27 @@ func (h *hongguoMode) syncCloudHistoryFor(ctx context.Context, gen uint64, force
 		h.mu.Unlock()
 		return nil
 	}
-	if done := h.cloudSyncDone; done != nil {
+	if pull := h.cloudSync; pull != nil {
 		h.mu.Unlock()
 		select {
-		case <-done:
-			return nil
+		case <-pull.done:
+			return pull.err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	done := make(chan struct{})
-	h.cloudSyncDone = done
+	pull := &hgHistorySync{done: make(chan struct{})}
+	h.cloudSync = pull
 	ctx, cancel := h.cloudRequestLocked(ctx)
 	h.mu.Unlock()
 	defer cancel()
 
 	defer func() {
 		h.mu.Lock()
-		if h.cloudSyncDone == done {
-			h.cloudSyncDone = nil
-			close(done)
+		if h.cloudSync == pull {
+			h.cloudSync = nil
+			pull.err = result
+			close(pull.done)
 		}
 		h.mu.Unlock()
 	}()
@@ -292,13 +298,16 @@ func (h *hongguoMode) loadCloudFavorites(ctx context.Context, gen uint64) (hgFav
 	defer cancel()
 
 	cloud, err := h.acct.CloudFavorites(ctx)
-	favSet := make(map[string]hg.Series, len(cloud))
+	if err == nil {
+		err = ctx.Err()
+	}
+	favSet := make(map[string]struct{}, len(cloud))
 	shelf := hgFavoriteShelf{seq: seq, items: make([]hg.CloudFavorite, 0, len(cloud))}
 	for _, f := range cloud {
 		if f.Series.ID == "" {
 			continue
 		}
-		favSet[f.Series.ID] = f.Series
+		favSet[f.Series.ID] = struct{}{}
 		shelf.items = append(shelf.items, f)
 	}
 	h.mu.Lock()
@@ -566,10 +575,7 @@ func (h *hongguoMode) trackFavorites(ctx context.Context, signedIn bool, sourceF
 	if online {
 		shelf, cloudErr = h.loadCloudFavorites(ctx, gen)
 	}
-	// 普通收藏保留进书架时的进度，新拉取的历史用于寻找跨季续播位置。
-	local := h.hist.Favorites()
-	records := h.favoriteRecords(local, shelf.items)
-	if online && len(records) > 0 {
+	if online && (len(shelf.items) > 0 || len(h.hist.Favorites()) > 0) {
 		_ = h.syncCloudHistoryFor(ctx, gen, false)
 	}
 	fqFavs := h.loadFanqieVideoFavorites(ctx)
@@ -583,14 +589,16 @@ func (h *hongguoMode) trackFavorites(ctx context.Context, signedIn bool, sourceF
 			if !same {
 				current = hgFavoriteShelf{}
 			}
-			local = h.hist.Favorites()
-			records = h.favoriteRecords(local, current.items)
+			shelf = current
 			cloudErr = nil
 		}
 	}
+	// 同季和跨季续播都使用合并后的进度，避免首屏点击时把旧集号传回播放器。
+	local := h.hist.Favorites()
 	if cloudErr != nil && len(local) == 0 && len(fqFavs) == 0 {
 		return nil, nil, cloudErr
 	}
+	records := h.favoriteRecords(local, shelf.items)
 	for id, latest := range h.favoriteResumes(records) {
 		if id == latest.SeriesID {
 			continue
@@ -825,7 +833,9 @@ func (h *hongguoMode) flushPendingUploads(ctx context.Context) {
 	}
 	clear(h.pendingUpload)
 	h.uploadBusy = true
+	ctx, cancel := h.cloudRequestLocked(ctx)
 	h.mu.Unlock()
+	defer cancel()
 
 	var retryDelay time.Duration
 	defer func() {
@@ -1659,6 +1669,9 @@ func (h *hongguoMode) Interact(ctx context.Context, in Interaction) (PlayActions
 			ids = originals
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return PlayActions{}, err
+	}
 	if current, _ := h.authSnapshot(); current != gen {
 		return PlayActions{}, context.Canceled
 	}
@@ -1667,10 +1680,8 @@ func (h *hongguoMode) Interact(ctx context.Context, in Interaction) (PlayActions
 		if id != s.ID {
 			target = hg.Series{ID: id}
 		}
-		if h.hist.IsFavorited(id) != in.On {
-			if _, err := h.hist.ToggleFavorite(target); err != nil {
-				return PlayActions{}, err
-			}
+		if err := h.hist.SetFavorite(target, in.On); err != nil {
+			return PlayActions{}, err
 		}
 	}
 	if signedIn {
@@ -1694,7 +1705,9 @@ func (h *hongguoMode) setCloudFavorites(ctx context.Context, gen uint64, ids []s
 		if ctx.Err() != nil {
 			return
 		}
-		_, _ = h.acct.SetCloudFavorite(ctx, id, on)
+		if _, err := h.acct.SetCloudFavorite(ctx, id, on); err != nil {
+			continue
+		}
 		h.mu.Lock()
 		if !h.sameAccountLocked(gen) {
 			h.mu.Unlock()
@@ -1703,7 +1716,7 @@ func (h *hongguoMode) setCloudFavorites(ctx context.Context, gen uint64, ids []s
 		h.favSeq++
 		items := make([]hg.CloudFavorite, 0, len(h.cloudShelf.items)+1)
 		if on {
-			h.cloudFavs[id] = s
+			h.cloudFavs[id] = struct{}{}
 			items = append(items, hg.CloudFavorite{Series: s})
 		} else {
 			delete(h.cloudFavs, id)
@@ -1801,11 +1814,13 @@ func (h *hongguoMode) drainPendingUploads() {
 			h.mu.Unlock()
 			return
 		}
+		parent, release := h.cloudRequestLocked(context.Background())
 		h.mu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		err := h.acct.UploadCloudProgress(ctx, picked.progress)
 		cancel()
+		release()
 
 		h.mu.Lock()
 		h.uploadBusy = false
@@ -1858,6 +1873,7 @@ func (h *hongguoMode) Report(ctx context.Context, r ProgressReport) error {
 }
 
 func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload bool) error {
+	gen, signedIn := h.authSnapshot()
 	// Android identifies the playing episode even after the catalog cache was evicted.
 	s, _ := h.series.get(r.ID)
 	s.ID = r.ID
@@ -1918,7 +1934,7 @@ func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload 
 			return err
 		}
 	}
-	if !h.signedIn() || (uploadPos <= 0 && !r.Finished) {
+	if !signedIn || (uploadPos <= 0 && !r.Finished) {
 		return nil
 	}
 	bookType := hg.BookTypeForContent(ep.ContentType)
@@ -1933,11 +1949,11 @@ func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload 
 	urgent := r.Finished || r.Flush
 	key := s.ID + "/" + ep.ID
 	h.mu.Lock()
-	h.uploadRetries = 0
-	if h.closed || !h.signedIn() || h.isProgressHidden(p) {
+	if !h.sameAccountLocked(gen) || h.isProgressHidden(p) {
 		h.mu.Unlock()
 		return nil
 	}
+	h.uploadRetries = 0
 	now := time.Now()
 	last := h.lastUpload[key]
 	throttled := !urgent && !last.IsZero() && now.Sub(last) < hgUploadEvery
@@ -1965,13 +1981,14 @@ func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload 
 		h.mu.Unlock()
 		return nil
 	}
-	gen := h.authGen
 	delete(h.pendingUpload, s.ID)
 	h.lastUpload[key] = now
 	h.uploadBusy = true
+	ctx, cancel := h.cloudRequestLocked(ctx)
 	h.mu.Unlock()
 
 	err := h.acct.UploadCloudProgress(ctx, p)
+	cancel()
 
 	h.mu.Lock()
 	h.uploadBusy = false

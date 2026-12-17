@@ -16,6 +16,24 @@ type followAccount struct {
 	afterRemove func(context.Context)
 }
 
+func TestHongguoCanceledHistoryDoesNotSetTTL(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	acct := &followAccount{fakeHGSyncAccount: &fakeHGSyncAccount{
+		historyFn: func() ([]hg.CloudProgress, error) {
+			cancel()
+			return []hg.CloudProgress{{Series: hg.Series{ID: "partial"}, EpisodeIndex: 1}}, nil
+		},
+	}}
+	h := newHGFollowMode(t, acct)
+	if err := h.syncCloudHistory(ctx, true); err != context.Canceled {
+		t.Fatalf("取消同步返回 %v", err)
+	}
+	if _, ok := h.hist.Get("partial"); ok || !h.cloudSyncedAt.IsZero() {
+		t.Fatal("已取消的历史同步写入了进度或刷新时间")
+	}
+}
+
 func (a *followAccount) SetCloudFavorite(ctx context.Context, id string, on bool) ([]hg.CloudFavorite, error) {
 	favs, err := a.fakeHGSyncAccount.SetCloudFavorite(ctx, id, on)
 	if !on {
@@ -161,6 +179,30 @@ func TestHongguoFollowSwitchDuringHistory(t *testing.T) {
 	}
 	if _, ok := h.hist.Get("old-next"); ok || h.isFavorited("old") || !h.isFavorited("new-next") {
 		t.Fatal("旧请求污染新账号的历史或收藏")
+	}
+}
+
+func TestHongguoUnfollowSameTitleDifferentAlbums(t *testing.T) {
+	first := hg.Series{ID: "first", AlbumID: "a", Title: "长夜"}
+	other := hg.Series{ID: "other", AlbumID: "b", Title: "长夜"}
+	next := hg.Series{ID: "next", Title: "长夜第二季"}
+	acct := &followAccount{fakeHGSyncAccount: &fakeHGSyncAccount{
+		cloudFavs:    []hg.CloudFavorite{{Series: first}, {Series: other}},
+		cloudHistory: []hg.CloudProgress{{Series: next, EpisodeIndex: 8}},
+	}}
+	h := newHGFollowMode(t, acct)
+	cards, _, err := h.trackFavorites(t.Context(), true, "")
+	if err != nil || len(cards) != 2 || cards[0].ID != first.ID || cards[1].ID != other.ID || h.isFavorited(next.ID) {
+		t.Fatalf("同名剧被错误合并 %+v，%v", cards, err)
+	}
+	// 有明确的分季关系时，仍可续播并只取消对应的原剧。
+	h.seasons.put(first.ID, []hg.Season{{SeriesID: next.ID}})
+	if ids := h.favoriteIDs(next.ID); !slices.Equal(ids, []string{first.ID}) {
+		t.Fatalf("续播卡关联到错误收藏 %v", ids)
+	}
+	_, err = h.Interact(t.Context(), Interaction{Action: "collect", ID: next.ID, On: false})
+	if err != nil || !slices.Equal(acct.removed, []string{first.ID}) || !h.isFavorited(other.ID) {
+		t.Fatalf("取消追剧误伤同名剧 %v，%v", acct.removed, err)
 	}
 }
 

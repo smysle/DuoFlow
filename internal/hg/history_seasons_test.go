@@ -51,6 +51,19 @@ func TestFavoriteResumesAfterReloadAndCloudSync(t *testing.T) {
 	}
 }
 
+func TestFavoriteResumesFromCloudAlbum(t *testing.T) {
+	favs, err := parseCloudFavorites(map[string]any{"data": map[string]any{"video_shelf_info": []any{
+		map[string]any{"series_id": "7300001", "related_album_id": "831", "video_data": map[string]any{"related_album_id": "0"}},
+	}}})
+	if err != nil || len(favs) != 1 {
+		t.Fatalf("解析云端收藏失败 %v，条数 %d", err, len(favs))
+	}
+	p, ok := parseCloudProgress(map[string]any{"book_id_str": "7300002", "related_album_id": "831"})
+	if !ok || p.Series.AlbumID != "831" || favs[0].Series.AlbumID != p.Series.AlbumID {
+		t.Fatalf("收藏和历史未保留同一专辑 ID，分别为 %q 和 %q", favs[0].Series.AlbumID, p.Series.AlbumID)
+	}
+}
+
 func TestFavoriteResumesSeasonEvidence(t *testing.T) {
 	for _, tc := range []struct{ title, album, want string }{
 		{"长夜第2季", "other", "one"},

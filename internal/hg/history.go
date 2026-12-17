@@ -424,12 +424,26 @@ func (s *HistoryStore) finishEpisodeMemory(seriesID string, ep Episode, finish, 
 }
 
 func (s *HistoryStore) ToggleFavorite(series Series) (bool, error) {
+	return s.updateFavorite(series, nil)
+}
+
+// SetFavorite 在同一把锁内判断并写入，重复请求不会反转追剧状态。
+func (s *HistoryStore) SetFavorite(series Series, on bool) error {
+	_, err := s.updateFavorite(series, &on)
+	return err
+}
+
+func (s *HistoryStore) updateFavorite(series Series, on *bool) (bool, error) {
 	if series.ID == "" {
 		return false, fmt.Errorf("hg: missing series id")
 	}
 
 	s.mu.Lock()
 	entry := s.entries[series.ID]
+	if on != nil && entry.Favorited == *on {
+		s.mu.Unlock()
+		return entry.Favorited, nil
+	}
 	entry.SeriesID = series.ID
 	mergeSeriesMeta(&entry, series)
 	entry.Favorited = !entry.Favorited
