@@ -874,9 +874,10 @@ public struct DetailView: View {
 
                 let minCellWidth: CGFloat = isBook ? 148 : 94
                 let gridColumns = [GridItem(.adaptive(minimum: minCellWidth), spacing: 8)]
+                let resumeIndex = canResume ? detail.resumeEpisodeIndex : nil
                 LazyVGrid(columns: gridColumns, spacing: 8) {
                     ForEach(slice) { ep in
-                        let isResumeHere = canResume && ep.index == detail.resumeEpisodeIndex
+                        let isResumeHere = ep.index == resumeIndex
                         let label = ep.title.isEmpty ? (isBook ? "第\(ep.index + 1)章" : "第\(ep.index + 1)集") : ep.title
                         Button {
                             launchEpisode(index: ep.index, resume: isResumeHere)
@@ -999,8 +1000,6 @@ public struct DetailView: View {
                 selectedChunk = 0
             }
             isLoading = false
-        } catch is CancellationError {
-            return
         } catch {
             guard !Task.isCancelled, generation == loadGeneration else { return }
             self.error = browseErrorDetail(from: error)

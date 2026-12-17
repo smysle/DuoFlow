@@ -229,7 +229,8 @@ public struct CreatorProfileView: View {
             guard !authorId.isEmpty else { return }
             await cacheStore.ensureFeed(mode: card.source, channelId: channelId, client: client)
         }
-        .task(id: "\(card.source.id)::\(authorId)::\(items.count):\(page?.nextCursor ?? ""):\(page?.hasMore ?? false)") {
+        // 游标推进但没有新增作品时，交给用户手动继续，避免连续空页无限补页。
+        .task(id: "\(card.source.id)::\(authorId)::\(items.count):\(page?.hasMore ?? false)") {
             guard !authorId.isEmpty,
                   let page,
                   items.count < 6,
@@ -313,8 +314,7 @@ public struct CreatorProfileView: View {
                         loadingWorksState("正在加载创作者作品…")
                     } else {
                         VStack(spacing: 12) {
-                            ProgressView().tint(accent)
-                            Text("正在继续加载视频作品…")
+                            Text("本页暂无可播放的视频作品")
                                 .font(.subheadline)
                                 .foregroundStyle(DuoTheme.textSecondary)
                             Button("加载更多作品") {

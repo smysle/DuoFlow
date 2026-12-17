@@ -271,54 +271,15 @@ public struct TVBoxSourcesView: View {
                 )
             } else {
                 ForEach(sources.disks) { disk in
-                    Button {
-                        onOpenDisk?(disk)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "externaldrive.connected.to.line.below.fill")
-                                .font(.title3)
-                                .foregroundStyle(accentColor)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(disk.name.isEmpty ? disk.id : disk.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(DuoTheme.textPrimary)
-                                        .lineLimit(1)
-                                    if !disk.kind.isEmpty {
-                                        DuoTagBadge(
-                                            disk.kind.uppercased(),
-                                            font: .caption2.weight(.medium),
-                                            horizontalPadding: 6
-                                        )
-                                    }
-                                }
-                                Text(disk.url)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(DuoTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-
-                            Spacer(minLength: 0)
-
-                            if onOpenDisk != nil {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(DuoTheme.textTertiary)
+                    DiskSourceRow(disk: disk, accentColor: accentColor, onOpen: onOpenDisk)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                // Go RemoveSource expects explicit kind="disk" (not disk.kind openlist/webdav)
+                                Task { await deleteSource(id: disk.id, kind: "disk", label: disk.name.isEmpty ? disk.id : disk.name) }
+                            } label: {
+                                Label("删除", systemImage: "trash")
                             }
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            // Go RemoveSource expects explicit kind="disk" (not disk.kind openlist/webdav)
-                            Task { await deleteSource(id: disk.id, kind: "disk", label: disk.name.isEmpty ? disk.id : disk.name) }
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                    }
                 }
             }
         } header: {

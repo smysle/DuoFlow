@@ -14,6 +14,61 @@ public extension DiskEntry {
     }
 }
 
+struct DiskSourceRow: View {
+    let disk: SourceEntry
+    let accentColor: Color
+    let onOpen: ((SourceEntry) -> Void)?
+
+    var body: some View {
+        if let onOpen {
+            Button { onOpen(disk) } label: { row }
+                .buttonStyle(.plain)
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "externaldrive.fill")
+                .font(.title3)
+                .foregroundStyle(accentColor)
+                .frame(width: 34, height: 34)
+                .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(disk.name.isEmpty ? disk.id : disk.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DuoTheme.textPrimary)
+                        .lineLimit(1)
+                    if !disk.kind.isEmpty {
+                        DuoTagBadge(
+                            disk.kind.uppercased(),
+                            font: .caption2.weight(.medium),
+                            horizontalPadding: 6
+                        )
+                    }
+                }
+                Text(disk.url)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(DuoTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 0)
+
+            if onOpen != nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(DuoTheme.textTertiary)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+}
+
 // MARK: - OpenList / WebDAV Disk Browser View
 
 /// Lists configured remote disks from `client.tvboxSources()` and browses directories via
@@ -195,46 +250,7 @@ public struct DiskBrowserView: View {
 
                 Section("已配置的网盘 · \(disks.count)") {
                     ForEach(disks) { disk in
-                        Button {
-                            openDisk(disk)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "externaldrive.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(accentColor)
-                                    .frame(width: 34, height: 34)
-                                    .background(accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(disk.name.isEmpty ? disk.id : disk.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(DuoTheme.textPrimary)
-                                            .lineLimit(1)
-                                        if !disk.kind.isEmpty {
-                                            DuoTagBadge(
-                                                disk.kind.uppercased(),
-                                                font: .caption2.weight(.medium),
-                                                horizontalPadding: 6
-                                            )
-                                        }
-                                    }
-                                    Text(disk.url)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(DuoTheme.textSecondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-
-                                Spacer(minLength: 0)
-
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(DuoTheme.textTertiary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        DiskSourceRow(disk: disk, accentColor: accentColor, onOpen: openDisk)
                     }
                 }
             }

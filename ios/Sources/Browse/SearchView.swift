@@ -105,17 +105,7 @@ public struct SearchView: View {
             if active {
                 syncOnBecomeActive()
             } else {
-                let wasSearching = isSearching
-                suggestTask?.cancel()
-                suggestTask = nil
-                searchTask?.cancel()
-                searchTask = nil
-                cancelSectionPaginationTasks()
-                if wasSearching {
-                    isSearching = false
-                    interruptedSearchQuery = submittedQuery
-                }
-                fieldFocused = false
+                suspendSearch()
             }
         }
         .onChange(of: currentMode) { _, _ in
@@ -141,11 +131,7 @@ public struct SearchView: View {
             }
         }
         .onDisappear {
-            suggestTask?.cancel()
-            suggestTask = nil
-            searchTask?.cancel()
-            searchTask = nil
-            cancelSectionPaginationTasks()
+            suspendSearch()
         }
     }
 
@@ -1010,6 +996,19 @@ public struct SearchView: View {
         return clamped
     }
 
+    private func suspendSearch() {
+        suggestTask?.cancel()
+        suggestTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        cancelSectionPaginationTasks()
+        if isSearching {
+            isSearching = false
+            interruptedSearchQuery = submittedQuery
+        }
+        fieldFocused = false
+    }
+
     private func syncOnBecomeActive() {
         if lastSuggestMode != currentMode {
             lastSuggestMode = currentMode
@@ -1149,7 +1148,7 @@ public struct SearchView: View {
                 isSearching = false
                 await fetchSuggestions(for: "")
             } catch {
-                guard !isCancellationError(error), isActive else { return }
+                guard !Task.isCancelled, isActive else { return }
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 searchError = browseErrorDetail(from: error)
                 isSearching = false

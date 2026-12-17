@@ -337,7 +337,7 @@ public final class FeedCacheStore: ObservableObject {
         } catch {
             guard channelTokens[mode] == token else { return }
             loadingChannelsModes.remove(mode)
-            if !isCancellationError(error) {
+            if !Task.isCancelled {
                 channelErrors[mode] = browseErrorDetail(from: error)
             }
         }
@@ -496,7 +496,10 @@ public final class FeedCacheStore: ObservableObject {
             guard requestTokens[key] == token else { return }
             var latest = feeds[key] ?? state
             latest.isLoading = false
-            if !isCancellationError(error) {
+            if Task.isCancelled && latest.page == nil {
+                // 快速切回频道时，新视图可能已因旧请求仍在加载而跳过首屏请求。
+                feedInvalidationEpochs[key, default: 0] &+= 1
+            } else if latest.page == nil || !isCancellationError(error) {
                 latest.error = browseErrorDetail(from: error)
             }
             feeds[key] = latest
@@ -914,17 +917,11 @@ public final class FeedCacheStore: ObservableObject {
         var clamped = page
         if clamped.items.count > Self.maxItemsPerPage {
             clamped.items = Array(clamped.items.prefix(Self.maxItemsPerPage))
-            clamped.hasMore = false
-            clamped.nextCursor = ""
-        } else if clamped.items.count >= Self.maxItemsPerPage {
-            clamped.hasMore = false
-            clamped.nextCursor = ""
         }
         if clamped.shelves.count > Self.maxShelvesPerPage {
             clamped.shelves = Array(clamped.shelves.prefix(Self.maxShelvesPerPage))
-            clamped.hasMore = false
-            clamped.nextCursor = ""
-        } else if clamped.shelves.count >= Self.maxShelvesPerPage && clamped.items.isEmpty {
+        }
+        if clamped.items.count >= Self.maxItemsPerPage || clamped.shelves.count >= Self.maxShelvesPerPage || clamped.nextCursor.isEmpty {
             clamped.hasMore = false
             clamped.nextCursor = ""
         }
@@ -1635,19 +1632,12 @@ public struct FeedGridView: View {
                                 channel: channel
                             )
                             .frame(maxWidth: .infinity)
-                            .onAppear {
-                                if page.hasMore && !state.isLoadingMore && state.loadMoreError == nil {
-                                    Task {
-                                        await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client)
-                                    }
-                                }
-                            }
                         }
                     } else if flattenedItems.isEmpty {
                         emptyFeedState(channel: channel)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 48)
-                        if isDramaFeed && page.hasMore {
+                        if page.hasMore {
                             loadMoreFooter(
                                 hasMore: true, isLoadingMore: state.isLoadingMore,
                                 loadMoreError: state.loadMoreError, hasContent: false, channel: channel
@@ -1674,7 +1664,8 @@ public struct FeedGridView: View {
                 }
                 await cacheStore.refreshFeed(mode: mode, channelId: channel.id, client: client)
             }
-            .task(id: isDramaFeed ? taskKey : "\(taskKey)|\(page.nextCursor)|\(flattenedItems.count)") {
+            // 空页或全重复页只推进游标时，保留手动加载入口，避免自动请求循环。
+            .task(id: isDramaFeed ? taskKey : "\(taskKey)|\(flattenedItems.count)") {
                 // 刷剧首屏没有可播内容时只自动补一页，避免连续空页触发无限请求。
                 if isDramaFeed && !launchableShortItems.isEmpty { return }
                 if page.hasMore && !page.nextCursor.isEmpty && flattenedItems.count < 6 && !state.isLoadingMore && state.loadMoreError == nil {
@@ -2262,11 +2253,11 @@ public struct FeedGridView: View {
                     )
             )
             .padding(.horizontal, 14)
-        } else if hasMore && mode.isHongguoDramaFeed(channelId: channel.id) {
-            Button("加载更多短剧") {
+        } else if hasMore {
+            Button(mode.isHongguoDramaFeed(channelId: channel.id) ? "加载更多短剧" : "加载更多") {
                 Task { await cacheStore.loadMore(mode: mode, channelId: channel.id, client: client) }
             }
-            .buttonStyle(DuoPillButtonStyle(accent: accent))
+            .buttonStyle(DuoPillButtonStyle(active: false, accent: accent, compact: true))
         } else if !hasMore && hasContent {
             Text("已经到底啦")
                 .font(.caption)

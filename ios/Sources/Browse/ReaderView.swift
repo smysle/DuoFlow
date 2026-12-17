@@ -717,6 +717,68 @@ struct WeReadResumeStore {
     }
 }
 
+// 同一本书的视图共享写入顺序和最后成功的位置，视图或写入任务存活时才持有实例。
+@MainActor
+final class ReaderProgressWriter {
+    struct Key: Hashable {
+        let client: ObjectIdentifier
+        let source: CoreMode
+        let bookId: String
+    }
+
+    private struct WeakWriter {
+        weak var writer: ReaderProgressWriter?
+    }
+
+    private static var writers: [Key: WeakWriter] = [:]
+    private let write: @MainActor (ReadProgress) async throws -> Void
+    private var saved: ReadProgress?
+    private var pending: ReadProgress?
+    private(set) var task: Task<Void, Never>?
+
+    static func open(_ key: Key, write: @escaping @MainActor (ReadProgress) async throws -> Void) -> ReaderProgressWriter {
+        if let existing = writers[key]?.writer { return existing }
+        writers = writers.filter { $0.value.writer != nil }
+        let writer = ReaderProgressWriter(write: write)
+        writers[key] = WeakWriter(writer: writer)
+        return writer
+    }
+
+    private init(write: @escaping @MainActor (ReadProgress) async throws -> Void) {
+        self.write = write
+    }
+
+    func submit(_ progress: ReadProgress) {
+        // 等待中的位置优先于去重，允许请求期间翻回上次保存的段落。
+        guard task != nil || progress != saved else { return }
+        pending = progress
+        guard task == nil else { return }
+        task = Task {
+            defer { task = nil }
+            while let next = pending {
+                pending = nil
+                guard next != saved else { continue }
+                do {
+                    try await write(next)
+                    saved = next
+                } catch {
+                    // 写入结果未知，下次刷新进度时允许重试。
+                    saved = nil
+                }
+            }
+        }
+    }
+}
+
+struct ReaderScrollAppendRequest {
+    let generation: Int
+    let targetId: String
+
+    func isCurrent(generation: Int, nextId: String?) -> Bool {
+        self.generation == generation && targetId == nextId
+    }
+}
+
 @MainActor
 private final class ReaderScrollBox {
     var progressRatio: CGFloat = 0
@@ -901,7 +963,8 @@ public struct ReaderView: View {
     @State private var lastAvailableHeight: CGFloat = 0
     @State private var lastColumnLayoutKey: String = ""
     @State private var showMenu: Bool = false
-    @State private var saveTask: Task<Void, Never>?
+    @State private var saveDebounceTask: Task<Void, Never>?
+    @State private var progressWriter: ReaderProgressWriter?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var prefetchGeneration: Int = 0
     @State private var paginationTask: Task<Void, Never>?
@@ -1025,7 +1088,7 @@ public struct ReaderView: View {
     }
 
     private var nextChapterBridgeReady: Bool {
-        guard let chapter,
+        guard paginationTask == nil, let chapter,
               !chapter.nextId.isEmpty,
               let next = prefetchedNext,
               next.itemId == chapter.nextId,
@@ -1130,23 +1193,15 @@ public struct ReaderView: View {
             }
             .onChange(of: useScrollModeInFolded) { wasScroll, isScroll in
                 Self.savePreferences(preferences, useScrollModeInFolded: isScroll)
+                cancelScrollAppend()
                 if wasScroll && !isScroll {
                     syncPageIndexFromScrollAndRepaginate(viewportSize: geo.size, originInRoot: originInRoot)
                 } else if isScroll {
-                    paginationTask?.cancel()
-                    paginationTask = nil
-                    paginationGeneration &+= 1
-                    inFlightPaginationSignature = ""
-                    inFlightPaginationDebounce = 0
+                    cancelCurrentPagination()
                     nextPaginationTask?.cancel()
                     nextPaginationTask = nil
                     nextPaginationGeneration &+= 1
                     isPaginatingNext = false
-                    scrollAppendTask?.cancel()
-                    scrollAppendTask = nil
-                    scrollAppendGeneration &+= 1
-                    isAppendingScrollChapter = false
-                    scrollAppendError = nil
                     if let ch = chapter {
                         scrollChapters = [ch]
                     }
@@ -1170,18 +1225,29 @@ public struct ReaderView: View {
             Self.savePreferences(newValue, useScrollModeInFolded: useScrollModeInFolded)
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                flushSaveProgressDetached()
+            if newPhase == .background && !isClosing {
+                flushSaveProgress()
             }
         }
-        .task(id: "\(book.id)|\(initialItemId)") {
+        .task(id: "\(book.source.id)|\(book.id)|\(initialItemId)") {
+            guard !Task.isCancelled, !isClosing else { return }
+            let key = ReaderProgressWriter.Key(client: ObjectIdentifier(client), source: book.source, bookId: book.id)
+            let writer = ReaderProgressWriter.open(key) { [client, source = book.source] progress in
+                _ = try await client.saveReadProgress(progress, mode: source)
+            }
+            progressWriter = writer
             if book.source == .weread {
                 let store = await WeReadResumeStore.resolve(book: book, cachedAuth: cachedAuth, client: client)
                 guard !Task.isCancelled else { return }
                 weReadStore = store
                 pendingWeReadBookmark = weReadStore?.bookmark(for: initialItemId)
             }
-            await loadChapter(itemId: pendingWeReadBookmark?.progress.itemId ?? initialItemId, atEnd: false)
+            let target = pendingWeReadBookmark?.progress.itemId ?? initialItemId
+            if target.isEmpty {
+                await writer.task?.value
+                guard !Task.isCancelled, !isClosing else { return }
+            }
+            await loadChapter(itemId: target, atEnd: false)
         }
         .onChange(of: continuingNarration || (narration.isActive && !narration.isPaused)) { _, active in
             onNarrationActivity(active)
@@ -1190,6 +1256,7 @@ public struct ReaderView: View {
             if let spokenItemID, current != spokenItemID { stopNarration() }
         }
         .onDisappear {
+            loadGeneration &+= 1
             stopNarration()
             continuingNarration = false
             onNarrationActivity(false)
@@ -1198,22 +1265,16 @@ public struct ReaderView: View {
             prefetchGeneration &+= 1
             isPrefetchingNext = false
             prefetchingItemId = ""
-            paginationTask?.cancel()
-            paginationTask = nil
-            paginationGeneration &+= 1
-            inFlightPaginationSignature = ""
-            inFlightPaginationDebounce = 0
+            cancelCurrentPagination()
             nextPaginationTask?.cancel()
             nextPaginationTask = nil
             nextPaginationGeneration &+= 1
             isPaginatingNext = false
             chapterTurnTask?.cancel()
             chapterTurnTask = nil
-            scrollAppendTask?.cancel()
-            scrollAppendTask = nil
-            scrollAppendGeneration &+= 1
-            isAppendingScrollChapter = false
-            flushSaveProgressDetached()
+            cancelScrollAppend()
+            if !isClosing { flushSaveProgress() }
+            progressWriter = nil
         }
     }
 
@@ -1464,7 +1525,8 @@ public struct ReaderView: View {
                 if let onOpenTOC {
                     Button {
                         Task {
-                            await flushSaveProgressImmediately()
+                            await flushSaveProgress()?.value
+                            guard !isClosing, progressWriter != nil else { return }
                             onOpenTOC()
                         }
                     } label: {
@@ -1715,11 +1777,12 @@ public struct ReaderView: View {
                                 .padding(.vertical, 20)
                                 .padding(.horizontal, 12)
                             } else if !lastCh.nextId.isEmpty && !lastCh.locked && activeList.count < 12 {
-                                Color.clear
-                                    .frame(height: 24)
-                                    .onAppear {
-                                        appendNextScrollChapterIfNeeded()
-                                    }
+                                if !isLoading {
+                                    Color.clear
+                                        .frame(height: 24)
+                                        .id("append::\(lastCh.itemId)")
+                                        .onAppear { appendNextScrollChapterIfNeeded() }
+                                }
                             } else {
                                 chapterEndFooterControls(chapter: lastCh)
                                     .padding(.vertical, 24)
@@ -2131,7 +2194,8 @@ public struct ReaderView: View {
                     if let onOpenTOC {
                         Button {
                             Task {
-                                await flushSaveProgressImmediately()
+                                await flushSaveProgress()?.value
+                                guard !isClosing, progressWriter != nil else { return }
                                 showMenu = false
                                 onOpenTOC()
                             }
@@ -2455,16 +2519,11 @@ public struct ReaderView: View {
     private func closeReader() {
         guard !isClosing else { return }
         isClosing = true
-        guard chapter != nil else {
-            saveTask?.cancel()
-            saveTask = nil
-            onClose()
-            return
-        }
-        Task {
-            await flushSaveProgressImmediately()
-            onClose()
-        }
+        loadGeneration &+= 1
+        // 先同步捕获本地进度，退出不等待远端保存，也不在消失时重复提交。
+        flushSaveProgress()
+        progressWriter = nil
+        onClose()
     }
 
     private var horizontalPageTurnGesture: some Gesture {
@@ -2559,20 +2618,12 @@ public struct ReaderView: View {
 
         chapterTurnTask?.cancel()
         chapterTurnTask = nil
-        paginationTask?.cancel()
-        paginationTask = nil
-        paginationGeneration &+= 1
-        inFlightPaginationSignature = ""
-        inFlightPaginationDebounce = 0
+        cancelCurrentPagination()
         nextPaginationTask?.cancel()
         nextPaginationTask = nil
         nextPaginationGeneration &+= 1
         isPaginatingNext = false
-        scrollAppendTask?.cancel()
-        scrollAppendTask = nil
-        scrollAppendGeneration &+= 1
-        isAppendingScrollChapter = false
-        scrollAppendError = nil
+        cancelScrollAppend()
         prefetchTask?.cancel()
         prefetchTask = nil
         prefetchGeneration &+= 1
@@ -2750,6 +2801,14 @@ public struct ReaderView: View {
         startPrefetchNextChapter(for: currentCh, generation: loadGeneration)
     }
 
+    private func cancelCurrentPagination() {
+        paginationTask?.cancel()
+        paginationTask = nil
+        paginationGeneration &+= 1
+        inFlightPaginationSignature = ""
+        inFlightPaginationDebounce = 0
+    }
+
     private func schedulePagination(
         viewportSize: CGSize,
         originInRoot: CGPoint,
@@ -2757,11 +2816,7 @@ public struct ReaderView: View {
     ) {
         // Skip pagination completely in continuous scroll mode.
         if isContinuousScrollActive {
-            paginationTask?.cancel()
-            paginationTask = nil
-            paginationGeneration &+= 1
-            inFlightPaginationSignature = ""
-            inFlightPaginationDebounce = 0
+            cancelCurrentPagination()
             nextPaginationTask?.cancel()
             nextPaginationTask = nil
             nextPaginationGeneration &+= 1
@@ -2771,7 +2826,9 @@ public struct ReaderView: View {
 
         guard let chapter, viewportSize.width > 0, viewportSize.height > 0 else { return }
         let sig = fullLayoutSignature(size: viewportSize, originInRoot: originInRoot)
+        // 字号或尺寸快速调回原值时，必须先取代仍在计算的中间布局。
         if sig == lastLayoutSignature && pagesReadyForCurrentChapter {
+            if paginationTask != nil { cancelCurrentPagination() }
             scheduleNextChapterPaginationIfNeeded()
             return
         }
@@ -2811,12 +2868,10 @@ public struct ReaderView: View {
 
         let colKey = "\(Int(columnWidth))x\(Int(availableHeight))|\(typographySignature)"
         let colKeyChanged = (colKey != lastColumnLayoutKey)
-        lastColumnWidth = columnWidth
-        lastAvailableHeight = availableHeight
-        lastColumnLayoutKey = colKey
 
         // If `chapter` was just promoted with pre-paginated slices matching the current geometry, keep them immediately!
         if !colKeyChanged && pagesChapterId == chapter.itemId && !pages.isEmpty && lastLayoutSignature.isEmpty && !pendingJumpToEnd && pendingScrollRatioForPageSync == nil {
+            if paginationTask != nil { cancelCurrentPagination() }
             lastLayoutSignature = sig
             scheduleNextChapterPaginationIfNeeded()
             return
@@ -2864,6 +2919,10 @@ public struct ReaderView: View {
             guard self.chapter?.itemId == chapterSnapshot.itemId else { return }
             guard !isContinuousScrollActive else { return }
 
+            // 只提交实际生效的布局，取消的分页不能改变下一章使用的列宽和高度。
+            lastColumnWidth = columnWidth
+            lastAvailableHeight = availableHeight
+            lastColumnLayoutKey = colKey
             lastLayoutSignature = sig
             pages = computed
             pagesChapterId = chapterSnapshot.itemId
@@ -2895,6 +2954,8 @@ public struct ReaderView: View {
 
     private func scheduleNextChapterPaginationIfNeeded() {
         guard !isContinuousScrollActive,
+              pagesReadyForCurrentChapter,
+              inFlightPaginationSignature.isEmpty || inFlightPaginationSignature == lastLayoutSignature,
               let currentCh = chapter,
               !currentCh.nextId.isEmpty,
               let next = prefetchedNext,
@@ -2980,36 +3041,29 @@ public struct ReaderView: View {
     }
 
     private func loadChapter(itemId: String, atEnd: Bool) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isClosing else { return }
+        // 保存进度会挂起，先登记请求顺序，防止早先的重试覆盖后选章节。
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        pendingTargetItemId = itemId
+        pendingTargetAtEnd = atEnd
+        isLoading = true
+        error = nil
         prefetchTask?.cancel()
         prefetchTask = nil
         prefetchGeneration &+= 1
         isPrefetchingNext = false
         prefetchingItemId = ""
-        paginationTask?.cancel()
-        paginationTask = nil
-        paginationGeneration &+= 1
-        inFlightPaginationSignature = ""
-        inFlightPaginationDebounce = 0
         nextPaginationTask?.cancel()
         nextPaginationTask = nil
         nextPaginationGeneration &+= 1
         isPaginatingNext = false
-        scrollAppendTask?.cancel()
-        scrollAppendTask = nil
-        scrollAppendGeneration &+= 1
-        isAppendingScrollChapter = false
-        scrollAppendError = nil
+        cancelScrollAppend()
 
         if let existing = chapter, !itemId.isEmpty, existing.itemId != itemId {
-            await flushSaveProgressImmediately()
+            await flushSaveProgress()?.value
         }
-        guard !Task.isCancelled else { return }
-
-        loadGeneration += 1
-        let gen = loadGeneration
-        pendingTargetItemId = itemId
-        pendingTargetAtEnd = atEnd
+        guard !Task.isCancelled, gen == loadGeneration, !isClosing else { return }
 
         if !itemId.isEmpty, let cached = prefetchedNext, cached.itemId == itemId {
             prefetchedNext = nil
@@ -3017,18 +3071,10 @@ public struct ReaderView: View {
             return
         }
 
-        isLoading = true
-        error = nil
-
         do {
             let fetched = try await fetchChapter(bookId: book.id, itemId: itemId)
             guard gen == loadGeneration, !Task.isCancelled else { return }
             await applyLoadedChapter(fetched, atEnd: atEnd, generation: gen)
-        } catch is CancellationError {
-            if gen == loadGeneration {
-                isLoading = false
-            }
-            return
         } catch {
             guard gen == loadGeneration, !Task.isCancelled else { return }
             self.error = browseErrorDetail(from: error)
@@ -3037,6 +3083,8 @@ public struct ReaderView: View {
     }
 
     private func applyLoadedChapter(_ loaded: ReadChapter, atEnd: Bool, generation: Int) async {
+        // 换章成功后才停止当前排版，加载失败时旧章节仍可正常阅读。
+        cancelCurrentPagination()
         // Clear previous chapter's pages BEFORE switching chapter so stale pages never flash
         // and taps never write old paragraph indices onto the newly loaded chapter.
         pages = []
@@ -3049,8 +3097,8 @@ public struct ReaderView: View {
         isPrefetchingNext = false
         prefetchingItemId = ""
         isPaginatingNext = false
-        scrollAppendError = nil
-
+        // 换章等待期间旧列表仍可能触底，替换列表时再次作废旧的追加请求。
+        cancelScrollAppend()
         chapter = loaded
         scrollChapters = [loaded]
         chapterAppliedGeneration &+= 1
@@ -3075,7 +3123,7 @@ public struct ReaderView: View {
         pendingTargetItemId = loaded.itemId
         currentPageIndex = 0
 
-        await flushSaveProgressImmediately()
+        await flushSaveProgress()?.value
         guard generation == loadGeneration, !Task.isCancelled else { return }
         startPrefetchNextChapter(for: loaded, generation: generation)
     }
@@ -3113,8 +3161,17 @@ public struct ReaderView: View {
         }
     }
 
+    private func cancelScrollAppend() {
+        scrollAppendTask?.cancel()
+        scrollAppendTask = nil
+        scrollAppendGeneration &+= 1
+        isAppendingScrollChapter = false
+        scrollAppendError = nil
+    }
+
     private func appendNextScrollChapterIfNeeded() {
         guard isContinuousScrollActive,
+              !isLoading, !isClosing,
               !isAppendingScrollChapter,
               scrollAppendError == nil,
               let lastCh = scrollChapters.last,
@@ -3143,24 +3200,28 @@ public struct ReaderView: View {
         let bookId = lastCh.bookId.isEmpty ? book.id : lastCh.bookId
         scrollAppendTask?.cancel()
         scrollAppendGeneration &+= 1
-        let appendGen = scrollAppendGeneration
+        let request = ReaderScrollAppendRequest(generation: scrollAppendGeneration, targetId: targetId)
         scrollAppendTask = Task {
             defer {
-                if appendGen == scrollAppendGeneration && gen == loadGeneration {
+                if request.generation == scrollAppendGeneration && gen == loadGeneration {
                     isAppendingScrollChapter = false
                 }
             }
             do {
                 let fetched = try await fetchChapter(bookId: bookId, itemId: targetId)
-                guard !Task.isCancelled, appendGen == scrollAppendGeneration, gen == loadGeneration else { return }
+                guard !Task.isCancelled, gen == loadGeneration,
+                      request.isCurrent(generation: scrollAppendGeneration, nextId: scrollChapters.last?.nextId) else { return }
+                guard fetched.itemId == targetId else {
+                    scrollAppendError = "返回的章节与请求不符，请重试"
+                    return
+                }
                 if !scrollChapters.contains(where: { $0.itemId == fetched.itemId }) {
                     scrollChapters.append(fetched)
                     startPrefetchNextChapter(for: fetched, generation: gen)
                 }
-            } catch is CancellationError {
-                return
             } catch {
-                guard !Task.isCancelled, appendGen == scrollAppendGeneration, gen == loadGeneration else { return }
+                guard !Task.isCancelled, gen == loadGeneration,
+                      request.isCurrent(generation: scrollAppendGeneration, nextId: scrollChapters.last?.nextId) else { return }
                 scrollAppendError = browseErrorDetail(from: error).message
             }
         }
@@ -3184,31 +3245,24 @@ public struct ReaderView: View {
     }
 
     private func scheduleDebouncedSave() {
-        saveTask?.cancel()
+        guard !isClosing, let progressWriter else { return }
+        saveDebounceTask?.cancel()
         if unconfirmedWeReadStart { unconfirmedWeReadStart = false }
         guard let progress = captureProgress() else { return }
-        saveTask = Task {
+        saveDebounceTask = Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
-            _ = try? await client.saveReadProgress(progress, mode: book.source)
+            progressWriter.submit(progress)
         }
     }
 
-    private func flushSaveProgressImmediately() async {
-        saveTask?.cancel()
-        saveTask = nil
-        guard let progress = captureProgress() else { return }
-        _ = try? await client.saveReadProgress(progress, mode: book.source)
-    }
-
-    private func flushSaveProgressDetached() {
-        saveTask?.cancel()
-        saveTask = nil
-        guard let progress = captureProgress() else { return }
-        let apiClient = client
-        Task {
-            _ = try? await apiClient.saveReadProgress(progress, mode: book.source)
-        }
+    @discardableResult
+    private func flushSaveProgress() -> Task<Void, Never>? {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        guard let progressWriter else { return nil }
+        if let progress = captureProgress() { progressWriter.submit(progress) }
+        return progressWriter.task
     }
 
     // MARK: - Preferences Persistence

@@ -26,6 +26,7 @@ public struct HistoryView: View {
     @State private var hasLoadedOnce: Bool = false
     @State private var dirtyWhileInactive: Bool = false
     @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration = 0
 
     public init(
         client: any CoreClientProtocol,
@@ -112,13 +113,11 @@ public struct HistoryView: View {
                     reloadHistory()
                 }
             } else {
-                loadTask?.cancel()
-                loadTask = nil
+                suspendHistoryLoad()
             }
         }
         .onDisappear {
-            loadTask?.cancel()
-            loadTask = nil
+            suspendHistoryLoad()
         }
         .sheet(isPresented: $showDownloads) { DownloadCenter(client: client) }
         .alert("清空全部观看历史？", isPresented: $showClearAllConfirmation) {
@@ -159,7 +158,7 @@ public struct HistoryView: View {
                 }
                 .buttonStyle(DuoPillButtonStyle(active: false, accent: DuoTheme.danger, compact: true, destructive: true))
                 .fixedSize(horizontal: true, vertical: false)
-                .disabled(isClearingAll)
+                .disabled(isClearingAll || !deletingKeys.isEmpty)
 
                 Button(isManaging ? "完成" : "管理") {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -480,33 +479,42 @@ public struct HistoryView: View {
         }
     }
 
+    private func suspendHistoryLoad() {
+        if isLoading { dirtyWhileInactive = true }
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
+    }
+
     private func loadHistory() async {
+        guard !Task.isCancelled, !isClearingAll else { return }
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        // 下拉刷新和自动刷新可能并发，只接收最后一次请求，排除仍在删除的记录。
+        let pendingDeletes = deletingKeys
         dirtyWhileInactive = false
         isLoading = true
         error = nil
-        do {
-            let fetched = try await client.history(limit: 80)
-            guard !Task.isCancelled else {
-                dirtyWhileInactive = true
-                return
+        defer {
+            if generation == loadGeneration {
+                isLoading = false
+                if Task.isCancelled { dirtyWhileInactive = true }
             }
+        }
+        do {
+            let response = try await client.history(limit: 80)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            let fetched = response.filter { !pendingDeletes.contains($0.uniqueKey) }
             items = fetched
             hasLoadedOnce = true
             if let selectedSource, !fetched.contains(where: { $0.source == selectedSource }) {
                 self.selectedSource = nil
             }
-            isLoading = false
-        } catch is CancellationError {
-            dirtyWhileInactive = true
-            return
         } catch {
-            guard !Task.isCancelled else {
-                dirtyWhileInactive = true
-                return
-            }
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             let detail = browseErrorDetail(from: error)
             self.error = detail
-            self.isLoading = false
             if !items.isEmpty {
                 onToast?(detail.message)
             }
@@ -516,8 +524,8 @@ public struct HistoryView: View {
     private func deleteCard(_ card: MediaCard) async {
         let key = card.uniqueKey
         guard !deletingKeys.contains(key), !isClearingAll else { return }
+        suspendHistoryLoad()
         deletingKeys.insert(key)
-        defer { deletingKeys.remove(key) }
 
         withAnimation(.easeInOut(duration: 0.2)) {
             items.removeAll { $0.source == card.source && $0.id == card.id }
@@ -530,16 +538,19 @@ public struct HistoryView: View {
         }
         do {
             try await client.deleteHistory(source: card.source, id: card.id)
+            deletingKeys.remove(key)
             onHistoryMutated?(card.source, card.id)
             onToast?("已删除「\(card.title)」")
         } catch {
+            deletingKeys.remove(key)
             onToast?(browseErrorDetail(from: error).message)
             await loadHistory()
         }
     }
 
     private func clearAllHistory() async {
-        guard !isClearingAll else { return }
+        guard !isClearingAll, deletingKeys.isEmpty else { return }
+        suspendHistoryLoad()
         isClearingAll = true
         defer { isClearingAll = false }
 

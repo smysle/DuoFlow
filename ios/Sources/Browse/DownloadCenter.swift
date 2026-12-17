@@ -64,6 +64,10 @@ struct DownloadCenter: View {
     @State private var busy: Set<String> = []
     @State private var revision = 0
 
+    private var shouldPoll: Bool {
+        phase == .active && jobs.contains { $0.phase == .active }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -97,7 +101,10 @@ struct DownloadCenter: View {
                 // 首次显示时窗口可能还未激活，先读取本地任务，后台停掉轮询。
                 guard loading || phase == .active else { return }
                 await refresh()
-                while !Task.isCancelled && phase == .active && jobs.contains(where: { $0.phase == .active }) {
+            }
+            // 空闲后重试也要恢复轮询，避免错过完成通知时列表一直停在下载中。
+            .task(id: shouldPoll) {
+                while shouldPoll && !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(3)) } catch { return }
                     await refresh()
                 }
