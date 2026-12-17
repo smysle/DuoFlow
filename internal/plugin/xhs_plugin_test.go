@@ -170,7 +170,7 @@ func TestXHSWireSearchAndDetail(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"items":[{"note_card":{"type":"video","title":"feed title","desc":"d","video":{"media":{"stream":{"h264":[{"master_url":"https://sns-video-qc.xhscdn.com/feed","height":720}]}}},"user":{"nickname":"nu"},"interact_info":{"liked_count":"1.2w","comment_count":"34"}}}]}}`))
 		case "/api/sns/web/v2/comment/page":
 			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor":"c2","has_more":true,"comments":[
-				{"id":"cm1","content":"第一条评论","create_time":1797400000000,"ip_location":"上海","like_count":"12","sub_comment_count":"3","user_info":{"nickname":"评论者A","avatar":"https://img/av1.png"},"pictures":[{"url_default":"https://sns-webpic-qc.xhscdn.com/2026/x/notes_pre_post/1040gAAA!nc_n_webp_mw_1"}]},
+				{"id":"cm1","content":"第一条评论","create_time":1797400000000,"ip_location":"上海","like_count":"12","sub_comment_count":"3","user_info":{"nickname":"评论者A","avatar":"https://img/av1.png"},"pictures":[{"url_default":"https://sns-webpic-qc.xhscdn.com/2026/x/notes_pre_post/1040gAAA!nc_n_webp_mw_1"},{"url_default":"https://img/a.jpg?size=1"},{"url_default":"https://img/path/to/b.jpg!thumb"}]},
 				{"id":"cm2","content":"第二条","create_time":1797300000000,"user_info":{"nickname":"评论者B"}}
 			]}}`))
 		case "/api/sns/web/v2/comment/sub/page":
@@ -272,7 +272,10 @@ func TestXHSWireSearchAndDetail(t *testing.T) {
 	if len(cpage.Comments) != 2 || cpage.Comments[0].Author != "评论者A" {
 		t.Fatalf("comments=%+v", cpage.Comments)
 	}
-	if len(cpage.Comments[0].Images) != 1 {
+	if images := cpage.Comments[0].Images; len(images) != 3 ||
+		images[0] != "https://ci.xiaohongshu.com/notes_pre_post/1040gAAA?imageView2/format/jpeg" ||
+		images[1] != "https://img/a.jpg?size=1" ||
+		images[2] != "https://ci.xiaohongshu.com/path/to/b.jpg?imageView2/format/jpeg" {
 		t.Fatalf("comment images=%v", cpage.Comments[0].Images)
 	}
 	if !cpage.HasMore || cpage.Cursor != "c2" {

@@ -275,38 +275,20 @@ function firstStreamURL(obj: any): string {
   return "";
 }
 
-// imageTraceToken 提取 ci.xiaohongshu.com 无签名原图 token 路径。
-// 与上游 Spider_XHS get_note_no_water_img 对齐：
-//   notes_pre_post/<id>!spec → notes_pre_post/<id>（保留目录段）
-//   spectrum/<hash>/<id>     → <hash>/<id>（保留最后两段）
-//   其他                     → 文件名（去 !spec 与 ?query）
-function imageTraceToken(rawURL: string): string {
-  const url = trimStr(rawURL);
-  if (!url) return "";
-  const cut = (s: string): string => s.split("!")[0].split("?")[0];
-  if (url.includes("notes_pre_post/")) {
-    const rest = url.split("notes_pre_post/")[1] || "";
-    const id = cut(rest);
-    return id ? "notes_pre_post/" + id : "";
+// 图集和评论只转换已知路径。短路径保留原地址，避免把域名拼进图片路径。
+function imageURL(raw: string): string {
+  const path = raw.split(/[!?#]/, 1)[0].replace(/^(?:https?:)?\/\/[^/]+/i, "");
+  const parts = path.split("/").filter(Boolean);
+  const note = parts.indexOf("notes_pre_post");
+  let suffix = "";
+  if (note >= 0 && parts[note + 1]) {
+    suffix = parts.slice(note).join("/");
+  } else if (parts.includes("spectrum") && parts.length >= 3) {
+    suffix = parts.slice(-2).join("/");
+  } else if (/\.jpg$/i.test(path) && parts.length >= 3) {
+    suffix = parts.slice(-3).join("/");
   }
-  if (url.includes("/spectrum/")) {
-    const segs = url.split("?")[0].split("!")[0].split("/");
-    if (segs.length >= 2) {
-      const tail = cut(segs[segs.length - 1]);
-      const pre = segs[segs.length - 2];
-      if (pre && tail) return pre + "/" + tail;
-    }
-  }
-  if (url.includes(".jpg")) {
-    const segs = url.split("?")[0].split("!")[0].split("/");
-    if (segs.length >= 3) {
-      const tail = segs.slice(-3).join("/");
-      return cut(tail);
-    }
-  }
-  const segs = url.split("/");
-  const last = cut(segs[segs.length - 1] || "");
-  return last.includes(".") || last.length > 8 ? last : "";
+  return suffix ? `https://ci.xiaohongshu.com/${suffix}?imageView2/format/jpeg` : raw;
 }
 
 function noteToCard(idRaw: unknown, item: any): CatalogCard | null {
@@ -568,16 +550,7 @@ function imageListOf(nc: any): GalleryImage[] {
         if (u) { url = u; break; }
       }
     }
-    // 已知形状重建为 ci.xiaohongshu.com 无水印永久链（notes_pre_post/spectrum/.jpg 三段）；
-    // 其他形状直接保留原始 url_default（浏览器同款签名 webp），避免裸 token 重建 404。
-    const srcURL = url || trimStr(img?.info_list?.[0]?.url);
-    const rebuildable = /notes_pre_post\/|\/spectrum\/|\.jpg/.test(srcURL);
-    if (rebuildable) {
-      const token = imageTraceToken(srcURL);
-      if (token) {
-        url = `https://ci.xiaohongshu.com/${token}?imageView2/format/jpeg`;
-      }
-    }
+    if (url) url = imageURL(url);
     if (!url && stream) url = stream;
     if (!url) continue;
     out.push({
@@ -905,15 +878,7 @@ function commentImagesOf(c: any): string[] | undefined {
   for (const p of pics) {
     const u = trimStr(p?.url_default || p?.url || p?.info_list?.[0]?.url);
     if (!u) continue;
-    const src = u;
-    if (/notes_pre_post\/|\/spectrum\/|\.jpg/.test(src)) {
-      const token = imageTraceToken(src);
-      if (token) {
-        out.push(`https://ci.xiaohongshu.com/${token}?imageView2/format/jpeg`);
-        continue;
-      }
-    }
-    out.push(u);
+    out.push(imageURL(u));
   }
   return out.length ? out : undefined;
 }

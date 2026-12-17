@@ -74,6 +74,9 @@ type liveMode struct {
 	base
 	e     *env
 	proxy netproxy.Resolver // the overseas proxy (SetProxy)
+	// 接口与封面复用连接池，长连接媒体流另用无超时客户端。
+	domesticHTTP *http.Client
+	overseasHTTP *http.Client
 	// overseasMedia streams the overseas platforms' media through proxy.
 	overseasMedia *http.Client
 	hub           *livehub.Hub
@@ -90,6 +93,8 @@ func newLiveMode(e *env) (adapter, error) {
 	if e.settings != nil {
 		_ = m.proxy.Set(e.settings.Get().ProxyURL)
 	}
+	m.domesticHTTP = newLiveHTTPClient(nil)
+	m.overseasHTTP = newLiveHTTPClient(&m.proxy)
 	m.overseasMedia = &http.Client{Transport: netproxy.NewTransport(m.proxy.Proxy)}
 
 	var biliSvc bili.Service
@@ -123,8 +128,8 @@ func newLiveMode(e *env) (adapter, error) {
 		followsPath = filepath.Join(e.profileDir, "live-follows.json")
 	}
 	lh, err := livehub.New(livehub.Config{
-		HTTPClient:         newLiveHTTPClient(nil),
-		OverseasHTTPClient: newLiveHTTPClient(&m.proxy),
+		HTTPClient:         m.domesticHTTP,
+		OverseasHTTPClient: m.overseasHTTP,
 		FollowsPath:        followsPath,
 		HuyaCookies:        func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
 		DouyuCookies:       func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "douyu-cookies.json")) },
@@ -150,10 +155,18 @@ func (m *liveMode) SetProxy(raw string) error {
 
 func (m *liveMode) Trim() {
 	m.dyPages.clear()
+	m.closeIdleConnections()
 }
 
 func (m *liveMode) Close() {
 	m.dyPages.pending.Wait()
+	m.closeIdleConnections()
+}
+
+func (m *liveMode) closeIdleConnections() {
+	m.domesticHTTP.CloseIdleConnections()
+	m.overseasHTTP.CloseIdleConnections()
+	m.overseasMedia.CloseIdleConnections()
 }
 
 // signDouyinWS signs Douyin live WebSocket X-MS-STUB -> X-Bogus using the
@@ -1146,10 +1159,10 @@ func (m *liveMode) Image(ctx context.Context, rawURL string) ([]byte, string, bo
 	}
 	host := strings.ToLower(u.Hostname())
 	var ref string
-	var proxy *netproxy.Resolver // direct but for the overseas platforms
+	client := m.domesticHTTP
 	switch {
 	case live.OverseasImageHost(host):
-		ref, proxy = "https://www.twitch.tv/", &m.proxy
+		ref, client = "https://www.twitch.tv/", m.overseasHTTP
 	case strings.Contains(host, "hdslb.com") || strings.Contains(host, "bilibili.com"):
 		ref = "https://www.bilibili.com/"
 	case strings.Contains(host, "huyaimg.com") || strings.Contains(host, "msstatic.com") || strings.Contains(host, "huya.com"):
@@ -1167,7 +1180,7 @@ func (m *liveMode) Image(ctx context.Context, rawURL string) ([]byte, string, bo
 	}
 	req.Header.Set("User-Agent", live.DesktopUA)
 	req.Header.Set("Referer", ref)
-	resp, err := newLiveHTTPClient(proxy).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, "", true, ErrUpstream(err)
 	}
