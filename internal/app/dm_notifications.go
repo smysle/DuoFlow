@@ -3,9 +3,13 @@ package app
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -37,11 +41,83 @@ type dmWatch struct {
 // only for the latest millisecond, so a truncated or reordered inbox can't
 // replay older messages. Signed image URLs and display names can change.
 type dmCursor struct {
-	at   time.Time
-	keys map[dmKey]bool
+	At   time.Time
+	Keys map[string]bool
 }
 
-type dmKey struct{ sender, text, share string }
+type dmSnapshot struct {
+	Baseline time.Time
+	Seen     map[string]dmCursor
+	Unread   map[string]int
+}
+
+// Keep the account snapshots in memory across switches too. A background
+// write from the previous login may still be pending when it returns.
+func (a *app) dmSnapshotFor(account string) dmSnapshot {
+	if a.dmHistory == nil {
+		a.dmHistory = make(map[string]dmSnapshot)
+		if a.settingsFile != "" {
+			file := filepath.Join(filepath.Dir(a.settingsFile), "dm-unread.json")
+			var saved map[string]dmSnapshot
+			if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &saved) == nil && saved != nil {
+				a.dmHistory = saved
+			}
+		}
+	}
+	s := a.dmHistory[account]
+	if s.Baseline.IsZero() || s.Seen == nil || s.Unread == nil {
+		s = dmSnapshot{Seen: make(map[string]dmCursor), Unread: make(map[string]int)}
+		a.dmHistory[account] = s
+	}
+	return s
+}
+
+func (a *app) bindDMAccount(w *dmWatch, account string) {
+	if account == "" || w.account == account {
+		return
+	}
+	w.account = account
+	s := a.dmSnapshotFor(account)
+	w.baseline, w.seen, w.unread = s.Baseline, s.Seen, s.Unread
+	// Settings and counts are written separately. A stale count must never
+	// reach the tray, even if the first poll fails or omits the hidden chat.
+	before := len(w.unread)
+	for id := range a.hiddenDMs[account] {
+		delete(w.unread, id)
+	}
+	if len(w.unread) != before {
+		a.saveDMHistory()
+	} else {
+		a.syncDMCount(w)
+	}
+}
+
+func (a *app) syncDMCount(w *dmWatch) {
+	total := 0
+	for _, n := range w.unread {
+		total += n
+	}
+	if w.total != total {
+		w.total = total
+		a.syncTray()
+	}
+}
+
+func (a *app) saveDMHistory() {
+	if w := a.dmWatch; w != nil && w.account != "" {
+		a.dmHistory[w.account] = dmSnapshot{w.baseline, w.seen, w.unread}
+		a.syncDMCount(w)
+	}
+	if a.settingsFile == "" {
+		return
+	}
+	data, err := json.Marshal(a.dmHistory)
+	if err != nil {
+		log.Printf("douyin: cannot encode DM counts: %v", err)
+		return
+	}
+	a.saveInBackground(filepath.Join(filepath.Dir(a.settingsFile), "dm-unread.json"), "DM counts", data)
+}
 
 func (a *app) dmAccount() string {
 	if a.isTikTok() {
@@ -101,8 +177,9 @@ func (a *app) syncDMWatch() {
 	}
 	if a.dmWatch == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		a.dmWatch = &dmWatch{account: owner, ctx: ctx, cancel: cancel, seen: make(map[string]dmCursor), unread: make(map[string]int)}
+		a.dmWatch = &dmWatch{ctx: ctx, cancel: cancel}
 	}
+	a.bindDMAccount(a.dmWatch, owner)
 	if a.dmWatch.timer == nil && !a.dmFetching {
 		a.refreshDMs(nil)
 	}
@@ -120,7 +197,7 @@ func (a *app) finishDMPoll(w *dmWatch, account string, chats []dy.Chat, err erro
 		w.delay = min(5*time.Minute, 2*max(dmPollInterval, w.delay))
 	} else {
 		w.delay = dmPollInterval
-		w.account = account
+		a.bindDMAccount(w, account) // Self may have resolved the owner during this fetch.
 		a.receiveDMs(w, chats, started)
 	}
 	var timer *time.Timer
@@ -155,7 +232,16 @@ func (a *app) readingDM() string {
 }
 
 func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
+	first := w.baseline.IsZero()
+	if first {
+		w.baseline = started.Truncate(time.Millisecond)
+	}
+	changed := first
 	reading := a.readingDM()
+	if w.unread[reading] > 0 {
+		delete(w.unread, reading)
+		changed = true
+	}
 	var count, conversations int
 	var target, name string
 	var latest dy.Message
@@ -167,43 +253,49 @@ func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
 		cursor := w.seen[ch.ID]
 		// Later syncs can fill gaps in the history even for known chats.
 		n := 0
+		var last dy.Message
 		for _, m := range ch.Msgs {
-			if m.Mine || m.Tip || m.Time.IsZero() || m.Time.Before(w.baseline) || m.Time.Before(cursor.at) {
+			if m.Tip || m.Time.IsZero() || m.Time.Before(w.baseline) || m.Time.Before(cursor.At) {
 				continue
 			}
-			if m.Time.After(cursor.at) {
-				cursor = dmCursor{m.Time, make(map[dmKey]bool)}
+			if m.Time.After(cursor.At) || cursor.Keys == nil {
+				cursor = dmCursor{m.Time, make(map[string]bool)}
 			}
-			key := dmKey{m.Sender.ID, m.Text, m.Share.ID}
-			if cursor.keys[key] {
+			// Persist a fingerprint, never the message body.
+			key := "mine"
+			if !m.Mine {
+				key = fmt.Sprintf("%x", sha256.Sum256([]byte(m.Sender.ID+"\x00"+m.Text+"\x00"+m.Share.ID)))
+			}
+			if cursor.Keys[key] {
 				continue
 			}
-			cursor.keys[key] = true
-			if w.baseline.IsZero() || hidden || reading == ch.ID {
-				continue
-			}
-			n++
-			if !m.Time.Before(latest.Time) {
-				target, latest = ch.ID, m
-				name = cmp.Or(ch.Peer.Name, m.Sender.Name, tl("抖音私信"))
+			cursor.Keys[key] = true
+			w.seen[ch.ID] = cursor
+			changed = true
+			// Chats has no read receipt. A reply on another device covers
+			// messages through that reply, including earlier ones in this poll.
+			if m.Mine {
+				delete(w.unread, ch.ID)
+				n = 0
+			} else if !first && !hidden && reading != ch.ID {
+				n++
+				last = m
 			}
 		}
-		w.seen[ch.ID] = cursor
 		if n > 0 {
 			w.unread[ch.ID] += n
 			count += n
 			conversations++
+			if !last.Time.Before(latest.Time) {
+				target, latest = ch.ID, last
+				name = cmp.Or(ch.Peer.Name, last.Sender.Name, tl("抖音私信"))
+			}
 		}
 	}
-	if w.baseline.IsZero() {
-		w.baseline = started.Truncate(time.Millisecond)
+	if changed {
+		a.saveDMHistory()
 	}
-	if count == 0 {
-		return
-	}
-	w.total += count
-	a.syncTray()
-	if !a.dmPrefs.Enabled || a.dmPrefs.quietAt(a.clockNow()) {
+	if count == 0 || !a.dmPrefs.Enabled || a.dmPrefs.quietAt(a.clockNow()) {
 		return
 	}
 	preview := cmp.Or(latest.Text, latest.Share.Title)
@@ -239,20 +331,11 @@ func (a *app) receiveDMs(w *dmWatch, chats []dy.Chat, started time.Time) {
 
 func (a *app) readDMs(id string) {
 	w := a.dmWatch
-	if w == nil || w.total == 0 {
+	if w == nil || id == "" || w.unread[id] == 0 {
 		return
 	}
-	if id == "" {
-		clear(w.unread)
-		w.total = 0
-	} else {
-		if w.unread[id] == 0 {
-			return
-		}
-		w.total -= w.unread[id]
-		delete(w.unread, id)
-	}
-	a.syncTray()
+	delete(w.unread, id)
+	a.saveDMHistory()
 }
 
 func (a *app) openDMNotice(id string) bool {

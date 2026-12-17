@@ -72,6 +72,7 @@ import dev.margbug.mydouyin.tv.player.mobileDataQualityLabel
 import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.player.danmakuLinesLabel
 import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.HongguoStart
 import dev.margbug.mydouyin.tv.ui.InterfaceMode
 import dev.margbug.mydouyin.tv.ui.ModeGroup
 import dev.margbug.mydouyin.tv.ui.ModeIcon
@@ -193,6 +194,14 @@ internal fun defaultModePicker(vm: AppViewModel): SettingsPicker {
         },
     )
 }
+
+internal fun hongguoStartPicker(vm: AppViewModel) = SettingsPicker(
+    title = "红果默认进入页",
+    message = "下次启动或切换到红果时打开",
+    options = HongguoStart.entries.map { PickerOption(it.channel, it.label) },
+    selected = vm.hongguoStart.channel,
+    onSelect = { id -> HongguoStart.entries.find { it.channel == id }?.let(vm::chooseHongguoStart) },
+)
 
 internal fun orientationPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "屏幕方向",

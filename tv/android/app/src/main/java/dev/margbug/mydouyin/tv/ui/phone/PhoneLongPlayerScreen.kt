@@ -147,6 +147,7 @@ import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.LocalFillsScreen
+import dev.margbug.mydouyin.tv.ui.LocalInMultiWindow
 import dev.margbug.mydouyin.tv.ui.SleepTimerPreset
 import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.sleepTimerButtonLabel
@@ -298,8 +299,11 @@ fun PhoneLongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
     val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     // Locked phones start fullscreen but toggle the details panel in place, like tablets.
     val lockedLandscape = vm.touchOrientation == TouchScreenOrientation.LANDSCAPE
+    // A floating or split window cannot turn either: fullscreen fills it in place (#969).
+    val multiWindow = LocalInMultiWindow.current
+    val turns = !lockedLandscape && !multiWindow
     var inPlaceFullscreen by rememberSaveable(lockedLandscape) { mutableStateOf(lockedLandscape && !tablet) }
-    val fullscreen = inPlaceFullscreen || landscape && !tablet && !lockedLandscape
+    val fullscreen = inPlaceFullscreen || landscape && !tablet && turns
     LaunchedEffect(inPlaceFullscreen) { fills.value = inPlaceFullscreen }
     DisposableEffect(activity, fullscreen, appDark) {
         val window = activity?.window
@@ -415,13 +419,13 @@ fun PhoneLongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
     }
     fun enterFullscreen() {
         haptics.tap()
-        if (!lockedLandscape && phoneLongFullscreenRotates(pb.videoAspect, config.smallestScreenWidthDp) && !grid) pb.manualLandscape = true
+        if (turns && phoneLongFullscreenRotates(pb.videoAspect, config.smallestScreenWidthDp) && !grid) pb.manualLandscape = true
         else inPlaceFullscreen = true
     }
     fun exitFullscreen() {
         haptics.tap()
         inPlaceFullscreen = false
-        if (landscape && !tablet) pb.manualLandscape = phoneLongExitRotation(vm.touchOrientation)
+        if (landscape && !tablet && !multiWindow) pb.manualLandscape = phoneLongExitRotation(vm.touchOrientation)
     }
     BackHandler(enabled = fullscreen && sheet == null) { exitFullscreen() }
     // iOS: no swipe back in landscape or full screen, nor under a sheet.

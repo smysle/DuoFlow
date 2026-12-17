@@ -200,13 +200,13 @@ func SeedMarketItems() []MarketItem {
 			LabelEn:       "WeRead",
 			Version:       wxrVer,
 			Author:        "MyDouyin Official",
-			Description:   "微信读书：书架同步、书籍搜索与详情目录、EPUB/TXT 章节正文解密阅读与阅读进度回传，Cookie 导入登录",
-			DescriptionEn: "WeChat Read: shelf sync, book search, table of contents, encrypted EPUB/TXT chapter decryption, reading progress upload, cookie sign-in",
+			Description:   "微信读书：微信扫码登录，书架与阅读进度和网页/App 同步，榜单分类与搜索，EPUB/TXT 正文与插图，付费章试读，书评",
+			DescriptionEn: "WeChat Read: WeChat QR sign-in, shelf and reading progress synced with the web and app, rankings, categories and search, EPUB/TXT chapters with pictures, paid-chapter previews, book reviews",
 			Group:         GroupReadListen,
 			AccentColor:   "#1B6FF2",
 			Capabilities:  wxrCaps,
-			Tags:          []string{"官方精选", "微信读书", "电子书", "书架同步", "章节阅读"},
-			TagsEn:        []string{"Official", "WeRead", "Ebooks", "Shelf Sync", "Chapter Reader"},
+			Tags:          []string{"官方精选", "微信读书", "电子书", "进度同步", "扫码登录", "书评"},
+			TagsEn:        []string{"Official", "WeRead", "Ebooks", "Progress Sync", "QR Login", "Reviews"},
 			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/weread-" + wxrVer + ".mdp",
 			Official:      true,
 			IconPNG:       wxrPNG,
@@ -268,6 +268,10 @@ func FetchMarket(ctx context.Context, client *http.Client, extraSources []string
 			}
 			if idx, exists := byID[it.ID]; exists {
 				prev := items[idx]
+				if prev.Official && strings.TrimSpace(prev.Version) != "" && strings.TrimSpace(it.Version) != "" &&
+					CompareVersions(prev.Version, it.Version) > 0 {
+					continue
+				}
 				if len(it.IconPNG) == 0 {
 					it.IconPNG = prev.IconPNG
 				}
@@ -334,6 +338,15 @@ func FetchMarketIndex(ctx context.Context, client *http.Client, indexURL string)
 // specified), falling back to the embedded official bundle if an official item's
 // remote CDN package is temporarily offline or not yet uploaded.
 func PullMarketItem(ctx context.Context, client *http.Client, item MarketItem) (Bundle, error) {
+	if item.Official {
+		if seedM, _, ok := embeddedSeedPlugin(item.ID, ""); ok &&
+			strings.TrimSpace(seedM.Version) != "" && strings.TrimSpace(item.Version) != "" &&
+			CompareVersions(seedM.Version, item.Version) > 0 {
+			if seed, ok := BuiltinBundle(item.ID); ok {
+				return seed, nil
+			}
+		}
+	}
 	hc := marketHTTPClient(client)
 	dl := strings.TrimSpace(item.DownloadURL)
 	if dl != "" {

@@ -446,6 +446,7 @@ func (a *app) hgDiscoverView(c *ui.Context, h *hgApp) {
 	}, func() {
 		a.hgLoadDiscover(h.discChannel, len(l.items) == 0)
 	})
+	a.hgPrefetchDiscover(h, h.discChannel)
 }
 
 func (a *app) hgRankView(c *ui.Context, h *hgApp) {
@@ -1525,8 +1526,10 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 		return row
 	}
 	a.registerBackToTopList(&l.list)
+	footBuilt := false
 	ui.List(c.Key("hg-grid:"+key), &l.list, totalRows, func(row int) {
 		if row == nCardRows {
+			footBuilt = true
 			// Load by the foot's distance from the window, not by rows: a
 			// Discover page is ~6 cards, less than a row, and its pages come
 			// one after another, so counting rows chained a dozen (#904).
@@ -1535,8 +1538,11 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 			if l.footRows != nCardRows {
 				l.footRows = nCardRows
 				c.Invalidate() // decide once the new rows are laid out
-			} else if near && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
-				onMore()
+			} else {
+				l.full = !near
+				if near && (l.hasMore || len(l.ahead) > 0) && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
+					onMore()
+				}
 			}
 			foot.Padding(16, 24, 32, 24).AlignItems(ui.Center).Children(func() {
 				if l.err.Kind != hg.ErrKindNone {
@@ -1570,6 +1576,12 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 			}
 		})
 	}).Grow(1).Padding(4, 0, 0, 0)
+	if !footBuilt && nCardRows > 0 {
+		l.full = true // the foot lies past the rows the list built
+	}
+	if l.full && l.screenful == 0 && l.loaded && !l.loading {
+		l.screenful = len(l.items)
+	}
 }
 
 // showsGrid tells whether the page on screen is a poster grid or waterfall,

@@ -43,7 +43,7 @@ func (p *testWeReadPlugin) ReadChapter(_ context.Context, book, item string) (pl
 		return plugin.ChapterContent{}, errBadRequest("章节编号不匹配")
 	}
 	return plugin.ChapterContent{BookID: book, ItemID: item, Index: 1, Total: 2, PrevID: "19",
-		Title: "第二章", Paragraphs: []string{"甲", "乙"}}, nil
+		Title: "第二章", Paragraphs: []string{"甲", "乙"}, ProgressAt: 1797492077000}, nil
 }
 
 func (p *testWeReadPlugin) SaveChapterProgress(_ context.Context, progress plugin.ChapterProgress) error {
@@ -80,7 +80,7 @@ func TestWeReadPluginShelfChapterAndBookmark(t *testing.T) {
 	}
 	var detail Detail
 	get("modes/weread/detail?id=book", &detail)
-	if len(detail.Routes) != 1 || detail.Routes[0].ID != wrTOCRoute || len(detail.Routes[0].Episodes) != 2 {
+	if detail.ResumeRouteID != "" || len(detail.Routes) != 1 || detail.Routes[0].ID != wrTOCRoute || len(detail.Routes[0].Episodes) != 2 {
 		t.Fatalf("目录异常 %+v", detail.Routes)
 	}
 	item := detail.Routes[0].Episodes[1].ID
@@ -90,7 +90,7 @@ func TestWeReadPluginShelfChapterAndBookmark(t *testing.T) {
 	for _, prefix := range []string{"weread", "modes/weread"} {
 		var chapter ReadChapter
 		get(prefix+"/chapter?book=book&item="+item, &chapter)
-		if chapter.ItemID != item || chapter.Index != 1 || chapter.PrevID != "19" || len(chapter.Paragraphs) != 2 {
+		if chapter.ItemID != item || chapter.Index != 1 || chapter.PrevID != "19" || len(chapter.Paragraphs) != 2 || chapter.ProgressAt != 1797492077000 {
 			t.Fatalf("%s 返回错误章节 %+v", prefix, chapter)
 		}
 		progress := ReadProgress{BookID: "book", ItemID: item, Paragraph: 1, Offset: 7}

@@ -106,6 +106,7 @@ const (
 	actBiliPrev
 	actBiliNext
 	actBiliBack
+	actBiliAutoNext
 	actFQPrevChapter
 	actFQNextChapter
 	actFQPrevPage
@@ -174,7 +175,11 @@ var keyActions = [actCount]keyAction{
 		a.sendVideoFeedback(s, feedbackRecommend)
 	}},
 	actComments: {"comments", scopeDouyin, "打开/关闭评论", key1(ui.KeyX), func(a *app, s *slot) {
-		if a.isTikTok() && s.v.Live == nil && a.sheet != nil {
+		if s.v.Live != nil {
+			a.toggleLiveChat()
+			return
+		}
+		if a.isTikTok() && a.sheet != nil {
 			a.sheet = nil
 			return
 		}
@@ -257,6 +262,10 @@ var keyActions = [actCount]keyAction{
 	actBiliPrev:       {"biliPrev", scopeBili, "上一集 / 播放列表上一条", []keyCombo{{0, ui.KeyP}, {0, ui.KeyPageUp}}, func(a *app, _ *slot) { a.biliStepPart(-1) }},
 	actBiliNext:       {"biliNext", scopeBili, "下一集 / 播放列表下一条", []keyCombo{{0, ui.KeyN}, {0, ui.KeyPageDown}}, func(a *app, _ *slot) { a.biliStepPart(1) }},
 	actBiliBack:       {"biliBack", scopeBili, "返回上一页", biliDefaultBackKeys(), nil},
+	actBiliAutoNext: {"biliAutoNext", scopeBili, "自动连播（B 站）", []keyCombo{{ui.Shift, ui.KeyK}}, func(a *app, _ *slot) {
+		a.biliAutoNext = !a.biliAutoNext
+		a.toast = onOff(a.biliAutoNext, "已开启 B 站连播", "已关闭 B 站连播")
+	}},
 
 	actFQPrevChapter: {"fq_prev_chapter", scopeFanqie, "上一章", key1(ui.KeyBracketLeft), nil},
 	actFQNextChapter: {"fq_next_chapter", scopeFanqie, "下一章", key1(ui.KeyBracketRight), nil},
@@ -348,7 +357,7 @@ var keyGroups = []struct {
 		actBiliDrawer, actBiliFullscreen, actBiliTheater,
 		actBiliLike, actBiliTriple, actBiliCoin, actBiliFav,
 		actBiliDanmaku, actBiliMute, actBiliLater, actBiliFollow,
-		actBiliPrev, actBiliNext, actBiliBack,
+		actBiliPrev, actBiliNext, actBiliAutoNext, actBiliBack,
 	}},
 	{"番茄小说阅读", nil, []keyActionID{actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage, actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind, actFQComments, actFQParaBubbles}},
 	{"聚合直播", []fixedKey{
@@ -711,6 +720,9 @@ func (a *app) searchKeys(c *ui.Context, textFocused bool) {
 			return // The reader owns actFQFind.
 		}
 	}
+	if !zoomed && a.fqHosted() {
+		return // so does MyFanqie's reader on a reader plugin's page
+	}
 	if !zoomed && mode == modeDouyin {
 		a.commentFindKeys(c, textFocused)
 	}
@@ -755,8 +767,6 @@ func (a *app) focusSearch(c *ui.Context, mode appMode) {
 		box = &a.ml.inputBox
 	case modeXimalaya:
 		box = &a.xm.searchBox
-	case modeWeread:
-		box = &a.wr.searchBox
 	default:
 		p := a.activePlugin()
 		if p == nil || !p.hasCap(plugin.CapSearch) && !p.hasCap(plugin.CapAISearch) {
@@ -975,7 +985,7 @@ func (a *app) seekStart(c *ui.Context, pip bool) {
 var pipActs = map[keyActionID]bool{
 	actVolumeUp: true, actVolumeDown: true, actSpeedUp: true, actSpeedDown: true, actSpeedReset: true,
 	actClear: true, actDanmaku: true, actAutoNext: true, actHGNextDrama: true,
-	actBiliDanmaku: true, actBiliMute: true, actBiliPrev: true, actBiliNext: true,
+	actBiliDanmaku: true, actBiliMute: true, actBiliPrev: true, actBiliNext: true, actBiliAutoNext: true,
 }
 
 // liveOwnActs are the player keys MyLive leaves to liveKeys or has no use
@@ -1352,7 +1362,11 @@ func (a *app) indicatorElsewhere(c *ui.Context) {
 // (#130); Escape only leaves it.
 func (a *app) toggleTheater() {
 	if a.fullScreen() {
-		a.win.SetFullScreen(false)
+		if a.win != nil {
+			a.win.SetFullScreen(false)
+		} else {
+			a.winFS = false
+		}
 	}
 	a.theater = !a.theater || a.fullScreen()
 	if a.ytPlaying() {

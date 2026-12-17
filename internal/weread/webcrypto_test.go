@@ -59,11 +59,11 @@ func TestCsDecodeEndpoints(t *testing.T) {
 func TestDecryptDTGoldenCaptured(t *testing.T) {
 	// Real traffic: concatenated chk-stripped e_0+e_1+e_3 of chapter 5 of
 	// book 25802407, and the exact plaintext the live reader produced.
-	input, err := os.ReadFile("testdata/chapter5_input.bin")
+	input, err := os.ReadFile("../plugin/testdata/weread/chapter5_input.bin")
 	if err != nil {
 		t.Skip("golden capture missing:", err)
 	}
-	want, err := os.ReadFile("testdata/chapter5_html.txt")
+	want, err := os.ReadFile("../plugin/testdata/weread/chapter5_html.txt")
 	if err != nil {
 		t.Skip("golden html missing:", err)
 	}

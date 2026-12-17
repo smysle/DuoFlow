@@ -21,6 +21,7 @@ import (
 type Music struct {
 	p       *audio.Player
 	norm    *atomic.Bool // 音量均衡, read by the decoder ahead of the player
+	boost   *softBoost   // the volume over 1 (#922)
 	ended   atomic.Bool
 	release func()
 	group   *playbackGroup
@@ -78,8 +79,9 @@ func openAudio(ctx context.Context, source string, opts StreamOptions, vod, loop
 	norm.Store(opts.LoudnessNorm)
 	proc := NewLoudnessProcessor()
 	proc.Reset(sampleRate, 2, opts.Loudness)
-	p := newAudioPlayer(&levelledAudio{AudioDecoder: dec, proc: proc, on: norm})
-	m := &Music{p: p, norm: norm, release: release, vol: 1, group: playback}
+	boost := &softBoost{}
+	p := newAudioPlayer(&levelledAudio{AudioDecoder: dec, proc: proc, on: norm}, boost)
+	m := &Music{p: p, norm: norm, boost: boost, release: release, vol: 1, group: playback}
 	if loop {
 		start = max(0, start)
 		if end <= start {
@@ -114,6 +116,11 @@ func openAudio(ctx context.Context, source string, opts StreamOptions, vod, loop
 // stereo, reading its length, so that the player's first Read does not wait
 // for the network.
 func openAudioDecoder(source string) (*AudioDecoder, error) {
+	leave, err := enterMediaCOM()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	reader, err := createSourceReader(source, false)
 	if err != nil {
 		return nil, err
@@ -150,11 +157,12 @@ func (l *levelledAudio) Read(samples []float32) (int, error) {
 }
 
 func (m *Music) apply() {
-	v := m.vol
+	v := min(m.vol, 1)
 	if m.muted {
 		v = 0
 	}
 	m.p.SetVolume(v)
+	m.boost.Set(m.vol)
 }
 
 func (m *Music) Play() { m.p.Play() }
@@ -168,14 +176,15 @@ func (m *Music) SetMuted(muted bool) {
 	m.apply()
 }
 
-// SetVolume sets the music's sound, from 0 to 1.
+// SetVolume sets the music's sound, from 0 to MaxVolumeBoost: the player's
+// volume to 1, its boost the rest.
 func (m *Music) SetVolume(v float64) {
 	if math.IsNaN(v) {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.vol = clamp(v, 0, 1)
+	m.vol = clamp(v, 0, MaxVolumeBoost)
 	m.apply()
 }
 

@@ -65,7 +65,6 @@ var enTextMedia = map[string]string{
 	"配置就绪且视频没有自带字幕时自动启动。默认关闭，避免误消耗额度": "Start when setup is complete and the video has no subtitles. Off by default to avoid unexpected API usage.",
 	"无字幕时自动开启 AI 字幕":                          "Turn on AI subtitles automatically when there are no subtitles",
 	"自定义 AI 翻译接口（OpenAI 兼容 Chat Completions）": "Custom AI translation API (OpenAI-compatible Chat Completions)",
-	"将调用 /chat/completions 批量翻译字幕":            "Calls /chat/completions to translate subtitles in batches",
 	"AI 翻译接口地址":                               "AI translation API URL",
 	"留空则复用上方语音识别的 API Key":                    "Leave empty to reuse the speech recognition API key above",
 	"本地识别时不会复用语音识别的 API Key":                  "Local transcription never shares its saved API key with translation",
@@ -85,6 +84,13 @@ var enTextMedia = map[string]string{
 	"AI 字幕：%s":                                "AI subtitles: %s",
 	"GPU 组件未安装，当前使用 CPU。请在 AI 字幕设置中下载 GPU 组件": "GPU runtime is not installed. Using CPU. Download the GPU runtime in AI subtitle settings.",
 	"GPU 加速不可用，当前使用 CPU，字幕可能延迟":               "GPU acceleration is unavailable. Using CPU; subtitles may be delayed.",
+
+	"翻译模板": "Translation templates",
+	"支持任意 OpenAI 兼容接口，填入后可自由修改接口地址、API Key 和模型名":       "Any OpenAI-compatible API works; after filling in, you can freely edit the URL, API key and model name",
+	"填到 /v1 或完整的 /chat/completions 地址均可":               "Either the /v1 address or the full /chat/completions URL works",
+	"同时用于 YouTube、TikTok 的外语字幕、简介和评论翻译，无需配置语音识别即可单独使用": "Also used to translate YouTube and TikTok foreign subtitles, descriptions and comments; works on its own without speech recognition",
+	"翻译已配置，可单独测试；AI 实时字幕还需配置语音识别（%s）":                  "Translation is set up and can be tested on its own; AI live subtitles also need speech recognition (%s)",
+
 	// aisub_models.go
 	"语音识别方式": "Transcription method",
 	"使用 OpenAI 兼容接口，或在本机运行 Whisper": "Use an OpenAI-compatible API or run Whisper locally",
@@ -285,6 +291,12 @@ var enTextMedia = map[string]string{
 	"语音识别和免费翻译连接成功":     "Speech recognition and free translation connected",
 	"语音识别可用，但内置免费翻译连接失败，请检查海外代理或改用自定义 AI 翻译": "Speech recognition works, but built-in free translation couldn't connect. Check your overseas proxy or switch to custom AI translation",
 	"语音识别接口连接成功": "Speech recognition API connected",
+
+	"AI 翻译接口连接成功；语音识别尚未就绪，目前仅用于外语字幕、简介和评论翻译": "AI translation API connected. Speech recognition isn't set up yet, so it's used only for foreign subtitle, description and comment translation",
+	"本地翻译可用；语音识别尚未就绪，目前仅用于外语字幕、简介和评论翻译":      "Local translation is available. Speech recognition isn't set up yet, so it's used only for foreign subtitle, description and comment translation",
+	"本地翻译可用；语音识别尚未就绪，目前仅用于外语字幕、简介和评论翻译 (%s)": "Local translation is available (%s). Speech recognition isn't set up yet, so it's used only for foreign subtitle, description and comment translation",
+	"未配置自定义 AI 翻译或本地翻译":                      "No custom AI or local translation is set up",
+
 	// ../aisub/session.go
 	"字幕翻译暂不可用，请检查翻译服务设置":  "Subtitle translation is unavailable. Check the translation service settings",
 	"当前片段识别失败，后续将自动恢复：%s": "Skipped a failed segment; recognition will resume automatically: %s",
@@ -306,6 +318,13 @@ var enTextMedia = map[string]string{
 	"官方转写接口":       "Official transcription API",
 	"本机服务":         "Local service",
 	"自建 whisper-server / mlx-whisper / faster-whisper": "Self-hosted whisper-server / mlx-whisper / faster-whisper",
+
+	"国内直连，性价比高，支持 deepseek-chat / deepseek-reasoner，需填 DeepSeek API Key": "Direct access in China, great value; supports deepseek-chat / deepseek-reasoner; needs a DeepSeek API key",
+	"国内直连，需填硅基流动 API Key":                                                "Direct access in China; needs a SiliconFlow API key",
+	"官方接口，需填 OpenAI API Key":                                             "Official API; needs an OpenAI API key",
+	"本机 Ollama":                                                          "Local Ollama",
+	"本机服务可留空 API Key":                                                    "Local services can leave the API key empty",
+
 	// ../media/subtitle_audio_linux.go
 	"请安装 GStreamer 1.x 和 gst-plugins-base": "Please install GStreamer 1.x and gst-plugins-base",
 	"请检查媒体是否包含可解码的音轨，并安装对应的 GStreamer 插件（gst-plugins-good、gst-plugins-bad、gst-plugins-ugly 或 gst-libav）": "Check that the media has a decodable audio track, and install the matching GStreamer plugins (gst-plugins-good, gst-plugins-bad, gst-plugins-ugly or gst-libav)",

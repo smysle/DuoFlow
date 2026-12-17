@@ -60,22 +60,23 @@ const (
 // Video represents a video card across home, explore, search, channel, and
 // related recommendation lists.
 type Video struct {
-	ID            string
-	PlaylistID    string
-	IsMix         bool
-	PlaylistBadge string
-	Title         string
-	Author        string
-	ChannelID     string
-	AuthorAvatar  string
-	Cover         string
-	DurationText  string
-	DurationSec   int
-	ViewText      string
-	PublishText   string
-	Description   string
-	IsLive        bool
-	IsShort       bool
+	ID             string
+	PlaylistID     string
+	IsMix          bool
+	PlaylistBadge  string
+	Title          string
+	Author         string
+	ChannelID      string
+	AuthorAvatar   string
+	Cover          string
+	DurationText   string
+	DurationSec    int
+	WatchedPercent int
+	ViewText       string
+	PublishText    string
+	Description    string
+	IsLive         bool
+	IsShort        bool
 }
 
 // CardKey keeps a mix distinct from its seed and different songs in the same list distinct.

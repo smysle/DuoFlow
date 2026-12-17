@@ -216,6 +216,29 @@ func (a *app) fqPaperThemeValue() string { return normalizeFQPaperTheme(a.fqPape
 func (a *app) fqPageModeValue() string   { return normalizeFQPageMode(a.fqPageMode) }
 func (a *app) fqIsPagedMode() bool       { return isFQPagedMode(a.fqPageModeValue()) }
 
+// fqCommentScales are the 评论字号 steps, in percent of the comment lists'
+// own sizes (#946).
+var fqCommentScales = []int{85, 100, 115, 130, 150}
+
+func normalizeFQCommentScale(pct int) int {
+	if slices.Contains(fqCommentScales, pct) {
+		return pct
+	}
+	return 100
+}
+
+// fqCommentScale is what the comment lists multiply their sizes by.
+func (a *app) fqCommentScale() float32 {
+	return float32(normalizeFQCommentScale(a.fqCommentScalePct)) / 100
+}
+
+// fqStepCommentScale moves 评论字号 a step larger (d > 0) or smaller.
+func (a *app) fqStepCommentScale(d int) {
+	i := slices.Index(fqCommentScales, normalizeFQCommentScale(a.fqCommentScalePct))
+	a.fqCommentScalePct = fqCommentScales[max(0, min(len(fqCommentScales)-1, i+d))]
+	a.saveSettings()
+}
+
 func (a *app) fqSpineStyleValue() string {
 	return normalizeFQSpineStyle(a.fqSpineStyle)
 }
@@ -2160,6 +2183,11 @@ func (a *app) fqRecordReadProgressOnOpen(sourceID, bookID, itemID, chapterTitle 
 		if tot := d.chapterTotal(); tot > item.ChapterTotal {
 			item.ChapterTotal = tot
 		}
+	}
+	if b, ok := a.pluginBookSummary(srcID, bookID); ok {
+		item.Title = fqFirstNonEmpty(item.Title, b.Title)
+		item.Author = fqFirstNonEmpty(item.Author, b.Author)
+		item.CoverURL = fqFirstNonEmpty(item.CoverURL, b.CoverURL)
 	}
 	if item.Title == "" && f.reader.chapter != nil {
 		item.Title = f.reader.chapter.BookName

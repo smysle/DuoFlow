@@ -86,6 +86,7 @@ import dev.margbug.mydouyin.tv.core.Chapter
 import dev.margbug.mydouyin.tv.core.TapToPause
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.ui.DeviceStatus
+import dev.margbug.mydouyin.tv.ui.LocalInMultiWindow
 import dev.margbug.mydouyin.tv.ui.rememberDeviceStatus
 import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.formatTime
@@ -239,6 +240,9 @@ internal fun touchPlayerOrientation(
  * it leaves. With [autoLandscape] a landscape video turns the phone on entry (the short feed); the
  * phone long player passes false, opening in portrait and turning only for its fullscreen button
  * ([PlaybackController.manualLandscape]).
+ *
+ * In a shared window ([LocalInMultiWindow]) it requests nothing: each request reshapes a floating window,
+ * which re-hosts this player, whose leave-and-enter writes portrait then landscape again, forever (#969).
  */
 @Composable
 internal fun TouchPlayerOrientation(
@@ -248,8 +252,10 @@ internal fun TouchPlayerOrientation(
 ) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
+    val multiWindow = LocalInMultiWindow.current
     var original by remember(activity) { mutableStateOf<Int?>(null) }
     val currentPref by rememberUpdatedState(orientationPref)
+    val currentMultiWindow by rememberUpdatedState(multiWindow)
     DisposableEffect(activity) {
         // Returning to AUTO must not retain a fixed orientation captured on entry.
         val autoOrientation = when (orientationPref) {
@@ -259,12 +265,12 @@ internal fun TouchPlayerOrientation(
         original = autoOrientation
         onDispose {
             val restore = if (currentPref == TouchScreenOrientation.AUTO) autoOrientation else currentPref.baseActivityOrientation()
-            if (activity != null && restore != null && activity.requestedOrientation != restore) {
+            if (activity != null && restore != null && !currentMultiWindow && activity.requestedOrientation != restore) {
                 activity.requestedOrientation = restore
             }
         }
     }
-    val target = original?.let {
+    val target = original?.takeUnless { multiWindow }?.let {
         touchPlayerOrientation(
             config.smallestScreenWidthDp, pb.measuredAspect, pb.manualLandscape, it, autoLandscape, orientationPref,
         )
@@ -284,10 +290,12 @@ internal fun TouchPlayerHeader(
     modifier: Modifier,
     autoLandscape: Boolean = true,
     orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
+    onFullScreen: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
+    val multiWindow = LocalInMultiWindow.current
     TouchPlayerOrientation(pb, autoLandscape, orientationPref)
     val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     if (!visible) {
@@ -323,7 +331,10 @@ internal fun TouchPlayerHeader(
                 color = Color.White, maxLines = 1, modifier = Modifier.testTag(PLAYER_STATUS_TAG),
             )
         }
-        if (activity != null) {
+        if (multiWindow) {
+            // A floating window cannot turn: 全屏 fills it with the picture instead (#969).
+            onFullScreen?.let { HeaderChip("全屏", it) }
+        } else if (activity != null) {
             HeaderChip(if (landscape) "竖屏" else "横屏") {
                 pb.manualLandscape = !landscape
             }

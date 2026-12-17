@@ -46,6 +46,7 @@ import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.InterfaceMode
 import dev.margbug.mydouyin.tv.ui.LocalFillsScreen
+import dev.margbug.mydouyin.tv.ui.LocalInMultiWindow
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
 import dev.margbug.mydouyin.tv.ui.detectIsTvDevice
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
     private var detectedTv by mutableStateOf(false)
     private val isTv: Boolean get() = vm.interfaceMode.isTv(detectedTv)
     private var orientation by mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED)
+    private var inMultiWindow by mutableStateOf(false)
 
     /** A layer asked to hide the system bars without rotating (portrait full-screen vertical video). */
     private val fillsScreen = mutableStateOf(false)
@@ -87,6 +89,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         detectedTv = detectIsTvDevice(this)
         orientation = resources.configuration.orientation
+        syncMultiWindow()
         if (savedInstanceState == null) openDeepLink(intent)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
@@ -113,10 +116,11 @@ class MainActivity : ComponentActivity() {
             }
             val appDark = vm.themeMode.isDark(isSystemInDarkTheme())
             val inDarkPlayer = isPlayerRemoteState(vm.remote)
-            LaunchedEffect(isTv, vm.touchOrientation, inDarkPlayer) {
+            LaunchedEffect(isTv, vm.touchOrientation, inDarkPlayer, inMultiWindow) {
                 val target = when {
                     isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    inDarkPlayer -> return@LaunchedEffect // TouchPlayerHeader owns per-video rotation.
+                    // TouchPlayerHeader owns per-video rotation, except in a shared window (#969).
+                    inDarkPlayer && !inMultiWindow -> return@LaunchedEffect
                     else -> vm.touchOrientation.baseActivityOrientation()
                 }
                 if (requestedOrientation != target) requestedOrientation = target
@@ -137,7 +141,10 @@ class MainActivity : ComponentActivity() {
                     runCatching { setPictureInPictureParams(pipParams(eligible)) }
                 }
             }
-            CompositionLocalProvider(LocalIsTv provides isTv, LocalFillsScreen provides fillsScreen, LocalPipController provides pip) {
+            CompositionLocalProvider(
+                LocalIsTv provides isTv, LocalFillsScreen provides fillsScreen, LocalPipController provides pip,
+                LocalInMultiWindow provides inMultiWindow,
+            ) {
                 BackHandler {
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN))
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.UP))
@@ -216,7 +223,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncMultiWindow()
         syncTouchSystemBars(newConfig)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncMultiWindow()
+    }
+
+    /** Split screen or a floating window; PiP keeps the player's orientation for when it expands again. */
+    private fun syncMultiWindow() {
+        inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode && !isInPictureInPictureMode
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -323,6 +341,7 @@ class MainActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pip.inPip = isInPictureInPictureMode
+        syncMultiWindow()
     }
 
     override fun onStop() {

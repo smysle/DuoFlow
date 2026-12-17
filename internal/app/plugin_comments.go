@@ -28,6 +28,8 @@ type pluginComments struct {
 	replyTo   string // comment id being replied; "" posts a root comment
 	replyName string
 	wantFocus bool
+	composing bool      // a note's comment box is open (plugin_note.go)
+	auto      autoPager // a note's next page of comments loads as its end shows
 	sending   bool
 	postErr   string
 }
@@ -167,9 +169,10 @@ func (a *app) pluginPostComment(p *pluginApp, cm *pluginComments) {
 }
 
 // pluginCommentsSection renders the comment list with reply expansion, paging
-// and (when the plugin allows) a composer. Used inside the gallery side panel
-// and the player drawer.
-func (a *app) pluginCommentsSection(c *ui.Context, p *pluginApp, cm *pluginComments) {
+// and (when the plugin allows) a composer, under title; with no title the
+// pane it sits in names it. Used inside the gallery side panel, the player
+// drawer and the reader's comment pane (a reader plugin's book).
+func (a *app) pluginCommentsSection(c *ui.Context, p *pluginApp, cm *pluginComments, title string) {
 	prefix := "pl-" + p.id + "-cm"
 	if cm == nil {
 		return
@@ -179,7 +182,9 @@ func (a *app) pluginCommentsSection(c *ui.Context, p *pluginApp, cm *pluginComme
 	}
 	ui.Column(c.Key(prefix)).Gap(10).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, tl("评论")).FontSize(13).FontWeight(700).TextColor(pal.strong)
+			if title != "" {
+				ui.Text(c, tl(title)).FontSize(13).FontWeight(700).TextColor(pal.strong)
+			}
 			if cm.loading && len(cm.items) == 0 {
 				ui.Text(c, tl("载入中…")).FontSize(12).TextColor(pal.muted)
 			}
@@ -247,7 +252,7 @@ func (a *app) pluginCommentRow(c *ui.Context, p *pluginApp, cm *pluginComments, 
 						ui.Text(c, tl(fmt.Sprintf("赞 %d", it.LikeCount))).FontSize(11).TextColor(pal.faint)
 					}
 					if _, ok := p.commentsPoster(); ok {
-						rep := ui.ButtonBase(c.Key(prefix+"-rep:"+it.ID)).FocusRing(false).Label(tl("回复"))
+						rep := ui.ButtonBase(c.Key(prefix + "-rep:" + it.ID)).FocusRing(false).Label(tl("回复"))
 						rep.Children(func() {
 							ui.Text(c, tl("回复")).FontSize(11).FontWeight(600).TextColor(onOff(rep.Hovered(), pal.accent, pal.faint))
 						})
@@ -284,7 +289,7 @@ func (a *app) pluginReplyBlock(c *ui.Context, p *pluginApp, cm *pluginComments, 
 	ui.Column(c.Key(prefix+"-reps:"+root.ID)).Gap(8).Margin(6, 0, 0, 0).Children(func() {
 		for _, r := range rs.items {
 			rep := r
-			ui.Row(c.Key(prefix+"-rr:"+rep.ID)).Gap(6).AlignItems(ui.Start).Children(func() {
+			ui.Row(c.Key(prefix + "-rr:" + rep.ID)).Gap(6).AlignItems(ui.Start).Children(func() {
 				a.pluginAvatar(c, p, rep.Avatar, rep.Author, 22)
 				ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 					name := rep.Author
@@ -348,7 +353,7 @@ func (a *app) pluginCommentImages(c *ui.Context, p *pluginApp, it plugin.Comment
 	if len(it.Images) == 0 {
 		return
 	}
-	ui.Row(c.Key("cmimg:"+it.ID)).Gap(6).Wrap().Children(func() {
+	ui.Row(c.Key("cmimg:" + it.ID)).Gap(6).Wrap().Children(func() {
 		for i, u := range it.Images {
 			key := fmt.Sprintf("@cmimg:%s:%d", it.ID, i)
 			box := ui.Box(c.Key(key)).Size(72, 72).Radius(8).Clip().Background(pal.well).Center()

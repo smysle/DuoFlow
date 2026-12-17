@@ -241,6 +241,25 @@ internal fun ShortVideoCard(card: MediaCard, cover: String, avatar: String, modi
     }
 }
 
+private fun MediaCard.hongguoMetrics(star: String): List<String> {
+    val value = score.trim().removeSuffix("分").trim()
+    val heat = score.takeIf { it.isNotBlank() && value.toDoubleOrNull() == null }
+    val rating = extraText("rating").ifBlank { value }
+        .takeIf { it.toDoubleOrNull()?.let { n -> n > 0 && n <= 10 } == true }
+    return listOfNotNull(heat, rating?.let { "$star$it 分" })
+}
+
+@Composable
+private fun PosterMetrics(card: MediaCard) {
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (card.source == Mode.HONGGUO) {
+            card.hongguoMetrics("★ ").forEach { ArtworkBadge(it, fill = Color(0xD9201A0E)) }
+        } else if (card.score.isNotEmpty()) {
+            ArtworkBadge("★ ${card.score}", fill = Color(0xD9201A0E))
+        }
+    }
+}
+
 /** Hongguo / Renren / MyTV / Dongpian poster: score or episode badge, title, category · year. */
 @Composable
 internal fun DramaPosterCard(card: MediaCard, cover: String, modifier: Modifier = Modifier) {
@@ -252,9 +271,7 @@ internal fun DramaPosterCard(card: MediaCard, cover: String, modifier: Modifier 
             seed = "${card.source.id}/${card.id}",
             title = card.title,
             modifier = Modifier.fillMaxWidth().aspectRatio(ratio),
-            topEnd = card.score.takeIf { it.isNotEmpty() }?.let {
-                { ArtworkBadge("★ $it", fill = Color(0xD9201A0E)) }
-            },
+            topEnd = { PosterMetrics(card) },
             bottomEnd = episodeBadge(card)?.let { { ArtworkBadge(it) } },
         )
         TitleText(card.title, lines = 1)
@@ -297,8 +314,9 @@ internal fun HongguoCompactRow(card: MediaCard, cover: String, modifier: Modifie
                         PhoneText(if (comic) "漫剧" else "真人剧", style = PhoneTypography.badge, color = kindColor, maxLines = 1)
                     }
                     episodeBadge(card)?.let { MetaText(it) }
-                    if (card.score.isNotEmpty()) MetaText("★ ${card.score}", color = tokens.scoreGold)
                 }
+                val metrics = card.hongguoMetrics("")
+                if (metrics.isNotEmpty()) MetaText(metrics.joinToString(" · "), color = tokens.scoreGold)
                 if (card.subtitle.isNotEmpty()) MetaText(card.subtitle, color = tokens.textTertiary)
             }
             PhoneIcon(PhoneIcons.ChevronRight, null, Modifier.size(16.dp), tint = tokens.textTertiary)
@@ -689,7 +707,7 @@ internal fun RankedPosterRail(
                         LocalCoverUrl.current(card), "${card.source.id}/${card.id}",
                         Modifier.width(96.dp).aspectRatio(2f / 3f),
                         title = card.title,
-                        topEnd = card.score.takeIf { it.isNotEmpty() }?.let { { ArtworkBadge("★ $it") } },
+                        topEnd = { PosterMetrics(card) },
                     )
                 }
             }

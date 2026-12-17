@@ -161,6 +161,14 @@ func (s *aiSubState) engineConfig() aisub.Config {
 	return cfg
 }
 
+// customTranslation is the translator 设置 → AI 字幕 selects when it is custom
+// AI or local and ready. YouTube and TikTok subtitle, description and comment
+// translation prefer it over the free chain; it needs no speech recognition.
+func (a *app) customTranslation() (aisub.Config, bool) {
+	cfg := a.aiSub.engineConfig()
+	return cfg, cfg.TranslateReady()
+}
+
 func (s *aiSubState) resetTest() {
 	if s.testCancel != nil {
 		s.testCancel()
@@ -175,7 +183,7 @@ func (a *app) testAISubConfig() {
 		return
 	}
 	cfg := a.aiSub.engineConfig()
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil && !cfg.TranslateReady() {
 		a.aiSub.testOK = false
 		a.aiSub.testMsg = err.Error()
 		return
@@ -247,6 +255,25 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 		})
 	}
 
+	presetButtons := func(key string, presets []aisub.Preset, baseURL, model *string) {
+		ui.Row(c.Key(key)).Wrap().Gap(6).Justify(ui.End).MaxWidth(260).Children(func() {
+			for _, p := range presets {
+				active := strings.EqualFold(strings.TrimRight(strings.TrimSpace(*baseURL), "/"), p.BaseURL)
+				b := ui.ButtonBase(c.Key(key+"-"+p.Name)).Height(26).PaddingX(10).Radius(13).Center().FocusRing(false).
+					Label(tl("填入 "+p.Name+" 模板")).Border(1, onOff(active, pal.accent, pal.hairline))
+				b.Background(onOff(active, pal.accent.Alpha(0.14), onOff(b.Hovered() || b.FocusVisible(), pal.press, pal.pillBg)))
+				b.Children(func() {
+					ui.Text(c, tl(p.Name)).FontSize(12).FontWeight(onOff(active, 600, 400)).TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
+				})
+				if b.Clicked() {
+					*baseURL = p.BaseURL
+					*model = p.Model
+					a.toast = "已填入 " + p.Name + " 模板：" + p.Note
+				}
+			}
+		})
+	}
+
 	row("语音识别方式", "使用 OpenAI 兼容接口，或在本机运行 Whisper", func() {
 		segmented(c, "aisub-asr-mode", "语音识别方式", onOff(a.aiSub.cfg.LocalASR, "本地模型", "API"), []string{"API", "本地模型"}, func(v string) {
 			a.aiSub.cfg.LocalASR = v == "本地模型"
@@ -257,22 +284,7 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 		a.aiSubModelRows(c, row, false)
 	} else {
 		row("常用模板", "仅填入下方地址和模型名，不下载任何文件；API Key 需自行填写", func() {
-			ui.Row(c.Key("aisub-presets")).Wrap().Gap(6).Justify(ui.End).MaxWidth(260).Children(func() {
-				for _, p := range aisub.Presets {
-					active := strings.EqualFold(strings.TrimRight(strings.TrimSpace(a.aiSub.cfg.BaseURL), "/"), p.BaseURL)
-					b := ui.ButtonBase(c.Key("aisub-preset-"+p.Name)).Height(26).PaddingX(10).Radius(13).Center().FocusRing(false).
-						Label(tl("填入 "+p.Name+" 模板")).Border(1, onOff(active, pal.accent, pal.hairline))
-					b.Background(onOff(active, pal.accent.Alpha(0.14), onOff(b.Hovered() || b.FocusVisible(), pal.press, pal.pillBg)))
-					b.Children(func() {
-						ui.Text(c, tl(p.Name)).FontSize(12).FontWeight(onOff(active, 600, 400)).TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
-					})
-					if b.Clicked() {
-						a.aiSub.cfg.BaseURL = p.BaseURL
-						a.aiSub.cfg.Model = p.Model
-						a.toast = "已填入 " + p.Name + " 模板：" + p.Note
-					}
-				}
-			})
+			presetButtons("aisub-preset", aisub.Presets, &a.aiSub.cfg.BaseURL, &a.aiSub.cfg.Model)
 		})
 		row("接口地址", "兼容 /v1/audio/transcriptions，支持云端或本机自建服务", func() {
 			textField("aisub-url", &a.aiSub.urlBox, &a.aiSub.cfg.BaseURL, "https://api.groq.com/openai/v1", "语音识别接口地址", false, nil)
@@ -302,7 +314,11 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 			}
 		}
 	})
-	row("翻译方式", "内置免费翻译会联网发送字幕文本。离线可选本地模型翻译或仅转写", func() {
+	trNote := "内置免费翻译会联网发送字幕文本。离线可选本地模型翻译或仅转写"
+	if m := a.aiSub.cfg.TranslateMode; m == aisub.TranslateLLM || m == aisub.TranslateLocal {
+		trNote = "同时用于 YouTube、TikTok 的外语字幕、简介和评论翻译，无需配置语音识别即可单独使用"
+	}
+	row("翻译方式", trNote, func() {
 		labels := make([]string, len(aiSubTranslateChoices))
 		cur := aiSubTranslateChoices[0].label
 		for i, ch := range aiSubTranslateChoices {
@@ -325,8 +341,11 @@ func (a *app) aiSubRows(c *ui.Context, row func(string, string, func())) {
 	case aisub.TranslateLocal:
 		a.aiSubModelRows(c, row, true)
 	case aisub.TranslateLLM:
-		row("翻译接口地址", "将调用 /chat/completions 批量翻译字幕", func() {
-			textField("aisub-llm-url", &a.aiSub.llmURLBox, &a.aiSub.cfg.LLMBaseURL, "https://api.openai.com/v1", "AI 翻译接口地址", false, nil)
+		row("翻译模板", "支持任意 OpenAI 兼容接口，填入后可自由修改接口地址、API Key 和模型名", func() {
+			presetButtons("aisub-llm-preset", aisub.TranslatePresets, &a.aiSub.cfg.LLMBaseURL, &a.aiSub.cfg.LLMModel)
+		})
+		row("翻译接口地址", "填到 /v1 或完整的 /chat/completions 地址均可", func() {
+			textField("aisub-llm-url", &a.aiSub.llmURLBox, &a.aiSub.cfg.LLMBaseURL, "https://api.deepseek.com/v1", "AI 翻译接口地址", false, nil)
 		})
 		note, placeholder := "留空则复用上方语音识别的 API Key", "留空复用上方 Key"
 		if a.aiSub.cfg.LocalASR {
@@ -412,6 +431,9 @@ func (a *app) aiSubTestSummary() string {
 		return "失败：" + a.aiSub.testMsg
 	}
 	if err := a.aiSub.cfg.Validate(); err != nil {
+		if a.aiSub.cfg.TranslateReady() {
+			return "翻译已配置，可单独测试；AI 实时字幕还需配置语音识别（" + err.Error() + "）"
+		}
 		return err.Error()
 	}
 	if a.aiSub.cfg.LocalASR || a.aiSub.cfg.TranslateMode == aisub.TranslateLocal {

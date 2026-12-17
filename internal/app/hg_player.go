@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"runtime"
 	"slices"
@@ -36,6 +35,10 @@ const (
 	// before the stall fallback ends the episode (#398).
 	hgEndStallTimeout     = 1500 * time.Millisecond
 	hgLoadingOverlayDelay = 450 * time.Millisecond
+	// hgSeamlessLoadingOverlayDelay holds 「正在解析播放地址…」 back while an
+	// auto-next keeps the last frame on screen: a short drama opens its next
+	// episode in 0.5–1.5s on Windows, so only a real stall shows it (#961).
+	hgSeamlessLoadingOverlayDelay = 2 * time.Second
 )
 
 // hgClockPlayer is an optional interface implemented by test doubles for
@@ -145,7 +148,7 @@ type hgPlayer struct {
 	seamlessSwitch bool    // suppress cover flash during same-series episode cut-over (#502)
 	hadEpisode     bool
 	loading        bool
-	loadingDelay   bool
+	loadingDelay   time.Duration // how long loading runs before its overlay shows; zero shows it at once
 	loadingSince   time.Time
 	cancel         context.CancelFunc
 	loadGen        int
@@ -270,7 +273,7 @@ func (hp *hgPlayer) releasePlayer() {
 		hp.cancel = nil
 	}
 	hp.loading = false
-	hp.loadingDelay = false
+	hp.loadingDelay = 0
 	hp.loadingSince = time.Time{}
 	hp.loadGen++
 	hp.pl.close()
@@ -933,7 +936,10 @@ func (a *app) hgPlayEpisode(idx int) {
 	}
 
 	hp.reservation = nil
-	delayLoading := hp.hadEpisode
+	var delayLoading time.Duration
+	if hp.hadEpisode {
+		delayLoading = hgLoadingOverlayDelay
+	}
 	hp.hadEpisode = true
 
 	// Checkpoint the outgoing episode before switching away.
@@ -1077,7 +1083,9 @@ func (a *app) hgSetQuality(q string) {
 		cachedPB = &cp
 	}
 	hp.releasePlayer()
-	hp.loadingDelay = wasOpen
+	if wasOpen {
+		hp.loadingDelay = hgLoadingOverlayDelay
+	}
 	hp.errInfo = hg.ErrorInfo{}
 	hp.autoRetried = false
 	a.hgLoadEpisodeStream(hp, ep, cachedPB, nil, "", pos, hgPlaybackStart{})
@@ -1566,7 +1574,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 				return
 			}
 			hp.loading = false
-			hp.loadingDelay = false
+			hp.loadingDelay = 0
 			hp.loadingSince = time.Time{}
 			hp.cancel = nil
 			cancel()
@@ -2005,7 +2013,7 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 				return
 			}
 			hp.releasePlayer()
-			hp.loadingDelay = true
+			hp.loadingDelay = hgLoadingOverlayDelay
 			hp.errInfo = hg.ErrorInfo{}
 			hp.finished = false
 			a.hgLoadEpisodeStream(hp, ep, cached, nil, "", pos, start)
@@ -2081,6 +2089,9 @@ func (a *app) hgFinish(hp *hgPlayer, at, dur time.Duration) {
 		a.post(func() {
 			if a.hg == h && h.player == hp && hp.epIdx+1 == nextIdx {
 				a.hgPlayEpisodeSeamless(nextIdx)
+				if hp.seamlessSwitch {
+					hp.loadingDelay = hgSeamlessLoadingOverlayDelay
+				}
 			}
 		})
 	} else {
@@ -2329,6 +2340,9 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 			picture.HandleInput(func(ev ui.InputEvent) bool {
 				// Only the picture owns wheel navigation. The drawer and the
 				// danmaku field have their own input targets outside it.
+				if a.zoomWheel(ev) {
+					return true
+				}
 				if ev.Kind != ui.InputScroll || a.hgWheelVolume != (ev.Mods&ui.Alt != 0) {
 					return input(ev)
 				}
@@ -2635,14 +2649,14 @@ func (hp *hgPlayer) showLoadingOverlay(c *ui.Context) bool {
 	if !hp.loading {
 		return false
 	}
-	if !hp.loadingDelay {
+	if hp.loadingDelay <= 0 {
 		return true
 	}
 	now := c.Now()
 	if hp.loadingSince.IsZero() {
 		hp.loadingSince = now
 	}
-	if wait := hgLoadingOverlayDelay - now.Sub(hp.loadingSince); wait > 0 {
+	if wait := hp.loadingDelay - now.Sub(hp.loadingSince); wait > 0 {
 		c.After(wait)
 		return false
 	}
@@ -3129,7 +3143,7 @@ func (a *app) hgVolumeButton(c *ui.Context, hp *hgPlayer) {
 	if a.muted || a.volume == 0 {
 		icon = iconMuted
 	}
-	wheel := volumeWheel(a.nudgeVolume)
+	wheel := a.volumeWheel(a.nudgeVolume)
 	b := iconButton(c.Key("hg-volume"), icon, 17, white, "音量").HandleInput(wheel)
 	if b.Clicked() {
 		hp.volumeOpen = !hp.volumeOpen
@@ -3138,26 +3152,9 @@ func (a *app) hgVolumeButton(c *ui.Context, hp *hgPlayer) {
 		}
 	}
 	barMenu(c, "hg-volume-menu", b, &hp.volumeOpen, 48, func() {
-		ui.Text(c, tl(fmt.Sprint(int(math.Round(a.loudness()*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		const knob, track = 14, 4
-		v := a.volume
-		if a.muted {
-			v = 0
-		}
-		sl := ui.SliderBase(c.Key("hg-volume-slider"), &v, 0, 1).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("音量大小"))
-		if sl.Changed() {
+		if v, ok := a.volumeControl(c, "hg-volume", "音量大小", a.loudness(), new(bool)); ok {
 			a.setVolume(v, false)
 		}
-		accent := pal.accent
-		sl.Draw(func(p *ui.Painter, r ui.Rect) {
-			top, foot := r.Y+knob/2, r.Y+r.H-knob/2
-			x := r.X + (r.W-track)/2
-			y := foot - (foot-top)*float32(v)
-			p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-			p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, accent, track/2)
-			p.Fill(ui.Rect{X: r.X + (r.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-		})
 		m := iconButton(c.Key("hg-mute"), onOff(a.muted, iconMuted, iconVolume), 15, vid.text, onOff(a.muted, "取消静音", "静音")).AlignSelf(ui.Center)
 		if m.Clicked() {
 			if a.volume == 0 {

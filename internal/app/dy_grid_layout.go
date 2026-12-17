@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"errors"
 	"log"
 	"slices"
@@ -174,7 +175,7 @@ func (a *app) setFeedGrid(on bool) {
 	if on && shown && p.idx < len(p.list) {
 		a.hold(p.list[p.idx])
 	}
-	p.grid, p.playing, p.covers = on, false, portraitCovers
+	p.grid, p.playing, p.covers = on, false, feedCardShape(a.feedRatio)
 	if !shown {
 		return
 	}
@@ -187,18 +188,100 @@ func (a *app) setFeedGrid(on bool) {
 	a.fill()
 }
 
+// feedCardRatios are 推荐网格卡片比例 (#964): 推荐's covers upright, as #907
+// showed them, or wide, cropped from the middle; by the value settings.json
+// keeps.
+var feedCardRatios = []struct {
+	value string
+	shape coverShape
+	label string
+}{{"", portraitCovers, "竖屏 3:4"}, {"16:9", liveCovers, "横屏 16:9"}, {"4:3", landscapeCovers, "横屏 4:3"}}
+
+func feedCardShape(value string) coverShape {
+	for _, r := range feedCardRatios {
+		if r.value == value {
+			return r.shape
+		}
+	}
+	return portraitCovers
+}
+
+// normalizeFeedCardRatio is value if 推荐网格卡片比例 offers it, else 竖屏 3:4's.
+func normalizeFeedCardRatio(value string) string {
+	for _, r := range feedCardRatios {
+		if r.value == value {
+			return value
+		}
+	}
+	return ""
+}
+
+func feedCardRatioLabel(value string) string {
+	for _, r := range feedCardRatios {
+		if r.value == value {
+			return r.label
+		}
+	}
+	return feedCardRatios[0].label
+}
+
+func feedCardRatioOf(label string) string {
+	for _, r := range feedCardRatios {
+		if r.label == label {
+			return r.value
+		}
+	}
+	return ""
+}
+
+func feedCardRatioLabels() []string {
+	labels := make([]string, len(feedCardRatios))
+	for i, r := range feedCardRatios {
+		labels[i] = r.label
+	}
+	return labels
+}
+
+// setFeedCardRatio shapes 推荐's cards as value, one of feedCardRatios; any
+// other is 竖屏 3:4. Showing covers, the grid reflows at once.
+func (a *app) setFeedCardRatio(value string) {
+	a.feedRatio = normalizeFeedCardRatio(value)
+	if p := a.feed; p != nil && p.grid {
+		p.covers = feedCardShape(a.feedRatio)
+	}
+}
+
+// cardCover is the picture p's card for v shows: the cover as its list crops
+// it, or on 推荐's wide cards (#964) its 16:9 cover or its picture at the
+// video's own proportions, which crop to a wide card better than an upright
+// cover does.
+func (a *app) cardCover(p *page, v dy.Video) string {
+	if p == a.feed && p.covers != portraitCovers {
+		return cmp.Or(v.WideCover, v.Poster, v.Cover)
+	}
+	return v.Cover
+}
+
 // feedViewToggle is 推荐's view in the top bar, beside its refresh: the
-// grid's icon, lit while 推荐 shows covers.
+// grid's icon, lit while 推荐 shows covers, and their 卡片比例 then.
 func (a *app) feedViewToggle(c *ui.Context) {
 	grid := a.feedGrid()
 	label := onOff(grid, "切换为单视频沉浸流", "切换为多视频网格")
 	if iconButton(c.Key("feed-view"), iconGrid, 16, onOff(grid, pal.accent, pal.muted), label).Tooltip(tl(label)).Clicked() {
 		a.setFeedGrid(!grid)
 	}
+	if !a.feedGrid() || a.feed.playing {
+		return
+	}
+	cur := feedCardRatioLabel(a.feedRatio)
+	if trSelect(c.Key("feed-ratio"), &cur, feedCardRatioLabels()).Width(104).
+		Label(tl("推荐网格卡片比例")).Tooltip(tl("推荐网格卡片比例")).Changed() {
+		a.setFeedCardRatio(feedCardRatioOf(cur))
+	}
 }
 
-// gridLayoutRows are 精选首卡布局, 精选视频自动预览, 右键视频弹出快捷预览 and
-// 推荐页视图 in 抖音's settings.
+// gridLayoutRows are 精选首卡布局, 精选视频自动预览, 右键视频弹出快捷预览,
+// 推荐页视图 and 推荐网格卡片比例 in 抖音's settings.
 func (a *app) gridLayoutRows(s *settingsUI) {
 	s.row("精选首卡布局", "放大突出：首个视频占两行并静音预览；自动：窄窗口统一等大；统一等大：首个视频与其他视频一样大，悬停才预览", func() {
 		s.seg("pickLayout", "精选首卡布局选择", pickLayoutLabel(a.pickLayout), pickLayoutLabels(), func(v string) {
@@ -223,6 +306,11 @@ func (a *app) gridLayoutRows(s *settingsUI) {
 	s.row("推荐页视图", "单视频沉浸流逐条播放；多视频网格一屏浏览多条推荐，点开后上下切换，返回回到网格", func() {
 		s.seg("feedView", "推荐页视图选择", onOff(a.feedGrid(), feedGridLabel, feedStreamLabel), []string{feedStreamLabel, feedGridLabel}, func(v string) {
 			a.setFeedGrid(v == feedGridLabel)
+		})
+	})
+	s.row("推荐网格卡片比例", "多视频网格里封面卡片的形状；横屏时封面居中裁切、不拉伸，每行卡片更少。网格顶栏也可切换", func() {
+		s.seg("feedRatio", "推荐网格卡片比例选择", feedCardRatioLabel(a.feedRatio), feedCardRatioLabels(), func(v string) {
+			a.setFeedCardRatio(feedCardRatioOf(v))
 		})
 	})
 }

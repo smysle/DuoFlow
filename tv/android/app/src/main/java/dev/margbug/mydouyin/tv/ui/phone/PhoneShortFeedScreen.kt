@@ -447,7 +447,9 @@ private fun ShortFeedContent(vm: AppViewModel, host: ShortFeedHost, slots: Short
                     scrubMs = target
                 },
                 onSeek = ::seekTo,
-                modifier = Modifier.align(Alignment.BottomCenter),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(
+                    bottom = if (host.embedded && session.source == Mode.HONGGUO && !fullScreenButton) PhoneDockBottomClearance else 0.dp,
+                ),
             )
             if (fullScreenButton) {
                 PhoneIconButton(
@@ -473,6 +475,7 @@ private fun ShortFeedContent(vm: AppViewModel, host: ShortFeedHost, slots: Short
                 Modifier.align(Alignment.TopCenter),
                 autoLandscape = session?.isDouyinShortVideo != true,
                 orientationPref = vm.touchOrientation,
+                onFullScreen = { setClean(true) },
             ) { host.back?.invoke() }
         }
 
@@ -687,21 +690,15 @@ private fun ShortBottomChrome(
                     )
                 }
                 ExpandableCaption(session.title.ifBlank { card?.title.orEmpty() })
-                // The episode sits with the drama's title, not over the picture (#882).
-                if (mode == ShortCellMode.DRAMA_BINGE && session.episodes.size > 1) {
-                    EpisodeTag(
-                        episode = session.currentEpisodeIndex + 1,
-                        total = session.episodes.size,
-                        onClick = { host.openDrawer(ShortDrawerTab.EPISODES) },
-                    )
-                }
                 if (session.description.isNotBlank()) {
                     ShortDescriptionExpandable(vm, session.sessionId, session.description)
                 }
-                if (mode == ShortCellMode.DRAMA_RECOMMEND) {
+                if (drama) {
                     DramaBar(
-                        total = session.episodes.size,
-                        onEpisodes = { vm.openDramaBinge() },
+                        session = session,
+                        embedded = host.embedded,
+                        onEpisodes = { if (host.embedded) vm.openDramaBinge() else host.openDrawer(ShortDrawerTab.EPISODES) },
+                        onOptions = host.openOptions,
                         onDetail = vm::openCurrentPlayerDetail,
                     )
                 }
@@ -1007,6 +1004,8 @@ private fun moreActions(vm: AppViewModel, session: PlaySession, card: MediaCard?
     onSpeed = { vm.playback.setPlaybackSpeed(it) },
     onScale = { mode -> vm.updateSettings { it.copy(shortVideoScale = mode) } },
     onToggleClean = toggleClean,
+    autoplayNext = vm.settings.autoplayNext.takeIf { session.source == Mode.HONGGUO && vm.swipeStepsEpisodes },
+    onAutoplayNext = { enabled -> vm.updateSettings { it.copy(autoplayNext = enabled) } },
     onDownload = if (session.isLive) null else ({ enqueueDownload(vm, session, card) }),
     onDownloadCover = vm.sessionCoverUrl(session).takeIf { it.isNotBlank() }?.let { url -> { vm.downloadCover(url) } },
     onShare = { share(context, session, card) },

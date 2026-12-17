@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -158,7 +159,12 @@ func (c *Core) handle(fn endpoint) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		v, err := fn(r)
 		if err != nil {
-			writeError(w, asError(err))
+			e := asError(err)
+			// 上游错误文本可能包含完整请求地址和账号参数。诊断只记录路由、状态和错误码。
+			if r.Method != http.MethodGet {
+				log.Printf("core: %s -> %d %s", r.Pattern, e.Status, e.Code)
+			}
+			writeError(w, e)
 			return
 		}
 		writeJSON(w, http.StatusOK, v)

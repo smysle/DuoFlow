@@ -273,9 +273,9 @@ func TestXHSWireSearchAndDetail(t *testing.T) {
 		t.Fatalf("comments=%+v", cpage.Comments)
 	}
 	if images := cpage.Comments[0].Images; len(images) != 3 ||
-		images[0] != "https://ci.xiaohongshu.com/notes_pre_post/1040gAAA?imageView2/format/jpeg" ||
+		images[0] != "https://ci.xiaohongshu.com/notes_pre_post/1040gAAA?imageView2/2/w/2560/h/2560/format/jpeg" ||
 		images[1] != "https://img/a.jpg?size=1" ||
-		images[2] != "https://ci.xiaohongshu.com/path/to/b.jpg?imageView2/format/jpeg" {
+		images[2] != "https://ci.xiaohongshu.com/path/to/b.jpg?imageView2/2/w/2560/h/2560/format/jpeg" {
 		t.Fatalf("comment images=%v", cpage.Comments[0].Images)
 	}
 	if !cpage.HasMore || cpage.Cursor != "c2" {

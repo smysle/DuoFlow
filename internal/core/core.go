@@ -153,8 +153,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	configDir := strings.TrimSpace(cfg.ConfigDir)
 	if configDir == "" {
 		if runtime.GOOS == "ios" {
-			// On iOS we deliberately avoid overwriting HOME/XDG_* (so Foundation/Swift
-			// stays intact), so isolate core profile files under dataDir.
+			// 配置保存在独立数据目录，保留宿主已有的 HOME。
 			configDir = dataDir
 		} else if profile, err := os.UserConfigDir(); err == nil {
 			configDir = profile
@@ -964,11 +963,20 @@ func (c *Core) addSession(s *PlayScope, keepLive bool) {
 	}
 }
 
-// DuoFlow 将配置、用户数据和插件保存在 Application Support 下。
-// 先解析符号链接，避免将 /var 和 /private/var 误判为不同路径。
+// 宿主未提供 HOME 时，从 Foundation 给出的目录推导容器。先校验真实路径，再设置环境。
 func checkIOSDataDir(dataDir string) error {
 	root, err := os.UserConfigDir()
-	if err != nil {
+	var home string
+	if os.Getenv("HOME") == "" {
+		root = filepath.Clean(dataDir)
+		if filepath.Base(root) == "data" && filepath.Base(filepath.Dir(root)) == "DuoFlowCore" {
+			root = filepath.Dir(filepath.Dir(root))
+		}
+		home = filepath.Dir(filepath.Dir(root))
+		if !filepath.IsAbs(root) || root != filepath.Join(home, "Library", "Application Support") {
+			return errors.New("core: iOS data directory must be under Application Support")
+		}
+	} else if err != nil {
 		return err
 	}
 	root, err = filepath.EvalSymlinks(root)
@@ -981,6 +989,9 @@ func checkIOSDataDir(dataDir string) error {
 	}
 	if rel, err := filepath.Rel(root, dir); err != nil || !filepath.IsLocal(rel) {
 		return errors.New("core: iOS data directory must be under Application Support")
+	}
+	if home != "" {
+		return os.Setenv("HOME", home)
 	}
 	return nil
 }

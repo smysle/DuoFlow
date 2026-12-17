@@ -2,6 +2,10 @@ package app
 
 // enTextDouyin: Douyin and TikTok UI, comments, accounts, live rooms, and API messages.
 var enTextDouyin = map[string]string{
+	// app.go: a comment's like turning (#967)
+	"已赞评论":   "Comment liked",
+	"已取消评论赞": "Comment unliked",
+
 	// hub_ui.go
 	"缺少有效的直播间编号":    "Missing or invalid live room ID",
 	"抖音尚未连接，请稍后重试":  "Douyin isn't connected yet. Try again later.",

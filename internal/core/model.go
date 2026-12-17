@@ -64,6 +64,7 @@ type ModeInfo struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 	IconURL      string   `json:"iconUrl,omitempty"`
 	IsPlugin     bool     `json:"isPlugin,omitempty"`
+	Layout       string   `json:"layout,omitempty"` // plugin.Manifest.Layout, e.g. "waterfall"
 }
 
 // Aspect is a card's shape.

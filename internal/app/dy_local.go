@@ -357,9 +357,11 @@ func (a *app) toggleLocal(s *slot, save bool) {
 	if save {
 		st.Saved = !st.Saved
 		s.v.Saved = st.Saved
+		a.toast = turnedToast(true, st.Saved)
 	} else {
 		st.Liked = !st.Liked
 		s.v.Liked = st.Liked
+		a.toast = turnedToast(false, st.Liked)
 	}
 	a.lv.put(path, st)
 }

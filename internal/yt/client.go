@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -364,6 +365,9 @@ func (c *Client) authBrowseFeed(ctx context.Context, browseID, continuation stri
 		return FeedPage{}, err
 	}
 	items, cont := collectVideosAndContinuation(doc)
+	if browseID == BrowseSubs {
+		items = slices.DeleteFunc(items, func(v Video) bool { return v.PlaylistID != "" })
+	}
 	return FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}, nil
 }
 

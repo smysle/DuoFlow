@@ -149,7 +149,7 @@ func (a *app) sideVolume() float64 {
 // setSideVolume sets the side pane's sound, muted or at v from 0 to 1; the
 // main pane's stays as it is.
 func (a *app) setSideVolume(v float64, muted bool) {
-	a.split.sideVolume, a.split.sideVolumeSet, a.split.sideMuted = max(0, min(1, v)), true, muted
+	a.split.sideVolume, a.split.sideVolumeSet, a.split.sideMuted = max(0, min(a.maxVolume(), v)), true, muted
 	a.setVolume(a.volume, a.muted) // each player to the sound of its pane
 }
 
@@ -820,6 +820,9 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 			stage = ui.ButtonBase(c.Key("split-side-stage")).Fill().Clip().FocusRing(false).Label(tl("副栏画面"))
 			if !picking {
 				stage.HandleInput(func(ev ui.InputEvent) bool {
+					if a.zoomWheel(ev) {
+						return true
+					}
 					if d, ok := wheelVolume(ev); ok {
 						a.nudgeSideVolume(d)
 						return true

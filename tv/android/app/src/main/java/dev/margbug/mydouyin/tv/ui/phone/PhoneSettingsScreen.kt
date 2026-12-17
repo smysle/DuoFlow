@@ -327,6 +327,8 @@ private fun SettingsMainList(
                     openPicker(defaultModePicker(vm))
                 }
                 PhoneHairlineDivider()
+                SettingsValueRow(PhoneIcons.Play, "红果默认进入页", vm.hongguoStart.label) { openPicker(hongguoStartPicker(vm)) }
+                PhoneHairlineDivider()
                 SettingsValueRow(PhoneIcons.Maximize, "屏幕方向", vm.touchOrientation.label) { openPicker(orientationPicker(vm)) }
                 PhoneHairlineDivider()
                 SettingsValueRow(PhoneIcons.Tv, "界面模式", vm.interfaceMode.label) { openPicker(interfaceModePicker(vm)) }

@@ -404,11 +404,43 @@ func (h *hongguoMode) rank(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			out.Filters = append(out.Filters, g)
 		}
 	}
+	// ShortRank's Score is usually heat. Series details carry the user
+	// rating, falling back to heat when no rating was published.
+	var missing []string
+	for _, it := range p.Items {
+		if rating, _ := hgRating(it.Score); it.SeriesID == "" || rating != "" {
+			continue
+		}
+		if _, ok := h.series.get(it.SeriesID); !ok {
+			missing = append(missing, it.SeriesID)
+		}
+	}
+	if len(missing) > 0 {
+		// Optional enrichment must not hold up the board on a slow connection.
+		detailCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		series, _ := h.svc.GetSeriesBatch(detailCtx, missing)
+		cancel()
+		for _, s := range series {
+			h.series.put(s.ID, s)
+		}
+	}
 	for _, it := range p.Items {
 		if it.SeriesID == "" {
 			continue
 		}
 		c := h.card(hg.Series{ID: it.SeriesID, Title: it.Title, CoverURL: it.CoverURL, Score: it.Score, Abstract: it.Intro, EpisodeCount: it.EpisodeCount})
+		rating, numeric := hgRating(it.Score)
+		if rating == "" {
+			if numeric {
+				c.Score = ""
+			}
+			if s, ok := h.series.get(it.SeriesID); ok {
+				rating, _ = hgRating(s.Score)
+			}
+		}
+		if rating != "" {
+			c.Extra["rating"] = rating
+		}
 		c.Author, c.AuthorID = it.Actor, it.UserID
 		if it.Position > 0 {
 			c.Badge = "TOP " + strconv.Itoa(it.Position)
@@ -416,6 +448,18 @@ func (h *hongguoMode) rank(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		out.Items = append(out.Items, c)
 	}
 	return out, nil
+}
+
+func hgRating(text string) (string, bool) {
+	value := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "分"))
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return "", false
+	}
+	if n > 0 && n <= 10 {
+		return value, true
+	}
+	return "", true
 }
 
 type hgMergedFav struct {
