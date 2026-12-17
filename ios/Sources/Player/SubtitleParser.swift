@@ -54,7 +54,7 @@ public enum SubtitleParser {
     /// or when the lines form a CJK/East-Asian + Latin dual-language pair, ensuring monolingual
     /// wrapped 2-line captions are never truncated when bilingual mode is turned off.
     public static func parse(_ text: String, isBilingualTrack: Bool = false) -> [SubtitleCue] {
-        guard !text.isEmpty else { return [] }
+        guard !text.isEmpty, !Task.isCancelled else { return [] }
 
         var normalized = text
         if normalized.hasPrefix("\u{FEFF}") {
@@ -64,14 +64,13 @@ public enum SubtitleParser {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
-        let blocks = splitBlocks(normalized)
-        var rawCues: [(order: Int, startSec: Double, endSec: Double, primary: String, secondary: String, isBilingual: Bool)] = []
-        rawCues.reserveCapacity(blocks.count)
-
-        for (blockIdx, block) in blocks.enumerated() {
+        var cues: [SubtitleCue] = []
+        var needsSort = false
+        enumerateBlocks(in: normalized) { block in
             let lines = block.components(separatedBy: "\n")
             var matchedTiming: (index: Int, startSec: Double, endSec: Double)?
             for (idx, line) in lines.enumerated() {
+                if Task.isCancelled { return }
                 if let timing = matchTiming(in: line) {
                     matchedTiming = (idx, timing.startSec, timing.endSec)
                     break
@@ -80,15 +79,16 @@ public enum SubtitleParser {
             guard let timing = matchedTiming,
                   timing.endSec > timing.startSec
             else {
-                continue
+                return
             }
             let timingIndex = timing.index
 
-            let bodyLines = lines[(timingIndex + 1)...]
-                .flatMap { cleanCueLines($0) }
-                .filter { !$0.isEmpty }
-
-            guard let firstLine = bodyLines.first else { continue }
+            var bodyLines: [String] = []
+            for line in lines.dropFirst(timingIndex + 1) {
+                if Task.isCancelled { return }
+                bodyLines.append(contentsOf: cleanCueLines(line))
+            }
+            guard let firstLine = bodyLines.first else { return }
 
             let primary: String
             let secondary: String
@@ -112,8 +112,9 @@ public enum SubtitleParser {
                 isBilingualCue = false
             }
 
-            rawCues.append((
-                order: blockIdx,
+            if let last = cues.last, last.startSec > timing.startSec { needsSort = true }
+            cues.append(SubtitleCue(
+                id: cues.count,
                 startSec: timing.startSec,
                 endSec: timing.endSec,
                 primary: primary,
@@ -122,15 +123,21 @@ public enum SubtitleParser {
             ))
         }
 
-        rawCues.sort { lhs, rhs in
+        guard !Task.isCancelled else { return [] }
+        // 通常文件已按时间排列，只有乱序时才需要排序并重编连续编号。
+        guard needsSort else { return cues }
+        cues.sort { lhs, rhs in
             if lhs.startSec != rhs.startSec {
                 return lhs.startSec < rhs.startSec
             }
-            return lhs.order < rhs.order
+            return lhs.id < rhs.id
         }
 
-        return rawCues.enumerated().map { idx, item in
-            SubtitleCue(
+        for idx in cues.indices {
+            if Task.isCancelled { return [] }
+            let item = cues[idx]
+            guard item.id != idx else { continue }
+            cues[idx] = SubtitleCue(
                 id: idx,
                 startSec: item.startSec,
                 endSec: item.endSec,
@@ -139,6 +146,7 @@ public enum SubtitleParser {
                 isBilingual: item.isBilingual
             )
         }
+        return cues
     }
 
     /// Parses `HH:MM:SS.mmm`, `HH:MM:SS,mmm`, `HH:MM:SS`, `MM:SS.mmm`, `MM:SS,mmm`, or `MM:SS` into seconds.
@@ -245,27 +253,26 @@ public enum SubtitleParser {
         return false
     }
 
-    private static func splitBlocks(_ text: String) -> [String] {
+    private static func enumerateBlocks(in text: String, _ consume: @escaping (String) -> Void) {
+        guard !Task.isCancelled else { return }
         let nsText = text as NSString
         let range = NSRange(location: 0, length: nsText.length)
-        let matches = blockSeparatorRegex.matches(in: text, options: [], range: range)
-        if matches.isEmpty {
-            return [text]
-        }
-
-        var blocks: [String] = []
-        blocks.reserveCapacity(matches.count + 1)
         var currentStart = 0
-        for match in matches {
+        // 仅保留当前块的临时对象。长时间没有分隔符时也通过进度回调响应取消。
+        blockSeparatorRegex.enumerateMatches(in: text, options: .reportProgress, range: range) { match, _, stop in
+            guard !Task.isCancelled else {
+                stop.pointee = true
+                return
+            }
+            guard let match else { return }
             let blockRange = NSRange(location: currentStart, length: match.range.location - currentStart)
-            blocks.append(nsText.substring(with: blockRange))
-            currentStart = match.range.location + match.range.length
+            autoreleasepool { consume(nsText.substring(with: blockRange)) }
+            if Task.isCancelled { stop.pointee = true }
+            currentStart = NSMaxRange(match.range)
         }
-        if currentStart <= nsText.length {
-            let tailRange = NSRange(location: currentStart, length: nsText.length - currentStart)
-            blocks.append(nsText.substring(with: tailRange))
+        if !Task.isCancelled, currentStart < nsText.length {
+            consume(nsText.substring(from: currentStart))
         }
-        return blocks
     }
 
     private static func matchTiming(in line: String) -> (startSec: Double, endSec: Double)? {

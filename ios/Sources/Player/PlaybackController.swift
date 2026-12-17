@@ -232,7 +232,7 @@ public final class PlaybackController: ObservableObject {
 
     /// True when transport UI should render a Pause icon (actively playing OR buffering with play intent).
     public var showsPauseControl: Bool {
-        isPlaying || (shouldAutoPlayWhenReady && (isLoading || isBuffering || pendingSeekSec != nil))
+        autoAdvance.isPending || isPlaying || (shouldAutoPlayWhenReady && (isLoading || isBuffering || pendingSeekSec != nil))
     }
 
     /// True when iOS Automatic Inline PiP can start on backgrounding, eliminating the Auto-PiP suspend race.
@@ -312,8 +312,19 @@ public final class PlaybackController: ObservableObject {
         didSet { syncMiniBarMetadata() }
     }
     private var shouldAutoPlayWhenReady: Bool = true {
-        didSet { syncMiniBarMetadata() }
+        didSet {
+            if !shouldAutoPlayWhenReady { autoAdvance.cancel() }
+            syncMiniBarMetadata()
+        }
     }
+    private var autoAdvance = AutomaticEpisodeAdvance() {
+        didSet {
+            if oldValue.isPending != autoAdvance.isPending { syncMiniBarMetadata() }
+        }
+    }
+    // 后台挂起保留用户的播放意图，但就绪、定位和重试回调不能提前恢复播放。
+    private var isBackgroundSuspended = false
+    private var canStartPlayback: Bool { shouldAutoPlayWhenReady && !isBackgroundSuspended }
     private var wasPlayingBeforeInterruption: Bool = false
     private var lastProgressReportClock: Double = 0
     private var lastSleepTimerTickClock: Double = 0
@@ -399,6 +410,7 @@ public final class PlaybackController: ObservableObject {
     deinit {
         observerBag.teardown()
         warmTask?.cancel()
+        subtitleTask?.cancel()
         if let id = warmSessionIdBox.take() {
             let coreClient = client
             Task { try? await coreClient.closePlay(sessionId: id) }
@@ -507,6 +519,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func cancelPlaybackTasks() {
+        autoAdvance.cancel()
         activePlayTask?.cancel()
         activePlayTask = nil
         retryTask?.cancel()
@@ -646,6 +659,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func applyEffectiveRate(startPlaying: Bool) {
+        guard !isBackgroundSuspended else { return }
         let rate = effectiveRate
         if abs(player.defaultRate - rate) > 0.001 {
             player.defaultRate = rate
@@ -861,6 +875,7 @@ public final class PlaybackController: ObservableObject {
         autoPlay: Bool,
         resetRetryCount: Bool
     ) async {
+        guard !Task.isCancelled else { return }
         // Persist progress & release server-side PlayScope of the outgoing stream before clearing state (#468).
         if session != nil && !endedFired {
             reportProgress(finished: false, flush: true)
@@ -960,6 +975,8 @@ public final class PlaybackController: ObservableObject {
             guard !Task.isCancelled, generation == playGeneration else {
                 closeCoreSession(resolved.sessionId)
                 if generation == playGeneration && session == nil {
+                    // 预热命中时已接管播放项，取消后不能继续持有它的缓冲。
+                    if prepared != nil { player.replaceCurrentItem(with: nil) }
                     isLoading = false
                     isBuffering = false
                     isPlaying = false
@@ -975,7 +992,7 @@ public final class PlaybackController: ObservableObject {
                 resolved,
                 card: card,
                 request: request,
-                settings: settings,
+                settings: currentSettings,
                 startAtSec: startAtSec,
                 generation: generation,
                 isFailoverAttempt: !resetRetryCount,
@@ -985,7 +1002,7 @@ public final class PlaybackController: ObservableObject {
                 await startPlayInternal(
                     card: card,
                     request: nextFallbackReq,
-                    settings: settings,
+                    settings: currentSettings,
                     startAtSec: nil,
                     autoPlay: shouldAutoPlayWhenReady,
                     resetRetryCount: false
@@ -1005,7 +1022,7 @@ public final class PlaybackController: ObservableObject {
                 await startPlayInternal(
                     card: card,
                     request: nextFallbackReq,
-                    settings: settings,
+                    settings: currentSettings,
                     startAtSec: nil,
                     autoPlay: shouldAutoPlayWhenReady,
                     resetRetryCount: false
@@ -1043,6 +1060,7 @@ public final class PlaybackController: ObservableObject {
     /// Returns any in-flight progress flush task so callers can await it before tearing down loopback listeners.
     @discardableResult
     public func pauseForBackgroundSuspend() -> Task<Void, Never>? {
+        isBackgroundSuspended = true
         discardPrepared()
         let flushTask: Task<Void, Never>?
         if session != nil && !endedFired {
@@ -1075,9 +1093,16 @@ public final class PlaybackController: ObservableObject {
         sessionsInvalidated: Bool = false,
         settings: CoreSettings? = nil
     ) async {
+        isBackgroundSuspended = false
         clearExternalPlayerHandoff()
         let effectiveSettings = settings ?? currentSettings
         applySettings(effectiveSettings)
+
+        // 跳过片尾时旧集已经暂停。先消费待切目标，避免端口变化时重载旧集。
+        if let index = takeAutomaticEpisode() {
+            await selectEpisode(index)
+            return
+        }
 
         if activePlayTask != nil {
             if (portsChanged || sessionsInvalidated), let card = currentCard, let req = lastRequest {
@@ -1131,6 +1156,7 @@ public final class PlaybackController: ObservableObject {
 
     /// Stops playback, reports final progress, closes server-side PlayScope, clears overlays, resets speed & mini-player, and clears Now Playing.
     public func stop() {
+        isBackgroundSuspended = false
         discardPrepared()
         if session != nil && !endedFired {
             reportProgress(finished: false, flush: true)
@@ -1213,6 +1239,8 @@ public final class PlaybackController: ObservableObject {
     }
 
     func yieldToOtherPlayback() {
+        autoAdvance.cancel()
+        wasPlayingBeforeInterruption = false
         audioSessionTokenBox.advance()
         lastAudioSessionMode = nil
         hasActivatedAudioSession = false
@@ -1238,7 +1266,7 @@ public final class PlaybackController: ObservableObject {
             updateNowPlayingInfo()
             return
         }
-        let wantsToPause = isPlaying
+        let wantsToPause = autoAdvance.isPending || isPlaying
             || player.timeControlStatus == .playing
             || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             || ((pendingSeekSec != nil || isBuffering || retryTask != nil) && shouldAutoPlayWhenReady)
@@ -1275,8 +1303,10 @@ public final class PlaybackController: ObservableObject {
                 let savedPos: Double? = currentSession.isLive ? nil : max(0, currentTimeSec)
                 shouldAutoPlayWhenReady = true
                 isBuffering = true
+                let generation = playGeneration
                 Task { [weak self] in
-                    await self?.play(
+                    guard let self, self.playGeneration == generation, self.shouldAutoPlayWhenReady else { return }
+                    await self.play(
                         card: card,
                         request: req,
                         settings: settings,
@@ -1313,6 +1343,7 @@ public final class PlaybackController: ObservableObject {
     /// Explicitly restarts the current VOD stream from 0:00 and begins playback without racing `isPlaying`.
     public func replayFromStart() {
         guard let currentSession = session, !currentSession.isLive else { return }
+        autoAdvance.cancel()
         configureAudioSession(isAudioMode: isAudioBackgroundActive)
         endedFired = false
         shouldAutoPlayWhenReady = true
@@ -1355,6 +1386,7 @@ public final class PlaybackController: ObservableObject {
 
     public func seek(to seconds: Double) {
         guard session?.isLive != true, seconds.isFinite else { return }
+        autoAdvance.cancel()
         let upper = durationSec > 0 ? durationSec : max(0, seconds)
         let clamped = min(max(0, seconds), upper)
         endedFired = false
@@ -1425,7 +1457,8 @@ public final class PlaybackController: ObservableObject {
         guard var req = lastRequest, let card = currentCard else { return }
         req.quality = qualityId
         let resumePos = isLiveSession ? nil : currentTimeSec
-        await play(card: card, request: req, settings: currentSettings, startAtSec: resumePos)
+        await play(card: card, request: req, settings: currentSettings, startAtSec: resumePos,
+                   autoPlay: shouldAutoPlayWhenReady || isPlaying || errorMessage != nil)
     }
 
     public func selectRoute(_ routeId: String) async {
@@ -1476,6 +1509,11 @@ public final class PlaybackController: ObservableObject {
     /// stored `backgroundEpisodeQueue`, enabling background audio auto-next even after `AudioPlayerStage` closes.
     @discardableResult
     public func advanceBackgroundEpisode(delta: Int) -> Bool {
+        advanceBackgroundEpisode(delta: delta, automatic: false)
+    }
+
+    @discardableResult
+    func advanceBackgroundEpisode(delta: Int, automatic: Bool) -> Bool {
         let episodes = (session?.episodes.isEmpty == false ? session?.episodes : nil) ?? backgroundEpisodeQueue
         guard !episodes.isEmpty else { return false }
         let currentIdx = session?.currentEpisodeIndex ?? lastRequest?.episodeIndex ?? 0
@@ -1485,11 +1523,62 @@ public final class PlaybackController: ObservableObject {
             return false
         }
         let targetEp = episodes[pos + delta]
-        Task { await selectEpisode(targetEp.index) }
+        scheduleEpisode(targetEp.index, automatic: automatic)
         return true
     }
 
+    // 排队时就记录目标，挂起和恢复可能都发生在主线程任务首次执行之前。
+    struct AutomaticEpisodeAdvance {
+        private var target: (index: Int, generation: UInt64, sessionId: String)?
+        var isPending: Bool { target != nil }
+
+        mutating func schedule(_ index: Int, generation: UInt64, sessionId: String) {
+            target = (index, generation, sessionId)
+        }
+
+        mutating func cancel() { target = nil }
+
+        mutating func take(generation: UInt64, sessionId: String?, suspended: Bool) -> Int? {
+            guard let target else { return nil }
+            guard target.generation == generation, target.sessionId == sessionId else {
+                cancel()
+                return nil
+            }
+            guard !suspended else { return nil }
+            cancel()
+            return target.index
+        }
+    }
+
+    private func takeAutomaticEpisode() -> Int? {
+        autoAdvance.take(generation: playGeneration, sessionId: session?.sessionId, suspended: isBackgroundSuspended)
+    }
+
+    func scheduleEpisode(_ index: Int, automatic: Bool = false) {
+        let generation = playGeneration
+        if automatic, let session {
+            autoAdvance.schedule(index, generation: generation, sessionId: session.sessionId)
+        } else {
+            autoAdvance.cancel()
+        }
+        Task { [weak self] in
+            guard let self, self.playGeneration == generation else { return }
+            if automatic {
+                guard let next = self.takeAutomaticEpisode() else { return }
+                await self.selectEpisode(next)
+            } else if !self.isBackgroundSuspended {
+                await self.selectEpisode(index)
+            }
+        }
+    }
+
     public func selectSubtitleTrack(_ track: SubtitleTrack?) async {
+        await beginSubtitleSelection(track)?.value
+    }
+
+    // 同步登记选轨和取消旧任务，避免排队的自动选轨覆盖手动选择或新节目。
+    @discardableResult
+    func beginSubtitleSelection(_ track: SubtitleTrack?) -> Task<Void, Never>? {
         subtitleTask?.cancel()
         subtitleTask = nil
         selectedSubtitleTrack = track
@@ -1499,21 +1588,26 @@ public final class PlaybackController: ObservableObject {
             subtitleAutoSelectAttemptedSessionId = session?.sessionId
         }
 
-        guard let track, !track.url.isEmpty else { return }
+        guard let track, !track.url.isEmpty else { return nil }
         let trackId = track.id
         let url = track.url
         let isBilingualTrack = track.bilingual
         let generation = playGeneration
 
-        let task = Task { [weak self] in
-            guard let self else { return }
+        let task = Task { [weak self, client] in
+            guard !Task.isCancelled else { return }
             do {
-                let raw = try await self.client.subtitleText(url: url)
+                let raw = try await client.subtitleText(url: url)
                 guard !Task.isCancelled else { return }
-                let parsed = await Task.detached(priority: .userInitiated) {
+                let parsing = Task.detached(priority: .userInitiated) {
                     SubtitleParser.parse(raw, isBilingualTrack: isBilingualTrack)
-                }.value
-                guard !Task.isCancelled,
+                }
+                let parsed = await withTaskCancellationHandler {
+                    await parsing.value
+                } onCancel: {
+                    parsing.cancel()
+                }
+                guard let self, !Task.isCancelled,
                       self.playGeneration == generation,
                       self.selectedSubtitleTrack?.id == trackId
                 else {
@@ -1522,7 +1616,7 @@ public final class PlaybackController: ObservableObject {
                 self.subtitleCues = parsed
                 self.subtitleErrorMessage = nil
             } catch {
-                guard !Task.isCancelled,
+                guard let self, !Task.isCancelled,
                       self.playGeneration == generation,
                       self.selectedSubtitleTrack?.id == trackId
                 else {
@@ -1536,7 +1630,7 @@ public final class PlaybackController: ObservableObject {
             }
         }
         subtitleTask = task
-        await task.value
+        return task
     }
 
     public func toggleInteraction(_ action: InteractAction) async {
@@ -1812,6 +1906,7 @@ public final class PlaybackController: ObservableObject {
                 self.commentsCursor = page.nextCursor
                 self.commentsHasMore = page.hasMore
                     && !page.nextCursor.isEmpty
+                    && page.nextCursor != cursorToFetch
                     && self.comments.count < Self.maxCommentsCount
             } catch {
                 guard !Task.isCancelled,
@@ -1871,11 +1966,7 @@ public final class PlaybackController: ObservableObject {
             }
 
             if !settings.subtitles {
-                subtitleTask?.cancel()
-                subtitleTask = nil
-                selectedSubtitleTrack = nil
-                subtitleCues = []
-                subtitleErrorMessage = nil
+                beginSubtitleSelection(nil)
                 subtitleAutoSelectAttemptedSessionId = nil
             } else if !currentSession.subtitles.isEmpty {
                 let toggledOn = !wereSubtitlesOn
@@ -1895,9 +1986,7 @@ public final class PlaybackController: ObservableObject {
                             preferBilingual: settings.subtitleBilingual
                         )
                         if let preferred, preferred.id != selectedSubtitleTrack?.id {
-                            Task { [weak self] in
-                                await self?.selectSubtitleTrack(preferred)
-                            }
+                            beginSubtitleSelection(preferred)
                         }
                     }
                 }
@@ -2285,7 +2374,7 @@ public final class PlaybackController: ObservableObject {
             setMiniBarSession(isAudioActive: true, card: card, request: request)
         }
 
-        if shouldAutoPlayWhenReady {
+        if canStartPlayback {
             configureAudioSession(isAudioMode: isAudioMode)
         }
 
@@ -2321,9 +2410,7 @@ public final class PlaybackController: ObservableObject {
         if settings.subtitles && !resolved.subtitles.isEmpty {
             subtitleAutoSelectAttemptedSessionId = resolved.sessionId
             if let preferred = bestSubtitleTrack(in: resolved.subtitles, preferBilingual: settings.subtitleBilingual) {
-                Task { [weak self] in
-                    await self?.selectSubtitleTrack(preferred)
-                }
+                beginSubtitleSelection(preferred)
             }
         } else {
             selectedSubtitleTrack = nil
@@ -2381,14 +2468,14 @@ public final class PlaybackController: ObservableObject {
         audioPlayer?.defaultRate = rate
         // When `pendingSeekSec` is set, defer playback start until `.readyToPlay` completes the seek
         // so the stream does not flash 0:00 before jumping to the resume point.
-        if shouldAutoPlayWhenReady && pendingSeekSec == nil {
+        if canStartPlayback && pendingSeekSec == nil {
             player.play()
             if player.rate > 0 && abs(player.rate - rate) > 0.001 {
                 player.rate = rate
             }
             isPlaying = (player.timeControlStatus == .playing)
             isBuffering = (player.timeControlStatus != .playing)
-        } else if !shouldAutoPlayWhenReady {
+        } else if !canStartPlayback {
             player.pause()
             audioPlayer?.pause()
             isPlaying = false
@@ -2732,6 +2819,12 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func setupForegroundNotifications() {
+        let memoryToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.discardPrepared() }
+        }
+        observerBag.addNotificationToken(memoryToken)
         let fgToken = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
@@ -3107,7 +3200,7 @@ public final class PlaybackController: ObservableObject {
                                     self.currentTimeSec = settledSec
                                 }
                                 self.danmakuEngine.handleSeek(to: settledSec)
-                                if self.shouldAutoPlayWhenReady {
+                                if self.canStartPlayback {
                                     self.applyEffectiveRate(startPlaying: true)
                                     self.syncAudioPlayerPlayState()
                                 } else {
@@ -3118,7 +3211,7 @@ public final class PlaybackController: ObservableObject {
                             }
                         }
                     } else {
-                        if self.shouldAutoPlayWhenReady && self.player.timeControlStatus == .paused {
+                        if self.canStartPlayback && self.player.timeControlStatus == .paused {
                             self.applyEffectiveRate(startPlaying: true)
                         }
                         if self.player.timeControlStatus == .playing {
@@ -3161,7 +3254,7 @@ public final class PlaybackController: ObservableObject {
             let empty = observedItem.isPlaybackBufferEmpty
             Task { @MainActor [weak self] in
                 guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
-                if empty && self.shouldAutoPlayWhenReady && self.player.timeControlStatus != .playing {
+                if empty && self.canStartPlayback && self.player.timeControlStatus != .playing {
                     self.playbackHealthySinceClock = nil
                     self.isBuffering = true
                     self.isPlaying = false
@@ -3176,7 +3269,7 @@ public final class PlaybackController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.playGeneration == generation, self.session?.sessionId == sessionId else { return }
                 if keepUp && self.pendingSeekSec == nil {
-                    if self.shouldAutoPlayWhenReady && self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    if self.canStartPlayback && self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
                         self.player.playImmediately(atRate: self.effectiveRate)
                     }
                     if self.player.timeControlStatus == .playing {
@@ -3233,7 +3326,7 @@ public final class PlaybackController: ObservableObject {
     }
 
     private func handlePlaybackStalled(sessionId: String, generation: UInt64) {
-        guard shouldAutoPlayWhenReady, retryTask == nil else { return }
+        guard canStartPlayback, retryTask == nil else { return }
         playbackHealthySinceClock = nil
         isBuffering = true
         isPlaying = false
@@ -3388,6 +3481,10 @@ public final class PlaybackController: ObservableObject {
         // Deduplicate overlapping AVFoundation failure callbacks (e.g. `status == .failed` +
         // `.AVPlayerItemFailedToPlayToEndTime` or split audio item failure) while a retry is pending.
         guard retryTask == nil else { return }
+        if isBackgroundSuspended {
+            needsReloadOnResume = true
+            return
+        }
 
         pendingSeekSec = nil
         playbackHealthySinceClock = nil
@@ -3495,18 +3592,20 @@ public final class PlaybackController: ObservableObject {
 
     private func startPeriodicObserver() {
         observerBag.clearPeriodicObserver(on: player)
+        let generation = playGeneration
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             let seconds = cmTime.seconds
             Task { @MainActor [weak self] in
-                self?.onPeriodicTick(seconds: seconds)
+                guard let self, self.playGeneration == generation else { return }
+                self.onPeriodicTick(seconds: seconds)
             }
         }
         observerBag.setPeriodicObserver(token, player: player)
     }
 
     private func onPeriodicTick(seconds: Double) {
-        guard let currentSession = session else { return }
+        guard !isBackgroundSuspended, let currentSession = session else { return }
 
         if pendingSeekSec == nil && seconds.isFinite && seconds >= 0 {
             if abs(progressState.currentTimeSec - seconds) > 0.005 {
@@ -3675,7 +3774,7 @@ public final class PlaybackController: ObservableObject {
            currentSession.isCollectionSession,
            let nextIndex = Self.nextEpisodeIndex(in: currentSession)
         {
-            Task { await selectEpisode(nextIndex) }
+            scheduleEpisode(nextIndex, automatic: true)
             return
         }
 
@@ -3688,13 +3787,13 @@ public final class PlaybackController: ObservableObject {
            Self.shouldAutoAdvanceEpisodeAfterEnd(session: currentSession, autoNext: currentSettings.autoNext),
            let nextIndex = Self.nextEpisodeIndex(in: currentSession)
         {
-            Task { await selectEpisode(nextIndex) }
+            scheduleEpisode(nextIndex, automatic: true)
             return
         }
 
         // Background audio auto-next continues seamlessly even after `AudioPlayerStage` is dismissed.
         if isAudioBackgroundActive && currentSettings.autoNext {
-            advanceBackgroundEpisode(delta: 1)
+            advanceBackgroundEpisode(delta: 1, automatic: true)
         }
     }
 

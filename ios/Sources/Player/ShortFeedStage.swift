@@ -297,10 +297,10 @@ public struct ShortFeedStage: View {
             )
         )
         .task(id: "\(feedReloadNonce)|\(currentCard?.uniqueKey ?? "")") {
-            // 展开时的评论加载可能较慢，刷剧补页不等待评论。
+            // 刷剧补页不等待播放地址解析。
             if isDramaFeed { triggerPaginationIfNeeded() }
             await loadCurrentCard()
-            if !isDramaFeed { triggerPaginationIfNeeded() }
+            if !Task.isCancelled && !isDramaFeed { triggerPaginationIfNeeded() }
         }
         .onAppear {
             wireControllerCallbacks()
@@ -376,11 +376,6 @@ public struct ShortFeedStage: View {
         .onChange(of: settings) { _, newValue in
             if !settingsBuffer.hasPendingDraft {
                 controller.applySettings(newValue)
-            }
-        }
-        .onChange(of: selectedSideTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
-                Task { await controller.loadComments(reset: true) }
             }
         }
         .onChange(of: isSwipeGestureActive) { _, active in
@@ -1836,7 +1831,7 @@ public struct ShortFeedStage: View {
                                    let onSelectHongguoEpisode {
                                     onSelectHongguoEpisode(card, request)
                                 } else {
-                                    Task { await controller.selectEpisode(index) }
+                                    controller.scheduleEpisode(index)
                                 }
                                 activeSheet = nil
                             }
@@ -2678,6 +2673,7 @@ public struct ShortFeedStage: View {
         let filtered = filterDislikedCards(incoming)
         guard !filtered.isEmpty else { return }
         if feedCards.first?.uniqueKey != filtered.first?.uniqueKey {
+            cancelPaginationTask()
             cancelDouyinMixSwitch()
             feedCards = filtered
             currentIndex = min(max(startIndex, 0), filtered.count - 1)
@@ -2776,10 +2772,10 @@ public struct ShortFeedStage: View {
         selectFeedIndex(0, forceReload: sameKey)
     }
 
-    private func go(to target: Navigation.Target) {
+    private func go(to target: Navigation.Target, automatic: Bool = false) {
         switch target {
         case .card(let index): selectFeedIndex(index)
-        case .episode(let index): Task { await controller.selectEpisode(index) }
+        case .episode(let index): controller.scheduleEpisode(index, automatic: automatic)
         case .continuation(let card): advanceToNextSeason(card)
         }
     }
@@ -2864,14 +2860,6 @@ public struct ShortFeedStage: View {
         } else {
             controller.applySettings(effectiveSettings)
         }
-        let splitShowsSecondary = Self.splitGeometry(for: postureStore.effectiveMetrics).showsSecondary
-        if splitShowsSecondary
-            && !postureStore.effectiveMetrics.isTabletop
-            && selectedSideTab == .comments
-            && (!isSameActiveSession || controller.comments.isEmpty)
-        {
-            await controller.loadComments(reset: true)
-        }
     }
 
     private func toggleDanmaku() {
@@ -2896,7 +2884,7 @@ public struct ShortFeedStage: View {
             onPlaybackEnded: {
                 if controller.currentSettings.autoNext {
                     if let target = navigation.target(by: 1, automatic: true) {
-                        go(to: target)
+                        go(to: target, automatic: true)
                         return
                     }
                     if isDramaFeed && canStepNext {

@@ -260,11 +260,13 @@ public final class DanmakuEngine: ObservableObject {
 
             let task = Task { [weak self] in
                 defer {
-                    if let self, self.sessionToken == token {
+                    // 移出窗口时已取消并移除，拖回同一段后不能再移除新任务。
+                    if !Task.isCancelled, let self, self.sessionToken == token {
                         self.tasks.removeSegmentTask(seg)
                     }
                 }
                 do {
+                    try Task.checkCancellation()
                     let items = try await client.danmaku(endpoint: endpoint, segment: seg)
                     guard !Task.isCancelled, let self, self.sessionToken == token else { return }
                     self.loadedSegments.insert(seg)

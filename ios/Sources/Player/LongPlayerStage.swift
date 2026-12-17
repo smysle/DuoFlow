@@ -341,16 +341,6 @@ public struct LongPlayerStage: View {
                 cancelActiveVideoDrag()
             }
         }
-        .onChange(of: selectedSideTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
-                Task { await controller.loadComments(reset: true) }
-            }
-        }
-        .onChange(of: selectedFoldedTab) { _, tab in
-            if tab == .comments && controller.comments.isEmpty && !controller.isLoadingComments {
-                Task { await controller.loadComments(reset: true) }
-            }
-        }
         .onDisappear {
             PlayerHardwareAdjuster.shared.endVolumeAdjustment()
             settingsActions.flush()
@@ -968,7 +958,6 @@ public struct LongPlayerStage: View {
 
                 bottomHUDTextButton("评论") {
                     activeSheet = .comments
-                    Task { await controller.loadComments(reset: controller.comments.isEmpty) }
                 }
             }
         }
@@ -1373,7 +1362,6 @@ public struct LongPlayerStage: View {
 
                         Button {
                             activeSheet = .comments
-                            Task { await controller.loadComments(reset: controller.comments.isEmpty) }
                         } label: {
                             Label("评论", systemImage: "bubble.right.fill")
                         }
@@ -1542,7 +1530,7 @@ public struct LongPlayerStage: View {
                         minimumItemWidth: 84,
                         numbered: controller.session?.source == .hongguo
                     ) { index in
-                        Task { await controller.selectEpisode(index) }
+                        controller.scheduleEpisode(index)
                         activeSheet = nil
                     }
                 }
@@ -2015,16 +2003,6 @@ public struct LongPlayerStage: View {
         } else {
             controller.applySettings(effectiveSettings)
         }
-        let splitShowsSecondary = DuoSplitGeometry.resolve(
-            metrics: postureStore.effectiveMetrics,
-            containerSize: postureStore.effectiveMetrics.containerSize,
-            splitRatio: 0.62
-        ).showsSecondary
-        if (((splitShowsSecondary && !postureStore.effectiveMetrics.isTabletop) && selectedSideTab == .comments) ||
-            selectedFoldedTab == .comments) && (!isSameActiveSession || controller.comments.isEmpty)
-        {
-            await controller.loadComments(reset: true)
-        }
     }
 
     private func retryPlayback() async {
@@ -2053,13 +2031,13 @@ public struct LongPlayerStage: View {
         )
     }
 
-    private func playNextItem() {
+    private func playNextItem(automatic: Bool = false) {
         if let eps = controller.session?.episodes,
            let idx = eps.firstIndex(where: { $0.index == controller.session?.currentEpisodeIndex }),
            idx + 1 < eps.count
         {
             let nextIndex = eps[idx + 1].index
-            Task { await controller.selectEpisode(nextIndex) }
+            controller.scheduleEpisode(nextIndex, automatic: automatic)
             return
         }
         if let nextCard = controller.session?.nextCard {
@@ -2079,7 +2057,7 @@ public struct LongPlayerStage: View {
            idx > 0
         {
             let prevIndex = eps[idx - 1].index
-            Task { await controller.selectEpisode(prevIndex) }
+            controller.scheduleEpisode(prevIndex)
             return
         }
         if let qIdx = queue.firstIndex(where: { $0.id == activeCard.id && $0.source == activeCard.source }),
@@ -2099,7 +2077,7 @@ public struct LongPlayerStage: View {
                     return
                 }
                 if controller.currentSettings.autoNext {
-                    playNextItem()
+                    playNextItem(automatic: true)
                 }
             },
             canAutoAdvanceNext: { canPlayNext },

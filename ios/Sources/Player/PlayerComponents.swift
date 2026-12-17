@@ -1746,7 +1746,6 @@ internal struct PlayerSubtitleSettingsContent: View {
                 let isOff = !settings.subtitles || controller.selectedSubtitleTrack == nil
                 Button {
                     onImmediateChange(false) { $0.subtitles = false }
-                    Task { await controller.selectSubtitleTrack(nil) }
                 } label: {
                     HStack {
                         Text("关闭字幕")
@@ -1766,7 +1765,7 @@ internal struct PlayerSubtitleSettingsContent: View {
                         if !settings.subtitles {
                             onImmediateChange(false) { $0.subtitles = true }
                         }
-                        Task { await controller.selectSubtitleTrack(track) }
+                        controller.beginSubtitleSelection(track)
                     } label: {
                         HStack {
                             Text(track.label)

@@ -134,7 +134,7 @@ final class AVFanqieAudioStreamPlayback: FanqieAudioStreamPlayback {
 
     private let player = AVPlayer()
     private var statusObservation: NSKeyValueObservation?
-    private nonisolated(unsafe) var timeObserver: Any?
+    private var timeObservation: AnyCancellable?
     private nonisolated(unsafe) var endToken: NSObjectProtocol?
     private nonisolated(unsafe) var failToken: NSObjectProtocol?
     private var itemToken = 0
@@ -145,12 +145,13 @@ final class AVFanqieAudioStreamPlayback: FanqieAudioStreamPlayback {
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
-        timeObserver = player.addPeriodicTimeObserver(
+        let timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 4),
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.emitTime() }
         }
+        timeObservation = AnyCancellable { [player] in player.removeTimeObserver(timeObserver) }
     }
 
     deinit {
@@ -211,6 +212,7 @@ final class AVFanqieAudioStreamPlayback: FanqieAudioStreamPlayback {
     func resume(rate: Float) {
         pendingRate = NarrationAudio.clampedRate(rate)
         isPlayingIntent = true
+        guard pendingSeekMs == nil else { return }
         player.playImmediately(atRate: pendingRate)
     }
 
@@ -223,7 +225,7 @@ final class AVFanqieAudioStreamPlayback: FanqieAudioStreamPlayback {
 
     func setRate(_ rate: Float, isPlaying: Bool) {
         pendingRate = NarrationAudio.clampedRate(rate)
-        if isPlaying, player.currentItem != nil {
+        if isPlaying, isPlayingIntent, pendingSeekMs == nil, player.currentItem != nil {
             player.rate = pendingRate
         }
     }
@@ -464,6 +466,9 @@ final class FanqieAudioPlayer: ObservableObject {
         playTask?.cancel()
         pollTask?.cancel()
         tonesTask?.cancel()
+        if let backend, let sessionId = activeSessionId {
+            Task { try? await backend.closePlay(sessionId: sessionId) }
+        }
     }
 
     @discardableResult
@@ -553,7 +558,11 @@ final class FanqieAudioPlayer: ObservableObject {
         isPaused = false
         switch activeMode {
         case .system:
-            systemPlayer.resume()
+            if systemPlayer.isSpeaking {
+                systemPlayer.resume()
+            } else if let chapter {
+                systemPlayer.speak(chapter.paragraphs, from: spokenParagraph)
+            }
         case .officialChapter:
             claimOfficialAudioSession()
             streamPlayer.resume(rate: speed)
@@ -1036,8 +1045,9 @@ final class FanqieAudioPlayer: ObservableObject {
             streamPollState = .ended
         }
         let summed = streamSegments.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
-        durationMs = max(streamPredictDurationMs, summed)
-        if durationMs > 0 {
+        let updatedDuration = max(streamPredictDurationMs, summed)
+        if updatedDuration != durationMs {
+            durationMs = updatedDuration
             timeline = FanqieAudioTimeline(paragraphs: paragraphs, durationMs: durationMs)
         }
     }
@@ -1113,13 +1123,13 @@ final class FanqieAudioPlayer: ObservableObject {
 
     private func startSystemPlayback(paragraphs: [String], from index: Int) {
         activeMode = .system
-        isPaused = false
         currentToneTitle = ""
         positionMs = 0
         durationMs = 0
         spokenParagraph = min(max(0, index), max(0, paragraphs.count - 1))
         systemPlayer.setRate(AVSpeechUtteranceDefaultSpeechRate * speed)
-        systemPlayer.speak(paragraphs, from: spokenParagraph)
+        // 加载期间可能被用户或其他播放器暂停，回退不能抢占音频。
+        if !isPaused { systemPlayer.speak(paragraphs, from: spokenParagraph) }
         notifyChange()
     }
 
@@ -1231,7 +1241,7 @@ final class FanqieAudioPlayer: ObservableObject {
         case .officialStream:
             if streamIndex == 0, let backend {
                 let resumePara = spokenParagraph
-                tearDownPlayback(keepChapter: true)
+                tearDownPlayback(keepChapter: true, preservePause: true)
                 generation += 1
                 let token = generation
                 activeMode = .loading(streamPreferred: false)
@@ -1249,13 +1259,13 @@ final class FanqieAudioPlayer: ObservableObject {
                 }
             } else {
                 let resumePara = spokenParagraph
-                tearDownPlayback(keepChapter: true)
+                tearDownPlayback(keepChapter: true, preservePause: true)
                 onNotice?("官方朗读播放中断，已切换系统离线语音")
                 startSystemPlayback(paragraphs: chapter.paragraphs, from: resumePara)
             }
         case .officialChapter:
             let resumePara = spokenParagraph
-            tearDownPlayback(keepChapter: true)
+            tearDownPlayback(keepChapter: true, preservePause: true)
             onNotice?("官方朗读暂不可用，已切换系统离线语音")
             startSystemPlayback(paragraphs: chapter.paragraphs, from: resumePara)
         default:
@@ -1293,7 +1303,7 @@ final class FanqieAudioPlayer: ObservableObject {
     }
 
     // 使旧请求失效后再释放会话，避免跨章播放旧音频。
-    private func tearDownPlayback(keepChapter: Bool) {
+    private func tearDownPlayback(keepChapter: Bool, preservePause: Bool = false) {
         generation += 1
         playTask?.cancel()
         playTask = nil
@@ -1303,7 +1313,7 @@ final class FanqieAudioPlayer: ObservableObject {
         systemPlayer.stop()
         closeActiveSession()
         activeMode = .idle
-        isPaused = false
+        if !preservePause { isPaused = false }
         positionMs = 0
         durationMs = 0
         timeline = FanqieAudioTimeline(paragraphs: [], durationMs: 0)

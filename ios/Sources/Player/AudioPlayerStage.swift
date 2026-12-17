@@ -1068,7 +1068,7 @@ public struct AudioPlayerStage: View {
                 let ep = entry.episode
                 let isCurrent = ep.index == controller.session?.currentEpisodeIndex
                 Button {
-                    Task { await controller.selectEpisode(ep.index) }
+                    controller.scheduleEpisode(ep.index)
                     activeSheet = nil
                 } label: {
                     HStack(spacing: 12) {
@@ -1382,7 +1382,7 @@ public struct AudioPlayerStage: View {
             ownerID: stageOwnerID,
             onPlaybackEnded: {
                 if controller.currentSettings.autoNext {
-                    _ = controller.advanceBackgroundEpisode(delta: 1)
+                    _ = controller.advanceBackgroundEpisode(delta: 1, automatic: true)
                 }
             },
             canAutoAdvanceNext: { canStepEpisode(delta: 1) },
