@@ -252,6 +252,21 @@ func encodeLiveRoomID(p live.Platform, roomID string) string {
 	return string(p) + ":" + strings.TrimSpace(roomID)
 }
 
+// The shared follow store can also contain channels playable only on desktop.
+func isTVLivePlatform(p live.Platform) bool {
+	return live.IsLivePlatform(p) && !live.IsDesktopOnly(p)
+}
+
+func isDesktopLiveInput(raw string) bool {
+	if prefix, _, ok := strings.Cut(raw, ":"); ok {
+		p := live.Platform(strings.ToLower(strings.TrimSpace(prefix)))
+		if live.IsLivePlatform(p) {
+			return live.IsDesktopOnly(p)
+		}
+	}
+	return live.IsDesktopOnly(live.ParseInput(raw, "").Platform)
+}
+
 func parseLiveRoomID(id string) (live.Platform, string, error) {
 	pRaw, rid, ok := strings.Cut(strings.TrimSpace(id), ":")
 	if !ok {
@@ -259,7 +274,7 @@ func parseLiveRoomID(id string) (live.Platform, string, error) {
 	}
 	p := live.Platform(strings.ToLower(strings.TrimSpace(pRaw)))
 	rid = strings.TrimSpace(rid)
-	if !live.IsLivePlatform(p) || rid == "" {
+	if !isTVLivePlatform(p) || rid == "" {
 		return "", "", errBadRequest("不支持的直播平台或房间号：" + id)
 	}
 	return p, rid, nil
@@ -286,7 +301,7 @@ func (m *liveMode) resolveRoomTarget(ctx context.Context, id string, extra map[s
 }
 
 func isPlayableParsedLive(p live.ParsedInput) bool {
-	if !p.OK || !live.IsLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
+	if !p.OK || !isTVLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
 		return false
 	}
 	if p.Platform == live.PlatformDouyin && strings.EqualFold(strings.TrimSpace(p.RoomID), "home") {
@@ -363,7 +378,7 @@ func (m *liveMode) Channels(context.Context) ([]ChannelTab, error) {
 		channels := fs.List()
 		populated := make(map[string]bool)
 		for _, ch := range channels {
-			if live.IsLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
+			if isTVLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
 				populated[ch.Group] = true
 			}
 		}
@@ -451,7 +466,7 @@ func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPag
 	all := fs.List()
 	filtered := make([]live.Channel, 0, len(all))
 	for _, ch := range all {
-		if !live.IsLivePlatform(ch.Platform) {
+		if !isTVLivePlatform(ch.Platform) {
 			continue
 		}
 		if group != "" && ch.Group != group {
@@ -640,7 +655,7 @@ func (m *liveMode) douyinVideoLiveCard(v dy.Video) (MediaCard, bool) {
 
 func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	q = strings.TrimSpace(q)
-	if q == "" {
+	if q == "" || isDesktopLiveInput(q) {
 		return SearchSection{Source: ModeLive, Label: modeMeta[ModeLive].Label, Items: []MediaCard{}}, nil
 	}
 
@@ -689,7 +704,7 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 			qLower := strings.ToLower(q)
 			var matched []live.Channel
 			for _, ch := range fs.List() {
-				if !live.IsLivePlatform(ch.Platform) {
+				if !isTVLivePlatform(ch.Platform) {
 					continue
 				}
 				if strings.Contains(strings.ToLower(ch.Name), qLower) ||

@@ -123,7 +123,7 @@ func (x *xtream) channels(r *http.Request) []xtChannel {
 	out := []xtChannel{}
 	seen := map[int]bool{}
 	for _, ch := range rooms {
-		if !live.IsLivePlatform(ch.Platform) || !roomPattern.MatchString(ch.RoomID) {
+		if !validIPTVRoom(ch.Platform, ch.RoomID) {
 			continue
 		}
 		id := xtID(ch)

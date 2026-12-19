@@ -796,7 +796,7 @@ func (a *app) hubResume(it hub.Item) {
 }
 
 func (a *app) liveHubOpen(it hub.Item) {
-	plat, roomID, ok := liveDecodeHubID(it.ID)
+	room, ok := liveDecodeHubID(it.ID)
 	if !ok {
 		return
 	}
@@ -805,7 +805,8 @@ func (a *app) liveHubOpen(it hub.Item) {
 	if a.split.on && a.split.side == modeLive {
 		slotIdx = l.focusedPlaySlot()
 	}
-	a.liveOpenRoomInSlot(slotIdx, plat, roomID, it.Title, it.Author, it.Cover, "")
+	room.Title, room.Name, room.Cover = it.Title, it.Author, it.Cover
+	a.liveOpenVideoInSlot(slotIdx, room)
 }
 
 func (a *app) liveHubSearchNative(q string) {
@@ -1372,6 +1373,13 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 	wrap.Children(func() {
 		b := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(14).Radius(12).
 			AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title))
+		openInTab := func(bg bool) {
+			if !bg {
+				a.hubUI.open = false
+			}
+			a.browserOpenHubItemTab(it, bg)
+		}
+		a.browserCardGesture(b, openInTab)
 		if hovered || b.Hovered() {
 			b.Background(pal.hover)
 		}
@@ -1402,7 +1410,7 @@ func (a *app) hubRow(c *ui.Context, key string, it hub.Item, when string, onForg
 				})
 			})
 		})
-		if b.Clicked() {
+		if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 			a.hubOpenItem(it)
 		}
 		if onForget != nil {

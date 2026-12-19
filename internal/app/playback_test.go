@@ -235,7 +235,7 @@ func TestReleaseCancelsLoadingAndAllowsRetry(t *testing.T) {
 	if ctx.Err() == nil || s.loading || s.err != nil || s.loadGen != 5 || s.dmLoading {
 		t.Fatal("release left stale loading/error state")
 	}
-	if _, err := a.build(ctx, s.v, "", 0, 0, nil); !errors.Is(err, context.Canceled) {
+	if _, err := a.build(ctx, s.v, a.vodOptionsFunc(), "", 0, 0, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled build: %v", err)
 	}
 }
@@ -418,9 +418,7 @@ func TestLeavingTheAppPausesOrOpensPip(t *testing.T) {
 	tt := newTester(a)
 	a.openSettings(settingsLook)
 	tt.Frame()
-	if err := tt.Click("自动暂停"); err != nil {
-		t.Fatalf("自动暂停: %v; %q", err, tt.Texts())
-	}
+	clickScrolled(t, tt, "自动暂停")
 	tt.Frame()
 	flushTestSettings(t, a)
 	next := &app{}

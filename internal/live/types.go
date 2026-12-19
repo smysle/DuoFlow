@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -18,17 +19,23 @@ const (
 type Platform string
 
 const (
-	PlatformHuya   Platform = "huya"
-	PlatformDouyu  Platform = "douyu"
-	PlatformBili   Platform = "bilibili"
-	PlatformDouyin Platform = "douyin"
-	PlatformTwitch Platform = "twitch"
-	PlatformWeb    Platform = "web"
+	PlatformHuya    Platform = "huya"
+	PlatformDouyu   Platform = "douyu"
+	PlatformBili    Platform = "bilibili"
+	PlatformDouyin  Platform = "douyin"
+	PlatformYouTube Platform = "youtube"
+	PlatformTwitch  Platform = "twitch"
+	PlatformWeb     Platform = "web"
+)
+
+var (
+	ErrChatUnavailable  = errors.New("live: chat unavailable")
+	ErrExternalPlayback = errors.New("live: external playback required")
 )
 
 func IsLivePlatform(p Platform) bool {
 	switch p {
-	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformTwitch:
+	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformYouTube, PlatformTwitch:
 		return true
 	default:
 		return false
@@ -50,6 +57,23 @@ func OverseasImageHost(host string) bool {
 
 func IsValidPlatform(p Platform) bool {
 	return IsLivePlatform(p) || p == PlatformWeb
+}
+
+func IsDesktopOnly(p Platform) bool {
+	return p == PlatformYouTube
+}
+
+func roomIDKey(platform Platform, roomID string) string {
+	roomID = strings.TrimSpace(roomID)
+	// YouTube channel and video IDs are case-sensitive. Handles are not.
+	if platform == PlatformYouTube && !strings.HasPrefix(roomID, "@") {
+		return roomID
+	}
+	return strings.ToLower(roomID)
+}
+
+func SameRoomID(platform Platform, a, b string) bool {
+	return roomIDKey(platform, a) == roomIDKey(platform, b)
 }
 
 func CanonicalURL(platform Platform, roomID string) string {
@@ -80,6 +104,16 @@ func CanonicalURL(platform Platform, roomID string) string {
 			return "https://www.twitch.tv"
 		}
 		return "https://www.twitch.tv/" + strings.ToLower(cleanID)
+	case PlatformYouTube:
+		switch {
+		case IsYouTubeChannelID(cleanID):
+			return "https://www.youtube.com/channel/" + cleanID + "/live"
+		case IsYouTubeHandle(cleanID):
+			return "https://www.youtube.com/" + url.PathEscape(cleanID) + "/live"
+		case IsYouTubeVideoID(cleanID):
+			return "https://www.youtube.com/watch?v=" + cleanID
+		}
+		return "https://www.youtube.com"
 	default:
 		return cleanID
 	}
@@ -123,6 +157,7 @@ type AccountFollows struct {
 	Platform Platform
 	Sync     FollowSync
 	Rooms    []RoomStatus
+	Partial  bool `json:",omitempty"`
 	Err      error
 }
 
@@ -146,6 +181,9 @@ type Line struct {
 }
 
 type StreamPlan struct {
+	// DesktopSource carries provider-specific playback state (e.g. a YouTube
+	// adaptive stream session). Never export it to the TV API or persist it.
+	DesktopSource  any               `json:"-"`
 	Platform       Platform          `json:"platform"`
 	RoomID         string            `json:"roomId"`
 	RealRoomID     string            `json:"realRoomId,omitempty"`
@@ -165,6 +203,7 @@ type StreamPlan struct {
 type StreamRequest struct {
 	Platform     Platform `json:"platform"`
 	RoomID       string   `json:"roomId"`
+	VideoID      string   `json:"videoId,omitempty"`
 	QualityID    string   `json:"qualityId,omitempty"`
 	LineID       string   `json:"lineId,omitempty"`
 	AutoHighest  bool     `json:"autoHighest"`
@@ -217,6 +256,7 @@ type DanmakuMsg struct {
 type SearchRoom struct {
 	Platform   Platform  `json:"platform"`
 	RoomID     string    `json:"roomId"`
+	VideoID    string    `json:"videoId,omitempty"`
 	Title      string    `json:"title"`
 	Anchor     string    `json:"anchor"`
 	Category   string    `json:"category,omitempty"`

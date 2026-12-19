@@ -112,6 +112,48 @@ func TestSettings(t *testing.T) {
 	}
 }
 
+func TestSystemMediaControlsSettingDefaultsOnAndPersistsOff(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := &app{}
+	a.loadSettings(file)
+	if a.systemMediaControlsOff {
+		t.Fatal("missing systemMediaControls setting disabled media controls")
+	}
+	a.setSystemMediaControls(false)
+	flushTestSettings(t, a)
+	b, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(b), `"systemMediaControls": false`) {
+		t.Fatalf("disabled setting was not persisted: %s, %v", b, err)
+	}
+	next := &app{}
+	next.loadSettings(file)
+	if !next.systemMediaControlsOff {
+		t.Fatal("explicit false systemMediaControls setting was not restored")
+	}
+	next.setSystemMediaControls(true)
+	flushTestSettings(t, next)
+	restored := &app{}
+	restored.loadSettings(file)
+	if restored.systemMediaControlsOff {
+		t.Fatal("re-enabled systemMediaControls setting was not restored")
+	}
+}
+
+func TestWindowBoundsSettingPersistsNormalFrame(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := &app{}
+	a.loadSettings(file)
+	a.windowBounds = &windowBounds{X: 140, Y: 90, Width: 1280, Height: 820}
+	flushTestSettings(t, a)
+	next := &app{}
+	next.loadSettings(file)
+	if want := (&windowBounds{X: 140, Y: 90, Width: 1280, Height: 820}); !equalWindowBounds(next.windowBounds, want) {
+		t.Fatalf("window bounds read back as %+v, want %+v", next.windowBounds, want)
+	}
+}
+
 // ⌘⇧] makes the window see-through for watching over other work (#15),
 // pinning it, up to 70%; ⌘⇧[ takes it back; the next launch has it again.
 func TestSeeThroughKeys(t *testing.T) {
@@ -786,7 +828,7 @@ func TestSettingsSingleRowModeGroupCapsules(t *testing.T) {
 		{"红果", modeGroupHongguo, "红果网络与签名"},
 		{"视频社区", modeGroupVideo, "B 站空降助手"},
 		{"影视剧集", modeGroupVOD, "MyTV 片源"},
-		{"聚合直播", modeGroupLive, "四平台直播状态"},
+		{"聚合直播", modeGroupLive, "五平台直播状态"},
 		{"阅读听书", modeGroupRead, "番茄小说（MyFanqie）"},
 	}
 

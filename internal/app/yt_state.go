@@ -108,6 +108,7 @@ func (l *ytVideoList) appendUnique(items []yt.Video) int {
 
 type ytChannelState struct {
 	info    yt.ChannelInfo
+	tab     yt.ChannelTab // the tab shown, "" for 视频 until the page says otherwise
 	videos  *ytVideoList
 	loaded  bool
 	loading bool
@@ -160,6 +161,7 @@ type ytApp struct {
 	downloadOptionsOpen bool
 
 	authChecked       bool
+	accountGen        int
 	signedIn          bool
 	account           yt.Account
 	loginOpen         bool
@@ -231,11 +233,76 @@ func (y *ytApp) exploreFeed(idx int) *ytVideoList {
 	return l
 }
 
-// ytSubsFilter is which channel 订阅 shows: every channel, or one of those
-// the subscriptions' first page names.
+// ytSubsFilter is what 订阅 shows: every channel, or one of those the
+// subscriptions' first page names, and which kind of upload.
 type ytSubsFilter struct {
 	channel  string // its ID, "" for every channel
 	channels []yt.SubChannel
+	kind     string          // a ytSubsKinds label, "" for 全部
+	tabs     []yt.ChannelTab // the tabs of channel's page, once it loaded
+}
+
+// ytSubsKind is a kind of upload 订阅 can be narrowed to: what YouTube's
+// channel tabs split uploads into.
+type ytSubsKind struct {
+	label string
+	// tab is the channel tab holding the kind, for one channel; keep picks
+	// it out of the feed of every channel, nil for 全部, where 隐藏 Shorts
+	// decides.
+	tab  yt.ChannelTab
+	keep func(yt.Video) bool
+}
+
+var ytSubsKinds = []ytSubsKind{
+	{"全部", yt.ChannelVideos, nil},
+	{"视频", yt.ChannelVideos, func(v yt.Video) bool { return !v.IsShort && !v.IsLive && v.PlaylistID == "" }},
+	{"Shorts", yt.ChannelShorts, func(v yt.Video) bool { return v.IsShort }},
+	{"直播", yt.ChannelLive, func(v yt.Video) bool { return v.IsLive }},
+	{"播客", yt.ChannelPodcasts, func(v yt.Video) bool { return false }},
+}
+
+// shownKinds are the kinds 订阅 offers: 播客 only for one channel that has
+// them, as the feed of every channel does not tell them apart, and for one
+// channel only the kinds its page has tabs for.
+func (f *ytSubsFilter) shownKinds() []ytSubsKind {
+	var out []ytSubsKind
+	for i, k := range ytSubsKinds {
+		has := k.tab != yt.ChannelPodcasts
+		if f.channel != "" && len(f.tabs) > 0 {
+			has = slices.Contains(f.tabs, k.tab)
+		}
+		if i == 0 || has {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// shownKind is the kind 订阅 is narrowed to: the one picked while offered,
+// else 全部.
+func (f *ytSubsFilter) shownKind() ytSubsKind {
+	for _, k := range f.shownKinds() {
+		if k.label == f.kind {
+			return k
+		}
+	}
+	return ytSubsKinds[0]
+}
+
+// ytChannelTabber opens any tab of a channel's page, as *yt.Client does.
+type ytChannelTabber interface {
+	ChannelTab(ctx context.Context, channelID string, tab yt.ChannelTab, continuation string) (yt.ChannelInfo, error)
+}
+
+// ytChannelFetch is what loads tab of channel id: Channel for 视频, which
+// also says whether the account follows it, ChannelTab for the others.
+func ytChannelFetch(svc yt.Service, id string, tab yt.ChannelTab) func(ctx context.Context, cont string) (yt.ChannelInfo, error) {
+	if ct, ok := svc.(ytChannelTabber); ok && tab != "" && tab != yt.ChannelVideos {
+		return func(ctx context.Context, cont string) (yt.ChannelInfo, error) {
+			return ct.ChannelTab(ctx, id, tab, cont)
+		}
+	}
+	return func(ctx context.Context, cont string) (yt.ChannelInfo, error) { return svc.Channel(ctx, id, cont) }
 }
 
 const ytPrefsFile = "youtube-prefs.json"
@@ -437,6 +504,21 @@ func (a *app) ytPop() {
 	y.stack = y.stack[:len(y.stack)-1]
 }
 
+func (a *app) ownsYT(y *ytApp) bool {
+	if a == nil || y == nil {
+		return false
+	}
+	if a.yt == y {
+		return true
+	}
+	for _, t := range a.browser.tabs {
+		if t != nil && t.yt == y {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) ytEnsureActiveLoaded() {
 	y := a.yt
 	if y == nil || y.svc == nil {
@@ -503,7 +585,7 @@ func (a *app) ytLoadFeed(l *ytVideoList, reset bool, fetchFn func(ctx context.Co
 		page, err := fetchFn(ctx, cont)
 		cancel()
 		a.post(func() {
-			if a.yt != y || l.gen != gen {
+			if !a.ownsYT(y) || l.gen != gen {
 				return
 			}
 			l.loading = false
@@ -530,7 +612,7 @@ func (a *app) ytLoadFeed(l *ytVideoList, reset bool, fetchFn func(ctx context.Co
 		owned := slices.Clone(page.Items)
 		svc.FillOwners(context.Background(), owned)
 		a.post(func() {
-			if a.yt != y || l.gen != gen {
+			if !a.ownsYT(y) || l.gen != gen {
 				return
 			}
 			byID := make(map[string]yt.Video, len(owned))
@@ -577,25 +659,50 @@ func (a *app) ytLoadSubs(reset bool) {
 	if y == nil || y.svc == nil {
 		return
 	}
-	svc, hide, channel := y.svc, y.prefs.HideShorts, y.subsFilter.channel
+	svc, hide, channel, kind := y.svc, y.prefs.HideShorts, y.subsFilter.channel, y.subsFilter.shownKind()
+	keep := kind.keep
+	if keep == nil {
+		keep = func(v yt.Video) bool { return !hide || !v.IsShort }
+	}
 	fetch := svc.Subscriptions
 	if channel != "" {
+		if _, ok := svc.(ytChannelTabber); ok {
+			keep = func(yt.Video) bool { return true } // the tab holds the kind and nothing else
+		}
+		channelPage := ytChannelFetch(svc, channel, kind.tab)
 		fetch = func(ctx context.Context, cont string) (yt.FeedPage, error) {
-			ch, err := svc.Channel(ctx, channel, cont)
+			ch, err := channelPage(ctx, cont)
+			if tabs := ch.Tabs; len(tabs) > 0 {
+				a.post(func() { a.ytSubsChannelTabs(y, channel, tabs) })
+			}
 			return yt.FeedPage{Items: ch.Videos, Continuation: ch.Continuation, HasMore: ch.Continuation != ""}, err
 		}
 	}
 	a.ytLoadFeed(y.subs, reset, func(ctx context.Context, cont string) (yt.FeedPage, error) {
-		p, err := yt.FilterFeed(ctx, cont, fetch, func(v yt.Video) bool { return !hide || !v.IsShort })
+		p, err := yt.FilterFeed(ctx, cont, fetch, keep)
 		if chs := p.Channels; len(chs) > 0 {
 			a.post(func() {
-				if a.yt == y {
+				if a.ownsYT(y) {
 					y.subsFilter.channels = chs
 				}
 			})
 		}
 		return p, err
 	})
+}
+
+// ytSubsChannelTabs keeps the tabs of the channel 订阅 shows, and goes back
+// to 全部 should it lack the kind picked.
+func (a *app) ytSubsChannelTabs(y *ytApp, channel string, tabs []yt.ChannelTab) {
+	f := &y.subsFilter
+	if a.yt != y || f.channel != channel {
+		return
+	}
+	f.tabs = tabs
+	if f.kind != "" && f.shownKind().label != f.kind {
+		f.kind = ""
+		a.ytLoadSubs(true)
+	}
 }
 
 func (a *app) ytLoadLive(reset bool) {
@@ -641,7 +748,7 @@ func (a *app) ytLoadPlaylists() {
 		lists, err := pl.Playlists(ctx, "")
 		cancel()
 		a.post(func() {
-			if a.yt != y || y.playlists.gen != gen {
+			if !a.ownsYT(y) || y.playlists.gen != gen {
 				return
 			}
 			y.playlists.loading = false
@@ -761,20 +868,19 @@ func (a *app) ytLoadChannel(st *ytChannelState, reset bool) {
 		st.err = ""
 	} else if st.videos.loading || !st.videos.hasMore {
 		return
-	} else {
-		st.videos.loading = true
 	}
+	st.videos.loading = true // the grid asks for more meanwhile, first page included
 	gen := st.gen
 	cont := st.videos.cont
-	cid := st.info.ID
-	svc := y.svc
+	tab := st.tab
+	fetch := ytChannelFetch(y.svc, st.info.ID, tab)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), ytRequestTimeout)
-		info, err := svc.Channel(ctx, cid, cont)
+		info, err := fetch(ctx, cont)
 		cancel()
 		a.post(func() {
-			if a.yt != y || st.gen != gen {
+			if !a.ownsYT(y) || st.gen != gen {
 				return
 			}
 			st.loading = false
@@ -787,7 +893,15 @@ func (a *app) ytLoadChannel(st *ytChannelState, reset bool) {
 				return
 			}
 			if reset {
-				st.info.Subscribed = info.Subscribed
+				if tab == "" || tab == yt.ChannelVideos { // only Channel asks
+					st.info.Subscribed = info.Subscribed
+				}
+				if len(info.Tabs) > 0 {
+					st.info.Tabs = info.Tabs
+				}
+				if tab == "" && info.Tab != "" {
+					st.tab = info.Tab // a channel without uploads opens on its home
+				}
 				if info.Name != "" {
 					st.info.Name = info.Name
 				}
@@ -819,19 +933,18 @@ func (a *app) ytRefreshAccount() {
 	if y == nil || y.svc == nil {
 		return
 	}
-	svc := y.svc
+	svc, gen := y.svc, y.accountGen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		acc, err := svc.Account(ctx)
 		cancel()
 		a.post(func() {
-			if a.yt != y {
+			if a.yt != y || y.accountGen != gen || y.logoutBusy {
 				return
 			}
 			if err != nil {
-				if errors.Is(err, yt.ErrNeedLogin) {
-					y.signedIn = false
-					y.account = yt.Account{}
+				if errors.Is(err, yt.ErrNeedLogin) && !svc.HasSession() {
+					a.ytSyncSession()
 				}
 				return
 			}
@@ -839,6 +952,26 @@ func (a *app) ytRefreshAccount() {
 			y.account = acc
 		})
 	}()
+}
+
+func (a *app) ytSyncSession() {
+	y := a.yt
+	y.accountGen++
+	y.signedIn = y.svc.HasSession()
+	y.account = yt.Account{}
+	if y.signedIn {
+		y.account = y.svc.CurrentAccount()
+	}
+	y.accountOpen = false
+	y.subs.reset()
+	y.subsFilter = ytSubsFilter{}
+	for _, ml := range y.mineLists {
+		ml.reset()
+	}
+	y.playlists = ytPlaylistsState{gen: y.playlists.gen + 1}
+	y.mineTab = 0
+	a.liveReloadPlatformCells("youtube")
+	a.ytLoadHome(true)
 }
 
 func (a *app) ytLogout() {
@@ -851,25 +984,22 @@ func (a *app) ytLogout() {
 	session := a.overseas.session
 	svc := y.svc
 	go func() {
-		_ = svc.Logout()
+		err := svc.Logout()
 		clearOverseasCookies(session, "youtube.com")
 		a.post(func() {
 			if a.yt != y {
 				return
 			}
 			y.logoutBusy = false
-			y.signedIn = false
-			y.account = yt.Account{}
-			y.accountOpen = false
-			y.subs.reset()
-			y.subsFilter = ytSubsFilter{}
-			for _, ml := range y.mineLists {
-				ml.reset()
+			a.ytSyncSession()
+			switch {
+			case err != nil:
+				a.toast = "YouTube 退出失败，请检查账号状态"
+			case y.signedIn:
+				a.toast = "已切换到其他已保存的 YouTube 账号"
+			default:
+				a.toast = "已退出 YouTube 登录"
 			}
-			y.playlists = ytPlaylistsState{gen: y.playlists.gen + 1}
-			y.mineTab = 0
-			a.toast = "已退出 YouTube 登录"
-			a.ytLoadHome(true)
 		})
 	}()
 }

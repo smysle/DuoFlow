@@ -248,6 +248,8 @@ internal fun PhoneSettingsScreen(vm: AppViewModel) {
                 SettingsSubpage.PLATFORMS -> PhonePlatformManagementPage(vm, pop)
                 SettingsSubpage.ACCOUNTS -> PhoneAccountsProxyPage(vm, pop, openPicker)
                 SettingsSubpage.PLUGINS -> PhonePluginMarketScreen(vm, pop)
+                SettingsSubpage.OVERLAY -> PhoneOverlaySettingsPage(vm, pop, openPicker)
+                SettingsSubpage.GESTURES -> PhoneQuadrantSettingsPage(vm, pop, openPicker)
             }
         }
     }
@@ -367,6 +369,13 @@ private fun SettingsMainList(
                 SettingsValueRow(PhoneIcons.Pause, "暂停手势", s.tapToPause.label) { openPicker(tapToPausePicker(vm)) }
                 PhoneHairlineDivider()
                 SettingsSwitchRow(
+                    PhoneIcons.Heart,
+                    "双击点赞",
+                    s.doubleTapLike,
+                    subtitle = if (s.doubleTapLike) "抖音等能点赞的短视频单击暂停、双击点赞" else "已关闭 · 短视频也按「暂停手势」暂停",
+                ) { on -> set { it.copy(doubleTapLike = on) } }
+                PhoneHairlineDivider()
+                SettingsSwitchRow(
                     PhoneIcons.Headphones,
                     "后台播放",
                     s.backgroundPlayback,
@@ -395,6 +404,16 @@ private fun SettingsMainList(
                 )
                 PhoneHairlineDivider()
                 SettingsValueRow(PhoneIcons.Subtitles, "弹幕与双语字幕", danmakuSummary(s)) { push(SettingsSubpage.DANMAKU) }
+                PhoneHairlineDivider()
+                SettingsValueRow(
+                    PhoneIcons.EyeOff, SettingsSubpage.OVERLAY.title, overlaySummary(vm.phoneOverlay.appearance),
+                    subtitle = "顶部栏、右侧栏与简介的显隐和透明度",
+                ) { push(SettingsSubpage.OVERLAY) }
+                PhoneHairlineDivider()
+                SettingsValueRow(
+                    PhoneIcons.Grid, SettingsSubpage.GESTURES.title, quadrantSummary(vm.phoneOverlay.gestures),
+                    subtitle = "左上、右上、左下、右下各自的双击与长按",
+                ) { push(SettingsSubpage.GESTURES) }
             }
         }
 

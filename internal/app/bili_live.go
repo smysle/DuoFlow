@@ -834,16 +834,23 @@ func (a *app) biliLiveCard(c *ui.Context, b *biliApp, r bili.LiveRoom) ui.Elemen
 					TextColor(onOff(mainBtn.Hovered(), pal.accent, pal.strong)).MaxLines(2)
 			})
 		})
-		if mainBtn.Clicked() {
+		openLiveTab := func(bg bool) { a.browserOpenBiliLiveTab(r, bg) }
+		a.browserCardGesture(mainBtn, openLiveTab)
+		if mainBtn.Clicked() && !a.browserHandleCardClick(mainBtn, openLiveTab) {
 			a.biliOpenLive(r)
 		}
 
 		upBtn := ui.ButtonBase(c.Key("blive-up")).Row().Gap(6).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(r.UName))
+		openUpTab := openLiveTab
+		if r.UID > 0 {
+			openUpTab = func(bg bool) { a.browserOpenBiliSpaceTab(r.UID, r.UName, bg) }
+		}
+		a.browserCardGesture(upBtn, openUpTab)
 		upBtn.Children(func() {
 			a.biliAvatar(c, b, r.Face, r.UName, 18)
 			ui.Text(c, tl(r.UName)).FontSize(12).TextColor(onOff(upBtn.Hovered(), pal.accent, pal.faint)).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 		})
-		if upBtn.Clicked() {
+		if upBtn.Clicked() && !a.browserHandleCardClick(upBtn, openUpTab) {
 			if r.UID > 0 {
 				a.biliOpenSpace(r.UID, r.UName, r.Face)
 			} else {
@@ -1222,6 +1229,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 			})
 		}
 		a.stageIndicator(c)
+		a.drawStageClock(c, a.fullScreen(), alpha)
 		subBottom := onOff(wantControls, float32(64), 24)
 		subAt := time.Since(lp.startedAt)
 		if lp.pl.live != nil {

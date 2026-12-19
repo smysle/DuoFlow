@@ -76,6 +76,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -608,6 +609,10 @@ internal class ShortSlide(
     private var shownIndex = -1
     private var shownKey: Any? = null
 
+    /** The key of the page the stage last slid in to, null once a change of page landed in place. */
+    var slidIn by mutableStateOf<Any?>(null)
+        private set
+
     /** The stage's height in px, the distance of one card. */
     var height = 0f
 
@@ -629,8 +634,11 @@ internal class ShortSlide(
         }
     }
 
-    /** Slides the new page in after a one-page step; another change of page (a new list) lands at once. */
-    suspend fun follow(): Boolean {
+    /**
+     * Slides the new page in after a one-page step; another change of page (a new list), or any change when not
+     * [animate], lands at once.
+     */
+    suspend fun follow(animate: Boolean = true): Boolean {
         val p = page()
         val index = p?.index ?: -1
         val key = p?.key
@@ -640,10 +648,12 @@ internal class ShortSlide(
         shownIndex = index
         shownKey = key
         if (!wasShown) return false
-        if (abs(d) != 1) {
+        if (!animate || abs(d) != 1) {
+            slidIn = null
             settled.snapTo(0f)
             return true
         }
+        slidIn = key
         settled.snapTo((settled.value + d * height).coerceIn(-height, height))
         settled.animateTo(0f, tween(SHORT_SLIDE_MS, easing = FastOutSlowInEasing))
         return true
@@ -673,17 +683,24 @@ internal fun sidewaysZone(y: Float, height: Float): SidewaysZone = when {
 /** How far a sideways swipe above the bottom quarter must travel before it counts. */
 private val SidewaysSwipe = 56.dp
 
+/** A vertical drag a stage takes for itself instead of a step (#1081): [move] gets its dy in px from the press, [end] its lift. */
+internal interface VerticalPan {
+    fun move(dy: Float)
+    fun end()
+}
+
 /** What a tap or a double tap on a phone player's picture does (#868). */
 internal enum class StageTap { PLAY_PAUSE, TOGGLE_CONTROLS, LIKE, SEEK, NONE }
 
 /**
- * The short feed: a video with likes taps as Douyin's, whichever [TapToPause] is set: the tap plays or pauses
- * and the double tap likes (#988). Elsewhere the [TapToPause] tap plays or pauses and the other one shows or hides
- * the controls. Live never pauses in the feed, so its tap shows or hides the controls and its double tap likes.
+ * The short feed: while [likes] (设置 › 双击点赞) is on, a video with likes taps as Douyin's, whichever [TapToPause]
+ * is set: the tap plays or pauses and the double tap likes (#988). Elsewhere, or with [likes] off (#1095), the
+ * [TapToPause] tap plays or pauses and the other one shows or hides the controls. Live never pauses in the feed, so
+ * its tap shows or hides the controls and its double tap likes, or does nothing with [likes] off.
  */
-internal fun shortFeedTap(double: Boolean, mode: TapToPause, live: Boolean, canLike: Boolean): StageTap = when {
-    live -> if (double) StageTap.LIKE else StageTap.TOGGLE_CONTROLS
-    canLike -> if (double) StageTap.LIKE else StageTap.PLAY_PAUSE
+internal fun shortFeedTap(double: Boolean, mode: TapToPause, live: Boolean, canLike: Boolean, likes: Boolean = true): StageTap = when {
+    live -> if (!double) StageTap.TOGGLE_CONTROLS else if (likes) StageTap.LIKE else StageTap.NONE
+    canLike && likes -> if (double) StageTap.LIKE else StageTap.PLAY_PAUSE
     (mode == TapToPause.SINGLE) != double -> StageTap.PLAY_PAUSE
     else -> StageTap.TOGGLE_CONTROLS
 }
@@ -722,10 +739,16 @@ internal fun TouchStageGestures(
      * from anywhere.
      */
     onSideways: ((zone: SidewaysZone, leftward: Boolean) -> Unit)? = null,
+    /**
+     * The pan a vertical drag from this point of a stage this size takes instead of stepping, or null to step:
+     * the landscape phone feed's brightness and volume at its sides (#1081).
+     */
+    verticalPan: ((at: Offset, stage: IntSize) -> VerticalPan?)? = null,
     content: @Composable () -> Unit = {},
 ) {
     val sessionId = pb.session?.sessionId
     val sideways by rememberUpdatedState(onSideways)
+    val panFrom by rememberUpdatedState(verticalPan)
     val tap by rememberUpdatedState(onTap)
     val accepts by rememberUpdatedState(acceptsDown)
     val stepsAt by rememberUpdatedState(stepsFrom)
@@ -742,6 +765,18 @@ internal fun TouchStageGestures(
             val delta = first.position - down.position
             if (abs(delta.y) >= abs(delta.x)) {
                 if (!shortFeed && !live || !stepsAt(down.position)) return@awaitEachGesture
+                panFrom?.invoke(down.position, size)?.let { pan ->
+                    pan.move(delta.y)
+                    try {
+                        drag(first.id) {
+                            pan.move(it.position.y - down.position.y)
+                            it.consume()
+                        }
+                    } finally {
+                        pan.end()
+                    }
+                    return@awaitEachGesture
+                }
                 var dy = delta.y
                 slide?.dragTo(dy)
                 val released = drag(first.id) {

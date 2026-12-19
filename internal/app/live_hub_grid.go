@@ -17,6 +17,7 @@ import (
 	"douyin/internal/hub"
 	livepkg "douyin/internal/live"
 	"douyin/internal/media"
+	"douyin/internal/yt"
 )
 
 var (
@@ -55,6 +56,7 @@ type liveCell struct {
 	channelID  string
 	platform   livepkg.Platform
 	roomID     string
+	videoID    string // Specific YouTube broadcast picked from a link or a search result.
 	realRoomID string
 	title      string
 	anchor     string
@@ -281,6 +283,7 @@ func (cell *liveCell) clearRoom() {
 	cell.channelID = ""
 	cell.platform = ""
 	cell.roomID = ""
+	cell.videoID = ""
 	cell.realRoomID = ""
 	cell.title = ""
 	cell.anchor = ""
@@ -896,23 +899,35 @@ func (a *app) liveReloadForCell(cell *liveCell) {
 
 func (a *app) livePlayChannelInSlot(slotIdx int, ch livepkg.Channel) {
 	l := a.ensureLive()
+	a.liveOpenVideoInSlot(slotIdx, l.channelDrag(ch))
+}
+
+func (l *liveApp) channelDrag(ch livepkg.Channel) liveChanDrag {
 	st, _ := l.roomStatus(ch)
-	title := st.Title
-	anchor := firstNonEmptyStr(ch.Name, st.Anchor)
-	cover := st.Cover
-	a.liveOpenRoomInSlot(slotIdx, ch.Platform, ch.RoomID, title, anchor, cover, ch.ID)
+	room := liveChanDrag{Platform: ch.Platform, RoomID: ch.RoomID, Title: st.Title,
+		Name: firstNonEmptyStr(ch.Name, st.Anchor), Cover: st.Cover, ChanID: ch.ID}
+	// Account rows describe a particular live broadcast; local follows keep
+	// tracking their channel and are free to discover its next broadcast.
+	if ch.FromAccount && ch.Platform == livepkg.PlatformYouTube && livepkg.IsYouTubeVideoID(st.RealRoomID) {
+		room.VideoID = st.RealRoomID
+	}
+	return room
 }
 
 func (a *app) liveOpenRoomInSlot(slotIdx int, platform livepkg.Platform, roomID, title, anchor, cover, channelID string) {
+	a.liveOpenVideoInSlot(slotIdx, liveChanDrag{Platform: platform, RoomID: roomID, Title: title, Name: anchor, Cover: cover, ChanID: channelID})
+}
+
+func (a *app) liveOpenVideoInSlot(slotIdx int, room liveChanDrag) {
 	l := a.ensureLive()
-	if !livepkg.IsLivePlatform(platform) || strings.TrimSpace(roomID) == "" {
+	if !livepkg.IsLivePlatform(room.Platform) || strings.TrimSpace(room.RoomID) == "" {
 		return
 	}
 	if slotIdx < 0 || slotIdx >= len(l.cells) {
 		slotIdx = 0
 	}
 	l.revealSlot(slotIdx)
-	a.liveOpenRoomForCell(l.cells[slotIdx], platform, roomID, title, anchor, cover, channelID)
+	a.liveOpenBroadcastForCell(l.cells[slotIdx], room)
 }
 
 func (l *liveApp) revealSlot(slotIdx int) {
@@ -930,8 +945,13 @@ func (l *liveApp) revealSlot(slotIdx int) {
 }
 
 func (a *app) liveOpenRoomForCell(cell *liveCell, platform livepkg.Platform, roomID, title, anchor, cover, channelID string) {
+	a.liveOpenBroadcastForCell(cell, liveChanDrag{Platform: platform, RoomID: roomID, Title: title, Name: anchor, Cover: cover, ChanID: channelID})
+}
+
+func (a *app) liveOpenBroadcastForCell(cell *liveCell, room liveChanDrag) {
+	platform, roomID, title, anchor, cover, channelID := room.Platform, room.RoomID, room.Title, room.Name, room.Cover, room.ChanID
 	l := a.ml
-	sameRoom := cell.platform == platform && strings.EqualFold(cell.roomID, strings.TrimSpace(roomID))
+	sameRoom := cell.platform == platform && livepkg.SameRoomID(platform, cell.roomID, roomID) && cell.videoID == room.VideoID
 	cell.releaseStreamOnly()
 	cell.stopDanmaku()
 
@@ -947,6 +967,7 @@ func (a *app) liveOpenRoomForCell(cell *liveCell, platform livepkg.Platform, roo
 	cell.channelID = channelID
 	cell.platform = platform
 	cell.roomID = strings.TrimSpace(roomID)
+	cell.videoID = room.VideoID
 	cell.realRoomID = ""
 	if title != "" || !sameRoom {
 		cell.title = title
@@ -993,7 +1014,7 @@ func (a *app) liveOpenRoomForCell(cell *liveCell, platform livepkg.Platform, roo
 
 	a.recordItem(hub.Item{
 		Source:    hub.Live,
-		ID:        liveEncodeHubID(cell.platform, cell.roomID),
+		ID:        liveEncodeHubID(cell.platform, cell.roomID, cell.videoID),
 		Title:     firstNonEmptyStr(cell.title, cell.anchor, livePlatformLabel(cell.platform)+" "+cell.roomID),
 		Author:    cell.anchor,
 		Cover:     cell.coverURL,
@@ -1048,6 +1069,9 @@ func buildLiveStreamCandidates(plan livepkg.StreamPlan, minStage int, forceFlvFa
 				add(0, proto, ln.URL)
 			}
 		}
+	}
+	if ws, ok := plan.DesktopSource.(*yt.WatchSession); ok && plan.Platform == livepkg.PlatformYouTube && ws != nil && ws.ServerABRURL != "" && minStage <= 3 {
+		out = append(out, liveStreamCand{stage: 3, proto: "SABR"})
 	}
 	return out
 }
@@ -1144,6 +1168,7 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 	req := livepkg.StreamRequest{
 		Platform:     cell.platform,
 		RoomID:       cell.roomID,
+		VideoID:      cell.videoID,
 		QualityID:    cell.qualityID,
 		LineID:       cell.lineID,
 		AutoHighest:  cell.qualityID == "" && l.autoHighest,
@@ -1155,6 +1180,10 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 	openFn := a.openLiveStream
 	if openFn == nil {
 		openFn = a.openLiveStreamDefault
+	}
+	var ytSvc yt.Service
+	if a.yt != nil {
+		ytSvc = a.yt.svc
 	}
 
 	go func() {
@@ -1184,6 +1213,9 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 				LiveDelay: liveDelay,
 			}
 			err = fmt.Errorf("当前房间暂无可用直播流")
+			if req.Platform == livepkg.PlatformYouTube && len(cands) == 0 {
+				err = livepkg.ErrExternalPlayback
+			}
 			for i, cand := range cands {
 				if ctx.Err() != nil {
 					err = ctx.Err()
@@ -1194,7 +1226,24 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 				if i < len(cands)-1 {
 					attemptCtx, attemptCancel = context.WithTimeout(ctx, 10*time.Second)
 				}
-				p, perr := openFn(attemptCtx, cand.url, opts, native)
+				candidateOpts := opts
+				var perr error
+				if cand.proto == "SABR" {
+					ws, _ := plan.DesktopSource.(*yt.WatchSession)
+					qualityID := "auto"
+					for _, q := range plan.Qualities {
+						if q.Active {
+							qualityID = q.ID
+							break
+						}
+					}
+					candidateOpts, perr = a.liveYouTubeSABROptions(attemptCtx, ytSvc, ws, qualityID)
+					candidateOpts.LiveDelay = liveDelay
+				}
+				var p players
+				if perr == nil {
+					p, perr = openFn(attemptCtx, cand.url, candidateOpts, native)
+				}
 				if attemptCancel != nil {
 					attemptCancel()
 				}
@@ -1204,7 +1253,18 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 					err = nil
 					break
 				}
-				if ctx.Err() == nil {
+				if req.Platform == livepkg.PlatformYouTube {
+					// The raw player error can contain a signed media URL.
+					if ctx.Err() != nil {
+						perr = ctx.Err()
+					} else if errors.Is(perr, context.DeadlineExceeded) {
+						perr = context.DeadlineExceeded
+					} else if errors.Is(perr, context.Canceled) {
+						perr = context.Canceled
+					} else {
+						perr = errLiveNativePlayback
+					}
+				} else if ctx.Err() == nil {
 					log.Printf("mylive: open %s:%s stage %d (%s) failed: %v", req.Platform, req.RoomID, cand.stage, cand.proto, perr)
 				}
 				err = perr
@@ -1212,10 +1272,16 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 		}
 
 		a.post(func() {
-			if a.ml != l || cell.loadGen != gen || ctx.Err() != nil {
+			if a.ml != l || cell.loadGen != gen {
 				pl.close()
 				cancel()
 				return
+			}
+			if ctx.Err() != nil {
+				err = ctx.Err()
+				pl.close()
+				pl = players{}
+				plan.State = livepkg.StateUnknown
 			}
 			cell.loading = false
 			cell.cancel = nil
@@ -1232,6 +1298,12 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 			if err != nil {
 				pl.close()
 				cell.errMsg = err.Error()
+				if req.Platform == livepkg.PlatformYouTube {
+					cell.errMsg = liveYouTubeError(err)
+					if cell.state == livepkg.StateOffline {
+						cell.state = livepkg.StateUnknown
+					}
+				}
 				return
 			}
 
@@ -1256,6 +1328,7 @@ func (a *app) liveStartStream(cell *liveCell, cands []liveStreamCand) {
 
 func (a *app) liveUpdatePlan(cell *liveCell, plan livepkg.StreamPlan) {
 	l := a.ml
+	previousVideo := cell.realRoomID
 	cell.plan = plan
 	cell.hasPlan = true
 	if plan.RealRoomID != "" {
@@ -1272,6 +1345,15 @@ func (a *app) liveUpdatePlan(cell *liveCell, plan livepkg.StreamPlan) {
 	}
 	if plan.State != "" {
 		cell.state = plan.State
+	}
+	// Opening a channel may skip an unplayable broadcast. Follow the exact
+	// broadcast selected by playback rather than retaining the first chat.
+	if cell.platform == livepkg.PlatformYouTube && !livepkg.IsYouTubeVideoID(cell.videoID) &&
+		livepkg.IsYouTubeVideoID(cell.realRoomID) && previousVideo != cell.realRoomID {
+		cell.messages = nil
+		cell.clearBullets()
+		cell.dmDelay.reset()
+		a.liveConnectDanmakuForCell(cell)
 	}
 
 	if l.statuses != nil && cell.channelID != "" {
@@ -1296,7 +1378,7 @@ func (a *app) liveUpdatePlan(cell *liveCell, plan livepkg.StreamPlan) {
 
 	a.recordItem(hub.Item{
 		Source:    hub.Live,
-		ID:        liveEncodeHubID(cell.platform, cell.roomID),
+		ID:        liveEncodeHubID(cell.platform, cell.roomID, cell.videoID),
 		Title:     firstNonEmptyStr(cell.title, cell.anchor, livePlatformLabel(cell.platform)+" "+cell.roomID),
 		Author:    cell.anchor,
 		Cover:     cell.coverURL,
@@ -1334,9 +1416,17 @@ func (a *app) liveConnectDanmakuForCell(cell *liveCell) {
 	cell.wsOnline = false
 	cell.wsStatusTxt = "连接中…"
 	plat, rid := cell.platform, cell.roomID
+	if plat == livepkg.PlatformYouTube {
+		for _, id := range []string{cell.videoID, cell.realRoomID} {
+			if livepkg.IsYouTubeVideoID(id) {
+				rid = id
+				break
+			}
+		}
+	}
 
 	statusCtx := livepkg.WithDanmakuStatus(ctx, func(online bool, err error) {
-		if err != nil && ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil && plat != livepkg.PlatformYouTube {
 			log.Printf("live: danmaku %s:%s disconnected: %v", plat, rid, err)
 		}
 		a.post(func() {
@@ -1346,6 +1436,8 @@ func (a *app) liveConnectDanmakuForCell(cell *liveCell) {
 			cell.wsOnline = online
 			if online {
 				cell.wsStatusTxt = "弹幕已连接"
+			} else if plat == livepkg.PlatformYouTube && errors.Is(err, livepkg.ErrChatUnavailable) {
+				cell.wsStatusTxt = "此直播未开放聊天"
 			} else if err != nil {
 				cell.wsStatusTxt = "弹幕重连中…"
 			}
@@ -1365,13 +1457,18 @@ func (a *app) liveConnectDanmakuForCell(cell *liveCell) {
 				a.liveHandleDanmakuForCell(cell, msg)
 			})
 		})
-		if err != nil && ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil && plat != livepkg.PlatformYouTube {
 			log.Printf("live: danmaku %s:%s failed: %v", plat, rid, err)
 		}
 		a.post(func() {
-			if a.ml == l && cell.wsGen == gen {
+			if a.ml == l && cell.wsGen == gen && ctx.Err() == nil {
 				cell.wsOnline = false
-				if err != nil && ctx.Err() == nil {
+				if plat == livepkg.PlatformYouTube {
+					cell.wsStatusTxt = "YouTube 聊天暂不可用"
+					if errors.Is(err, livepkg.ErrChatUnavailable) {
+						cell.wsStatusTxt = "此直播未开放聊天"
+					}
+				} else if err != nil {
 					cell.wsStatusTxt = "弹幕未连接"
 				} else {
 					cell.wsStatusTxt = ""
@@ -1514,7 +1611,7 @@ func (a *app) liveSendDanmakuForCell(cell *liveCell) {
 		return
 	}
 	txt := strings.TrimSpace(cell.chatDraft)
-	if txt == "" || cell.chatSending || !cell.hasRoom() || !svc.CanSendDanmaku(cell.platform) {
+	if txt == "" || cell.chatSending || !cell.hasRoom() || cell.platform == livepkg.PlatformYouTube || !svc.CanSendDanmaku(cell.platform) {
 		return
 	}
 	cell.chatSending = true
@@ -1608,8 +1705,12 @@ func (a *app) liveCheckCell(c *ui.Context, cell *liveCell, now time.Time) {
 	reconnect := false
 	if cell.pl.vp != nil {
 		if verr := cell.pl.vp.Err(); verr != nil && !cell.loading {
-			if cell.errMsg != verr.Error() {
-				log.Printf("mylive: %s:%s stage %d (%s) playback error: %v", cell.platform, cell.roomID, cell.fallbackStage, cell.activeProto, verr)
+			msg := verr.Error()
+			if cell.platform == livepkg.PlatformYouTube {
+				msg = liveYouTubeError(errLiveNativePlayback)
+			}
+			if cell.errMsg != msg {
+				log.Printf("mylive: %s:%s stage %d (%s) playback error: %s", cell.platform, cell.roomID, cell.fallbackStage, cell.activeProto, msg)
 			}
 			// Bili has alternate CDNs even after startup. Other platforms
 			// use these stages for initial codec negotiation only.
@@ -1624,7 +1725,7 @@ func (a *app) liveCheckCell(c *ui.Context, cell *liveCell, now time.Time) {
 			} else {
 				reconnect = true
 			}
-			cell.errMsg = verr.Error()
+			cell.errMsg = msg
 		} else if !cell.paused && cell.pl.vp.Playing() && videoPictureReady(cell.pl.vp) {
 			if cell.healthyAt.IsZero() {
 				cell.healthyAt = now
@@ -1717,7 +1818,10 @@ func (a *app) liveTopRight(c *ui.Context) {
 	btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 		Border(1, onOff(on || loggedCnt > 0, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 		ui.Icon(c, iconUser).Size(14, 14).TextColor(onOff(loggedCnt > 0, pal.accent, pal.text))
-		label := onOff(loggedCnt > 0, fmt.Sprintf("账号 %d/4", loggedCnt), "登录原画")
+		label := fmt.Sprintf("账号 %d/%d", loggedCnt, len(liveAccountPlatforms))
+		if w, _ := a.roomSize(c); w < 1100 {
+			label = fmt.Sprintf("%d/%d", loggedCnt, len(liveAccountPlatforms))
+		}
 		ui.Text(c, tl(label)).FontSize(12.5).FontWeight(500).TextColor(pal.text).SingleLine()
 	})
 	if btn.Clicked() {
@@ -1927,10 +2031,16 @@ func (a *app) liveStageRow(c *ui.Context, l *liveApp) {
 	pad := onOff(immersive, float32(0), 6)
 	gap := onOff(immersive && !l.chatOpen, float32(0), 6)
 	ui.Row(c.Key("live-stage-row")).Grow(1).MinWidth(0).MinHeight(0).Padding(pad).Gap(gap).AlignItems(ui.Stretch).Children(func() {
-		ui.Box(c.Key("live-grid-wrap")).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
+		wrap := ui.Box(c.Key("live-grid-wrap")).Grow(1).MinWidth(0).MinHeight(0)
+		wrap.Children(func() {
 			a.liveGridStage(c, l)
 			if l.drag.on {
 				a.liveStageDropZones(c, l)
+			}
+			if immersive {
+				a.liveSwitchDrawer(c, l, wrap)
+			} else {
+				l.drawer.open = false
 			}
 		})
 
@@ -1943,11 +2053,17 @@ func (a *app) liveStageRow(c *ui.Context, l *liveApp) {
 func (a *app) liveCellChat(c *ui.Context, l *liveApp, cell *liveCell, closeChat func()) {
 	slotIdx := cell.idx
 	svc := l.service()
-	canSend := cell.hasRoom() && svc != nil && svc.CanSendDanmaku(cell.platform)
+	canSend := cell.hasRoom() && svc != nil && cell.platform != livepkg.PlatformYouTube && svc.CanSendDanmaku(cell.platform)
 	readOnly := "当前未打开直播间"
 	var signIn func()
+	actionLabel := "去登录"
 	if cell.hasRoom() {
 		readOnly, signIn = a.liveChatReadOnly(l, cell)
+		if cell.platform == livepkg.PlatformYouTube {
+			readOnly = "YouTube 聊天只读，可实时接收消息"
+			signIn = func() { a.liveOpenBrowser(cell) }
+			actionLabel = "在浏览器中观看"
+		}
 	}
 	title := "直播互动"
 	if cell.owner == nil && cell.hasRoom() {
@@ -1975,15 +2091,20 @@ func (a *app) liveCellChat(c *ui.Context, l *liveApp, cell *liveCell, closeChat 
 			})
 		}
 	}
+	emptyConnecting := ""
+	if cell.platform == livepkg.PlatformYouTube && (cell.wsStatusTxt == "此直播未开放聊天" || cell.wsStatusTxt == "YouTube 聊天暂不可用") {
+		emptyConnecting = cell.wsStatusTxt
+	}
 	a.liveChatDrawer(c, liveChatDrawerSpec{
 		SubHeader:           tabs,
 		ReadOnlyAction:      signIn,
-		ReadOnlyActionLabel: "去登录",
+		ReadOnlyActionLabel: actionLabel,
 		Key:                 fmt.Sprintf("mylive-chat-%d", slotIdx),
 		Width:               304,
 		Title:               title,
 		Connected:           cell.wsOnline,
 		StatusText:          cell.wsStatusTxt,
+		EmptyConnectingText: emptyConnecting,
 		OnClose:             closeChat,
 		List:                &cell.chatList,
 		Items:               cell.messages,
@@ -2033,6 +2154,10 @@ func liveChatSendError(p livepkg.Platform, err error) string {
 }
 
 func (a *app) liveCellLogin(cell *liveCell) {
+	if cell.platform == livepkg.PlatformYouTube {
+		a.liveOpenBrowser(cell)
+		return
+	}
 	if cell.owner != nil {
 		a.switchMode(modeLive)
 		a.showMain()
@@ -2379,6 +2504,9 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 		case cell.state == livepkg.StateOffline:
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(8).Padding(16).Children(func() {
 				ui.Text(c, tl("主播当前未开播")).FontSize(14).FontWeight(600).TextColor(white)
+				if cell.platform == livepkg.PlatformYouTube && ui.Button(c.Key(paneKey+"-offline-browser"), tl("在浏览器中观看")).Clicked() {
+					a.liveOpenBrowser(cell)
+				}
 				if ui.Button(c.Key(paneKey+"-check-again"), tl("重新检测")).Clicked() {
 					l.focusCell(cell)
 					a.liveReloadForCell(cell)
@@ -2393,7 +2521,11 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 						l.focusCell(cell)
 						a.liveReloadForCell(cell)
 					}
-					if liveHasAccount(cell.platform) && !a.livePlatformLoggedIn(l, cell.platform) {
+					if cell.platform == livepkg.PlatformYouTube {
+						if ui.Button(c.Key(paneKey+"-browser"), tl("在浏览器中观看")).Clicked() {
+							a.liveOpenBrowser(cell)
+						}
+					} else if liveHasAccount(cell.platform) && !a.livePlatformLoggedIn(l, cell.platform) {
 						if ui.Button(c.Key(paneKey+"-err-login"), tl("账号登录")).Clicked() {
 							a.liveCellLogin(cell)
 						}
@@ -2431,6 +2563,9 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 			head.Children(func() {
 				a.liveCellHeaderContent(c, l, slotIdx, paneKey, true, head.Bounds().W)
 			})
+		}
+		if inFullScreen || slotIdx == l.focusedSlot { // one clock for the grid, on the room in focus
+			a.drawStageClock(c, inFullScreen, alpha)
 		}
 
 		// The bar, as the other players': at the bottom, gone 2.5 s after
@@ -2490,6 +2625,11 @@ func (a *app) liveCellHeaderContent(c *ui.Context, l *liveApp, slotIdx int, pane
 
 	rawText(c, cell.displayTitle()).FontSize(12).FontWeight(600).TextColor(titleCol).
 		SingleLine().Grow(1).Shrink(1).MinWidth(32)
+	if cell.platform == livepkg.PlatformYouTube && w >= 270 {
+		if iconButton(c.Key(paneKey+"-website"), iconLink, 14, iconCol, "在浏览器中观看").Tooltip(tl("在浏览器中观看")).Clicked() {
+			a.liveOpenBrowser(cell)
+		}
+	}
 
 	// Subscribe quick button if not yet in follows
 	if _, subbed := l.isChannelSubscribed(cell.platform, cell.roomID); !subbed {
@@ -2744,7 +2884,7 @@ func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 		a.liveToggleMaximize(slotIdx)
 	}
 	if m.Item(tl("复制直播间链接")).Chosen() {
-		a.biliCopy(livepkg.CanonicalURL(cell.platform, cell.roomID), "已复制直播间链接")
+		a.biliCopy(cell.liveWatchURL(), "已复制直播间链接")
 	}
 	if m.Item(tl("关闭画面")).Danger().Chosen() {
 		a.liveCloseCell(slotIdx)
@@ -2752,6 +2892,9 @@ func (a *app) liveCellMenu(m *ui.Menu, slotIdx int) {
 }
 
 func (a *app) liveStreamMenu(m *ui.Menu, cell *liveCell) {
+	if cell.platform == livepkg.PlatformYouTube && m.Item(tl("在浏览器中观看")).Chosen() {
+		a.liveOpenBrowser(cell)
+	}
 	if len(cell.plan.Qualities) > 1 {
 		m.Submenu(tl("画质"), func(m *ui.Menu) {
 			for _, q := range cell.plan.Qualities {
@@ -2880,14 +3023,17 @@ func (a *app) liveEmptyCellStage(c *ui.Context, l *liveApp, slotIdx int) {
 				for _, qch := range quick {
 					ch := qch
 					pCol := livePlatformColor(ch.Platform)
+					room := l.channelDrag(ch)
+					openInTab := func(bg bool) { a.browserOpenLiveRoomTab(room, bg) }
 					b := ui.ButtonBase(c.Key(fmt.Sprintf("empty-quick-%d-%s", slotIdx, ch.ID))).
 						Row().Height(24).PaddingX(9).Gap(4).Radius(12).AlignItems(ui.Center).FocusRing(false).
 						Background(pCol.Alpha(0.14)).Border(1, pCol.Alpha(0.45)).Label(rawStr(ch.Name))
+					a.browserCardGesture(b, openInTab)
 					b.Children(func() {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(ui.Hex("#10b981"))
 						rawText(c, ch.Name).FontSize(11.5).FontWeight(600).TextColor(pal.text).SingleLine()
 					})
-					if b.Clicked() {
+					if b.Clicked() && !a.browserHandleCardClick(b, openInTab) {
 						a.livePlayChannelInSlot(slotIdx, ch)
 					}
 				}
@@ -3053,6 +3199,9 @@ func (a *app) liveSidePlayback() (sidePlay, bool) {
 	errMsg := cell.errMsg
 	if errMsg == "" && cell.pl.vp != nil && cell.pl.vp.Err() != nil {
 		errMsg = cell.pl.vp.Err().Error()
+		if cell.platform == livepkg.PlatformYouTube {
+			errMsg = liveYouTubeError(errLiveNativePlayback)
+		}
 	}
 	var qualities func() []sideOption
 	if len(cell.plan.Qualities) > 1 {
@@ -3102,14 +3251,13 @@ func (a *app) liveSplitFeed() ([]hub.Item, bool, string) {
 	channels := l.filteredChannels()
 	items := make([]hub.Item, 0, len(channels))
 	for _, ch := range channels {
-		st, _ := l.roomStatus(ch)
-		title := firstNonEmptyStr(st.Title, ch.Name)
+		room := l.channelDrag(ch)
 		items = append(items, hub.Item{
 			Source: hub.Live,
-			ID:     liveEncodeHubID(ch.Platform, ch.RoomID),
-			Title:  title,
+			ID:     liveEncodeHubID(ch.Platform, ch.RoomID, room.VideoID),
+			Title:  firstNonEmptyStr(room.Title, ch.Name),
 			Author: ch.Name,
-			Cover:  st.Cover,
+			Cover:  room.Cover,
 			Live:   true,
 		})
 	}
@@ -3141,38 +3289,38 @@ func (a *app) liveApplyDrop(kind liveDropKind, d liveChanDrag) {
 
 	switch kind {
 	case liveDropSlot0:
-		a.liveOpenRoomInSlot(0, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(0, d)
 
 	case liveDropSlot1:
 		if l.layout == liveLayout1x1 {
 			l.layout = liveLayout1x2
 		}
-		a.liveOpenRoomInSlot(1, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(1, d)
 
 	case liveDropSlot2:
 		if l.layout.visibleCount() < 3 {
 			l.layout = liveLayout1Plus2
 		}
-		a.liveOpenRoomInSlot(2, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(2, d)
 
 	case liveDropSlot3:
 		l.layout = liveLayout2x2
-		a.liveOpenRoomInSlot(3, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(3, d)
 
 	case liveDropSplitLeft:
 		// Shift active #1 stream to right pane (#2), switch to 1x2, and open dragged stream on left (#1).
 		c0 := l.cells[0]
 		oldHas := c0.hasRoom()
-		oldPlat, oldRoom, oldTitle, oldAnchor, oldCover, oldChanID := c0.platform, c0.roomID, c0.title, c0.anchor, c0.coverURL, c0.channelID
+		old := liveChanDrag{Platform: c0.platform, RoomID: c0.roomID, VideoID: c0.videoID, Title: c0.title, Name: c0.anchor, Cover: c0.coverURL, ChanID: c0.channelID}
 		l.layout = liveLayout1x2
-		if oldHas && !(oldPlat == d.Platform && strings.EqualFold(oldRoom, d.RoomID)) {
-			a.liveOpenRoomInSlot(1, oldPlat, oldRoom, oldTitle, oldAnchor, oldCover, oldChanID)
+		if oldHas && !c0.matchesBroadcast(d) {
+			a.liveOpenVideoInSlot(1, old)
 		}
-		a.liveOpenRoomInSlot(0, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(0, d)
 
 	case liveDropSplitRight:
 		l.layout = liveLayout1x2
-		a.liveOpenRoomInSlot(1, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(1, d)
 
 	case liveDropSub1Plus2:
 		l.layout = liveLayout1Plus2
@@ -3180,7 +3328,7 @@ func (a *app) liveApplyDrop(kind liveDropKind, d liveChanDrag) {
 		if !l.cells[1].hasRoom() {
 			target = 1
 		}
-		a.liveOpenRoomInSlot(target, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(target, d)
 
 	case liveDropQuad4:
 		l.layout = liveLayout2x2
@@ -3191,7 +3339,7 @@ func (a *app) liveApplyDrop(kind liveDropKind, d liveChanDrag) {
 				break
 			}
 		}
-		a.liveOpenRoomInSlot(target, d.Platform, d.RoomID, d.Title, d.Name, d.Cover, d.ChanID)
+		a.liveOpenVideoInSlot(target, d)
 	}
 }
 

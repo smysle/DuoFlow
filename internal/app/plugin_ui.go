@@ -708,8 +708,13 @@ func (a *app) pluginCardGrid(c *ui.Context, p *pluginApp, keyPrefix string, card
 		rowCards := cards[i:end]
 		ui.Row(c.Key(fmt.Sprintf("%s:row:%d", keyPrefix, i))).Gap(pluginPosterGap).AlignItems(ui.Start).Children(func() {
 			for j, card := range rowCards {
-				a.pluginPosterCard(c, p, fmt.Sprintf("%s:%d:%s", keyPrefix, i+j, card.ID), card, cardW, "", func(picked plugin.CatalogCard) {
+				pickedCard := card
+				a.pluginPosterCard(c, p, fmt.Sprintf("%s:%d:%s", keyPrefix, i+j, card.ID), pickedCard, cardW, "", func(picked plugin.CatalogCard) {
 					a.pluginOpenCardFor(p, picked)
+				}, func(bg bool) {
+					if p != nil {
+						a.browserOpenPluginCardTab(p.id, pickedCard, bg)
+					}
 				})
 			}
 		})
@@ -724,6 +729,7 @@ func (a *app) pluginPosterCard(
 	cardW float32,
 	badgeOverride string,
 	onPick func(plugin.CatalogCard),
+	openInTab func(background bool),
 ) {
 	title := pluginFirstNonEmpty(card.Title, card.ID)
 	isRadio := isRadioCard(p, card)
@@ -733,8 +739,18 @@ func (a *app) pluginPosterCard(
 	}
 	btn := ui.ButtonBase(c.Key(key)).Column().Width(cardW).Gap(7).AlignItems(ui.Stretch).
 		FocusRing(false).Label(rawStr(title))
+	var tabOpener func(bool)
+	if p != nil && strings.TrimSpace(card.ID) != "" {
+		if openInTab != nil {
+			tabOpener = openInTab
+		} else {
+			tabOpener = func(bg bool) { a.browserOpenPluginCardTab(p.id, card, bg) }
+		}
+	}
 	if p != nil {
-		a.coverMenu(btn, p.img, card.PosterURL, p.id, title, card.ID)
+		a.browserCardWithCoverMenu(btn, p.img, card.PosterURL, p.id, title, card.ID, tabOpener)
+	} else if tabOpener != nil {
+		a.browserCardGesture(btn, tabOpener)
 	}
 	hovered := btn.Hovered()
 	btn.Children(func() {
@@ -799,7 +815,7 @@ func (a *app) pluginPosterCard(
 			rawText(c, strings.Join(subParts, " · ")).FontSize(11.5).TextColor(pal.muted).SingleLine()
 		}
 	})
-	if btn.Clicked() && onPick != nil {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, tabOpener) && onPick != nil {
 		onPick(card)
 	}
 }
@@ -953,6 +969,10 @@ func (a *app) pluginContinueWatchingRail(c *ui.Context, p *pluginApp, entries []
 					}
 					a.pluginPosterCard(c, p, key, card, cardW, badge, func(_ plugin.CatalogCard) {
 						a.pluginOpenHistoryEntryFor(p, e)
+					}, func(bg bool) {
+						if p != nil {
+							a.browserOpenPluginHistoryTab(p.id, e, bg)
+						}
 					})
 					rm := ui.ButtonBase(c.Key(key+":rm")).Absolute().Top(6).Right(6).Size(22, 22).Radius(11).Center().
 						FocusRing(false).Label(tl("移除记录")).Opacity(onOff(hovered, float32(1), 0)).
@@ -1061,6 +1081,10 @@ func (a *app) pluginShortDramaView(c *ui.Context, p *pluginApp) {
 					badge := pluginFirstNonEmpty(it.Card.Remarks, it.Entry.DisplayName)
 					a.pluginPosterCard(c, p, fmt.Sprintf("%s-short:%d:%s", prefix, i+j, it.Card.ID), it.Card, cardW, badge, func(_ plugin.CatalogCard) {
 						a.pluginOpenShortDramaFor(p, it)
+					}, func(bg bool) {
+						if p != nil {
+							a.browserOpenPluginShortDramaTab(p.id, it, bg)
+						}
 					})
 				}
 			})

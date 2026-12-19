@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,8 @@ type Config struct {
 	// page ("" without one). Watch asks for it only when YouTube wants a
 	// sign-in, as its bot check of a flagged proxy exit or an age check.
 	WebCookies func() string
+	// OnSessionExpired is called after the active OAuth grant is revoked.
+	OnSessionExpired func()
 	// SponsorBlockURL is the SponsorBlock server SkipSegments asks, ""
 	// for DefaultSponsorBlockURL.
 	SponsorBlockURL string
@@ -200,6 +203,7 @@ type WatchSession struct {
 	ServerABRURL    string
 	UstreamerConfig []byte
 	HLSManifestURL  string
+	LiveTV          bool // Live player response from the authorized TV client.
 	Formats         []Format
 	Subtitles       []SubtitleTrack
 	ClientVersion   string
@@ -246,6 +250,10 @@ type ChannelInfo struct {
 	SubCountText string
 	Description  string
 	Subscribed   bool
+	// Tabs are the tabs the channel's page offers, on a first page; Tab is
+	// the one Videos are from.
+	Tabs         []ChannelTab
+	Tab          ChannelTab
 	Videos       []Video
 	Continuation string
 }
@@ -464,6 +472,15 @@ func AvailableHeights(formats []Format, allowAV1 bool) []int {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] > out[j] })
 	return out
+}
+
+// AV1OnlyHeights are the heights only AV1 plays, highest first: YouTube's
+// H.264 stops at 1080p, and its 2K and 4K come as AV1 in MP4 and VP9 in
+// WebM, which no player here takes (SABR bridges carry MP4 alone). A
+// system without AV1 decoding cannot have them (#1072).
+func AV1OnlyHeights(formats []Format) []int {
+	avc := AvailableHeights(formats, false)
+	return slices.DeleteFunc(AvailableHeights(formats, true), func(h int) bool { return slices.Contains(avc, h) })
 }
 
 // AvailableAudioTracks returns deduplicated compatible audio tracks with

@@ -109,7 +109,10 @@ var enTextSettings = map[string]string{
 	"控制栏隐藏后，在底部保留单行作者与标题，不显示简介和遮罩": "After controls hide, keep a single author and title line at the bottom without the description or dark scrim",
 	"音量均衡": "Volume leveling",
 	"自动平衡不同视频和直播间的响度差异": "Evens out loudness between videos and live rooms",
-	"音量均衡开关": "Volume leveling toggle",
+	"音量均衡开关":   "Volume leveling toggle",
+	"启用系统媒体控制": "System media controls",
+	"向 Windows SMTC、macOS Now Playing 与 Linux MPRIS 上报正在播放信息，并响应多媒体键。关闭后立即清理系统媒体会话": "Report playback to Windows SMTC, macOS Now Playing and Linux MPRIS, and respond to media keys. Turning it off immediately clears the system media session",
+	"系统媒体控制开关": "System media controls toggle",
 	"%s的倍速；各模式分别记住，重启后保留，直播除外": "Speed for %s; each mode remembers its own and keeps it after restart, except live",
 	"倍速选择": "Speed choice",
 	"音量步进": "Volume step",
@@ -749,6 +752,18 @@ var enTextSettings = map[string]string{
 	"抖音窗口足够宽且播放竖屏视频时，左栏常驻相关推荐或合集、右栏常驻评论区，点头像或按 F 在右栏原位切到 TA的作品；横屏视频、窗口变窄或互动面板在下方时收起左栏": "When the Douyin window is wide enough and a portrait video plays, the left column keeps related videos or the series and the right column keeps the comments; the avatar or F switches the right column to the author's videos in place. A landscape video, a narrow window or comments below the video fold the left column away",
 	"竖屏宽屏三栏布局开关": "Three columns for portrait videos toggle",
 	"左栏宽度分隔条":    "Left column width divider",
+
+	// 播放画面时间显示 (#1077)
+	"播放画面时间显示": "Clock on the video",
+	"在播放画面上角显示当前时间（时:分），不挡画面点击；全屏时看时间无需退出全屏": "Shows the time (hours:minutes) in a top corner of the video without taking its clicks, so you can see it without leaving full screen",
+	"播放画面时间显示选择": "Clock on the video",
+	"仅全屏显示":      "In full screen only",
+	"始终显示":       "Always",
+	"时间显示位置":     "Clock position",
+	"控制栏显示时自动下移，避开返回键与窗口按钮": "Moves down while the controls show, clear of the back and window buttons",
+	"时间显示位置选择": "Clock position",
+	"右上角":      "Top right",
+	"左上角":      "Top left",
 
 	// Ctrl + 鼠标滚轮缩放界面 (#965)
 	"允许 Ctrl + 鼠标滚轮缩放界面": "Ctrl + mouse wheel zooms the interface",

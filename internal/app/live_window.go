@@ -33,7 +33,16 @@ func init() { newLiveOSWindow = (*liveWindow).ensureOSWindow }
 
 func (l *liveApp) findRoomWindow(platform livepkg.Platform, roomID string) *liveWindow {
 	for _, lw := range l.windows {
-		if lw.cell.platform == platform && strings.EqualFold(lw.cell.roomID, roomID) {
+		if lw.cell.platform == platform && livepkg.SameRoomID(platform, lw.cell.roomID, roomID) {
+			return lw
+		}
+	}
+	return nil
+}
+
+func (l *liveApp) findBroadcastWindow(room liveChanDrag) *liveWindow {
+	for _, lw := range l.windows {
+		if lw.cell.matchesBroadcast(room) {
 			return lw
 		}
 	}
@@ -64,7 +73,7 @@ func (a *app) livePopOutCell(slotIdx int) *liveWindow {
 	if !cell.hasRoom() {
 		return nil
 	}
-	if lw := l.findRoomWindow(cell.platform, cell.roomID); lw != nil {
+	if lw := l.findBroadcastWindow(liveChanDrag{Platform: cell.platform, RoomID: cell.roomID, VideoID: cell.videoID}); lw != nil {
 		a.liveCloseCell(slotIdx)
 		lw.focus()
 		return lw
@@ -88,22 +97,26 @@ func (a *app) livePopOutCell(slotIdx int) *liveWindow {
 }
 
 func (a *app) liveOpenRoomInWindow(platform livepkg.Platform, roomID, title, anchor, cover, channelID string) *liveWindow {
-	roomID = strings.TrimSpace(roomID)
-	if !livepkg.IsLivePlatform(platform) || roomID == "" {
+	return a.liveOpenVideoInWindow(liveChanDrag{Platform: platform, RoomID: roomID, Title: title, Name: anchor, Cover: cover, ChanID: channelID})
+}
+
+func (a *app) liveOpenVideoInWindow(room liveChanDrag) *liveWindow {
+	room.RoomID = strings.TrimSpace(room.RoomID)
+	if !livepkg.IsLivePlatform(room.Platform) || room.RoomID == "" {
 		return nil
 	}
 	l := a.ensureLive()
-	if lw := l.findRoomWindow(platform, roomID); lw != nil {
+	if lw := l.findBroadcastWindow(room); lw != nil {
 		lw.focus()
 		return lw
 	}
 	for i, cell := range l.cells {
-		if cell.platform == platform && strings.EqualFold(cell.roomID, roomID) {
+		if cell.matchesBroadcast(room) {
 			return a.livePopOutCell(i)
 		}
 	}
 	lw := a.liveNewWindow(newLiveCell(-1))
-	a.liveOpenRoomForCell(lw.cell, platform, roomID, title, anchor, cover, channelID)
+	a.liveOpenBroadcastForCell(lw.cell, room)
 	newLiveOSWindow(lw)
 	return lw
 }
@@ -376,7 +389,7 @@ func (lw *liveWindow) menu(m *ui.Menu) {
 	}
 	if m.Item(tl("复制直播间链接")).Chosen() {
 		lw.toast = "已复制直播间链接"
-		if err := copyText(livepkg.CanonicalURL(cell.platform, cell.roomID)); err != nil {
+		if err := copyText(cell.liveWatchURL()); err != nil {
 			lw.toast = "复制失败：" + err.Error()
 		}
 	}
@@ -425,6 +438,9 @@ func (lw *liveWindow) topBar(c *ui.Context) {
 	ui.Row(c.Key("live-win-title")).Height(42).PaddingX(12).Gap(8).AlignItems(ui.Center).DragWindow().Background(pal.raised).Children(func() {
 		livePlatformBadge(c, lw.cell.platform, 18).Tooltip(tl(livePlatformLabel(lw.cell.platform)))
 		rawText(c, lw.cell.displayTitle()).FontSize(13).FontWeight(600).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+		if livepkg.IsDesktopOnly(lw.cell.platform) && iconButton(c.Key("live-win-browser"), iconLink, 14, pal.text, "在浏览器中观看").Tooltip(tl("在浏览器中观看")).Clicked() {
+			lw.app.liveOpenBrowser(lw.cell)
+		}
 		if chip(c.Key("live-win-dock"), "收回主窗口", false).Label(tl("收回主窗口")).Clicked() {
 			lw.dockToMain()
 			return

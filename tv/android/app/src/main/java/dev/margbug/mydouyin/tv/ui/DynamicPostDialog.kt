@@ -74,7 +74,7 @@ import coil3.compose.AsyncImage
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.PostBlock
 import dev.margbug.mydouyin.tv.core.authorAvatarUrl
-import dev.margbug.mydouyin.tv.core.isGalleryCard
+import dev.margbug.mydouyin.tv.core.isPhotoNote
 import dev.margbug.mydouyin.tv.image.downloadImages
 import dev.margbug.mydouyin.tv.ui.phone.PhoneDynamicPostSheet
 import dev.margbug.mydouyin.tv.ui.phone.PhoneImageGallery
@@ -154,12 +154,14 @@ internal fun parseDynamicPost(card: MediaCard): DynamicPostContent {
     val forwardText = ex["forwardText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
     val origText = ex["origText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
     return DynamicPostContent(
-        dynamicId = if (card.isGalleryCard) "" else ex.stringField("dynamicId").ifEmpty { card.id.removePrefix("dyn:") },
+        dynamicId = if (card.isPhotoNote) "" else ex.stringField("dynamicId").ifEmpty { card.id.removePrefix("dyn:") },
         dynamicType = dynamicType,
-        author = card.author.trim().ifEmpty { if (card.isGalleryCard) "图文笔记" else "哔哩哔哩动态" },
+        author = card.author.trim().ifEmpty { if (card.isPhotoNote) "图文笔记" else "哔哩哔哩动态" },
         authorId = card.authorId.trim(),
         authorAvatar = card.authorAvatarUrl.trim(),
-        pubTime = if (card.isGalleryCard) "" else ex.stringField("pubTime").ifEmpty { card.subtitle.substringAfter(" · ", card.subtitle).trim() },
+        pubTime = ex.stringField("pubTime").ifEmpty {
+            if (card.isPhotoNote) "" else card.subtitle.substringAfter(" · ", card.subtitle).trim()
+        },
         postTitle = ex.stringField("postTitle"),
         text = if (dynamicType == "forward") rawText else rawText.ifEmpty { card.title.trim() },
         topic = ex.stringField("topic"),

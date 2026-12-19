@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	qrcode "github.com/skip2/go-qrcode"
 
+	livepkg "douyin/internal/live"
 	"douyin/internal/yt"
 )
 
@@ -184,10 +185,12 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 				y.authMsg = res.Message
 				stop.Store(true)
 			case yt.DeviceAuthSuccess:
+				y.accountGen++
 				y.signedIn = true
 				y.account = res.Account
 				a.ytCloseLogin()
 				a.toast = "YouTube 已登录：" + ytFirstNonEmpty(res.Account.Name, "已就绪")
+				a.liveReloadPlatformCells(livepkg.PlatformYouTube)
 				a.ytLoadHome(true)
 				if y.root == ytRootSubs {
 					a.ytLoadSubs(true)
@@ -211,7 +214,7 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 // one-click system browser activation (with pre-filled user_code) + phone QR scan.
 func (a *app) ytLoginDialog(c *ui.Context) {
 	y := a.yt
-	if a.mode != modeYouTube || y == nil || !y.loginOpen {
+	if (a.mode != modeYouTube && a.mode != modeLive) || y == nil || !y.loginOpen {
 		return
 	}
 	open := y.loginOpen
@@ -363,7 +366,7 @@ func (a *app) ytLoginDialog(c *ui.Context) {
 
 func (a *app) ytAccountDialog(c *ui.Context) {
 	y := a.yt
-	if a.mode != modeYouTube || y == nil || !y.accountOpen {
+	if (a.mode != modeYouTube && a.mode != modeLive) || y == nil || !y.accountOpen {
 		return
 	}
 	acc := y.account

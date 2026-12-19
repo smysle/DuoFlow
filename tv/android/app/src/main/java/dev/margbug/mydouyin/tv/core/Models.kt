@@ -482,6 +482,8 @@ data class PlaySession(
     val seekPreviewEndpoint: String = "",
     /** The stretches the SponsorBlock community marked (YouTube, #758), to skip or color on the bar. */
     val skipSegments: List<SkipSegment> = emptyList(),
+    /** 红果: which season of how many and the score, beside the title (#1122); 追剧 is [actions]. */
+    val drama: DramaInfo? = null,
 ) {
     val streamKind: StreamType
         get() = when (streamType.lowercase()) {
@@ -498,6 +500,10 @@ data class PlaySession(
             }
         }
 }
+
+/** A drama's place among its seasons, [seasonCount] 0 for a single season, and its score (internal/core DramaInfo). */
+@Serializable
+data class DramaInfo(val seasonNumber: Int = 0, val seasonCount: Int = 0, val score: String = "")
 
 /**
  * Body of `POST /api/v1/play/progress` (internal/core ProgressReport). [card] is what the hub
@@ -785,12 +791,12 @@ val MediaCard.episodeIndex: Int get() = (episode - 1).coerceAtLeast(0)
 val MediaCard.isUserCard: Boolean
     get() = extra["kind"]?.jsonPrimitive?.contentOrNull == "user" || id.startsWith("user:")
 
-val MediaCard.isGalleryCard: Boolean
+val MediaCard.isPhotoNote: Boolean
     get() = (extra["contentKind"] as? JsonPrimitive)?.contentOrNull?.trim().equals("gallery", ignoreCase = true)
 
 // 插件图文和 B 站动态共用正文阅读器，不进入播放队列。
 val MediaCard.isDynamicPostCard: Boolean
-    get() = isGalleryCard || (extra["kind"] as? JsonPrimitive)?.contentOrNull == "dynamic" || id.startsWith("dyn:")
+    get() = isPhotoNote || (extra["kind"] as? JsonPrimitive)?.contentOrNull == "dynamic" || id.startsWith("dyn:")
 
 /** Creator identifier (`sec_uid` for Douyin) carried by a video, live, or user card. */
 val MediaCard.creatorAuthorId: String
@@ -867,7 +873,11 @@ data class LiveCommentRequest(val source: Mode, val id: String, val text: String
 data class LiveCommentResult(val item: DanmakuItem)
 
 @Serializable
-data class HistoryResponse(val items: List<MediaCard> = emptyList())
+data class HistoryResponse(
+    val items: List<MediaCard> = emptyList(),
+    /** Every platform with a record, those past the limit included, for 观看记录's filter (#1117). */
+    val modes: List<Mode> = emptyList(),
+)
 
 @Serializable
 data class SourceEntry(
@@ -973,7 +983,13 @@ data class ReadChapter(
     val paragraph: Int = 0,
     val locked: Boolean = false,
     val notice: String = "",
+    /** The chapter's pictures, each in the empty paragraph at its index (微信读书插图、漫画, #1104). */
+    val images: List<ReadImage> = emptyList(),
 )
+
+/** A chapter picture behind the core's image proxy; [ratio] is its height over its width (0 = unknown). */
+@Serializable
+data class ReadImage(val index: Int = 0, val url: String = "", val ratio: Double = 0.0)
 
 @Serializable
 data class ReadProgress(val bookId: String, val itemId: String, val paragraph: Int)
@@ -1180,6 +1196,8 @@ data class TvSettings(
     /** Platforms this installation has already seen, paired with [newModesDisabled]. */
     val knownModes: List<Mode> = emptyList(),
     val tapToPause: TapToPause = TapToPause.DOUBLE,
+    /** A double tap likes a short video that has likes, whatever [tapToPause] is (#988); off, it follows [tapToPause] (#1095). */
+    val doubleTapLike: Boolean = true,
     /** A phone video keeps playing its sound after the app leaves the screen, with a media notification. */
     val backgroundPlayback: Boolean = false,
 )

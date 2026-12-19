@@ -63,6 +63,7 @@ type settings struct {
 	LiveQuality           string        `json:"liveQuality,omitempty"`      // "" or 智能 for live default
 	Volume                float64       `json:"volume"`
 	PlaybackSpeed         float64       `json:"playbackSpeed"`
+	SystemMediaControls   *bool         `json:"systemMediaControls,omitempty"` // nil or true reports playback to SMTC / Now Playing / MPRIS (#1106)
 	DouyinDoubleClick     dyDoubleClick `json:"douyinDoubleClick,omitempty"`
 	DouyinDefaultSpeed    float64       `json:"douyinDefaultSpeed,omitempty"` // 抖音全局默认倍速 (#576); 0 = 记住上次
 	BiliAudioQuality      string        `json:"biliAudioQuality,omitempty"`
@@ -156,9 +157,12 @@ type settings struct {
 	RightClickAction      string        `json:"rightClickAction,omitempty"`      // 播放画面鼠标右键单击: "", "fullscreen" or "theater" (#963)
 	MiddleClickAction     string        `json:"middleClickAction,omitempty"`     // 播放画面鼠标中键单击, as RightClickAction (#963)
 	StageWheel            string        `json:"stageWheel,omitempty"`            // 播放画面鼠标滚轮: "", "volume", "leftVideo" or "leftVolume" (#972)
+	StageClock            string        `json:"stageClock,omitempty"`            // 播放画面时间显示: "", "fullScreen" or "always" (#1077)
+	StageClockLeft        bool          `json:"stageClockLeft,omitempty"`        // the time at the top left, not the top right (#1077)
 	Companion             bool          `json:"companion,omitempty"`             // 客厅伴侣服务: serve paired MyDouyin TVs on the LAN
 	CompanionMode         string        `json:"companionMode,omitempty"`         // "off", "server", or "client" (#416)
 	UIScale               float32       `json:"uiScale,omitempty"`               // 界面大小, one of uiScales or a wheel's 5% step; 0 for 100%
+	WindowBounds          *windowBounds `json:"windowBounds,omitempty"`          // last normal main-window frame (#1114)
 	WheelZoom             bool          `json:"wheelZoom,omitempty"`             // 允许 Ctrl + 鼠标滚轮缩放界面 (#965)
 	WheelZoomStep         int           `json:"wheelZoomStep,omitempty"`         // its step in percent, 0 for 10
 	WheelZoomMin          int           `json:"wheelZoomMin,omitempty"`          // the least it zooms to in percent, 0 for 80
@@ -234,8 +238,17 @@ type settings struct {
 	ModeSpeeds map[string]float64 `json:"modeSpeeds,omitempty"`
 
 	// PluginMarketURLs are custom remote Plugin Market index URLs added by the user.
-	PluginMarketURLs []string `json:"pluginMarketURLs,omitempty"`
-	PluginAutoUpdate bool     `json:"pluginAutoUpdate,omitempty"`
+	PluginMarketURLs      []string            `json:"pluginMarketURLs,omitempty"`
+	PluginAutoUpdate      bool                `json:"pluginAutoUpdate,omitempty"`
+	BrowserMode           bool                `json:"browserMode,omitempty"`
+	BrowserTabLayout      string              `json:"browserTabLayout,omitempty"`
+	BrowserSideCollapsed  bool                `json:"browserSideCollapsed,omitempty"`
+	BrowserRestoreSession *bool               `json:"browserRestoreSession,omitempty"`
+	BrowserAutoPip        bool                `json:"browserAutoPip,omitempty"`
+	BrowserSleepMinutes   int                 `json:"browserSleepMinutes,omitempty"`
+	BrowserSavedTabs      []browserSavedTab   `json:"browserSavedTabs,omitempty"`
+	BrowserSavedGroups    []browserSavedGroup `json:"browserSavedGroups,omitempty"`
+	BrowserSavedActive    int                 `json:"browserSavedActive,omitempty"`
 }
 
 // biliAutoNext is B 站's 连播: 抖音's in a file from before it had its own.
@@ -313,6 +326,7 @@ func (s settings) equal(other settings) bool {
 		s.LiveQuality == other.LiveQuality &&
 		s.Volume == other.Volume &&
 		s.PlaybackSpeed == other.PlaybackSpeed &&
+		eqBoolPtr(s.SystemMediaControls, other.SystemMediaControls, true) &&
 		s.DouyinDoubleClick == other.DouyinDoubleClick &&
 		s.DouyinDefaultSpeed == other.DouyinDefaultSpeed &&
 		s.BiliDefaultSpeed == other.BiliDefaultSpeed &&
@@ -405,9 +419,11 @@ func (s settings) equal(other settings) bool {
 		s.RightClickAction == other.RightClickAction &&
 		s.MiddleClickAction == other.MiddleClickAction &&
 		s.StageWheel == other.StageWheel &&
+		s.StageClock == other.StageClock && s.StageClockLeft == other.StageClockLeft &&
 		s.Companion == other.Companion &&
 		normalizeCompanionMode(s.CompanionMode, s.Companion) == normalizeCompanionMode(other.CompanionMode, other.Companion) &&
 		s.UIScale == other.UIScale &&
+		equalWindowBounds(s.WindowBounds, other.WindowBounds) &&
 		s.WheelZoom == other.WheelZoom &&
 		pickPct(s.WheelZoomStep, wheelZoomSteps, wheelZoomStepDefault) == pickPct(other.WheelZoomStep, wheelZoomSteps, wheelZoomStepDefault) &&
 		pickPct(s.WheelZoomMin, wheelZoomMins, wheelZoomMinDefault) == pickPct(other.WheelZoomMin, wheelZoomMins, wheelZoomMinDefault) &&
@@ -450,6 +466,15 @@ func (s settings) equal(other settings) bool {
 		maps.Equal(s.KeyBindings, other.KeyBindings) &&
 		slices.Equal(s.MutedVideos, other.MutedVideos) &&
 		s.DMNotifications == other.DMNotifications &&
+		s.BrowserMode == other.BrowserMode &&
+		normalizeBrowserTabLayout(s.BrowserTabLayout) == normalizeBrowserTabLayout(other.BrowserTabLayout) &&
+		s.BrowserSideCollapsed == other.BrowserSideCollapsed &&
+		eqBoolPtr(s.BrowserRestoreSession, other.BrowserRestoreSession, true) &&
+		s.BrowserAutoPip == other.BrowserAutoPip &&
+		normalizeBrowserSleepMinutes(s.BrowserSleepMinutes) == normalizeBrowserSleepMinutes(other.BrowserSleepMinutes) &&
+		slices.Equal(s.BrowserSavedTabs, other.BrowserSavedTabs) &&
+		slices.Equal(s.BrowserSavedGroups, other.BrowserSavedGroups) &&
+		s.BrowserSavedActive == other.BrowserSavedActive &&
 		maps.EqualFunc(s.HiddenDMs, other.HiddenDMs, maps.Equal[map[string]int64, map[string]int64])
 }
 
@@ -689,6 +714,7 @@ func (a *app) loadSettings(file string) {
 		hgDirect = *s.HGDirect
 	}
 	a.autoNext, a.dmOff, a.quality, a.liveQuality, a.upd.auto = s.AutoNext, !s.Danmaku, s.Quality, s.LiveQuality, s.AutoUpdate
+	a.systemMediaControlsOff = s.SystemMediaControls != nil && !*s.SystemMediaControls
 	a.upd.autoDownload = s.AutoDownloadUpdate
 	a.biliAutoNext = s.biliAutoNext()
 	a.reverseNext, a.followLatest, a.searchVideos = s.ReverseNext, s.FollowLatest, s.SearchVideos
@@ -714,6 +740,12 @@ func (a *app) loadSettings(file string) {
 	a.setDanmakuBlock(s.DanmakuBlock)
 	a.pluginMarketURLs = slices.Clone(s.PluginMarketURLs)
 	a.pluginAutoUpdate = s.PluginAutoUpdate
+	a.browser.layout = normalizeBrowserTabLayout(s.BrowserTabLayout)
+	a.browser.sideCollapsed = s.BrowserSideCollapsed
+	a.browser.restoreSession = s.BrowserRestoreSession == nil || *s.BrowserRestoreSession
+	a.browser.autoPip = s.BrowserAutoPip
+	a.browser.sleepMinutes = normalizeBrowserSleepMinutes(s.BrowserSleepMinutes)
+	a.browserClearPendingRestore()
 	reg := a.initPluginRegistryForSettingsFile(file, s.ProxyURL)
 	a.orbit.theme = s.Theme
 	a.mode = parseModeWith(s.Mode, reg)
@@ -723,6 +755,19 @@ func (a *app) loadSettings(file string) {
 		a.activePluginID = ""
 	}
 	a.recordGroupMode(a.mode)
+	if s.BrowserMode != a.browser.on {
+		a.setBrowserMode(s.BrowserMode)
+	}
+	if a.browser.on && a.browser.restoreSession && len(s.BrowserSavedTabs) > 0 {
+		if a.win == nil {
+			a.browser.pendingRestoreTabs = slices.Clone(s.BrowserSavedTabs)
+			a.browser.pendingRestoreGroups = slices.Clone(s.BrowserSavedGroups)
+			a.browser.pendingRestoreActive = s.BrowserSavedActive
+			a.browser.pendingRestoreReady = true
+		} else {
+			a.browserRestoreSavedSession(s.BrowserSavedTabs, s.BrowserSavedGroups, s.BrowserSavedActive)
+		}
+	}
 	if slices.ContainsFunc(launchPages, func(l struct{ value, label string }) bool { return l.value == s.StartPage }) {
 		a.launchPage = s.StartPage
 	}
@@ -888,11 +933,13 @@ func (a *app) loadSettings(file string) {
 	a.setRightClick(right)
 	a.middleClick = parsePictureAction(s.MiddleClickAction)
 	a.stageWheel = parseStageWheel(s.StageWheel)
+	a.stageClock, a.stageClockLeft = parseStageClock(s.StageClock), s.StageClockLeft
 	a.comp.mode = normalizeCompanionMode(s.CompanionMode, s.Companion)
 	a.comp.on = a.comp.mode == companionModeServer // started once the hub's log is open (Run)
 	if validUIScale(s.UIScale) {
 		a.uiScale = s.UIScale
 	}
+	a.windowBounds = cloneWindowBounds(s.WindowBounds)
 	a.wheelZoom = s.WheelZoom
 	a.wheelZoomStep, a.wheelZoomMin, a.wheelZoomMax = s.WheelZoomStep, s.WheelZoomMin, s.WheelZoomMax
 	a.setUIFont(s.UIFont)
@@ -1024,36 +1071,51 @@ func (a *app) current() settings {
 	if def := a.defaultSpeedOf(a.mode); def > 0 {
 		playbackSpeed = def
 	}
+	var (
+		browserSavedTabs   []browserSavedTab
+		browserSavedGroups []browserSavedGroup
+		browserSavedActive int
+	)
+	if a.browser.on && a.browser.restoreSession {
+		browserSavedTabs, browserSavedGroups, browserSavedActive = a.browserExportSavedSession()
+	}
 	return settings{
-		AutoNext:              a.autoNext,
-		BiliAutoNext:          new(a.biliAutoNext),
-		ReverseNext:           a.reverseNext,
-		FollowLatest:          a.followLatest,
-		SearchVideos:          a.searchVideos,
-		IsolatedSearch:        maps.Clone(a.isolatedSearch),
-		SkipLive:              a.skipLive,
-		LiveStay:              a.liveStay,
-		SkipAds:               a.skipAds,
-		DouyinFilter:          a.dyf.rules,
-		QuietLikes:            a.quietLikes,
-		HideDouyinHot:         a.hideDouyinHot,
-		LoudnessNorm:          a.loudnessNorm,
-		Danmaku:               !a.dmOff,
-		DanmakuByMode:         negated(a.dmOffBy),
-		DanmakuSpeed:          dm.Speed,
-		DanmakuSize:           dm.Size,
-		DanmakuWeight:         dm.Weight,
-		DanmakuStroke:         dm.Stroke,
-		DanmakuOpacity:        dm.Opacity,
-		DanmakuArea:           dm.Area,
-		DanmakuMerge:          dmMerge,
-		DanmakuMergeText:      a.dmMergeText,
-		DanmakuOverBars:       a.dmOverBars,
-		DanmakuBlock:          a.dmBlock,
-		Quality:               a.quality,
-		LiveQuality:           a.liveQuality,
-		Volume:                a.volume,
-		PlaybackSpeed:         playbackSpeed,
+		AutoNext:         a.autoNext,
+		BiliAutoNext:     new(a.biliAutoNext),
+		ReverseNext:      a.reverseNext,
+		FollowLatest:     a.followLatest,
+		SearchVideos:     a.searchVideos,
+		IsolatedSearch:   maps.Clone(a.isolatedSearch),
+		SkipLive:         a.skipLive,
+		LiveStay:         a.liveStay,
+		SkipAds:          a.skipAds,
+		DouyinFilter:     a.dyf.rules,
+		QuietLikes:       a.quietLikes,
+		HideDouyinHot:    a.hideDouyinHot,
+		LoudnessNorm:     a.loudnessNorm,
+		Danmaku:          !a.dmOff,
+		DanmakuByMode:    negated(a.dmOffBy),
+		DanmakuSpeed:     dm.Speed,
+		DanmakuSize:      dm.Size,
+		DanmakuWeight:    dm.Weight,
+		DanmakuStroke:    dm.Stroke,
+		DanmakuOpacity:   dm.Opacity,
+		DanmakuArea:      dm.Area,
+		DanmakuMerge:     dmMerge,
+		DanmakuMergeText: a.dmMergeText,
+		DanmakuOverBars:  a.dmOverBars,
+		DanmakuBlock:     a.dmBlock,
+		Quality:          a.quality,
+		LiveQuality:      a.liveQuality,
+		Volume:           a.volume,
+		PlaybackSpeed:    playbackSpeed,
+		SystemMediaControls: func() *bool {
+			if !a.systemMediaControlsOff {
+				return nil
+			}
+			off := false
+			return &off
+		}(),
 		DouyinDoubleClick:     a.douyinDoubleClick,
 		DouyinDefaultSpeed:    a.defaultSpeedOf(modeDouyin),
 		BiliDefaultSpeed:      a.defaultSpeedOf(modeBili),
@@ -1151,9 +1213,12 @@ func (a *app) current() settings {
 		RightClickAction:      string(a.pictureButtonAction(1)),
 		MiddleClickAction:     string(a.middleClick),
 		StageWheel:            string(a.stageWheel),
+		StageClock:            string(a.stageClock),
+		StageClockLeft:        a.stageClockLeft,
 		Companion:             compMode == companionModeServer,
 		CompanionMode:         onOff(compMode == companionModeOff, "", compMode),
 		UIScale:               onOff(a.uiScale == 1, 0, a.uiScale),
+		WindowBounds:          a.savedMainWindowBounds(),
 		WheelZoom:             a.wheelZoom,
 		WheelZoomStep:         a.wheelZoomStep,
 		WheelZoomMin:          a.wheelZoomMin,
@@ -1202,8 +1267,17 @@ func (a *app) current() settings {
 		FQSidecarAllowRemote: a.fqSidecarAllowRemote,
 		FQSidecarChapterPath: strings.TrimSpace(a.fqSidecarChapterPath),
 		FQTTS:                a.exportFQTTSSettings(),
-		PluginMarketURLs:     slices.Clone(a.pluginMarketURLs),
-		PluginAutoUpdate:     a.pluginAutoUpdate,
+		PluginMarketURLs:      slices.Clone(a.pluginMarketURLs),
+		PluginAutoUpdate:      a.pluginAutoUpdate,
+		BrowserMode:           a.browser.on,
+		BrowserTabLayout:      onOff(a.browserLayout() == browserTabsTop, "", string(a.browserLayout())),
+		BrowserSideCollapsed:  a.browser.sideCollapsed,
+		BrowserRestoreSession: onOff(a.browser.restoreSession, (*bool)(nil), new(false)),
+		BrowserAutoPip:        a.browser.autoPip,
+		BrowserSleepMinutes:   normalizeBrowserSleepMinutes(a.browser.sleepMinutes),
+		BrowserSavedTabs:      browserSavedTabs,
+		BrowserSavedGroups:    browserSavedGroups,
+		BrowserSavedActive:    browserSavedActive,
 	}
 }
 
@@ -1319,6 +1393,8 @@ func (a *app) saveSettings() {
 	s.KeyBindings = maps.Clone(s.KeyBindings)
 	s.MutedVideos = slices.Clone(s.MutedVideos)
 	s.LiveRoomDelays = maps.Clone(s.LiveRoomDelays)
+	s.BrowserSavedTabs = slices.Clone(s.BrowserSavedTabs)
+	s.BrowserSavedGroups = slices.Clone(s.BrowserSavedGroups)
 	a.saved = s
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1540,7 +1616,7 @@ func (a *app) keyNote(id keyActionID) string {
 
 func keyGroupScope(title string) string {
 	switch title {
-	case "窗口":
+	case "窗口", "浏览器标签页":
 		return "window"
 	case "播放":
 		return "player"
@@ -2613,7 +2689,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 
 	case modeLive:
 		a.settingsModeCard(s, modeLive, "聚合直播（MyLive）", isCurrent, false, func() {
-			s.row("四平台直播状态", a.liveAccountsSummary(), func() {
+			s.row("五平台直播状态", a.liveAccountsSummary(), func() {
 				if ui.Button(c.Key("live-manage-auth"), tl("管理直播登录")).Clicked() {
 					a.settingsOpen = false
 					a.switchMode(modeLive)
@@ -2858,6 +2934,7 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 				}
 			}
 		})
+		a.stageClockRows(s)
 		s.row("互动面板位置", "评论区和直播互动展开的位置，下方支持拖动调高", func() {
 			cur := onOff(a.commentsBelow, "下方", "右侧")
 			s.seg("commentsBelow", "互动面板位置选择", cur, []string{"右侧", "下方"}, func(v string) {
@@ -3132,6 +3209,62 @@ func (a *app) settingsLookBody(s *settingsUI) {
 				ui.Switch(c.Key("fullScreenMaximized"), &a.fullScreenMaximized).Label(tl("全屏时使用最大化窗口形态"))
 			})
 		}
+		s.row("启用系统媒体控制", "向 Windows SMTC、macOS Now Playing 与 Linux MPRIS 上报正在播放信息，并响应多媒体键。关闭后立即清理系统媒体会话", func() {
+			on := !a.systemMediaControlsOff
+			if ui.Switch(c.Key("systemMediaControls"), &on).Label(tl("系统媒体控制开关")).Changed() {
+				a.setSystemMediaControls(on)
+			}
+		})
+	})
+
+	s.group("浏览器标签页模式", func() {
+		s.row("启用浏览器标签页模式", "开启多标签工作区，支持顶部或侧边标签栏与快捷新标签页", func() {
+			on := a.browser.on
+			if ui.Switch(c.Key("browserMode"), &on).Label(tl("启用浏览器标签页模式开关")).Changed() {
+				a.setBrowserMode(on)
+			}
+		})
+		s.row("标签栏布局", "选择经典顶部水平标签栏，或 Arc 风格左侧竖向标签栏", func() {
+			cur := onOff(a.browserLayout() == browserTabsSide, "左侧竖向标签栏", "顶部水平标签栏")
+			s.seg("browserTabLayout", "标签栏布局选择", cur, []string{"顶部水平标签栏", "左侧竖向标签栏"}, func(v string) {
+				a.setBrowserTabLayout(onOff(v == "左侧竖向标签栏", browserTabsSide, browserTabsTop))
+			})
+		})
+		s.row("收起左侧竖向标签栏", "将左侧标签栏收起以获得更宽画面，可点击左上角展开按钮、按快捷键或移至左边缘呼出", func() {
+			collapsed := a.browser.sideCollapsed
+			if ui.Switch(c.Key("browserSideCollapsed"), &collapsed).Label(tl("收起左侧竖向标签栏开关")).Changed() {
+				a.browser.sideCollapsed = collapsed
+				if !collapsed {
+					a.browser.sidePeek = false
+				}
+				a.saveSettings()
+				a.redraw()
+			}
+		})
+		s.row("启动时恢复上次的标签页", "重新打开 MyDouyin 时恢复上次未关闭的标签页与分组，后台标签将休眠以节省内存", func() {
+			on := a.browser.restoreSession
+			if ui.Switch(c.Key("browserRestoreSession"), &on).Label(tl("启动时恢复上次的标签页开关")).Changed() {
+				a.browser.restoreSession = on
+				a.saveSettings()
+				a.redraw()
+			}
+		})
+		s.row("切走播放标签时自动弹出小窗", "切换到其他标签页时，自动将当前正在播放的视频弹出为悬浮小窗", func() {
+			on := a.browser.autoPip
+			if ui.Switch(c.Key("browserAutoPip"), &on).Label(tl("切走播放标签时自动弹出小窗开关")).Changed() {
+				a.browser.autoPip = on
+				a.saveSettings()
+				a.redraw()
+			}
+		})
+		s.row("后台空闲标签自动休眠", "释放长时间未访问的后台标签解码器与内存，点击即可瞬间唤醒", func() {
+			cur := browserSleepMinutesLabel(a.browser.sleepMinutes)
+			s.seg("browserSleepMinutes", "后台空闲标签自动休眠选择", cur, []string{"关闭", "15 分钟", "30 分钟", "60 分钟"}, func(v string) {
+				a.browser.sleepMinutes = parseBrowserSleepMinutesLabel(v)
+				a.saveSettings()
+				a.redraw()
+			})
+		})
 	})
 }
 
@@ -3637,13 +3770,14 @@ func (a *app) liveAccountsSummary() string {
 	douyuIn := a.ml != nil && a.livePlatformLoggedIn(a.ml, livepkg.PlatformDouyu)
 	biliIn := a.bili != nil && (a.bili.signedIn || (a.bili.svc != nil && a.bili.svc.LoggedIn()))
 	dyIn, _ := a.douyinAccountState()
+	ytIn := a.yt != nil && a.yt.svc != nil && a.yt.svc.HasSession()
 	n := 0
-	for _, ok := range []bool{huyaIn, douyuIn, biliIn, dyIn} {
+	for _, ok := range []bool{huyaIn, douyuIn, biliIn, dyIn, ytIn} {
 		if ok {
 			n++
 		}
 	}
-	return fmt.Sprintf("虎牙 / 斗鱼 / B站 / 抖音 · 已登录 %d / 4 平台", n)
+	return fmt.Sprintf("虎牙 / 斗鱼 / B站 / 抖音 / YouTube · 已登录 %d / 5 平台", n)
 }
 
 // allAccountsRows lists all platform accounts in one place under 频道与账号.
