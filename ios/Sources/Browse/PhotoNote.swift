@@ -85,7 +85,7 @@ final class PhotoNote: ObservableObject {
         metadata = ["pubTime", "location"].compactMap { extra[$0]?.stringValue }
             .filter { !$0.isEmpty }.joined(separator: " · ")
         discussion = mode?.hasCapability("comments") == true
-            ? CommentStore(client: client, card: detail.card, onToast: onToast) : nil
+            ? CommentStore(client: client, card: detail.card) : nil
         actions = PlayActions(
             canLike: mode?.hasCapability("interact") == true, liked: extra["liked"]?.boolValue == true,
             canCollect: detail.canCollect, collected: detail.collected,
@@ -93,6 +93,7 @@ final class PhotoNote: ObservableObject {
             likeCount: max(0, Int64(extra["likeCount"]?.intValue ?? extra["likes"]?.intValue ?? 0)),
             favoriteCount: max(0, Int64(extra["collectCount"]?.intValue ?? 0))
         )
+        discussion?.onToast = { [weak self] in self?.onToast?($0) }
     }
 
     deinit { interaction?.cancel() }
@@ -158,7 +159,7 @@ final class PhotoNote: ObservableObject {
                 default:
                     return
                 }
-                onDidMutateCollection?(card.source)
+                if action != .like { onDidMutateCollection?(card.source) }
             } catch {
                 guard let self else { return }
                 actions = previous

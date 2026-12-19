@@ -16,9 +16,8 @@ final class CommentStore: ObservableObject {
     private var supportsReplies = false
     var onToast: ((String) -> Void)?
 
-    init(client: any CoreClientProtocol, card: MediaCard? = nil, onToast: ((String) -> Void)? = nil) {
+    init(client: any CoreClientProtocol, card: MediaCard? = nil) {
         self.client = client
-        self.onToast = onToast
         source = card?.source
         targetID = card?.id ?? ""
         supportsReplies = card != nil
@@ -47,6 +46,8 @@ final class CommentStore: ObservableObject {
     @Published private(set) var commentTotal: Int64 = 0
     @Published private(set) var submittingComment = false
     @Published private(set) var pendingLikes: Set<String> = []
+    @Published var searchText = ""
+    @Published var byHeat = false
     @Published var commentDraft = ""
     @Published var replyRecipient: ReplyRecipient?
     struct ReplyRecipient: Equatable {
@@ -92,6 +93,8 @@ final class CommentStore: ObservableObject {
         commentPageFailed = false
         canSubmitComment = false
         commentTotal = 0
+        searchText = ""
+        byHeat = false
         commentDraft = ""
         replyRecipient = nil
     }
@@ -108,6 +111,7 @@ final class CommentStore: ObservableObject {
     func switchDiscussion(episode: Bool) async {
         guard hongguoEpisode != nil, episode != episodeDiscussion else { return }
         cancelRequests()
+        searchText = ""
         replyRecipient = nil
         let saved = otherDiscussion
         otherDiscussion = comments.isEmpty ? nil : Discussion(

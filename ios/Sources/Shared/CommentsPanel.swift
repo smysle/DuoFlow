@@ -9,24 +9,22 @@ struct CommentsPanel<Header: View>: View {
     @ViewBuilder let header: () -> Header
 
     @State private var lightbox: PostImageLightbox.Request?
-    @State private var searchText = ""
     @FocusState private var composing: Bool
     @State private var showEmotes = false
     @State private var packages: [EmotePackage] = []
     @State private var packageIndex = 0
-    @State private var byHeat = false
 
-    private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var query: String { controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var commentSearch: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-            TextField("搜索已加载的评论和回复", text: $searchText)
+            TextField("搜索已加载的评论和回复", text: $controller.searchText)
                 .foregroundStyle(DuoTheme.textPrimary)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
-            if !searchText.isEmpty {
-                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+            if !controller.searchText.isEmpty {
+                Button { controller.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .accessibilityLabel("清除搜索")
             }
         }
@@ -66,7 +64,6 @@ struct CommentsPanel<Header: View>: View {
             packages = []
             packageIndex = 0
             showEmotes = false
-            searchText = ""
             composing = false
         }
     }
@@ -87,7 +84,7 @@ struct CommentsPanel<Header: View>: View {
                     .font(.subheadline.bold())
                 Spacer()
             }
-            Button(byHeat ? "按热度" : "默认排序") { byHeat.toggle() }
+            Button(controller.byHeat ? "按热度" : "默认排序") { controller.byHeat.toggle() }
                 .font(.caption).foregroundStyle(accent)
                 .accessibilityHint("切换已加载评论的排序")
         }.padding(.horizontal, 14)
@@ -119,7 +116,7 @@ struct CommentsPanel<Header: View>: View {
                         if await controller.sendDraft() {
                             composing = false
                             showEmotes = false
-                            searchText = ""
+                            controller.searchText = ""
                         }
                     }
                 } label: {
@@ -221,7 +218,7 @@ struct CommentsPanel<Header: View>: View {
             .frame(maxWidth: .infinity, minHeight: 140)
         } else {
             let filtered = query.isEmpty ? controller.comments : controller.comments.filter { controller.commentMatches($0, query: query) }
-            let matches = byHeat ? filtered.sorted { $0.likeCount > $1.likeCount } : filtered
+            let matches = controller.byHeat ? filtered.sorted { $0.likeCount > $1.likeCount } : filtered
             if matches.isEmpty && !query.isEmpty {
                 Text("已加载的评论和回复中没有匹配项")
                     .font(.footnote)

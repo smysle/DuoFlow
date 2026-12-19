@@ -3,6 +3,7 @@ import SwiftUI
 struct PhotoNoteView<Related: View>: View {
     @ObservedObject var note: PhotoNote
     let metrics: DuoLayoutMetrics
+    let showsTwoPanes: Bool
     let imageLoader: any CoverImageLoaderProtocol
     let accent: Color
     let onSelectAuthor: ((MediaCard) -> Void)?
@@ -13,11 +14,10 @@ struct PhotoNoteView<Related: View>: View {
     @State private var showingGallery = false
 
     var body: some View {
-        GeometryReader { proxy in
-            let split = DuoSplitGeometry.resolve(metrics: metrics, containerSize: proxy.size, splitRatio: 0.52)
+        Group {
             if let discussion = note.discussion {
                 DuoSplitContainer(metrics: metrics) {
-                    if split.showsSecondary {
+                    if showsTwoPanes {
                         ScrollView { article }
                     } else {
                         CommentsPanel(controller: discussion, imageLoader: imageLoader,

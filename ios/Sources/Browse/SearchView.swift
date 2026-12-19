@@ -111,8 +111,8 @@ public struct SearchView: View {
                 suspendSearch()
             }
         }
-        .task(id: requestedQuery) {
-            guard isActive, let word = requestedQuery else { return }
+        .task(id: isActive ? requestedQuery : nil) {
+            guard isActive, !Task.isCancelled, let word = requestedQuery else { return }
             requestedQuery = nil
             lastSuggestMode = currentMode
             suggest = SuggestResponse()
@@ -120,7 +120,7 @@ public struct SearchView: View {
             selectSuggestionAndSearch(word)
         }
         .onChange(of: currentMode) { _, _ in
-            guard isActive, requestedQuery == nil else { return }
+            guard isActive, requestedQuery == nil, lastSearchMode != currentMode else { return }
             lastSuggestMode = currentMode
             suggestTask?.cancel()
             suggest = SuggestResponse(suggestions: [], hot: [], recent: suggest.recent)

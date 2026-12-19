@@ -254,7 +254,8 @@ public struct DetailView: View {
                     errorState(error)
                 } else if let photoNote, let detail {
                     PhotoNoteView(
-                        note: photoNote, metrics: metrics, imageLoader: imageLoader, accent: accent,
+                        note: photoNote, metrics: metrics, showsTwoPanes: showsTwoPanes,
+                        imageLoader: imageLoader, accent: accent,
                         onSelectAuthor: onSelectRelated, onSearchTopic: onSearchTopic
                     ) {
                         relatedSection(detail: detail)
