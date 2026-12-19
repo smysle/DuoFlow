@@ -637,6 +637,13 @@ public struct SettingsView: View {
             }
 
             if showShortVideoSkipLive {
+                Toggle(
+                    "短视频双击中间点赞",
+                    isOn: Binding(
+                        get: { settings.doubleTapLike },
+                        set: { value in mutateSettings { $0.doubleTapLike = value } }
+                    )
+                )
                 Picker(
                     "短视频偏好清晰度",
                     selection: Binding(

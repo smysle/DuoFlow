@@ -740,7 +740,7 @@ public struct ShortFeedStage: View {
                                             .foregroundStyle(.white.opacity(0.94))
                                             .lineLimit(3)
                                             .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                                        if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                                        if let subtitle = displaySubtitle {
                                             Text(subtitle)
                                                 .font(.caption)
                                                 .foregroundStyle(.white.opacity(0.78))
@@ -776,7 +776,7 @@ public struct ShortFeedStage: View {
                                                 .font(.footnote.weight(.semibold))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
-                                            if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                                            if let subtitle = displaySubtitle {
                                                 Text(subtitle)
                                                     .font(.caption2)
                                                     .foregroundStyle(.white.opacity(0.72))
@@ -1013,6 +1013,7 @@ public struct ShortFeedStage: View {
                     stageSize: stageSize,
                     isBlocked: isHoldBoosting || isSwipingVertically,
                     isLive: isLive,
+                    likeOnDoubleTap: effectiveSettings.doubleTapLike,
                     controller: controller,
                     canAutoHide: { canAutoHideHUD }
                 )
@@ -1668,7 +1669,7 @@ public struct ShortFeedStage: View {
                         .buttonStyle(DuoPillButtonStyle(accent: accent))
                     }
                 }
-                if let subtitle = controller.session?.subtitle, !subtitle.isEmpty {
+                if let subtitle = displaySubtitle {
                     Text(subtitle)
                         .font(.footnote)
                         .foregroundStyle(DuoTheme.textSecondary)
@@ -2586,6 +2587,15 @@ public struct ShortFeedStage: View {
     private var displayTitle: String {
         if let s = controller.session, !s.title.isEmpty { return s.title }
         return currentCard?.title ?? "短视频"
+    }
+
+    private var displaySubtitle: String? {
+        guard let session = controller.session else { return nil }
+        var parts = [String]()
+        if let season = session.drama?.seasonLabel { parts.append(season) }
+        if !session.subtitle.isEmpty { parts.append(session.subtitle) }
+        if let score = session.drama?.score, !score.isEmpty { parts.append("\(score) 分") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var displayAuthor: String {

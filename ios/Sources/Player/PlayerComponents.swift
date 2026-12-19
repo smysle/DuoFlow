@@ -509,6 +509,7 @@ internal final class PlayerHUDController: ObservableObject {
     private var hudHideTask: Task<Void, Never>?
     private var gestureBadgeHideTask: Task<Void, Never>?
     private var lastTapClock: CFTimeInterval = 0
+    private var lastTapSessionID: String?
     private var lastTapLocation: CGPoint = .zero
     private var preTapShowHUD: Bool = true
     private var lastBoostEndedClock: CFTimeInterval = 0
@@ -603,6 +604,7 @@ internal final class PlayerHUDController: ObservableObject {
         stageSize: CGSize,
         isBlocked: Bool,
         isLive: Bool,
+        likeOnDoubleTap: Bool = false,
         controller: PlaybackController,
         canAutoHide: @escaping () -> Bool
     ) {
@@ -613,30 +615,34 @@ internal final class PlayerHUDController: ObservableObject {
         let deltaT = now - lastTapClock
         let dist = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
 
-        if deltaT > 0 && deltaT <= 0.26 && dist < 64 {
-            // Double tap: restore pre-tap HUD visibility and run zone action (center play/pause, sides ±10s).
+        let sessionID = controller.session?.sessionId
+        if deltaT > 0 && deltaT <= 0.26 && dist < 64 && lastTapSessionID == sessionID {
             lastTapClock = 0
             showHUD = preTapShowHUD
             let width = max(stageSize.width, 1)
-            if !isLive && location.x < width * 0.30 {
-                controller.seekBy(-10)
-                showTransientGestureBadge(.seekStep(-10))
-                if showHUD {
-                    scheduleAutoHide(canAutoHide: canAutoHide)
-                } else {
-                    cancelAutoHide()
-                }
-            } else if !isLive && location.x > width * 0.70 {
-                controller.seekBy(10)
-                showTransientGestureBadge(.seekStep(10))
-                if showHUD {
-                    scheduleAutoHide(canAutoHide: canAutoHide)
-                } else {
-                    cancelAutoHide()
+            if !isLive && (location.x < width * 0.30 || location.x > width * 0.70) {
+                let step = location.x < width * 0.30 ? -10 : 10
+                controller.seekBy(Double(step))
+                showTransientGestureBadge(.seekStep(step))
+            } else if !isLive, likeOnDoubleTap, !controller.isLoading, let sessionID, controller.session?.actions.canLike == true {
+                Task { @MainActor in
+                    guard controller.session?.sessionId == sessionID else { return }
+                    if controller.session?.actions.liked == false {
+                        await controller.toggleInteraction(.like)
+                    }
+                    if controller.session?.sessionId == sessionID, controller.session?.actions.liked == true {
+                        showTransientGestureBadge(.liked)
+                    }
                 }
             } else {
                 controller.togglePlayPause()
                 revealHUD(canAutoHide: canAutoHide)
+                return
+            }
+            if showHUD {
+                scheduleAutoHide(canAutoHide: canAutoHide)
+            } else {
+                cancelAutoHide()
             }
             return
         }
@@ -644,6 +650,7 @@ internal final class PlayerHUDController: ObservableObject {
         // Single tap: instant HUD show/hide toggle with ZERO 300ms delay.
         preTapShowHUD = showHUD
         lastTapClock = now
+        lastTapSessionID = sessionID
         lastTapLocation = location
         withAnimation(.easeInOut(duration: 0.16)) {
             showHUD.toggle()
@@ -1562,6 +1569,7 @@ internal enum PlayerGestureOverlayState: Equatable {
     case brightness(Double)
     case volume(Double)
     case seekStep(Int)
+    case liked
 }
 
 internal struct PlayerGestureOverlayBadge: View {
@@ -1599,6 +1607,13 @@ internal struct PlayerGestureOverlayBadge: View {
             case .volume(let level):
                 let icon = level <= 0.01 ? "speaker.slash.fill" : (level < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
                 meterPill(icon: icon, label: "音量", level: level)
+
+            case .liked:
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 56, weight: .semibold))
+                    .foregroundStyle(DuoTheme.danger)
+                    .shadow(color: .black.opacity(0.3), radius: 6)
+                    .accessibilityLabel("已点赞")
 
             case .seekStep(let delta):
                 HStack(spacing: 6) {

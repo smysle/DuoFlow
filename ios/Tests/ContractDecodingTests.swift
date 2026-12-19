@@ -650,6 +650,7 @@ final class ContractDecodingTests: XCTestCase {
             skipLive: true,
             hideDouyinPicks: true,
             autoNext: false,
+            doubleTapLike: false,
             danmaku: true,
             danmakuDensity: 1.5,
             danmakuSize: 1.25,
@@ -676,6 +677,8 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertNil(rawSettings["hideDouyinPicks"])
         XCTAssertEqual(rawSettings["shortVideoScale"] as? String, "fit_top")
         XCTAssertEqual(rawSettings["loudnessNorm"] as? Bool, false)
+        XCTAssertEqual(rawSettings["doubleTapLike"] as? Bool, false)
+        XCTAssertTrue(try decoder.decode(CoreSettings.self, from: Data("{}".utf8)).doubleTapLike)
         XCTAssertEqual(rawSettings["defaultSpeed"] as? Double, 1.5)
         let decodedSettings = try decoder.decode(CoreSettings.self, from: settingsData)
         XCTAssertEqual(decodedSettings, originalSettings)
@@ -1191,6 +1194,14 @@ final class ContractDecodingTests: XCTestCase {
     }
 
     // MARK: - Collection, Playback Speed & Dislike Helpers
+
+    func testSeasonPositionAndScore() throws {
+        let data = Data(#"{"source":"hongguo","id":"s2","drama":{"seasonNumber":2,"seasonCount":3,"score":"9.1"}}"#.utf8)
+        let session = try JSONDecoder().decode(PlaySession.self, from: data)
+        XCTAssertEqual(session.drama?.seasonLabel, "第2/3季")
+        XCTAssertEqual(session.drama?.score, "9.1")
+        XCTAssertNil(DramaInfo(seasonNumber: 3, seasonCount: 2, score: nil).seasonLabel)
+    }
 
     func testCollectionPlaySessionAndCommentTargetHelpers() {
         let douyinMix = MediaCard(source: .douyin, id: "mix:7301", title: "科普合集", isVertical: true)

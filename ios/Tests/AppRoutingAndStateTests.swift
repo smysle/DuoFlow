@@ -2881,6 +2881,42 @@ final class AppRoutingAndStateTests: XCTestCase {
     }
 
     @MainActor
+    func testDoubleTapOnlyLikesCurrentShortVideoOnce() async {
+        let client = StubCoreClient()
+        let requests = RecordedValuesBox<InteractRequest>()
+        let gate = AsyncGate()
+        client.asyncInteractHandler = { request in
+            requests.append(request)
+            if requests.all.count == 1 { await gate.markEnteredAndWait() }
+            return PlayActions(canLike: true, liked: true)
+        }
+        let controller = PlaybackController(client: client)
+        let hud = PlayerHUDController()
+        controller.session = PlaySession(sessionId: "a", source: .douyin, id: "视频", actions: PlayActions(canLike: true))
+        for _ in 0..<2 {
+            hud.handleSpatialTap(
+                at: CGPoint(x: 160, y: 200), stageSize: CGSize(width: 320, height: 560),
+                isBlocked: false, isLive: false, likeOnDoubleTap: true, controller: controller, canAutoHide: { false }
+            )
+        }
+        let started = await waitUntil { !requests.all.isEmpty }
+        guard started else {
+            gate.open()
+            return XCTFail("双击后未发起点赞")
+        }
+        await controller.toggleInteraction(.like)
+        controller.session = PlaySession(sessionId: "b", source: .douyin, id: "下一条")
+        var completed = false
+        controller.onDidInteract = { _, _, _, _ in completed = true }
+        gate.open()
+        let finished = await waitUntil { completed }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(requests.all.map(\.id), ["视频"])
+        XCTAssertEqual(requests.last?.on, true)
+        XCTAssertEqual(controller.session?.actions.liked, false)
+    }
+
+    @MainActor
     func testBiliDynamicPGCEpisodeRoutesToDetail() {
         // #589: Bilibili dynamic PGC episode cards (`ep<epid>`) route to Detail rather than dynamic sheet.
         let pgcCard = MediaCard(

@@ -286,6 +286,7 @@ public final class PlaybackController: ObservableObject {
     private let imageLoader: (any CoverImageLoaderProtocol)?
     private var lastAppliedSettings: CoreSettings?
     private var playGeneration: UInt64 = 0
+    private var pendingLikeSessions: Set<String> = []
     private var seekRequestID: UInt64 = 0
     private(set) var endedFired: Bool = false
     private var pendingSeekSec: Double? {
@@ -1604,6 +1605,10 @@ public final class PlaybackController: ObservableObject {
 
     public func toggleInteraction(_ action: InteractAction) async {
         guard let currentSession = session else { return }
+        if action == .like, !pendingLikeSessions.insert(currentSession.sessionId).inserted { return }
+        defer {
+            if action == .like { pendingLikeSessions.remove(currentSession.sessionId) }
+        }
         let desiredOn: Bool
         switch action {
         case .like: desiredOn = !currentSession.actions.liked

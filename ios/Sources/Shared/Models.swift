@@ -1333,6 +1333,17 @@ public struct PlayActions: Codable, Equatable, Sendable {
     }
 }
 
+public struct DramaInfo: Codable, Equatable, Sendable {
+    public let seasonNumber: Int?
+    public let seasonCount: Int?
+    public let score: String?
+
+    var seasonLabel: String? {
+        guard let seasonNumber, let seasonCount, seasonCount > 1, (1...seasonCount).contains(seasonNumber) else { return nil }
+        return "第\(seasonNumber)/\(seasonCount)季"
+    }
+}
+
 public struct PlaySession: Codable, Equatable, Sendable {
     public var sessionId: String
     public var source: CoreMode
@@ -1363,6 +1374,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
     public var danmaku: DanmakuInfo
     public var actions: PlayActions
     public var nextCard: MediaCard?
+    public var drama: DramaInfo?
 
     public init(
         sessionId: String = "",
@@ -1393,7 +1405,8 @@ public struct PlaySession: Codable, Equatable, Sendable {
         subtitles: [SubtitleTrack] = [],
         danmaku: DanmakuInfo = DanmakuInfo(),
         actions: PlayActions = PlayActions(),
-        nextCard: MediaCard? = nil
+        nextCard: MediaCard? = nil,
+        drama: DramaInfo? = nil
     ) {
         self.sessionId = sessionId; self.source = source; self.id = id
         self.title = title; self.subtitle = subtitle; self.author = author
@@ -1405,13 +1418,14 @@ public struct PlaySession: Codable, Equatable, Sendable {
         self.skipOutroSec = skipOutroSec; self.qualities = qualities; self.routes = routes
         self.episodes = episodes; self.currentEpisodeIndex = currentEpisodeIndex
         self.subtitles = subtitles; self.danmaku = danmaku; self.actions = actions; self.nextCard = nextCard
+        self.drama = drama
     }
 
     enum CodingKeys: String, CodingKey {
         case sessionId, source, id, title, subtitle, author, authorId, authorAvatar, cover, isLive, isVertical, aspectRatio
         case streamUrl, streamType, headers, audioUrl, volumeGain, durationSec, resumePositionSec
         case skipIntroSec, skipOutroSec, qualities, routes, episodes, currentEpisodeIndex
-        case subtitles, danmaku, actions, nextCard
+        case subtitles, danmaku, actions, nextCard, drama
     }
 
     public init(from decoder: Decoder) throws {
@@ -1446,6 +1460,7 @@ public struct PlaySession: Codable, Equatable, Sendable {
         danmaku = try c.decodeIfPresent(DanmakuInfo.self, forKey: .danmaku) ?? DanmakuInfo()
         actions = try c.decodeIfPresent(PlayActions.self, forKey: .actions) ?? PlayActions()
         nextCard = try c.decodeIfPresent(MediaCard.self, forKey: .nextCard)
+        drama = try c.decodeIfPresent(DramaInfo.self, forKey: .drama)
     }
 
     /// True when this session is a standalone Douyin short video (not live, not multi-episode, not a mix).
@@ -2228,6 +2243,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         }
     }
     public var autoNext: Bool
+    public var doubleTapLike: Bool
     public var danmaku: Bool
     public var danmakuDensity: Double
     public var danmakuSize: Double
@@ -2256,6 +2272,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         skipLive: Bool = false,
         hideDouyinPicks: Bool = false,
         autoNext: Bool = true,
+        doubleTapLike: Bool = true,
         danmaku: Bool = true,
         danmakuDensity: Double = 1.0,
         danmakuSize: Double = 1.0,
@@ -2280,6 +2297,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
         self.skipLive = skipLive
         self.hiddenDouyinChannels = hideDouyinPicks ? ["picks"] : []
         self.autoNext = autoNext; self.danmaku = danmaku
+        self.doubleTapLike = doubleTapLike
         self.danmakuDensity = danmakuDensity; self.danmakuSize = danmakuSize
         self.danmakuOpacity = danmakuOpacity; self.danmakuArea = danmakuArea
         self.danmakuBlock = danmakuBlock; self.subtitles = subtitles
@@ -2292,7 +2310,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hiddenDouyinChannels, autoNext, danmaku
+        case theme, oledBlack, shortVideoScale, proxyUrl, tvboxUseProxy, skipLive, hiddenDouyinChannels, autoNext, doubleTapLike, danmaku
         case danmakuDensity, danmakuSize, danmakuOpacity, danmakuArea, danmakuBlock
         case subtitles, subtitleBilingual, subtitleSize, skipIntroOutro, loudnessNorm, defaultSpeed
         case tiktokRegion, defaultMode, preferredQuality, hiddenModes, newModesDisabled, knownModes
@@ -2315,6 +2333,7 @@ public struct CoreSettings: Codable, Equatable, Sendable {
             hiddenDouyinChannels = hidden ? ["picks"] : []
         }
         autoNext = try c.decodeIfPresent(Bool.self, forKey: .autoNext) ?? true
+        doubleTapLike = try c.decodeIfPresent(Bool.self, forKey: .doubleTapLike) ?? true
         danmaku = try c.decodeIfPresent(Bool.self, forKey: .danmaku) ?? true
         danmakuDensity = try c.decodeIfPresent(Double.self, forKey: .danmakuDensity) ?? 1.0
         danmakuSize = try c.decodeIfPresent(Double.self, forKey: .danmakuSize) ?? 1.0
