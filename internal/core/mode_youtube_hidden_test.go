@@ -56,7 +56,7 @@ func TestYouTubeFeedStateFollowsAccount(t *testing.T) {
 	m := &ytMode{svc: fake}
 	before := m.feedState()
 	before.historyPage(yt.FeedPage{Items: []yt.Video{{ID: "同一视频", FeedbackToken: "历史"}}})
-	before.noteVideos([]yt.Video{{ID: "同一视频", FeedbackToken: "推荐"}}, before.recommendations)
+	noteYTFeedback([]yt.Video{{ID: "同一视频", FeedbackToken: "推荐"}}, before.recommendations)
 	if err := m.RemoveHistory("同一视频"); err != nil || !slices.Equal(fake.removedTokens, []string{"历史"}) {
 		t.Fatalf("删除历史使用了其他操作的数据，%v，%v", fake.removedTokens, err)
 	}
@@ -65,9 +65,19 @@ func TestYouTubeFeedStateFollowsAccount(t *testing.T) {
 	}
 	page := yt.FeedPage{Items: []yt.Video{{ID: "同一视频", FeedbackToken: "迟到的历史"}}}
 	before.historyPage(page)
+	before.comments.put("同一视频", "迟到的评论")
+	before.replies.put("同一条评论", "迟到的回复")
+	before.frames.put("同一视频", &SeekPreview{})
 	after := m.feedState()
+	_, comments := after.comments.get("同一视频")
+	_, replies := after.replies.get("同一条评论")
+	if _, ok := after.frames.get("同一视频"); ok || comments || replies {
+		t.Fatal("旧账号的预览图或评论游标写入了新账号")
+	}
 	removed, _ := after.removed.get("同一视频")
-	if len(after.history) != 0 || len(after.recommendations) != 0 || removed {
+	_, history := after.history.get("同一视频")
+	_, recommendations := after.recommendations.get("同一视频")
+	if history || recommendations || removed {
 		t.Fatal("切换账号后仍沿用上一账号的推荐或观看记录")
 	}
 }

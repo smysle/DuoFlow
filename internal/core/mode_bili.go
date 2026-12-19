@@ -2277,9 +2277,10 @@ func (b *biliMode) Trim() {
 
 // --- helpers the three adapters share ---
 
-// adaptCache is a small LRU of what a mode fetched, for a few minutes.
+// 适配器缓存按写入顺序淘汰最早的键。默认保留五分钟，ttl 为零时只按容量回收。
 type adaptCache[V any] struct {
 	mu    sync.Mutex
+	ttl   time.Duration
 	max   int
 	order []string
 	m     map[string]adaptEntry[V]
@@ -2293,14 +2294,18 @@ type adaptEntry[V any] struct {
 const adaptCacheTTL = 5 * time.Minute
 
 func newAdaptCache[V any](n int) *adaptCache[V] {
-	return &adaptCache[V]{max: n, m: map[string]adaptEntry[V]{}}
+	return newAdaptCacheWithTTL[V](n, adaptCacheTTL)
+}
+
+func newAdaptCacheWithTTL[V any](n int, ttl time.Duration) *adaptCache[V] {
+	return &adaptCache[V]{max: n, ttl: ttl, m: map[string]adaptEntry[V]{}}
 }
 
 func (c *adaptCache[V]) get(k string) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.m[k]
-	if !ok || time.Since(e.at) > adaptCacheTTL {
+	if !ok || (c.ttl > 0 && time.Since(e.at) > c.ttl) {
 		var zero V
 		return zero, false
 	}

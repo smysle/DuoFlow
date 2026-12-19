@@ -375,12 +375,12 @@ func TestYTModeTrimReleasesSignerState(t *testing.T) {
 	svc := &fakeYT{}
 	e := &env{cacheDir: t.TempDir()}
 	m := &ytMode{
-		e:        e,
-		svc:      svc,
-		sign:     newYTSigner(e, svc),
-		devCodes: map[string]string{},
-		comments: map[string]string{"vid": "tok"},
+		e:    e,
+		svc:  svc,
+		sign: newYTSigner(e, svc),
 	}
+	state := m.feedState()
+	state.comments.put("vid", "tok")
 	jsURL := fakeWatch().PlayerJSURL
 
 	if n, err := m.sign.solveN(t.Context(), jsURL, "abc"); err != nil || n != "cba7" {
@@ -418,17 +418,11 @@ func TestYTModeTrimReleasesSignerState(t *testing.T) {
 	}
 	local.mu.Unlock()
 
-	m.mu.Lock()
-	m.comments["vid"] = "tok"
-	m.mu.Unlock()
-
+	state.comments.put("vid", "tok")
 	m.Trim()
 
-	m.mu.Lock()
-	commentsLeft := len(m.comments)
-	m.mu.Unlock()
-	if commentsLeft != 0 {
-		t.Fatalf("comments not cleared: %d left", commentsLeft)
+	if _, ok := state.comments.get("vid"); ok {
+		t.Fatal("回收内存后仍保留评论游标")
 	}
 
 	local.mu.Lock()

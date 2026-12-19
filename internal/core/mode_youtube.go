@@ -58,11 +58,7 @@ type ytMode struct {
 
 	mu       sync.Mutex
 	devCodes map[string]string // QR session → device code
-	comments map[string]string // video → its comments' first token
-	replies  map[string]string // comment ID → its replies' first token
 	feeds    *ytFeedState
-
-	frames *adaptCache[*SeekPreview] // a played video's seek preview, by ID
 }
 
 func newYTMode(e *env) (adapter, error) {
@@ -77,8 +73,6 @@ func newYTMode(e *env) (adapter, error) {
 	return &ytMode{
 		e: e, svc: svc, sign: newYTSigner(e, svc), stream: (*PlayScope).Stream,
 		allowAV1: av1, preferH264: !av1,
-		devCodes: map[string]string{}, comments: map[string]string{}, replies: map[string]string{},
-		frames: newAdaptCache[*SeekPreview](8),
 	}, nil
 }
 
@@ -182,7 +176,7 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if err != nil {
 		return FeedPage{}, m.err(err)
 	}
-	state.noteVideos(p.Items, state.recommendations)
+	noteYTFeedback(p.Items, state.recommendations)
 	return FeedPage{Items: m.cards(p.Items), NextCursor: p.Continuation, HasMore: p.Continuation != ""}, nil
 }
 
@@ -190,9 +184,12 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 type ytFeedState struct {
 	mu              sync.Mutex
 	channels        []yt.SubChannel
-	recommendations map[string]string
-	history         map[string]string
+	recommendations *adaptCache[string]
+	history         *adaptCache[string]
 	removed         *adaptCache[bool]
+	comments        *adaptCache[string]
+	replies         *adaptCache[string]
+	frames          *adaptCache[*SeekPreview]
 }
 
 func (m *ytMode) feedState() *ytFeedState {
@@ -200,31 +197,28 @@ func (m *ytMode) feedState() *ytFeedState {
 	defer m.mu.Unlock()
 	if m.feeds == nil {
 		m.feeds = &ytFeedState{
-			recommendations: make(map[string]string),
-			history:         make(map[string]string),
+			recommendations: newAdaptCacheWithTTL[string](2000, 0),
+			history:         newAdaptCacheWithTTL[string](2000, 0),
 			removed:         newAdaptCache[bool](2000),
+			comments:        newAdaptCacheWithTTL[string](200, 0),
+			replies:         newAdaptCacheWithTTL[string](500, 0),
+			frames:          newAdaptCache[*SeekPreview](8),
 		}
 	}
 	return m.feeds
 }
 
-func (s *ytFeedState) noteVideos(vs []yt.Video, tokens map[string]string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, v := range vs {
-		if v.ID == "" || v.FeedbackToken == "" {
-			continue
+func noteYTFeedback(videos []yt.Video, tokens *adaptCache[string]) {
+	for _, v := range videos {
+		if v.ID != "" && v.FeedbackToken != "" {
+			tokens.put(v.ID, v.FeedbackToken)
 		}
-		if len(tokens) >= 2000 {
-			clear(tokens)
-		}
-		tokens[v.ID] = v.FeedbackToken
 	}
 }
 
 // 平台删除记录有延迟，短期过滤旧副本。本地时间线仍按观看时间和删除时间判断。
 func (s *ytFeedState) historyPage(p yt.FeedPage) yt.FeedPage {
-	s.noteVideos(p.Items, s.history)
+	noteYTFeedback(p.Items, s.history)
 	p.Items = slices.DeleteFunc(p.Items, func(v yt.Video) bool {
 		removed, _ := s.removed.get(v.ID)
 		return removed
@@ -243,9 +237,7 @@ type ytHiding interface {
 func (m *ytMode) RemoveHistory(id string) error {
 	state := m.feedState()
 	state.removed.put(id, true)
-	state.mu.Lock()
-	token := state.history[id]
-	state.mu.Unlock()
+	token, _ := state.history.get(id)
 	h, ok := m.svc.(ytHiding)
 	if !ok || token == "" || !m.svc.HasSession() {
 		return nil
@@ -333,7 +325,7 @@ func (m *ytMode) library(ctx context.Context, cursor string, state *ytFeedState)
 			p = state.historyPage(p)
 		}
 		next := ""
-		if p.Continuation != "" {
+		if p.Continuation != "" && p.Continuation != cont {
 			next = bid + "|" + p.Continuation
 		}
 		return FeedPage{Items: m.cards(p.Items), NextCursor: next, HasMore: next != ""}, nil
@@ -341,9 +333,15 @@ func (m *ytMode) library(ctx context.Context, cursor string, state *ytFeedState)
 	library := slices.Clone(ytLibrary)
 	if pl, ok := m.svc.(ytPlaylists); ok {
 		lists, _ := pl.Playlists(ctx, "") // without them 媒体库 still has its three
+		seen := make(map[string]bool, len(library)+len(lists))
+		for _, shelf := range library {
+			seen[shelf.id] = true
+		}
 		for _, l := range lists {
-			if l.ID != yt.WatchLaterID {
-				library = append(library, struct{ id, title string }{"VL" + l.ID, l.Title})
+			id := "VL" + l.ID
+			if l.ID != "" && !seen[id] {
+				library = append(library, struct{ id, title string }{id, l.Title})
+				seen[id] = true
 			}
 		}
 	}
@@ -507,6 +505,7 @@ func joinNonEmpty(sep string, parts ...string) string {
 func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	defer cancel()
+	state := m.feedState()
 	chID, _ := q.Extra["channelId"].(string)
 	d, err := m.svc.WatchDetail(ctx, q.ID, chID, true)
 	if err != nil {
@@ -515,7 +514,9 @@ func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	if d.ID == "" {
 		d.ID = q.ID
 	}
-	m.noteComments(d.ID, d.CommentsToken)
+	if d.CommentsToken != "" {
+		state.comments.put(d.ID, d.CommentsToken)
+	}
 	card := m.card(d.Video)
 	if d.SubCountText != "" {
 		card.Extra["authorFans"] = d.SubCountText
@@ -551,54 +552,23 @@ func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	}, nil
 }
 
-func (m *ytMode) noteComments(id, token string) {
-	if token == "" {
-		return
-	}
-	m.mu.Lock()
-	if m.comments == nil {
-		m.comments = map[string]string{}
-	}
-	if len(m.comments) > 200 {
-		clear(m.comments)
-	}
-	m.comments[id] = token
-	m.mu.Unlock()
-}
-
-func (m *ytMode) noteReplyToken(commentID, token string) {
-	if commentID == "" || token == "" {
-		return
-	}
-	m.mu.Lock()
-	if m.replies == nil {
-		m.replies = map[string]string{}
-	}
-	if len(m.replies) > 500 {
-		clear(m.replies)
-	}
-	m.replies[commentID] = token
-	m.mu.Unlock()
-}
-
 func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	defer cancel()
+	state := m.feedState()
 	token := cursor
 	if token == "" {
-		m.mu.Lock()
-		token = m.comments[id]
-		m.mu.Unlock()
+		token, _ = state.comments.get(id)
 		if token == "" {
 			d, err := m.svc.WatchDetail(ctx, id, "", true)
 			if err != nil {
 				return CommentPage{}, m.err(err)
 			}
 			token = d.CommentsToken
-			m.noteComments(id, token)
-		}
-		if token == "" {
-			return CommentPage{Items: []Comment{}}, nil
+			if token == "" {
+				return CommentPage{Items: []Comment{}}, nil
+			}
+			state.comments.put(id, token)
 		}
 	}
 	p, err := m.svc.Comments(ctx, token)
@@ -612,7 +582,9 @@ func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 		HasMore:    p.Continuation != "",
 	}
 	for _, c := range p.Items {
-		m.noteReplyToken(c.ID, c.ReplyToken)
+		if c.ID != "" && c.ReplyToken != "" {
+			state.replies.put(c.ID, c.ReplyToken)
+		}
 		out.Items = append(out.Items, Comment{
 			ID: c.ID, Author: c.Author, Avatar: m.imageURL(c.Avatar), Text: c.Text,
 			TimeText: c.TimeText, LikeCount: parseCountText(c.Likes), ReplyCount: int64(c.ReplyCount),
@@ -629,9 +601,7 @@ func (m *ytMode) CommentReplies(ctx context.Context, _, replyID, cursor string) 
 	}
 	token := strings.TrimSpace(cursor)
 	if token == "" {
-		m.mu.Lock()
-		token = m.replies[replyID]
-		m.mu.Unlock()
+		token, _ = m.feedState().replies.get(replyID)
 		if token == "" {
 			return CommentPage{Items: []Comment{}}, nil
 		}
@@ -750,6 +720,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	if id == "" {
 		id = req.ID
 	}
+	state := m.feedState()
 	wctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	ws, err := m.svc.Watch(wctx, id)
 	cancel()
@@ -774,7 +745,9 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		return PlaySession{}, ErrUnsupported("YouTube 提示：" + ws.PlayabilityErr)
 	}
 	d := ws.Detail
-	m.noteComments(id, d.CommentsToken)
+	if d.CommentsToken != "" {
+		state.comments.put(id, d.CommentsToken)
+	}
 	var segments func() []SkipSegment
 	if !ws.IsLive {
 		segmentCtx, stop := context.WithTimeout(ctx, ytTimeout)
@@ -805,7 +778,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 			s.Chapters = append(s.Chapters, Chapter{Title: ch.Title, StartSec: ch.StartSec, EndSec: end})
 		}
 		if p := seekPreviewOf(ws.Frames, m.imageURL); p != nil {
-			m.frames.put(id, p)
+			state.frames.put(id, p)
 			s.SeekPreviewEndpoint = "/api/v1/seek-preview?" + url.Values{"source": {string(ModeYouTube)}, "id": {id}}.Encode()
 		}
 	}
@@ -895,7 +868,8 @@ func (m *ytMode) skipSegments(ctx context.Context, id string) func() []SkipSegme
 // proxy: as Play found them, or anew once they have gone stale; nil for a
 // video with none.
 func (m *ytMode) SeekPreview(ctx context.Context, id string, _ int) (*SeekPreview, error) {
-	if p, ok := m.frames.get(id); ok {
+	state := m.feedState()
+	if p, ok := state.frames.get(id); ok {
 		return p, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
@@ -906,7 +880,7 @@ func (m *ytMode) SeekPreview(ctx context.Context, id string, _ int) (*SeekPrevie
 	}
 	p := seekPreviewOf(ws.Frames, m.imageURL)
 	if p != nil {
-		m.frames.put(id, p)
+		state.frames.put(id, p)
 	}
 	return p, nil
 }
@@ -1167,10 +1141,7 @@ func (m *ytMode) hide(ctx context.Context, in Interaction) (PlayActions, error) 
 	if in.Action == "block" {
 		err = h.BlockChannel(in.AuthorID, "", in.On)
 	} else {
-		state := m.feedState()
-		state.mu.Lock()
-		token := state.recommendations[in.ID]
-		state.mu.Unlock()
+		token, _ := m.feedState().recommendations.get(in.ID)
 		err = h.NotInterested(ctx, yt.Video{ID: in.ID, FeedbackToken: token}, in.On)
 	}
 	if err != nil {
@@ -1330,8 +1301,6 @@ func (m *ytMode) resetAccountFeeds() {
 	m.mu.Lock()
 	m.feeds = nil
 	clear(m.devCodes)
-	clear(m.comments)
-	clear(m.replies)
 	m.mu.Unlock()
 }
 
@@ -1360,12 +1329,13 @@ func (m *ytMode) Recent(ctx context.Context) ([]hub.Item, error) {
 func (m *ytMode) SetProxy(raw string) error { return m.svc.SetProxy(strings.TrimSpace(raw)) }
 
 func (m *ytMode) Trim() {
-	m.mu.Lock()
-	clear(m.comments)
-	clear(m.replies)
-	m.mu.Unlock()
 	m.sign.trim()
-	if m.frames != nil {
-		m.frames.clear()
+	m.mu.Lock()
+	state := m.feeds
+	m.mu.Unlock()
+	if state != nil {
+		state.comments.clear()
+		state.replies.clear()
+		state.frames.clear()
 	}
 }
