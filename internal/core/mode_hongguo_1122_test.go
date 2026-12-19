@@ -140,3 +140,17 @@ func TestHongguoBingeFeedPutsWatchedLast1122(t *testing.T) {
 		}
 	}
 }
+
+func TestHongguoFinalEpisodeSharesSeasonLookup(t *testing.T) {
+	svc := hg1122Service(t)
+	svc.seasonsByID["s2"][2].ReleaseStatus = hg.ReleaseReleased
+	svc.seasonsByID["s2"][2].StatusText = ""
+	svc.seasonsByID["s2"][2].EpisodeCount = 2
+	swap(t, &newHGService, func(hg.Config) (hg.Service, error) { return svc, nil })
+	c := startCore(t, Config{})
+	session, _ := playAndFetch(t, c, PlayRequest{Source: ModeHongguo, ID: "s2", EpisodeIndex: 1})
+	if svc.seasons.Load() != 1 || session.Drama == nil || session.Drama.SeasonNumber != 2 ||
+		session.NextCard == nil || session.NextCard.ID != "s3" {
+		t.Fatalf("分季请求 %d 次，本季 %+v，下一季 %+v", svc.seasons.Load(), session.Drama, session.NextCard)
+	}
+}

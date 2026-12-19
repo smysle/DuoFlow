@@ -15,6 +15,7 @@ import (
 type videoTabNotes struct {
 	socialNotes
 	shortCalls int
+	photoPages int
 }
 
 func (f *videoTabNotes) ShortDramaFeed(context.Context, string, string, int) (plugin.ShortDramaFeed, error) {
@@ -28,6 +29,12 @@ func (f *videoTabNotes) BrowseCatalog(_ context.Context, q plugin.BrowseQuery) (
 	f.mu.Lock()
 	f.browseQueries = append(f.browseQueries, q)
 	f.mu.Unlock()
+	if q.Page <= f.photoPages {
+		return plugin.BrowsePage{
+			Cards: []plugin.CatalogCard{{ID: "photo", ContentKind: " Gallery "}},
+			Page:  q.Page, HasMore: true,
+		}, nil
+	}
 	return plugin.BrowsePage{
 		Cards: []plugin.CatalogCard{
 			{ID: "n1", Title: "春日穿搭", ContentKind: plugin.ContentKindGallery, PosterURL: "https://cdn.example/n1.jpg"},
@@ -62,8 +69,15 @@ func TestWaterfallVideoChannelListsTheCatalogsVideos(t *testing.T) {
 		t.Fatalf("video channel paging = %q/%v", page.NextCursor, page.HasMore)
 	}
 	fake.mu.Lock()
+	fake.photoPages = 2
+	fake.mu.Unlock()
+	if st := call(t, c, "GET", "/api/v1/modes/notes_test/feed?channel=video&cursor=2", nil, &page); st != http.StatusOK ||
+		len(page.Items) != 1 || page.Items[0].ID != "v1" || page.NextCursor != "4" {
+		t.Fatalf("未跳过纯图文页，状态 %d，结果 %+v", st, page)
+	}
+	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if fake.shortCalls != 0 || len(fake.browseQueries) != 1 || fake.browseQueries[0].Kind != "video" {
-		t.Fatalf("short calls = %d, browse queries = %+v; want one browseCatalog for kind video", fake.shortCalls, fake.browseQueries)
+	if fake.shortCalls != 0 || len(fake.browseQueries) != 3 || fake.browseQueries[0].Kind != "video" {
+		t.Fatalf("短视频请求 %d 次，视频目录查询 %+v", fake.shortCalls, fake.browseQueries)
 	}
 }

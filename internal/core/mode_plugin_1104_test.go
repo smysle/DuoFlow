@@ -33,7 +33,7 @@ func (f *tocReader) ReadChapter(_ context.Context, bookID, itemID string) (plugi
 	f.mu.Lock()
 	f.asked = append(f.asked, itemID)
 	f.mu.Unlock()
-	if itemID != "101" && itemID != "102" {
+	if itemID != "101" && itemID != "102" && itemID != "vol|101" {
 		return plugin.ChapterContent{}, errors.New("目录里没有这一章")
 	}
 	return plugin.ChapterContent{
@@ -77,6 +77,10 @@ func TestReaderPluginTocJumpAndChapterPictures(t *testing.T) {
 	wantProxied(t, "chapter picture", ch.Images[0].URL, "https://res.weread.qq.com/page1.jpg", Mode("reader_test"))
 	if ch.Paragraphs[0] != "" || ch.Paragraphs[1] != "生字" {
 		t.Fatalf("paragraphs = %q", ch.Paragraphs)
+	}
+
+	if st := call(t, c, "GET", "/api/v1/modes/reader_test/chapter?book=b1&item=vol%7C101", nil, &ch); st != http.StatusOK || ch.ItemID != "vol|101" {
+		t.Fatalf("章节号被截断，状态 %d，章节 %q", st, ch.ItemID)
 	}
 
 	// A chapter id as the plugin gives it (继续阅读, 下一章) still reads.

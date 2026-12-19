@@ -1465,18 +1465,6 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		return PlaySession{}, err
 	}
 	syncWG.Wait()
-	// A drama of several seasons, as the SDK's Seasons tells one, loads them
-	// beside the stream for the player's 第 N/M 季, cached for the next
-	// episode and the detail page (#1122); one of a single season asks nothing.
-	seasonsDone := make(chan []hg.Season, 1)
-	if s.MultiSeason || s.AlbumID != "" && s.AlbumID != "0" {
-		go func() {
-			ss, _ := h.listSeasons(context.WithoutCancel(ctx), s.ID)
-			seasonsDone <- ss
-		}()
-	} else {
-		seasonsDone <- nil
-	}
 	if len(eps) == 0 {
 		if s.IsUpcoming() {
 			return PlaySession{}, ErrUnsupported("这部剧还没上线")
@@ -1488,6 +1476,13 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		if i := slices.IndexFunc(eps, func(ep hg.Episode) bool { return ep.ID == req.EpisodeID }); i >= 0 {
 			idx = i
 		}
+	}
+	lastEpisode := idx == len(eps)-1
+	var seasonsDone chan []hg.Season
+	if lastEpisode || s.MultiSeason || s.AlbumID != "" && s.AlbumID != "0" {
+		// 季数和跨季续看共用本次查询，单季剧也在末集检查下一季。
+		seasonsDone = make(chan []hg.Season, 1)
+		go func() { seasonsDone <- h.listSeasons(ctx, s.ID) }()
 	}
 	ep := eps[idx]
 	pb, err := h.svc.ResolvePlayback(ctx, ep.ID)
@@ -1550,20 +1545,27 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 	if req.EpisodeID != "" && ep.Index < hist.EpisodeIndex {
 		_ = h.hist.Rewind(s, ep, hist.ResumePosition(ep))
 	}
-	if idx+1 < len(eps) {
+	if !lastEpisode {
 		next := h.card(s)
 		next.Episode, next.Subtitle = idx+2, out.Episodes[idx+1].Title
 		out.NextCard = &next
-	} else if next, ok := h.nextSeasonCard(ctx, s.ID); ok {
-		out.NextCard = &next
 	}
-	// Seasons slower than the stream show from the next episode on.
-	select {
-	case ss := <-seasonsDone:
-		if i := slices.IndexFunc(ss, func(sn hg.Season) bool { return strings.TrimSpace(sn.SeriesID) == s.ID }); i >= 0 && len(ss) > 1 {
-			out.Drama.SeasonNumber, out.Drama.SeasonCount = i+1, len(ss)
+	if seasonsDone != nil {
+		wait := hgSeasonGrace
+		if lastEpisode {
+			wait = hgNextSeasonTimeout
 		}
-	case <-time.After(hgSeasonGrace):
+		select {
+		case ss := <-seasonsDone:
+			if i := slices.IndexFunc(ss, func(sn hg.Season) bool { return strings.TrimSpace(sn.SeriesID) == s.ID }); i >= 0 && len(ss) > 1 {
+				out.Drama.SeasonNumber, out.Drama.SeasonCount = i+1, len(ss)
+			}
+			if lastEpisode {
+				out.NextCard = h.nextSeasonCard(ss, s.ID)
+			}
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
 	}
 	return out, nil
 }
@@ -1574,21 +1576,21 @@ const hgSeasonGrace = 500 * time.Millisecond
 // hgNextSeasonTimeout bounds the best-effort season lookup on a season's final episode.
 const hgNextSeasonTimeout = 3 * time.Second
 
-func (h *hongguoMode) listSeasons(ctx context.Context, id string) ([]hg.Season, bool) {
+func (h *hongguoMode) listSeasons(ctx context.Context, id string) []hg.Season {
 	if id == "" {
-		return nil, false
+		return nil
 	}
 	if seasons, ok := h.seasons.get(id); ok {
-		return seasons, true
+		return seasons
 	}
 	sctx, cancel := context.WithTimeout(ctx, hgNextSeasonTimeout)
 	defer cancel()
 	seasons, err := safeHGSeasons(sctx, h.svc, id)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	h.seasons.put(id, seasons)
-	return seasons, true
+	return seasons
 }
 
 func safeHGSeasons(ctx context.Context, svc hg.Service, id string) (seasons []hg.Season, err error) {
@@ -1655,14 +1657,10 @@ func hgNextPlayableSeason(seasons []hg.Season, currentID string) (hg.Season, boo
 	return hg.Season{}, false
 }
 
-func (h *hongguoMode) nextSeasonCard(ctx context.Context, seriesID string) (MediaCard, bool) {
-	seasons, ok := h.listSeasons(ctx, seriesID)
-	if !ok {
-		return MediaCard{}, false
-	}
+func (h *hongguoMode) nextSeasonCard(seasons []hg.Season, seriesID string) *MediaCard {
 	next, ok := hgNextPlayableSeason(seasons, seriesID)
 	if !ok {
-		return MediaCard{}, false
+		return nil
 	}
 	series := hg.Series{
 		ID:            strings.TrimSpace(next.SeriesID),
@@ -1676,7 +1674,7 @@ func (h *hongguoMode) nextSeasonCard(ctx context.Context, seriesID string) (Medi
 	c.Episode = 1
 	c.Badge = adaptFirst(next.Label, "下一季")
 	c.Subtitle = "第1集"
-	return c, true
+	return &c
 }
 
 func adaptFirstDur(ds ...time.Duration) time.Duration {

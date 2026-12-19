@@ -504,12 +504,26 @@ func (p *pluginMode) shortFeed(ctx context.Context, q FeedQuery) (FeedPage, erro
 // shortDramaFeed hook has no fallback and left the phone's tab empty. Photo
 // notes have no stream for the swipe player.
 func (p *pluginMode) waterfallVideoFeed(ctx context.Context, spec plugin.ChannelSpec, q FeedQuery) (FeedPage, error) {
-	pg, err := p.catalogFeed(ctx, spec, q)
-	if err != nil {
-		return FeedPage{}, err
+	var pg FeedPage
+	// 推荐流可能整页都是图文，有限翻页后仍保留继续加载的游标。
+	for range 3 {
+		if err := ctx.Err(); err != nil {
+			return FeedPage{}, err
+		}
+		var err error
+		pg, err = p.catalogFeed(ctx, spec, q)
+		if err != nil {
+			return FeedPage{}, err
+		}
+		pg.Filters = nil
+		pg.Items = slices.DeleteFunc(pg.Items, func(c MediaCard) bool {
+			return c.Extra["contentKind"] == plugin.ContentKindGallery
+		})
+		if len(pg.Items) != 0 || !pg.HasMore || pg.NextCursor == q.Cursor {
+			break
+		}
+		q.Cursor = pg.NextCursor
 	}
-	pg.Filters = nil
-	pg.Items = slices.DeleteFunc(pg.Items, func(c MediaCard) bool { return c.Extra["contentKind"] == plugin.ContentKindGallery })
 	for i := range pg.Items {
 		pg.Items[i].IsVertical = true
 		pg.Items[i].Aspect = Aspect9x16
@@ -713,7 +727,7 @@ func (p *pluginMode) catalogCard(c plugin.CatalogCard) MediaCard {
 		IsLive:      kind == "tv_live" || kind == "radio" || plugin.IsLiveURLKind(kind),
 		IsVertical:  isVert,
 		Extra: map[string]any{
-			"contentKind": c.ContentKind,
+			"contentKind": kind,
 			"workId":      c.WorkID,
 		},
 	}
@@ -2191,10 +2205,11 @@ func (p *pluginMode) Chapter(ctx context.Context, bookID, itemID string) (ReadCh
 	if err != nil {
 		return ReadChapter{}, err
 	}
-	// The reader's 目录 is the detail's episodes, whose ids are token|chapter:
-	// the plugin knows a chapter by the part after the bar (#1104).
-	if _, epID := decodePluginEpisodeID(itemID); epID != "" {
-		itemID = epID
+	// 微信读书旧目录使用组合编号，其他阅读插件的原始章节号可以包含竖线。
+	if p.mode == ModeWeread {
+		if _, epID := decodePluginEpisodeID(itemID); epID != "" {
+			itemID = epID
+		}
 	}
 	cc, err := r.ReadChapter(ctx, bookID, itemID)
 	if err != nil {
