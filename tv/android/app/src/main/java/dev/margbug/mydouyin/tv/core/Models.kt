@@ -587,6 +587,7 @@ data class Comment(
     val isAuthor: Boolean = false,
     /** [text] split into runs drawn differently; empty when the text is plain. */
     val segments: List<CommentSegment> = emptyList(),
+    val replyCursor: String = "",
 )
 
 /** A run of a comment's text: kind is "text", "emote" (drawn from [url]), "mention", "url" or "search". */

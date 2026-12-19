@@ -2247,6 +2247,9 @@ func (p *pluginMode) comment(c plugin.CommentItem) Comment {
 		TimeText: c.TimeText, Location: c.Location, LikeCount: c.LikeCount, Liked: c.Liked,
 		ReplyCount: c.ReplyCount, Pinned: c.Pinned, IsAuthor: c.IsAuthor, Images: p.proxyImages(c.Images),
 	}
+	if c.ReplyHasMore {
+		out.ReplyCursor = c.ReplyCursor
+	}
 	for _, r := range c.Replies {
 		out.Replies = append(out.Replies, CommentReply{
 			ID: r.ID, Author: r.Author, Avatar: p.e.ImageURL(p.mode, r.Avatar), ReplyTo: r.ReplyTo,

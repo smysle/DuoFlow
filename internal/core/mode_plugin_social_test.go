@@ -44,6 +44,7 @@ func (f *fakeSocialInstance) Comments(_ context.Context, workID, cursor, rootID,
 		Comments: []plugin.CommentItem{{
 			ID: "c1", Author: "甲", Avatar: "https://cdn.example/c1.jpg", Text: "好看[微笑R]", TimeText: "3天前",
 			Location: "上海", LikeCount: 12, Liked: true, ReplyCount: 5, Pinned: true, IsAuthor: true,
+			ReplyCursor: "rc1", ReplyHasMore: true,
 			Images: []string{"https://cdn.example/c1-pic.jpg"},
 			Replies: []plugin.CommentReplyItem{{
 				CommentItem: plugin.CommentItem{ID: "r1", Author: "乙", Avatar: "https://cdn.example/r1.jpg", Text: "是的", LikeCount: 2},
@@ -126,7 +127,7 @@ func TestPluginCommentsRepliesPostAndEmotes(t *testing.T) {
 	}
 	cm := page.Items[0]
 	if cm.ID != "c1" || cm.Author != "甲" || cm.Text != "好看[微笑R]" || cm.TimeText != "3天前" || cm.Location != "上海" ||
-		cm.LikeCount != 12 || !cm.Liked || cm.ReplyCount != 5 || !cm.Pinned || !cm.IsAuthor {
+		cm.LikeCount != 12 || !cm.Liked || cm.ReplyCount != 5 || cm.ReplyCursor != "rc1" || !cm.Pinned || !cm.IsAuthor {
 		t.Fatalf("comment = %+v", cm)
 	}
 	wantProxied(t, "comment avatar", cm.Avatar, "https://cdn.example/c1.jpg", notes)

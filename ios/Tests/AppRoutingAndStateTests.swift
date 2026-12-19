@@ -3856,16 +3856,16 @@ final class AppRoutingAndStateTests: XCTestCase {
         for source in [CoreMode.bili, .hongguo] {
             controller.session = PlaySession(sessionId: source.id, source: source, id: "book",
                                              episodes: episodes, currentEpisodeIndex: 41)
-            if source == .hongguo { await controller.switchDiscussion(episode: true) }
+            if source == .hongguo { await controller.discussion.switchDiscussion(episode: true) }
             else { await controller.loadComments(reset: true) }
             let root = try XCTUnwrap(controller.comments.first)
-            await controller.toggleReplies(for: root)
-            if source == .bili { controller.replyRecipient = .init(parent: root.id, child: nil, name: root.author) }
+            await controller.discussion.toggleReplies(for: root)
+            if source == .bili { controller.discussion.replyRecipient = .init(parent: root.id, child: nil, name: root.author) }
             try await capturePanel(PlayerCommentsPanel(controller: controller, imageLoader: loader, source: source)
                 .padding(.vertical).background(DuoTheme.surface), title: source.fallbackLabel + "评论")
             if source == .bili {
                 await controller.loadComments()
-                XCTAssertTrue(controller.commentPageFailed)
+                XCTAssertTrue(controller.discussion.commentPageFailed)
                 try await capturePanel(PlayerCommentsPanel(controller: controller, imageLoader: loader, source: source)
                     .padding(.vertical).background(DuoTheme.surface), title: "评论翻页重试", height: 720)
             }
@@ -3881,6 +3881,43 @@ final class AppRoutingAndStateTests: XCTestCase {
     }
 
     @MainActor
+    func testPhotoNoteCommentsContinueAfterEmptyPageAndPreview() async throws {
+        let client = StubCoreClient(session: PlaySession(source: .bili, id: "other"))
+        let card = MediaCard(source: CoreMode("xhs"), id: "note", extra: ["commentCount": .int(7)])
+        let store = CommentStore(client: client, card: card)
+        client.commentsHandler = { mode, id, cursor in
+            XCTAssertEqual(mode, card.source)
+            XCTAssertEqual(id, card.id)
+            if cursor.isEmpty {
+                var first = CommentPage(nextCursor: "more", hasMore: true)
+                first.canPost = true
+                return first
+            }
+            XCTAssertEqual(cursor, "more")
+            return try JSONDecoder().decode(CommentPage.self, from: Data("""
+            {"items":[{"id":"c","replyCursor":"next","images":["","pic"],"replies":[{"id":"r1"}]}]}
+            """.utf8))
+        }
+        await store.loadComments()
+        XCTAssertTrue(store.commentsHasMore)
+        XCTAssertFalse(store.needsInitialLoad)
+        XCTAssertTrue(store.canSubmitComment)
+        XCTAssertEqual(store.commentTotal, 7)
+        await store.loadComments()
+        let root = try XCTUnwrap(store.comments.first)
+        XCTAssertEqual(root.images, ["pic"])
+        client.replyHandler = { mode, id, reply, cursor in
+            XCTAssertEqual(mode, card.source)
+            XCTAssertEqual([id, reply, cursor], ["note", "c", "next"])
+            return CommentPage(items: [Comment(id: "r1"), Comment(id: "r2")], nextCursor: cursor, hasMore: true)
+        }
+        await store.toggleReplies(for: root)
+        await store.loadMoreReplies(for: root)
+        XCTAssertEqual(store.replyThreads["c"]?.items.map(\.id), ["r1", "r2"])
+        XCTAssertEqual(store.replyThreads["c"]?.hasMore, false)
+    }
+
+    @MainActor
     func testHongguoDiscussionSeparatesEpisodeAndSeries() async throws {
         let client = StubCoreClient(session: PlaySession(source: .hongguo, id: "book"))
         client.commentsHandler = { _, id, _ in CommentPage(items: [Comment(id: id)]) }
@@ -3889,11 +3926,11 @@ final class AppRoutingAndStateTests: XCTestCase {
                                          episodes: [Episode(index: 7, id: "ep8")], currentEpisodeIndex: 7)
         await controller.loadComments(reset: true)
         XCTAssertEqual(controller.comments.first?.id, "book")
-        await controller.switchDiscussion(episode: true)
+        await controller.discussion.switchDiscussion(episode: true)
         XCTAssertEqual(controller.comments.first?.id, "book:ep8")
-        await controller.switchDiscussion(episode: false)
+        await controller.discussion.switchDiscussion(episode: false)
         XCTAssertEqual(controller.comments.first?.id, "book")
-        XCTAssertFalse(controller.canSubmitComment)
+        XCTAssertFalse(controller.discussion.canSubmitComment)
         XCTAssertEqual(PlaySession(source: .hongguo, id: "only").discussionID(episode: true), "only")
     }
 
@@ -3908,12 +3945,12 @@ final class AppRoutingAndStateTests: XCTestCase {
         let controller = PlaybackController(client: client, imageLoader: nil)
         controller.session = client.nextPlaySession
         await controller.loadComments(reset: true)
-        controller.commentDraft = "  草稿  "
-        controller.replyRecipient = .init(parent: "root", child: "child", name: "作者")
+        controller.discussion.commentDraft = "  草稿  "
+        controller.discussion.replyRecipient = .init(parent: "root", child: "child", name: "作者")
         client.submitHandler = { _ in throw URLError(.notConnectedToInternet) }
-        let failed = await controller.sendDraft()
+        let failed = await controller.discussion.sendDraft()
         XCTAssertFalse(failed)
-        XCTAssertEqual(controller.commentDraft, "  草稿  ")
+        XCTAssertEqual(controller.discussion.commentDraft, "  草稿  ")
         client.submitHandler = { payload in
             XCTAssertEqual(payload.id, "BV1")
             XCTAssertEqual(payload.replyId, "root")
@@ -3921,13 +3958,13 @@ final class AppRoutingAndStateTests: XCTestCase {
             XCTAssertEqual(payload.text, "草稿")
             return Comment(id: "sent", text: payload.text)
         }
-        let sent = await controller.sendDraft()
+        let sent = await controller.discussion.sendDraft()
         XCTAssertTrue(sent)
-        XCTAssertTrue(controller.commentDraft.isEmpty)
-        let reply = try XCTUnwrap(controller.replyThreads["root"]?.items.first)
+        XCTAssertTrue(controller.discussion.commentDraft.isEmpty)
+        let reply = try XCTUnwrap(controller.discussion.replyThreads["root"]?.items.first)
         XCTAssertEqual(reply.replyTo, "作者")
-        await controller.toggleCommentLike(reply, parent: "root")
-        XCTAssertEqual(controller.replyThreads["root"]?.items.first?.likeCount, 1)
+        await controller.discussion.toggleCommentLike(reply, parent: "root")
+        XCTAssertEqual(controller.discussion.replyThreads["root"]?.items.first?.likeCount, 1)
         XCTAssertEqual(controller.comments.first?.replyCount, 1)
     }
 
@@ -3962,13 +3999,13 @@ final class AppRoutingAndStateTests: XCTestCase {
         await controller.loadComments(reset: true)
         let parent = try XCTUnwrap(controller.comments.first)
         XCTAssertEqual(controller.comments.count, 1)
-        XCTAssertTrue(controller.commentMatches(parent, query: "bob"))
-        XCTAssertFalse(controller.commentMatches(parent, query: "更多"))
-        await controller.toggleReplies(for: parent)
-        XCTAssertEqual(controller.replyThreads["c1"]?.items, [preview])
+        XCTAssertTrue(controller.discussion.commentMatches(parent, query: "bob"))
+        XCTAssertFalse(controller.discussion.commentMatches(parent, query: "更多"))
+        await controller.discussion.toggleReplies(for: parent)
+        XCTAssertEqual(controller.discussion.replyThreads["c1"]?.items, [preview])
         client.replyHandler = { _, _, _, _ in throw URLError(.timedOut) }
-        await controller.loadMoreReplies(for: parent)
-        XCTAssertEqual(controller.replyThreads["c1"]?.failed, true)
+        await controller.discussion.loadMoreReplies(for: parent)
+        XCTAssertEqual(controller.discussion.replyThreads["c1"]?.failed, true)
 
         let requests = RecordedValuesBox<String>()
         client.replyHandler = { mode, target, reply, cursor in
@@ -3976,18 +4013,18 @@ final class AppRoutingAndStateTests: XCTestCase {
             let next = Comment(id: cursor.isEmpty ? "r2" : "r3", text: "更多回复")
             return CommentPage(items: [preview, next, next], nextCursor: "page2", hasMore: true)
         }
-        await controller.loadMoreReplies(for: parent)
-        await controller.loadMoreReplies(for: parent)
-        await controller.loadMoreReplies(for: parent)
+        await controller.discussion.loadMoreReplies(for: parent)
+        await controller.discussion.loadMoreReplies(for: parent)
+        await controller.discussion.loadMoreReplies(for: parent)
         XCTAssertEqual(requests.all, ["douyin/aweme-101/c1/", "douyin/aweme-101/c1/page2"])
-        XCTAssertEqual(controller.replyThreads["c1"]?.items.map(\.id), ["r1", "r2", "r3"])
-        XCTAssertEqual(controller.replyThreads["c1"]?.hasMore, false)
-        await controller.toggleReplies(for: parent)
-        XCTAssertEqual(controller.replyThreads["c1"]?.expanded, false)
-        XCTAssertTrue(controller.commentMatches(parent, query: "更多"))
+        XCTAssertEqual(controller.discussion.replyThreads["c1"]?.items.map(\.id), ["r1", "r2", "r3"])
+        XCTAssertEqual(controller.discussion.replyThreads["c1"]?.hasMore, false)
+        await controller.discussion.toggleReplies(for: parent)
+        XCTAssertEqual(controller.discussion.replyThreads["c1"]?.expanded, false)
+        XCTAssertTrue(controller.discussion.commentMatches(parent, query: "更多"))
         await controller.loadComments(reset: true)
-        XCTAssertTrue(controller.replyThreads.isEmpty)
-        XCTAssertFalse(controller.commentMatches(parent, query: "更多"))
+        XCTAssertTrue(controller.discussion.replyThreads.isEmpty)
+        XCTAssertFalse(controller.discussion.commentMatches(parent, query: "更多"))
     }
 
     @MainActor
@@ -5807,7 +5844,7 @@ extension AppRoutingAndStateTests {
         await controller.loadComments(reset: true)
         client.commentsHandler = { _, _, _ in throw URLError(.timedOut) }
         await controller.loadComments()
-        XCTAssertTrue(controller.commentPageFailed)
+        XCTAssertTrue(controller.discussion.commentPageFailed)
         XCTAssertTrue(controller.commentsHasMore)
         XCTAssertEqual(controller.comments.map(\.id), ["a"])
         client.commentsHandler = { _, _, cursor in
@@ -5815,7 +5852,7 @@ extension AppRoutingAndStateTests {
             return CommentPage(items: [Comment(id: "a"), Comment(id: "b")])
         }
         await controller.loadComments()
-        XCTAssertFalse(controller.commentPageFailed)
+        XCTAssertFalse(controller.discussion.commentPageFailed)
         XCTAssertFalse(controller.commentsHasMore)
         XCTAssertEqual(controller.comments.map(\.id), ["a", "b"])
     }

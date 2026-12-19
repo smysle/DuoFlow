@@ -1107,6 +1107,8 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
     public var timeText: String
     public var likeCount: Int64
     public var replyCount: Int64
+    public var replyCursor = ""
+    public var images: [String] = []
     public var liked = false
     public var replyTo: String = ""
     public var location: String = ""
@@ -1121,7 +1123,9 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
         self.timeText = timeText; self.likeCount = likeCount; self.replyCount = replyCount
     }
 
-    enum CodingKeys: String, CodingKey { case id, author, avatar, text, timeText, likeCount, liked, replyCount, replyTo, location, replies }
+    enum CodingKeys: String, CodingKey {
+        case id, author, avatar, text, timeText, likeCount, liked, replyCount, replyCursor, replyTo, location, replies, images
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
@@ -1131,6 +1135,8 @@ public struct Comment: Codable, Equatable, Identifiable, Sendable {
         timeText = try c.decodeIfPresent(String.self, forKey: .timeText) ?? ""
         likeCount = try c.decodeIfPresent(Int64.self, forKey: .likeCount) ?? 0
         replyCount = try c.decodeIfPresent(Int64.self, forKey: .replyCount) ?? 0
+        replyCursor = try c.decodeIfPresent(String.self, forKey: .replyCursor) ?? ""
+        images = try c.decodeIfPresent([String].self, forKey: .images)?.filter { !$0.isEmpty } ?? []
         liked = try c.decodeIfPresent(Bool.self, forKey: .liked) ?? false
         replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo) ?? ""
         location = try c.decodeIfPresent(String.self, forKey: .location) ?? ""

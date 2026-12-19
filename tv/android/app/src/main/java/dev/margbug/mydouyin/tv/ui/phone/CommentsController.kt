@@ -113,7 +113,7 @@ internal fun commentRows(comments: List<Comment>, thread: CommentThread): List<C
         visible.forEachIndexed { i, r -> add(CommentRow.Reply(c.id, r, i)) }
         val loading = c.id in thread.loadingReplies
         val total = maxOf(c.replyCount, c.replies.size.toLong())
-        val serverMore = thread.replyHasMore[c.id] ?: (c.replyCount > c.replies.size)
+        val serverMore = thread.replyHasMore[c.id] ?: (c.replyCursor.isNotEmpty() || c.replyCount > c.replies.size)
         val canExpand = (collapsed && total > 0) || serverMore
         val canCollapse = !collapsed && c.replies.isNotEmpty() && !loading
         val label = when {
@@ -269,20 +269,21 @@ internal class CommentsController(
             }
             result.onSuccess { page ->
                 update(scope) { t ->
-                    val known = t.items.mapTo(HashSet()) { it.id }
-                    val added = if (reset) page.items else page.items.filter { it.id.isEmpty() || known.add(it.id) }
-                    val items = if (reset) added else t.items + added
+                    val base = if (reset) CommentThread() else t
+                    val known = base.items.mapTo(HashSet()) { it.id }
+                    val added = page.items.filter { it.id.isEmpty() || known.add(it.id) }
+                    val items = base.items + added
                     val defaultCollapsed = added.mapNotNull { c ->
                         if (c.id.isNotEmpty() && (c.replies.isNotEmpty() || c.replyCount > 0)) c.id else null
                     }
-                    t.copy(
+                    base.copy(
                         items = items,
                         nextCursor = page.nextCursor,
-                        hasMore = page.hasMore && page.nextCursor.isNotEmpty(),
+                        hasMore = page.hasMore && page.nextCursor.isNotEmpty() && page.nextCursor != cursor,
                         loading = false,
                         loadedOnce = true,
                         total = if (page.total > 0) page.total else if (reset && t.total == 0L) items.size.toLong() else t.total,
-                        collapsed = if (reset) defaultCollapsed.toSet() else t.collapsed + defaultCollapsed,
+                        collapsed = base.collapsed + defaultCollapsed,
                     )
                 }
                 if (reset) serverCanPost = page.canPost
@@ -308,14 +309,14 @@ internal class CommentsController(
     fun expandReplies(commentId: String) {
         val scope = activeScope
         val t = threads.getValue(scope)
-        val root = t.items.firstOrNull { it.id == commentId }
+        val root = t.items.firstOrNull { it.id == commentId } ?: return
         if (commentId in t.collapsed) {
             update(scope) { it.copy(collapsed = it.collapsed - commentId) }
-            if (root == null || root.replies.isNotEmpty()) return
+            if (root.replies.isNotEmpty()) return
         }
         if (commentId in t.loadingReplies) return
         update(scope) { it.copy(loadingReplies = it.loadingReplies + commentId, replyVerify = it.replyVerify - commentId) }
-        val cursor = t.replyCursor[commentId].orEmpty()
+        val cursor = t.replyCursor[commentId] ?: root.replyCursor
         this.scope.launch {
             val result = try {
                 Result.success(core.comments(target.mode, target.idFor(scope), cursor, replyId = commentId))
@@ -326,6 +327,7 @@ internal class CommentsController(
             }
             result.onSuccess { page ->
                 update(scope) { st ->
+                    if (commentId !in st.loadingReplies) return@update st
                     val items = st.items.map { c ->
                         if (c.id != commentId) return@map c
                         val existing = c.replies.mapTo(HashSet()) { it.id }
@@ -336,7 +338,7 @@ internal class CommentsController(
                     st.copy(
                         items = items,
                         replyCursor = st.replyCursor + (commentId to page.nextCursor),
-                        replyHasMore = st.replyHasMore + (commentId to (page.hasMore && page.nextCursor.isNotEmpty())),
+                        replyHasMore = st.replyHasMore + (commentId to (page.hasMore && page.nextCursor.isNotEmpty() && page.nextCursor != cursor)),
                         replyVerify = st.replyVerify - commentId,
                         loadingReplies = st.loadingReplies - commentId,
                     )
@@ -344,6 +346,7 @@ internal class CommentsController(
             }.onFailure { e ->
                 val challenge = (e as? CoreException)?.detail?.verify
                 update(scope) {
+                    if (commentId !in it.loadingReplies) return@update it
                     it.copy(
                         loadingReplies = it.loadingReplies - commentId,
                         replyVerify = if (challenge != null) it.replyVerify + (commentId to challenge) else it.replyVerify,

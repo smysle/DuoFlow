@@ -171,23 +171,24 @@ type Detail struct {
 }
 
 type Comment struct {
-	ID         string         `json:"id"`
-	Author     string         `json:"author"`
-	Avatar     string         `json:"avatar"`
-	Text       string         `json:"text"`
-	TimeText   string         `json:"timeText"`
-	Location   string         `json:"location,omitempty"`
-	ReplyTo    string         `json:"replyTo,omitempty"`
-	Score      string         `json:"score,omitempty"`
-	LikeCount  int64          `json:"likeCount"`
-	Liked      bool           `json:"liked,omitempty"`
-	ReplyCount int64          `json:"replyCount"`
-	Pinned     bool           `json:"pinned,omitempty"`
-	Level      int            `json:"level,omitempty"`
-	VIP        bool           `json:"vip,omitempty"`
-	IsAuthor   bool           `json:"isAuthor,omitempty"`
-	Images     []string       `json:"images,omitempty"`
-	Replies    []CommentReply `json:"replies,omitempty"`
+	ID          string         `json:"id"`
+	Author      string         `json:"author"`
+	Avatar      string         `json:"avatar"`
+	Text        string         `json:"text"`
+	TimeText    string         `json:"timeText"`
+	Location    string         `json:"location,omitempty"`
+	ReplyTo     string         `json:"replyTo,omitempty"`
+	Score       string         `json:"score,omitempty"`
+	LikeCount   int64          `json:"likeCount"`
+	Liked       bool           `json:"liked,omitempty"`
+	ReplyCount  int64          `json:"replyCount"`
+	ReplyCursor string         `json:"replyCursor,omitempty"`
+	Pinned      bool           `json:"pinned,omitempty"`
+	Level       int            `json:"level,omitempty"`
+	VIP         bool           `json:"vip,omitempty"`
+	IsAuthor    bool           `json:"isAuthor,omitempty"`
+	Images      []string       `json:"images,omitempty"`
+	Replies     []CommentReply `json:"replies,omitempty"`
 	// Segments is Text split into runs a client draws differently (emotes,
 	// mentions, links); empty when Text is plain.
 	Segments []CommentSegment `json:"segments,omitempty"`

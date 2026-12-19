@@ -4,12 +4,6 @@ import UIKit
 /// Native rich viewer sheet for Bilibili non-video dynamic posts (text, multi-image gallery,
 /// and forwarded posts / quoted videos), aligned with `internal/core/mode_bili.go` `dynamicPostCard`.
 public struct BiliDynamicPostSheet: View {
-    private struct LightboxRequest: Identifiable {
-        let id = UUID()
-        let images: [String]
-        let initialIndex: Int
-    }
-
     private let post: BiliDynamicPost
     private let imageLoader: any CoverImageLoaderProtocol
     private let accent: Color
@@ -19,7 +13,7 @@ public struct BiliDynamicPostSheet: View {
     private let onClose: () -> Void
 
     @Environment(\.openURL) private var openURL
-    @State private var lightboxRequest: LightboxRequest?
+    @State private var lightboxRequest: PostImageLightbox.Request?
     @State private var copiedLink: Bool = false
     @State private var copiedResetTask: Task<Void, Never>?
 
@@ -275,7 +269,7 @@ public struct BiliDynamicPostSheet: View {
     private func imageGallery(_ images: [String]) -> some View {
         if images.count == 1, let first = images.first {
             Button {
-                lightboxRequest = LightboxRequest(images: images, initialIndex: 0)
+                lightboxRequest = PostImageLightbox.Request(images: images, initialIndex: 0)
             } label: {
                 ZStack(alignment: .bottomTrailing) {
                     SingleDynamicImageView(urlString: first, imageLoader: imageLoader)
@@ -301,7 +295,7 @@ public struct BiliDynamicPostSheet: View {
             LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(Array(images.enumerated()), id: \.offset) { idx, url in
                     Button {
-                        lightboxRequest = LightboxRequest(images: images, initialIndex: idx)
+                        lightboxRequest = PostImageLightbox.Request(images: images, initialIndex: idx)
                     } label: {
                         Color.clear
                             .aspectRatio(1.0, contentMode: .fit)
@@ -537,6 +531,12 @@ private struct SingleDynamicImageView: View {
 // MARK: - Fullscreen Image Lightbox
 
 struct PostImageLightbox: View {
+    struct Request: Identifiable {
+        let id = UUID()
+        let images: [String]
+        let initialIndex: Int
+    }
+
     let source: CoreMode
     let images: [String]
     let imageLoader: any CoverImageLoaderProtocol
