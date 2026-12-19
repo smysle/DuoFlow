@@ -60,6 +60,30 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(stream.segments.first?.paraIndex, 5)
     }
 
+    func testHistorySourcesAndFollowTransfers() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderAndReplyProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let api = CoreClient(endpoint: CoreEndpoint(apiBaseUrl: "http://127.0.0.1:1", token: "test"), session: session)
+        let page = try await api.historyPage(limit: 500, mode: .bili)
+        XCTAssertEqual(page.modes, [.douyin, .bili])
+        XCTAssertEqual(page.items.map(\.source), [.bili])
+        let old = try await api.historyPage(limit: 500, mode: .hongguo)
+        XCTAssertEqual(old.modes, [.bili, .hongguo])
+        XCTAssertEqual(old.items.map(\.id), ["s1"])
+        let room = try await api.followLive(input: "hy:660000")
+        XCTAssertEqual(room.card.source, .live)
+        XCTAssertFalse(room.added)
+        for kind in FollowBackup.allCases {
+            let data = try await api.exportBackup(kind)
+            let result = try await api.importBackup(kind, data: data)
+            XCTAssertEqual(result.added, 2)
+            XCTAssertEqual(result.updated, 1)
+            XCTAssertEqual(result.skipped, 3)
+        }
+    }
+
     func testCommunityEndpoints() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ReaderAndReplyProtocol.self]
@@ -1276,6 +1300,22 @@ private final class ReaderAndReplyProtocol: URLProtocol, @unchecked Sendable {
         let result: String
         let job = #"{"jobId":"dl-1","source":"hongguo","title":"剧集","subtitle":"","author":"","status":"completed","fileUrl":"http://127.0.0.1:8123/api/v1/downloads/dl-1/file","error":"","bytesDone":8,"bytesTotal":8,"progress":1}"#
         switch (request.httpMethod, url.path) {
+        case ("GET", "/api/v1/hub/history"):
+            XCTAssertEqual(query.first, URLQueryItem(name: "limit", value: "500"))
+            XCTAssertEqual(query.last?.name, "mode")
+            if query.last?.value == "bili" {
+                result = #"{"modes":["douyin","bili"],"items":[{"source":"bili","id":"BV1"}]}"#
+            } else {
+                result = #"{"items":[{"source":"bili","id":"BV1"},{"source":"hongguo","id":"s1"}]}"#
+            }
+        case ("POST", "/api/v1/live/follows"):
+            result = #"{"card":{"source":"live","id":"hy:660000"},"added":false}"#
+        case ("GET", "/api/v1/live/follows/backup"):
+            result = #"{"channels":[]}"#
+        case ("GET", "/api/v1/hongguo/backup"):
+            result = #"{"kind":"mydouyin-hongguo-history","entries":[]}"#
+        case ("POST", "/api/v1/live/follows/backup"), ("POST", "/api/v1/hongguo/backup"):
+            result = #"{"added":2,"updated":1,"skipped":3}"#
         case ("GET", "/api/v1/fanqie/audio/tones"):
             XCTAssertEqual(query.first?.value, "bk")
             result = #"{"defaultToneId":80}"#

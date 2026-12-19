@@ -443,6 +443,10 @@ private struct RootContentView: View {
                         onModesChanged: {
                             Task { await store.refreshCompanionAndAuth(invalidateAllFeeds: true) }
                         },
+                        onBackupImported: { mode in
+                            store.feedCache.invalidate(mode: mode)
+                            if mode == .hongguo { store.historyRefreshToken &+= 1 }
+                        },
                         onPreferredOrientationChange: { store.setPreferredOrientation($0) },
                         onToast: { store.showToast($0) }
                     )

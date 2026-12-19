@@ -469,12 +469,32 @@ public final class CoreClient: CoreClientProtocol, @unchecked Sendable {
     // MARK: - History
 
     public func history(limit: Int = 60) async throws -> [MediaCard] {
-        let response: HistoryResponse = try await requestJSON(
-            method: "GET",
-            segments: ["hub", "history"],
-            queryItems: [("limit", String(limit))]
+        try await historyPage(limit: limit, mode: nil).items
+    }
+
+    public func historyPage(limit: Int, mode: CoreMode?) async throws -> HistoryResponse {
+        var query = [("limit", String(limit))]
+        if let mode { query.append(("mode", mode.id)) }
+        var page: HistoryResponse = try await requestJSON(
+            method: "GET", segments: ["hub", "history"], queryItems: query
         )
-        return response.items
+        // 旧内核忽略平台参数，仍需从返回的记录中筛选。
+        if let mode { page.items.removeAll { $0.source != mode } }
+        return page
+    }
+
+    public func followLive(input: String) async throws -> LiveFollowResult {
+        try await requestJSON(method: "POST", segments: ["live", "follows"], body: ["input": input])
+    }
+
+    public func exportBackup(_ backup: FollowBackup) async throws -> Data {
+        let current = endpoint
+        let url = try makeV1URL(segments: backup.path, queryItems: [], base: current.apiBaseUrl)
+        return try await execute(method: "GET", url: url, endpoint: current, body: nil)
+    }
+
+    public func importBackup(_ backup: FollowBackup, data: Data) async throws -> BackupImportResult {
+        try await requestJSON(method: "POST", segments: backup.path, rawBody: data)
     }
 
     public func deleteHistory(source: CoreMode, id: String) async throws {

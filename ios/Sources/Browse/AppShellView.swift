@@ -685,6 +685,9 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
     let diskContent: () -> DiskContent
     let liveContent: () -> LiveContent
 
+    @State private var showLiveFollow = false
+    @State private var pendingLiveRoom: MediaCard?
+
     var body: some View {
         let tabs = feedCache.channels(for: currentMode)
         let activeChannel = feedCache.selectedChannel(for: currentMode)
@@ -699,6 +702,13 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
             if !tabs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        if currentMode == .live {
+                            Button { showLiveFollow = true } label: {
+                                Label("添加", systemImage: "plus")
+                            }
+                            .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                            .accessibilityLabel("添加主播或管理直播订阅")
+                        }
                         ForEach(tabs) { tab in
                             let selected = tab.id == activeChannel?.id
                             Button(tab.title) {
@@ -755,6 +765,28 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .sheet(isPresented: $showLiveFollow, onDismiss: {
+            defer { pendingLiveRoom = nil }
+            if currentMode == .live, let card = pendingLiveRoom { onOpenCard(card, [card]) }
+        }) {
+            LiveFollowSheet(
+                client: client,
+                accent: accent,
+                onAdded: { result, watch in
+                    pendingLiveRoom = watch ? result.card : nil
+                    showLiveFollow = false
+                    feedCache.invalidate(mode: .live)
+                    let name = result.card.author.isEmpty ? result.card.title : result.card.author
+                    onToast?(result.added ? "已关注 \(name)" : "\(name) 已在关注列表")
+                },
+                onImported: { mode in
+                    feedCache.invalidate(mode: mode)
+                    showLiveFollow = false
+                },
+                onToast: onToast
+            )
+            .presentationDetents([.medium, .large])
+        }
         .task(id: feedCache.channelInvalidationToken(for: currentMode)) {
             await feedCache.ensureChannels(mode: currentMode, client: client)
             applyRequestedChannelKindIfNeeded()
@@ -799,6 +831,7 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                 onOpenLogin: onOpenLogin,
                 onOpenSettings: onOpenSettings,
                 onOpenSources: openSourcesChannelIfAvailable,
+                onAddLiveRoom: { showLiveFollow = true },
                 onHistoryChanged: onHistoryChanged,
                 onToast: onToast,
                 onDislikeDouyinCard: onDislikeDouyinCard

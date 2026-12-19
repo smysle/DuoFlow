@@ -135,6 +135,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
 
     // History
     func history(limit: Int) async throws -> [MediaCard]
+    func historyPage(limit: Int, mode: CoreMode?) async throws -> HistoryResponse
     func deleteHistory(source: CoreMode, id: String) async throws
     func clearAllHistory() async throws
 
@@ -145,6 +146,9 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func activateTVBoxSource(id: String) async throws
     func diskList(sourceId: String, path: String) async throws -> [DiskEntry]
     func liveGroups() async throws -> [LiveGroup]
+    func followLive(input: String) async throws -> LiveFollowResult
+    func exportBackup(_ backup: FollowBackup) async throws -> Data
+    func importBackup(_ backup: FollowBackup, data: Data) async throws -> BackupImportResult
 
     // Fanqie Reader
     func readChapter(mode: CoreMode, bookId: String, itemId: String) async throws -> ReadChapter
@@ -187,6 +191,13 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
 }
 
 public extension CoreClientProtocol {
+    func historyPage(limit: Int, mode: CoreMode?) async throws -> HistoryResponse {
+        var page = HistoryResponse(items: try await history(limit: limit))
+        if let mode { page.items.removeAll { $0.source != mode } }
+        return page
+    }
+
+
     /// Formats arbitrary pasted credentials (JSON cookie array/object, `k=v;`, Netscape `cookies.txt`,
     /// cURL snippet, Renren token, or Live platform+cookie payload) for `POST /api/v1/auth/{mode}/import`.
     func importAuthPayload(

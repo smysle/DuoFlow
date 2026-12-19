@@ -1660,12 +1660,43 @@ public struct SuggestResponse: Codable, Equatable, Sendable {
 
 public struct HistoryResponse: Codable, Sendable {
     public var items: [MediaCard]
-    public init(items: [MediaCard] = []) { self.items = items }
-    enum CodingKeys: String, CodingKey { case items }
+    public var modes: [CoreMode]
+
+    public init(items: [MediaCard] = [], modes: [CoreMode]? = nil) {
+        self.items = items
+        var seen = Set<CoreMode>()
+        self.modes = (modes ?? items.map(\.source)).filter { seen.insert($0).inserted }
+    }
+
+    enum CodingKeys: String, CodingKey { case items, modes }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = try c.decodeIfPresent([MediaCard].self, forKey: .items) ?? []
+        try self.init(
+            items: c.decodeIfPresent([MediaCard].self, forKey: .items) ?? [],
+            modes: c.decodeIfPresent([CoreMode].self, forKey: .modes)
+        )
     }
+}
+
+public struct LiveFollowResult: Decodable, Sendable {
+    public let card: MediaCard
+    public let added: Bool
+}
+
+public enum FollowBackup: CaseIterable, Sendable {
+    case live, hongguo
+
+    var mode: CoreMode { self == .live ? .live : .hongguo }
+    var title: String { self == .live ? "直播订阅" : "红果追剧" }
+    var fileStem: String { self == .live ? "MyLive-follows" : "MyHongguo-track" }
+    var path: [String] { self == .live ? ["live", "follows", "backup"] : ["hongguo", "backup"] }
+}
+
+public struct BackupImportResult: Decodable, Sendable {
+    public let added: Int
+    public let updated: Int
+    public let skipped: Int
 }
 
 public struct SourceEntry: Codable, Equatable, Identifiable, Sendable {

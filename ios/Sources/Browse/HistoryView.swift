@@ -17,6 +17,7 @@ public struct HistoryView: View {
     @State private var items: [MediaCard] = []
     @State private var isLoading: Bool = true
     @State private var error: ErrorDetail?
+    @State private var availableSources: [CoreMode] = []
     @State private var selectedSource: CoreMode?
     @State private var isManaging: Bool = false
     @State private var showDownloads = false
@@ -56,18 +57,13 @@ public struct HistoryView: View {
         self.onToast = onToast
     }
 
-    private var availableSources: [CoreMode] {
-        var seen: Set<CoreMode> = []
-        var ordered: [CoreMode] = []
-        for card in items where seen.insert(card.source).inserted {
-            ordered.append(card.source)
-        }
-        return ordered
-    }
-
-    private var filteredItems: [MediaCard] {
-        guard let selectedSource else { return items }
-        return items.filter { $0.source == selectedSource }
+    private func selectSource(_ mode: CoreMode?) {
+        guard selectedSource != mode, !isClearingAll else { return }
+        suspendHistoryLoad()
+        selectedSource = mode
+        items = []
+        isLoading = true
+        reloadHistory()
     }
 
     private var effectiveWidth: CGFloat {
@@ -85,7 +81,7 @@ public struct HistoryView: View {
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
-            if availableSources.count > 1 {
+            if availableSources.count > 1 || selectedSource != nil {
                 sourceFilterBar
             }
             Divider().overlay(DuoTheme.stroke).ignoresSafeArea(edges: .horizontal)
@@ -177,14 +173,13 @@ public struct HistoryView: View {
     private var sourceFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                sourceChip(title: "全部 (\(items.count))", active: selectedSource == nil, accent: DuoTheme.accent) {
-                    selectedSource = nil
+                sourceChip(title: "全部", active: selectedSource == nil, accent: DuoTheme.accent) {
+                    selectSource(nil)
                 }
                 ForEach(availableSources) { mode in
-                    let count = items.filter { $0.source == mode }.count
                     let chipAccent = DuoTheme.accentColor(for: mode, modeInfos: modeInfos)
-                    sourceChip(title: "\(modeLabel(for: mode)) (\(count))", active: selectedSource == mode, accent: chipAccent) {
-                        selectedSource = mode
+                    sourceChip(title: modeLabel(for: mode), active: selectedSource == mode, accent: chipAccent) {
+                        selectSource(mode)
                     }
                 }
             }
@@ -224,7 +219,7 @@ public struct HistoryView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if filteredItems.isEmpty {
+        } else if items.isEmpty {
             VStack(spacing: 12) {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.largeTitle)
@@ -239,7 +234,7 @@ public struct HistoryView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let entries = stableCardEntries(filteredItems)
+            let entries = stableCardEntries(items)
             let singleColumn = isSingleColumn
             let columns = Array(
                 repeating: GridItem(.flexible(), spacing: 14, alignment: .top),
@@ -414,7 +409,7 @@ public struct HistoryView: View {
         guard card.source.isShortFeedDefault && card.isVertical && card.totalEpisodes <= 1 else {
             return []
         }
-        return filteredItems.filter {
+        return items.filter {
             $0.source == card.source && $0.isVertical && $0.totalEpisodes <= 1
         }
     }
@@ -503,14 +498,17 @@ public struct HistoryView: View {
             }
         }
         do {
-            let response = try await client.history(limit: 80)
+            let source = selectedSource
+            let response = try await client.historyPage(limit: 500, mode: source)
             guard generation == loadGeneration, !Task.isCancelled else { return }
-            let fetched = response.filter { !pendingDeletes.contains($0.uniqueKey) }
-            items = fetched
-            hasLoadedOnce = true
-            if let selectedSource, !fetched.contains(where: { $0.source == selectedSource }) {
-                self.selectedSource = nil
+            availableSources = response.modes
+            if let source, !availableSources.contains(source) {
+                selectSource(nil)
+                return
             }
+            items = response.items.filter { !pendingDeletes.contains($0.uniqueKey) }
+            hasLoadedOnce = true
+            if items.isEmpty { isManaging = false }
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             let detail = browseErrorDetail(from: error)
@@ -529,9 +527,6 @@ public struct HistoryView: View {
 
         withAnimation(.easeInOut(duration: 0.2)) {
             items.removeAll { $0.source == card.source && $0.id == card.id }
-            if let activeSource = selectedSource, !items.contains(where: { $0.source == activeSource }) {
-                selectedSource = nil
-            }
             if items.isEmpty {
                 isManaging = false
             }
@@ -544,7 +539,9 @@ public struct HistoryView: View {
         } catch {
             deletingKeys.remove(key)
             onToast?(browseErrorDetail(from: error).message)
-            await loadHistory()
+        }
+        if deletingKeys.isEmpty {
+            if isActive { reloadHistory() } else { dirtyWhileInactive = true }
         }
     }
 
@@ -556,8 +553,10 @@ public struct HistoryView: View {
 
         let backupItems = items
         let backupSource = selectedSource
+        let backupModes = availableSources
         withAnimation(.easeInOut(duration: 0.2)) {
             items.removeAll()
+            availableSources = []
             selectedSource = nil
             isManaging = false
         }
@@ -569,6 +568,7 @@ public struct HistoryView: View {
             withAnimation(.easeInOut(duration: 0.2)) {
                 items = backupItems
                 selectedSource = backupSource
+                availableSources = backupModes
             }
             onToast?(browseErrorDetail(from: error).message)
         }

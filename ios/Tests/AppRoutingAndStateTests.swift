@@ -307,6 +307,9 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func activateTVBoxSource(id: String) async throws {}
     func diskList(sourceId: String, path: String) async throws -> [DiskEntry] { [] }
     func liveGroups() async throws -> [LiveGroup] { [] }
+    func followLive(input: String) async throws -> LiveFollowResult { throw CoreClientError.invalidResponse }
+    func exportBackup(_ backup: FollowBackup) async throws -> Data { throw CoreClientError.invalidResponse }
+    func importBackup(_ backup: FollowBackup, data: Data) async throws -> BackupImportResult { throw CoreClientError.invalidResponse }
     func readChapter(mode: CoreMode, bookId: String, itemId: String) async throws -> ReadChapter { throw NSError(domain: "Stub", code: 0) }
     func saveReadProgress(_ progress: ReadProgress, mode: CoreMode) async throws {}
     func deleteHongguoReservation(itemId: String, seriesId: String, online: Bool) async throws {}

@@ -115,6 +115,7 @@ public struct SettingsView: View {
     public let onClearModeCookies: ((CoreMode) async -> Void)?
     public let onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)?
     public let onModesChanged: (() -> Void)?
+    private let onBackupImported: (CoreMode) -> Void
     public let onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)?
     public let onToast: ((String) -> Void)?
 
@@ -169,6 +170,7 @@ public struct SettingsView: View {
         onClearModeCookies: ((CoreMode) async -> Void)? = nil,
         onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)? = nil,
         onModesChanged: (() -> Void)? = nil,
+        onBackupImported: @escaping (CoreMode) -> Void = { _ in },
         onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)? = nil,
         onToast: ((String) -> Void)? = nil
     ) {
@@ -192,6 +194,7 @@ public struct SettingsView: View {
         self.onClearModeCookies = onClearModeCookies
         self.onCookiesImported = onCookiesImported
         self.onModesChanged = onModesChanged
+        self.onBackupImported = onBackupImported
         self.onPreferredOrientationChange = onPreferredOrientationChange
         self.onToast = onToast
     }
@@ -422,6 +425,14 @@ public struct SettingsView: View {
                 switch selectedCategory {
                 case .general:
                     generalPlaybackSection
+                    Section("跨端备份") {
+                        ForEach(FollowBackup.allCases, id: \.self) { backup in
+                            FollowBackupRow(
+                                backup: backup, client: client, accent: activeAccent,
+                                onImported: onBackupImported, onToast: onToast
+                            )
+                        }
+                    }
                 case .danmaku:
                     danmakuSubtitleSections
                 case .platforms:

@@ -1416,6 +1416,7 @@ public struct FeedGridView: View {
     private let onOpenLogin: (CoreMode) -> Void
     private let onOpenSettings: () -> Void
     private let onOpenSources: (() -> Void)?
+    private let onAddLiveRoom: (() -> Void)?
     private let onHistoryChanged: (() -> Void)?
     private let onToast: ((String) -> Void)?
     private let onDislikeDouyinCard: ((MediaCard) async -> Bool)?
@@ -1437,6 +1438,7 @@ public struct FeedGridView: View {
         onOpenLogin: @escaping (CoreMode) -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenSources: (() -> Void)? = nil,
+        onAddLiveRoom: (() -> Void)? = nil,
         onHistoryChanged: (() -> Void)? = nil,
         onToast: ((String) -> Void)? = nil,
         onDislikeDouyinCard: ((MediaCard) async -> Bool)? = nil
@@ -1455,6 +1457,7 @@ public struct FeedGridView: View {
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
         self.onOpenSources = onOpenSources
+        self.onAddLiveRoom = onAddLiveRoom
         self.onHistoryChanged = onHistoryChanged
         self.onToast = onToast
         self.onDislikeDouyinCard = onDislikeDouyinCard
@@ -2316,6 +2319,12 @@ public struct FeedGridView: View {
         filter: [String: String],
         signedIn: Bool
     ) -> (message: String, showFanqieLoginAction: Bool) {
+        if mode == .live && channelId == "live" {
+            return ("关注的主播暂未开播", false)
+        }
+        if mode == .live && channelId == "all" {
+            return ("还没有关注主播", false)
+        }
         if mode == .fanqie && channelId == "shelf" {
             let isComic = filter["kind"] == "comic"
             if isComic && !signedIn {
@@ -2367,6 +2376,10 @@ public struct FeedGridView: View {
                 .foregroundStyle(DuoTheme.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
+            if mode == .live, !["rec_bili", "rec_dy"].contains(channel.id), let onAddLiveRoom {
+                Button("添加主播", action: onAddLiveRoom)
+                    .buttonStyle(DuoPillButtonStyle(active: true, accent: accent))
+            }
             if info.showFanqieLoginAction {
                 Button("前往登录") {
                     onOpenLogin(.fanqie)
