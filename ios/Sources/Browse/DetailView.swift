@@ -112,6 +112,7 @@ public struct DetailView: View {
     public let onPlay: (MediaCard, PlayRequest, Double?) -> Void
     private let onRead: (MediaCard, String) -> Void
     private let onSelectRelated: ((MediaCard) -> Void)?
+    private let onSearchTopic: ((String) -> Void)?
     private let onOpenLogin: ((CoreMode) -> Void)?
     private let onOpenSettings: (() -> Void)?
     public let onToast: ((String) -> Void)?
@@ -126,9 +127,7 @@ public struct DetailView: View {
     @State private var episodesReversed: Bool = false
     @State private var isInteracting: Bool = false
     @State private var synopsisExpanded: Bool = false
-    @State private var galleryIndex = 0
-    @State private var showingGallery = false
-    @State private var loadedGalleryKey: String?
+    @State private var photoNote: PhotoNote?
     @State private var loadGeneration: Int = 0
     @State private var lastScrolledChunkKey: String?
 
@@ -143,6 +142,7 @@ public struct DetailView: View {
         onPlay: @escaping (MediaCard, PlayRequest, Double?) -> Void,
         onRead: @escaping (MediaCard, String) -> Void,
         onSelectRelated: ((MediaCard) -> Void)? = nil,
+        onSearchTopic: ((String) -> Void)? = nil,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onToast: ((String) -> Void)? = nil,
@@ -159,6 +159,7 @@ public struct DetailView: View {
         self.onPlay = onPlay
         self.onRead = onRead
         self.onSelectRelated = onSelectRelated
+        self.onSearchTopic = onSearchTopic
         self.onOpenLogin = onOpenLogin
         self.onOpenSettings = onOpenSettings
         self.onToast = onToast
@@ -191,7 +192,7 @@ public struct DetailView: View {
     }
 
     private var activeRoute: Route? {
-        guard let detail, !detail.isGallery else { return nil }
+        guard let detail else { return nil }
         return detail.routes.first(where: { $0.id == selectedRouteId }) ?? detail.routes.first
     }
 
@@ -242,7 +243,7 @@ public struct DetailView: View {
         ZStack(alignment: .top) {
             canvasBackground.ignoresSafeArea()
 
-            cinematicBackdrop
+            if photoNote == nil { cinematicBackdrop }
 
             VStack(spacing: 0) {
                 topNavigationBar
@@ -251,6 +252,14 @@ public struct DetailView: View {
                     loadingState
                 } else if let error, detail == nil {
                     errorState(error)
+                } else if let photoNote, let detail {
+                    PhotoNoteView(
+                        note: photoNote, metrics: metrics, imageLoader: imageLoader, accent: accent,
+                        onSelectAuthor: onSelectRelated, onSearchTopic: onSearchTopic
+                    ) {
+                        relatedSection(detail: detail)
+                    }
+                    .id(photoNote.key)
                 } else if let detail {
                     DuoSplitContainer(metrics: metrics, splitRatio: 0.45) {
                         primaryDetailPane(detail: detail)
@@ -262,19 +271,9 @@ public struct DetailView: View {
         }
         .duoEdgeSwipeBack(onDismiss: onClose)
         .environment(\.colorScheme, .dark)
-        .fullScreenCover(isPresented: $showingGallery) {
-            if let images = detail?.postBody?.images, !images.isEmpty {
-                PostImageLightbox(
-                    images: images, source: displayCard.source, initialIndex: galleryIndex, imageLoader: imageLoader
-                ) { index in
-                    galleryIndex = index
-                    showingGallery = false
-                }
-            }
-        }
         .task(id: card.uniqueKey) {
             // 关闭全屏大图时，保留同一篇图文的页码和互动状态。
-            if loadedGalleryKey == card.uniqueKey { return }
+            if photoNote?.key == card.uniqueKey { return }
             await loadDetail(for: card)
         }
     }
@@ -354,7 +353,7 @@ public struct DetailView: View {
             .buttonStyle(.plain)
             .fixedSize(horizontal: true, vertical: false)
 
-            Text(displayCard.title)
+            Text(photoNote == nil ? displayCard.title : modeLabel(for: displayCard.source))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(DuoTheme.textPrimary)
                 .lineLimit(1)
@@ -377,9 +376,7 @@ public struct DetailView: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: showsTwoPanes ? 18 : 20) {
                 posterHeader(detail: detail, compact: !metrics.supportsSideBySide)
-                if !detail.isGallery || detail.canCollect || detail.canFollow {
-                    actionButtons(detail: detail)
-                }
+                actionButtons(detail: detail)
                 metadataDetailsSection(detail: detail)
                 if !showsTwoPanes {
                     detailContent(detail: detail)
@@ -396,7 +393,7 @@ public struct DetailView: View {
                 detailContent(detail: detail)
 
                 let showsEpisodes = episodes.count > 1 || (isBook && !episodes.isEmpty)
-                if !detail.isGallery && detail.routes.count <= 1 && !showsEpisodes && detail.related.isEmpty {
+                if detail.routes.count <= 1 && !showsEpisodes && detail.related.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: ModeGroup.symbolName(for: displayCard.source))
                             .font(.title)
@@ -418,65 +415,9 @@ public struct DetailView: View {
 
     @ViewBuilder
     private func detailContent(detail: Detail) -> some View {
-        if detail.isGallery {
-            if let images = detail.postBody?.images, !images.isEmpty {
-                gallery(images)
-                    .aspectRatio(displayCard.pluginPosterRatio ?? max(0.75, displayCard.aspectRatioValue), contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            if !detail.description.isEmpty {
-                Text(detail.description)
-                    .font(.body)
-                    .foregroundStyle(DuoTheme.textPrimary)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } else {
-            routesSection(detail: detail)
-            episodesSection(detail: detail)
-        }
+        routesSection(detail: detail)
+        episodesSection(detail: detail)
         relatedSection(detail: detail)
-    }
-
-    private func gallery(_ images: [String]) -> some View {
-        TabView(selection: $galleryIndex) {
-            ForEach(images.indices, id: \.self) { index in
-                ZStack {
-                    if abs(index - galleryIndex) <= 1 {
-                        CoverAsyncImage(urlString: images[index], source: displayCard.source,
-                                        loader: imageLoader, contentMode: .fit)
-                            .onTapGesture {
-                                galleryIndex = index
-                                showingGallery = true
-                            }
-                            .accessibilityLabel("查看第 \(index + 1) 张图片，共 \(images.count) 张")
-                            .accessibilityAddTraits(.isButton)
-                    }
-                }
-                .tag(index)
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .overlay(alignment: .topTrailing) {
-            HStack {
-                if images.count > 1 {
-                    Text("\(galleryIndex + 1) / \(images.count)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(DuoTheme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.black.opacity(0.6), in: Capsule())
-                }
-                PlayerCircleIconButton(
-                    systemName: "arrow.up.left.and.arrow.down.right",
-                    accessibilityLabel: "查看大图"
-                ) {
-                    showingGallery = true
-                }
-            }
-            .padding(8)
-        }
     }
 
     // MARK: - Poster Header & Metadata
@@ -585,9 +526,7 @@ public struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
 
         return Group {
-            if detail.isGallery && !showsTwoPanes && detail.postBody?.images.isEmpty == false {
-                headerMeta
-            } else if stackLandscapeVertically {
+            if stackLandscapeVertically {
                 VStack(alignment: .leading, spacing: 12) {
                     posterArtwork
                         .frame(maxWidth: .infinity)
@@ -675,7 +614,7 @@ public struct DetailView: View {
     // MARK: - Actions (Play / Resume / Collect / Follow)
 
     private func actionButtons(detail: Detail) -> some View {
-        let labels = detail.isGallery ? nil : Self.playActionLabels(
+        let labels = Self.playActionLabels(
             detail: detail,
             fallbackCard: card,
             episodes: episodes,
@@ -684,7 +623,7 @@ public struct DetailView: View {
         let primarySymbol = isBook ? "book.pages.fill" : "play.fill"
 
         return VStack(alignment: .leading, spacing: 10) {
-            if isReservationOnly && !detail.isGallery {
+            if isReservationOnly {
                 HStack(spacing: 8) {
                     Image(systemName: "clock.badge.exclamationmark")
                         .font(.subheadline.weight(.semibold))
@@ -705,7 +644,7 @@ public struct DetailView: View {
                                 .stroke(DuoTheme.warning.opacity(0.42), lineWidth: 1)
                         )
                 )
-            } else if let labels {
+            } else {
                 Button {
                     // 默认打开时由阅读器核对本机和云端进度。目录选章始终指定章节。
                     if displayCard.source == .weread {
@@ -732,7 +671,7 @@ public struct DetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    if let restartTitle = labels?.secondaryRestartTitle, !isReservationOnly {
+                    if let restartTitle = labels.secondaryRestartTitle, !isReservationOnly {
                         Button {
                             launchEpisode(index: episodes.first?.index ?? 0, resume: false)
                         } label: {
@@ -741,7 +680,7 @@ public struct DetailView: View {
                         .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
                     }
 
-                    if !detail.isGallery && !isReservationOnly && !isBook {
+                    if !isReservationOnly && !isBook {
                         let ep = resumeEpisode ?? episodes.first
                         let target = PlayRequest(source: displayCard.source, id: displayCard.id,
                                                  routeId: activeRoute?.id ?? "", episodeIndex: ep?.index ?? 0,
@@ -765,7 +704,6 @@ public struct DetailView: View {
 
                     if detail.canFollow {
                         let followLabel: String = {
-                            if detail.isGallery { return detail.followed ? "已关注" : "关注作者" }
                             if displayCard.source == .live {
                                 return detail.followed ? "已关注" : "关注主播"
                             }
@@ -808,7 +746,7 @@ public struct DetailView: View {
                 }
             }
 
-            if !detail.isGallery && !detail.actors.isEmpty {
+            if !detail.actors.isEmpty {
                 let roleTitle = isAudio ? "主播" : "主演"
                 HStack(alignment: .top, spacing: 6) {
                     Text("\(roleTitle)：")
@@ -821,7 +759,7 @@ public struct DetailView: View {
                 }
             }
 
-            if !detail.isGallery && !detail.description.isEmpty {
+            if !detail.description.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("简介")
                         .font(.subheadline.weight(.semibold))
@@ -1049,11 +987,9 @@ public struct DetailView: View {
         isLoading = true
         error = nil
         detail = nil
-        loadedGalleryKey = nil
+        photoNote = nil
         isInteracting = false
         synopsisExpanded = false
-        galleryIndex = 0
-        showingGallery = false
         selectedChunk = 0
         episodesReversed = false
         lastScrolledChunkKey = nil
@@ -1066,7 +1002,15 @@ public struct DetailView: View {
             }
             guard !Task.isCancelled, generation == loadGeneration else { return }
             detail = fetched
-            if fetched.isGallery { loadedGalleryKey = targetCard.uniqueKey }
+            if fetched.isGallery {
+                photoNote = PhotoNote(
+                    key: targetCard.uniqueKey, detail: fetched, client: client,
+                    mode: modeInfos.first { $0.id == fetched.card.source },
+                    onToast: onToast, onDidMutateCollection: onDidMutateCollection
+                )
+                isLoading = false
+                return
+            }
             if !fetched.resumeRouteId.isEmpty, fetched.routes.contains(where: { $0.id == fetched.resumeRouteId }) {
                 selectedRouteId = fetched.resumeRouteId
             } else {

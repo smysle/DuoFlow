@@ -38,6 +38,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     @Binding public var activeTab: ShellTab
     public let feedCache: FeedCacheStore
     private let groupMemory: ModeGroupMemory
+    @Binding private var requestedSearchQuery: String?
     public var requestedChannelKind: String?
     public var onConsumeRequestedChannelKind: (() -> Void)?
     public var historyRefreshToken: Int
@@ -73,6 +74,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         activeTab: Binding<ShellTab>,
         feedCache: FeedCacheStore,
         groupMemory: ModeGroupMemory,
+        requestedSearchQuery: Binding<String?> = .constant(nil),
         requestedChannelKind: String? = nil,
         onConsumeRequestedChannelKind: (() -> Void)? = nil,
         historyRefreshToken: Int = 0,
@@ -102,6 +104,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
         _activeTab = activeTab
         self.feedCache = feedCache
         self.groupMemory = groupMemory
+        _requestedSearchQuery = requestedSearchQuery
         self.requestedChannelKind = requestedChannelKind
         self.onConsumeRequestedChannelKind = onConsumeRequestedChannelKind
         self.historyRefreshToken = historyRefreshToken
@@ -284,6 +287,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                     oledBlack: settings.oledBlack,
                     hiddenModes: Set(settings.hiddenModes.map(\.id)),
                     isActive: activeTab == .search,
+                    requestedQuery: $requestedSearchQuery,
                     onOpenCard: onOpenCard,
                     onOpenLogin: onOpenLogin,
                     onOpenWebLogin: onOpenWebLoginWithQuery,

@@ -375,6 +375,7 @@ private struct RootContentView: View {
                 activeTab: $store.activeTab,
                 feedCache: store.feedCache,
                 groupMemory: store.groupMemory,
+                requestedSearchQuery: $store.requestedSearchQuery,
                 requestedChannelKind: store.requestedChannelKind,
                 onConsumeRequestedChannelKind: { store.consumeRequestedChannelKind() },
                 historyRefreshToken: store.historyRefreshToken,
@@ -564,6 +565,7 @@ private struct RootContentView: View {
                 onSelectRelated: { related in
                     store.openCard(related, queue: [related])
                 },
+                onSearchTopic: { topic in store.searchTopic(topic, in: card.source) },
                 onOpenLogin: { mode in
                     store.openPreferredLogin(for: mode)
                 },
@@ -591,9 +593,7 @@ private struct RootContentView: View {
                 modeInfos: store.modeInfos,
                 oledBlack: store.settings.oledBlack,
                 onOpenCard: { targetCard, queue in
-                    let authorId = card.creatorAuthorId
-                    let paginationChannelId: String? = authorId.isEmpty ? nil : "author:\(authorId)"
-                    store.openCard(targetCard, queue: queue, paginationChannelId: paginationChannelId)
+                    store.openCard(targetCard, queue: queue, paginationChannelId: card.creatorChannelId)
                 },
                 onOpenLogin: { mode in
                     store.openPreferredLogin(for: mode)

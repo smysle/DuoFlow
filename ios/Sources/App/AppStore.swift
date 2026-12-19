@@ -74,6 +74,7 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var preferredOrientation: DuoOrientationPreference = .automatic
     @Published public var activeTab: ShellTab = .discover
     @Published public var requestedChannelKind: String?
+    @Published var requestedSearchQuery: String?
     @Published public var historyRefreshToken: Int = 0
     @Published public var destination: AppDestination = .browse
     /// Monotonically incremented whenever `destination` is pushed, replaced, or handed off
@@ -692,16 +693,26 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    public func openSettingsTab() {
-        if activeDynamicPost != nil {
-            activeDynamicPost = nil
-        }
+    private func returnToBrowse() {
+        activeDynamicPost = nil
         handleExitingPlayerDestination()
         destinationStack.removeAll()
         destinationTransitionID &+= 1
         destination = .browse
+    }
+
+    public func openSettingsTab() {
+        returnToBrowse()
         activeTab = .settings
         Task { await refreshCompanionAndAuth() }
+    }
+
+    func searchTopic(_ topic: String, in mode: CoreMode) {
+        guard let query = Self.normalizedNonEmpty(topic) else { return }
+        if currentMode != mode { selectMode(mode) }
+        returnToBrowse()
+        requestedSearchQuery = query
+        activeTab = .search
     }
 
     public func requestTVBoxChannel(_ kind: String) {

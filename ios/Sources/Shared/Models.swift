@@ -596,7 +596,14 @@ public struct MediaCard: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     /// True when tapping this user card can open a native creator profile (`author:<id>` feed).
     public var supportsCreatorProfile: Bool {
-        isUserCard && source == .douyin && !creatorAuthorId.isEmpty
+        isUserCard && !creatorAuthorId.isEmpty && (source == .douyin || !source.isBuiltinMode)
+    }
+
+    var creatorChannelId: String {
+        let key = "author:\(creatorAuthorId)"
+        guard !source.isBuiltinMode, let token = extra["authorToken"]?.stringValue,
+              !token.isEmpty else { return key }
+        return key + ":" + token
     }
 
     /// True when this card represents a non-video Bilibili dynamic post (word / draw / forward)
@@ -1292,22 +1299,25 @@ public struct PlayActions: Codable, Equatable, Sendable {
     public var canFollow: Bool
     public var followed: Bool
     public var likeCount: Int64
+    public var favoriteCount: Int64
     public var commentCount: Int64
 
     public init(
         canLike: Bool = false, liked: Bool = false,
         canCollect: Bool = false, collected: Bool = false,
         canFollow: Bool = false, followed: Bool = false,
-        likeCount: Int64 = 0, commentCount: Int64 = 0
+        likeCount: Int64 = 0, favoriteCount: Int64 = 0, commentCount: Int64 = 0
     ) {
         self.canLike = canLike; self.liked = liked
         self.canCollect = canCollect; self.collected = collected
         self.canFollow = canFollow; self.followed = followed
-        self.likeCount = likeCount; self.commentCount = commentCount
+        self.likeCount = likeCount
+        self.favoriteCount = favoriteCount
+        self.commentCount = commentCount
     }
 
     enum CodingKeys: String, CodingKey {
-        case canLike, liked, canCollect, collected, canFollow, followed, likeCount, commentCount
+        case canLike, liked, canCollect, collected, canFollow, followed, likeCount, favoriteCount, commentCount
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1318,6 +1328,7 @@ public struct PlayActions: Codable, Equatable, Sendable {
         canFollow = try c.decodeIfPresent(Bool.self, forKey: .canFollow) ?? false
         followed = try c.decodeIfPresent(Bool.self, forKey: .followed) ?? false
         likeCount = try c.decodeIfPresent(Int64.self, forKey: .likeCount) ?? 0
+        favoriteCount = try c.decodeIfPresent(Int64.self, forKey: .favoriteCount) ?? 0
         commentCount = try c.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0
     }
 }

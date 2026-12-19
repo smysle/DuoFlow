@@ -3881,6 +3881,54 @@ final class AppRoutingAndStateTests: XCTestCase {
     }
 
     @MainActor
+    func testPhotoNoteAuthorTopicAndInteractionRollback() async throws {
+        let client = StubCoreClient(session: PlaySession(source: .bili, id: "other"))
+        let mode = CoreMode("xhs")
+        let card = MediaCard(source: mode, id: "n1", title: "海边", author: "旅人", authorId: "u1",
+                             extra: ["authorToken": .string("a:b"), "likeCount": .int(12)])
+        let detail = Detail(card: card, description: "海边\n#落日[话题]#散步 C# #海风。",
+                            tags: ["#落日[话题]#", "海风", "旅行", "旅行"], canCollect: true)
+        let note = PhotoNote(key: card.uniqueKey, detail: detail, client: client,
+                             mode: ModeInfo(id: mode, capabilities: ["search", "interact"]),
+                             onToast: nil, onDidMutateCollection: nil)
+        XCTAssertNil(note.discussion)
+        XCTAssertEqual(note.text.title, "")
+        XCTAssertEqual(String(note.text.body.characters), "海边\n#落日 散步 C# #海风。")
+        XCTAssertEqual(note.text.topics, ["落日", "海风"])
+        XCTAssertEqual(note.text.extraTopics, ["旅行"])
+        let author = try XCTUnwrap(note.authorCard)
+        XCTAssertEqual(author.creatorChannelId, "author:u1:a:b")
+        XCTAssertEqual(AppStore.resolveCardDestination(author, queue: [author], modeInfos: []), .creator(author))
+        let store = AppStore()
+        store.currentMode = mode
+        store.pushDestination(.detail(card))
+        store.searchTopic(" 海风 ", in: mode)
+        XCTAssertEqual(store.destination, .browse)
+        XCTAssertEqual(store.activeTab, .search)
+        XCTAssertEqual(store.requestedSearchQuery, "海风")
+
+        client.interactHandler = { _ in throw URLError(.timedOut) }
+        note.toggle(.like)
+        XCTAssertEqual(note.actions.likeCount, 13)
+        let restored = await waitUntil { !note.isInteracting }
+        XCTAssertTrue(restored)
+        XCTAssertFalse(note.actions.liked)
+        XCTAssertEqual(note.actions.likeCount, 12)
+        client.interactHandler = { request in
+            XCTAssertEqual(request.id, "n1")
+            XCTAssertEqual(request.authorId, "u1")
+            XCTAssertEqual(request.action, .collect)
+            return try JSONDecoder().decode(PlayActions.self, from: Data(#"{"collected":true,"favoriteCount":42}"#.utf8))
+        }
+        note.toggle(.collect)
+        let collected = await waitUntil { !note.isInteracting }
+        XCTAssertTrue(collected)
+        XCTAssertTrue(note.actions.collected)
+        XCTAssertEqual(note.actions.favoriteCount, 42)
+        XCTAssertEqual(note.actions.likeCount, 12)
+    }
+
+    @MainActor
     func testPhotoNoteCommentsContinueAfterEmptyPageAndPreview() async throws {
         let client = StubCoreClient(session: PlaySession(source: .bili, id: "other"))
         let card = MediaCard(source: CoreMode("xhs"), id: "note", extra: ["commentCount": .int(7)])

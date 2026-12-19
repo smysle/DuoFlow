@@ -30,6 +30,7 @@ public struct SearchView: View {
     private let onOpenSettings: (() -> Void)?
     private let onToast: ((String) -> Void)?
 
+    @Binding private var requestedQuery: String?
     @State private var query: String = ""
     @State private var searchAllModes: Bool = false
     @State private var suggest: SuggestResponse = SuggestResponse()
@@ -60,6 +61,7 @@ public struct SearchView: View {
         oledBlack: Bool = false,
         hiddenModes: Set<String> = [],
         isActive: Bool = true,
+        requestedQuery: Binding<String?> = .constant(nil),
         onOpenCard: @escaping (MediaCard, [MediaCard]) -> Void,
         onOpenLogin: ((CoreMode) -> Void)? = nil,
         onOpenWebLogin: ((CoreMode, String?) -> Void)? = nil,
@@ -74,6 +76,7 @@ public struct SearchView: View {
         self.oledBlack = oledBlack
         self.hiddenModes = hiddenModes
         self.isActive = isActive
+        _requestedQuery = requestedQuery
         self.onOpenCard = onOpenCard
         self.onOpenLogin = onOpenLogin
         self.onOpenWebLogin = onOpenWebLogin
@@ -108,8 +111,16 @@ public struct SearchView: View {
                 suspendSearch()
             }
         }
+        .task(id: requestedQuery) {
+            guard isActive, let word = requestedQuery else { return }
+            requestedQuery = nil
+            lastSuggestMode = currentMode
+            suggest = SuggestResponse()
+            searchAllModes = false
+            selectSuggestionAndSearch(word)
+        }
         .onChange(of: currentMode) { _, _ in
-            guard isActive else { return }
+            guard isActive, requestedQuery == nil else { return }
             lastSuggestMode = currentMode
             suggestTask?.cancel()
             suggest = SuggestResponse(suggestions: [], hot: [], recent: suggest.recent)
@@ -1010,6 +1021,7 @@ public struct SearchView: View {
     }
 
     private func syncOnBecomeActive() {
+        guard requestedQuery == nil else { return }
         if lastSuggestMode != currentMode {
             lastSuggestMode = currentMode
             suggestTask?.cancel()

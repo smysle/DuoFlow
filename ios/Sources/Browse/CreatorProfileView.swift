@@ -85,7 +85,7 @@ public struct CreatorProfileView: View {
     }
 
     private var channelId: String {
-        "author:\(authorId)"
+        card.creatorChannelId
     }
 
     private var feedState: CachedFeedState {
@@ -126,7 +126,7 @@ public struct CreatorProfileView: View {
         let place = source.extra["place"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var parts: [String] = []
         if !handle.isEmpty {
-            parts.append("抖音号 \(handle)")
+            parts.append(card.source == .douyin ? "抖音号 \(handle)" : handle)
         }
         if !place.isEmpty {
             parts.append("IP属地：\(place)")
@@ -739,10 +739,11 @@ public struct CreatorProfileView: View {
             } else {
                 optimisticFollowed = nil
             }
-            cacheStore.updateCreatorFollowState(
+            cacheStore.updateHeroExtra(
                 mode: targetSource,
-                authorId: targetAuthorId,
-                followed: result.followed
+                channelId: channelId,
+                key: "followed",
+                value: .bool(result.followed)
             )
             onDidFollowChanged?(targetSource)
             onToast?(result.followed ? "已关注 \(targetName)" : "已取消关注")
