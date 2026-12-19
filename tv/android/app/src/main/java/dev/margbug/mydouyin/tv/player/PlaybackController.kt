@@ -200,7 +200,8 @@ class PlaybackController(
     private var backgroundVideoAudioState by mutableStateOf(false)
     private var appliedBlockRules: List<String>? = null
     private var resumeAtMs = 0L
-    private var resumePlaying = true
+    internal var resumePlaying = true
+        private set
     private var firstFrameAnchorMs = 0L
     private var progressJob: Job? = null
     private var firstFrameJob: Job? = null
@@ -350,7 +351,13 @@ class PlaybackController(
     }
 
     /** Starts [session]. [startAtSec] overrides the session's resume point (handoff, route/quality switch). */
-    fun open(session: PlaySession, request: PlayRequest, startAtSec: Int? = null, origin: MediaCard? = null) {
+    fun open(
+        session: PlaySession,
+        request: PlayRequest,
+        startAtSec: Int? = null,
+        origin: MediaCard? = null,
+        autoPlay: Boolean = true,
+    ) {
         if (!switching && !endedFired) reportProgress(flush = true)
         // Media3 fixes the codec selector when the player is built.
         if (this.session.needsAmlogicHevcWorkaround != session.needsAmlogicHevcWorkaround ||
@@ -359,7 +366,7 @@ class PlaybackController(
             player?.let(::releasePlayer)
             player = null
         }
-        applyOpenedState(session, request, startAtSec, origin)
+        applyOpenedState(session, request, startAtSec, origin, autoPlay)
         val p = player ?: build()
         prepare(p, session)
         loadOverlays(session)
@@ -368,7 +375,14 @@ class PlaybackController(
         syncAudioService()
     }
 
-    internal fun applyOpenedState(session: PlaySession, request: PlayRequest, startAtSec: Int? = null, origin: MediaCard? = null) {
+    internal fun applyOpenedState(
+        session: PlaySession,
+        request: PlayRequest,
+        startAtSec: Int? = null,
+        origin: MediaCard? = null,
+        autoPlay: Boolean = true,
+    ) {
+        cancelBackgroundHold()
         val previous = this.session
         val previousCoreId = activeCoreSessionId
         val nextCoreId = session.sessionId.takeIf { it.isNotBlank() }
@@ -421,13 +435,12 @@ class PlaybackController(
         if (!session.isLive && settings().skipIntroOutro && session.skipIntroSec > 0 && start < session.skipIntroSec) start = session.skipIntroSec
         resumeAtMs = start * 1000L
         firstFrameAnchorMs = resumeAtMs
-        resumePlaying = true
+        resumePlaying = autoPlay
     }
 
     fun close() {
         if (!switching && !endedFired) reportProgress(flush = true)
-        backgroundHold?.cancel()
-        backgroundHold = null
+        cancelBackgroundHold()
         progressJob?.cancel()
         firstFrameJob?.cancel()
         firstFrameJob = null
@@ -654,6 +667,11 @@ class PlaybackController(
      * hold an on-demand video paused for [backgroundHoldMs] when the caller allows it (#1067).
      */
     fun suspend(backgroundHoldMs: Long = 0L) {
+        // 重复收到后台通知时，暂存产生的暂停不能覆盖用户离开前的播放意图。
+        if (heldInBackground) {
+            if (backgroundHoldMs <= 0) releaseBackgroundHold()
+            return
+        }
         val p = player
         if (shouldKeepAliveOnSuspend()) {
             suspendedInBackground = true
@@ -715,7 +733,6 @@ class PlaybackController(
         firstFrameJob?.cancel()
         firstFrameJob = null
         diagnostics.record("background_hold @${resumeAtMs}ms")
-        backgroundHold?.cancel()
         backgroundHold = scope.launch(Dispatchers.Main) {
             delay(holdMs)
             backgroundHold = null
@@ -724,11 +741,16 @@ class PlaybackController(
         }
     }
 
-    /** Ends the hold now, as the system runs short of memory: the title opens again on [resume]. */
-    fun releaseBackgroundHold() {
-        val hold = backgroundHold ?: return
+    private fun cancelBackgroundHold(): Boolean {
+        val hold = backgroundHold ?: return false
         hold.cancel()
         backgroundHold = null
+        return true
+    }
+
+    /** Ends the hold now, as the system runs short of memory: the title opens again on [resume]. */
+    fun releaseBackgroundHold() {
+        if (!cancelBackgroundHold()) return
         diagnostics.record("background_hold_released")
         releaseForBackground()
     }
@@ -751,8 +773,7 @@ class PlaybackController(
     fun resume() {
         suspendedInBackground = false
         val s = session ?: return
-        val held = backgroundHold?.also { it.cancel() } != null
-        backgroundHold = null
+        val held = cancelBackgroundHold()
         player?.let { p ->
             applyBackgroundState(p, s)
             if (held) {

@@ -165,6 +165,28 @@ class BackgroundHold1067Test {
         assertTrue(vm.playback.diagnostics.report(RuntimeEnvironment.getApplication()).contains("background_hold_expired"))
     }
 
+    @Test fun releasedPlayerRestoresPauseAfterMemoryPressure() {
+        phoneVm()
+        playEpisode()
+        vm.playback.playWhenReady(false)
+        vm.onStop()
+        vm.playback.releaseBackgroundHold()
+        vm.onStart()
+        waitFor { plays.size == 2 && vm.playback.player != null }
+        assertFalse("回收播放器后仍应保持暂停", checkNotNull(vm.playback.player).playWhenReady)
+    }
+
+    @Test fun repeatedStopKeepsOriginalPlaybackIntent() {
+        phoneVm()
+        playEpisode()
+        vm.onStop()
+        vm.onStop()
+        vm.onStart()
+        ShadowLooper.idleMainLooper()
+        assertTrue("后台暂存引起的暂停不能覆盖用户的播放状态", checkNotNull(vm.playback.player).playWhenReady)
+        assertEquals(1, plays.size)
+    }
+
     @Test fun memoryPressureEndsTheHold() {
         phoneVm()
         playEpisode()

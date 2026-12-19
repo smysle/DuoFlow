@@ -3008,7 +3008,12 @@ class AppViewModel internal constructor(
         return true
     }
 
-    private fun resolve(request: PlayRequest, startAtSec: Int? = null, beforeOpen: (() -> Unit)? = null) {
+    private fun resolve(
+        request: PlayRequest,
+        startAtSec: Int? = null,
+        autoPlay: Boolean = true,
+        beforeOpen: (() -> Unit)? = null,
+    ) {
         val c = client ?: return
         episodeSwitch.resolving(request)
         offlineDrama = null
@@ -3049,13 +3054,13 @@ class AppViewModel internal constructor(
                 return@launch
             }
             if (inShortFeed) beforeOpen?.invoke()
-            onSessionResolved(checkNotNull(pending), request, startAtSec)
+            onSessionResolved(checkNotNull(pending), request, startAtSec, autoPlay)
         }
     }
 
-    private fun onSessionResolved(s: PlaySession, request: PlayRequest, startAtSec: Int?) {
+    private fun onSessionResolved(s: PlaySession, request: PlayRequest, startAtSec: Int?, autoPlay: Boolean = true) {
         if (playbackRoute is RemoteState.LongPlayer || inShortFeed) {
-            playback.open(s, request, startAtSec, playOrigin)
+            playback.open(s, request, startAtSec, playOrigin, autoPlay)
             // A short that looped ([onPlaybackEnded]) left its player repeating; each item starts plain.
             playback.player?.repeatMode = Player.REPEAT_MODE_OFF
             if (s.source == Mode.XIMALAYA) audioOrigin = playOrigin
@@ -5830,7 +5835,7 @@ class AppViewModel internal constructor(
         if (resolving) return
         val reopen = playback.reopenRequestAfterSuspend()
         if (reopen != null) {
-            if (!sleepTimer.state.isExpired) resolve(reopen.first, reopen.second)
+            if (!sleepTimer.state.isExpired) resolve(reopen.first, reopen.second, autoPlay = playback.resumePlaying)
         } else {
             playback.resume()
         }
