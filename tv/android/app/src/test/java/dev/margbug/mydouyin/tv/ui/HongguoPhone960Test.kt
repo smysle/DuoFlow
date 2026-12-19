@@ -124,7 +124,7 @@ class HongguoPhone960Test {
         compose.onNodeWithText("选集 · 全2集").performClick()
         core.await { vm.remote is RemoteState.ShortFeed }
         for (enabled in listOf(false, true)) {
-            compose.onNodeWithText("画质倍速").performClick()
+            compose.onNodeWithText("播放设置").performClick()
             compose.onNodeWithText("自动连播下一集").performClick()
             core.await { vm.settings.autoplayNext == enabled }
             compose.runOnIdle { vm.onPlaybackEnded() }
@@ -135,12 +135,12 @@ class HongguoPhone960Test {
 
     @Test fun speedQualityAndCurrentDramaDetailAreReachable() {
         val vm = openFeed()
-        compose.onNodeWithText("画质倍速").performClick()
+        compose.onNodeWithText("播放设置").performClick()
         compose.onNodeWithText("1.5×").performClick()
         core.await { vm.playback.speed == 1.5f }
         compose.onNodeWithText("选集 · 全2集").performClick()
         core.await { vm.remote is RemoteState.ShortFeed }
-        compose.onNodeWithText("画质倍速").performClick()
+        compose.onNodeWithText("播放设置").performClick()
         compose.onNodeWithText("1080p").performClick()
         core.await { vm.playback.session?.qualities?.any { it.id == "1080p" && it.active } == true }
         compose.onNodeWithText("详情 ›").performClick()

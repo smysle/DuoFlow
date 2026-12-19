@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -141,6 +142,9 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
+	// stop is set on the UI thread, which runs a poll's answer after the
+	// poll has moved on: a later round reads it.
+	var stop atomic.Bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -160,10 +164,12 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 			continue
 		}
 
-		stop := false
+		if stop.Load() {
+			return
+		}
 		a.post(func() {
 			if a.yt != y || y.authGen != gen || !y.loginOpen {
-				stop = true
+				stop.Store(true)
 				return
 			}
 			y.authStatus = res.Status
@@ -176,7 +182,7 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 				}
 			case yt.DeviceAuthExpired, yt.DeviceAuthDenied:
 				y.authMsg = res.Message
-				stop = true
+				stop.Store(true)
 			case yt.DeviceAuthSuccess:
 				y.signedIn = true
 				y.account = res.Account
@@ -188,10 +194,10 @@ func (a *app) ytPollDeviceAuth(ctx context.Context, y *ytApp, gen int, deviceCod
 				} else if y.root == ytRootMine {
 					a.ytLoadMine(y.mineTab, true)
 				}
-				stop = true
+				stop.Store(true)
 			}
 		})
-		if stop || res.Status == yt.DeviceAuthSuccess || res.Status == yt.DeviceAuthExpired || res.Status == yt.DeviceAuthDenied {
+		if res.Status == yt.DeviceAuthSuccess || res.Status == yt.DeviceAuthExpired || res.Status == yt.DeviceAuthDenied {
 			return
 		}
 		if res.Status == yt.DeviceAuthSlowDown {

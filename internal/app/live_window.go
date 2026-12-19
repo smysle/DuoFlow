@@ -418,6 +418,7 @@ func (lw *liveWindow) shortcuts(c *ui.Context, root ui.Element) {
 	c.OnShortcut(0, ui.KeyX, once(func() { lw.chatOpen = !lw.chatOpen }))
 	c.OnShortcut(0, ui.KeyM, once(func() { a.liveToggleMuteForCell(cell) }))
 	a.volumeKeys(c, true, lw.nudge)
+	a.appMuteKeys(c)
 }
 
 func (lw *liveWindow) topBar(c *ui.Context) {

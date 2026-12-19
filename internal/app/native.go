@@ -178,6 +178,9 @@ func videoPictureReady(p videoPlayer) bool {
 		}
 		return s.bitmap != nil
 	}
+	if r, ok := p.(interface{ PictureReady() bool }); ok { // a player that tells
+		return r.PictureReady()
+	}
 	return p != nil
 }
 

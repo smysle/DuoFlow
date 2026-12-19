@@ -525,14 +525,15 @@ type EpisodePage struct {
 }
 
 type LineOption struct {
-	ID               string `json:"id"`
-	ProviderID       string `json:"provider_id"`
-	Label            string `json:"label"`
-	URL              string `json:"url"`
-	URLKind          string `json:"url_kind"`
-	ResolveRequired  bool   `json:"resolve_required,omitempty"`
-	PreferenceWeight int    `json:"preference_weight,omitempty"`
-	Quality          string `json:"quality,omitempty"`
+	ID               string   `json:"id"`
+	ProviderID       string   `json:"provider_id"`
+	Label            string   `json:"label"`
+	URL              string   `json:"url"`
+	URLKind          string   `json:"url_kind"`
+	BackupURLs       []string `json:"backup_urls,omitempty"`
+	ResolveRequired  bool     `json:"resolve_required,omitempty"`
+	PreferenceWeight int      `json:"preference_weight,omitempty"`
+	Quality          string   `json:"quality,omitempty"`
 }
 
 type EpisodeResolve struct {

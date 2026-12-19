@@ -1,4 +1,5 @@
 import {api, back, button, el, explain, image, toast} from './ui.js'
+import {setTranscode} from './media.js'
 import {openItem} from './player.js'
 import {accounts, settings} from './settings.js'
 
@@ -258,6 +259,7 @@ async function render() {
 
 async function start() {
   const session = await fetch('/session').then(r => r.json())
+  setTranscode(session.transcode)
   const result = await api('/modes')
   for (const mode of result.modes) {
     modes.set(mode.id, mode)

@@ -430,11 +430,13 @@ func parseLegacyVideoRenderer(m map[string]any) (Video, bool) {
 
 // A playlist's contentId identifies the list. Only its watch endpoint can
 // supply a playable video, even when the contentId happens to be 11 bytes.
+// Only the content type makes a card a playlist: the watch endpoint of a
+// video often names the queue it plays in, which is not a playlist card.
 func cardTarget(contentType, contentID string, command any) (Video, bool) {
 	watch := getPath(command, "watchEndpoint")
 	id := asString(getPath(watch, "videoId"))
 	list := asString(getPath(watch, "playlistId"))
-	if strings.Contains(contentType, "PLAYLIST") || strings.Contains(contentType, "RADIO") || (contentType == "" && list != "") {
+	if strings.Contains(contentType, "PLAYLIST") || strings.Contains(contentType, "RADIO") {
 		list = cmp.Or(list, contentID)
 		mix := strings.HasPrefix(list, "RD") || strings.Contains(contentType, "RADIO")
 		return Video{ID: id, PlaylistID: list, IsMix: mix}, list != "" && videoIDRe.MatchString(id)
@@ -590,6 +592,12 @@ func parseTileRenderer(m map[string]any) (Video, bool) {
 	}
 	hdr := asMap(getPath(m, "header", "tileHeaderRenderer"))
 	v.Title = title
+	for _, item := range asSlice(getPath(m, "onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items")) {
+		if tok := asString(getPath(item, "menuServiceItemRenderer", "serviceEndpoint", "feedbackEndpoint", "feedbackToken")); tok != "" {
+			v.FeedbackToken = tok
+			break
+		}
+	}
 	v.Cover = normalizeThumb(v.ID, bestThumbnail(getPath(hdr, "thumbnail")))
 	parseThumbnailOverlays(&v, hdr["thumbnailOverlays"])
 

@@ -1308,7 +1308,7 @@ func (a *app) biliLiveVolumeButton(c *ui.Context, lp *biliLivePlayer) {
 			lp.qualityOpen, lp.dmSettingsOpen = false, false
 		}
 	}
-	barMenu(c, "blive-volume-menu", btn, &lp.volumeOpen, 48, func() {
+	a.volumeMenu(c, "blive-volume-menu", btn, &lp.volumeOpen, a.nudgeVolume, func() {
 		if v, ok := a.volumeControl(c, "blive-volume", "音量大小", a.loudness(), new(bool)); ok {
 			a.setVolume(v, false)
 			lp.applyVolume(a.sound(modeBili))
@@ -1321,7 +1321,7 @@ func (a *app) biliLiveVolumeButton(c *ui.Context, lp *biliLivePlayer) {
 			a.setVolume(a.volume, !a.muted)
 			lp.applyVolume(a.sound(modeBili))
 		}
-	})
+	}, nil)
 }
 
 func (a *app) biliLiveDrawer(c *ui.Context, b *biliApp, lp *biliLivePlayer, showAnchor bool) {

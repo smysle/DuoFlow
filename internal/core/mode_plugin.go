@@ -929,7 +929,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	resumePos := 0
 	if hStore := p.hist(); hStore != nil {
 		if h, ok := hStore.Get(det.Card.ID); ok {
-			resumePos = int(h.PositionSec)
+			resumePos = resumeSec(int(h.PositionSec), int(h.DurationSec))
 			resumeRoute = p.routeIDForProvider(h.ProviderID)
 			if i := slices.IndexFunc(bundle.Episodes, func(e plugin.EpisodeItem) bool {
 				return (h.EpisodeID != "" && e.ID == h.EpisodeID) || (h.EpisodeToken != "" && e.Token == h.EpisodeToken)
@@ -960,7 +960,22 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 				tags = append(tags, tag)
 			}
 		}
+		// The note page's bar opens on the site's counts and the viewer's own like.
+		card.Extra["likeCount"], card.Extra["collectCount"], card.Extra["commentCount"] = s.Likes, s.Collects, s.Comments
+		if s.TimeText != "" {
+			card.Extra["pubTime"] = s.TimeText
+		}
+		if s.Location != "" {
+			card.Extra["location"] = s.Location
+		}
+		if s.AuthorAvatar != "" && card.Extra["authorAvatar"] == nil {
+			card.Extra["authorAvatar"] = p.e.ImageURL(p.mode, s.AuthorAvatar)
+		}
+		if s.AuthorToken != "" && card.Extra["authorToken"] == nil {
+			card.Extra["authorToken"] = s.AuthorToken
+		}
 		if p.manifest().HasCapability(plugin.CapInteract) {
+			card.Extra["liked"] = s.Liked
 			out.CanCollect, out.Collected = true, s.Collected
 			out.CanFollow, out.Followed = s.AuthorID != "", s.Following
 		}
@@ -1289,9 +1304,11 @@ func (p *pluginMode) rememberPlay(scope *PlayScope, variantID string, meta plugi
 	})
 }
 
+// resumePosition is where the episode goes on from, by the newer of the plugin's own
+// history and the shared one when either was last on this episode.
 func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx int) int {
-	var bestSec int
-	var bestAt time.Time
+	var pos, dur int
+	var at time.Time
 	wantNum := epIdx + 1
 
 	if hStore := p.hist(); hStore != nil {
@@ -1299,22 +1316,20 @@ func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx in
 			sameEp := (episodeID != "" && h.EpisodeID == episodeID) ||
 				(token != "" && h.EpisodeToken == token) ||
 				(h.EpisodeNum == wantNum)
-			unfinished := h.DurationSec <= 0 || h.PositionSec < h.DurationSec-5
-			if sameEp && unfinished && h.PositionSec > 0 {
-				bestSec = int(h.PositionSec)
-				bestAt = h.UpdatedAt
+			if sameEp {
+				pos, dur, at = int(h.PositionSec), int(h.DurationSec), h.UpdatedAt
 			}
 		}
 	}
 	if p.e != nil && p.e.hub != nil {
-		if it, ok := p.e.hub.Get(hub.Source(p.mode), variantID); ok {
+		if it, ok := p.e.hub.Get(hub.Source(p.mode), variantID); ok && !it.Live {
 			sameEp := it.Episode == 0 || it.Episode == wantNum
-			if sameEp && it.Unfinished() && (bestAt.IsZero() || it.WatchedAt.After(bestAt)) {
-				bestSec = int(it.Progress.Seconds())
+			if sameEp && (at.IsZero() || it.WatchedAt.After(at)) {
+				pos, dur = int(it.Progress.Seconds()), int(it.Duration.Seconds())
 			}
 		}
 	}
-	return bestSec
+	return resumeSec(pos, dur)
 }
 
 func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {

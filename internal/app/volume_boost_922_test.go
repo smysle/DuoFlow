@@ -57,12 +57,12 @@ func TestVolumeBoostSettingsRow(t *testing.T) {
 	if !tt.HasText("超 100% 音量增益") || tt.HasText("音量上限选择") {
 		t.Fatalf("off: %q", tt.Texts())
 	}
-	click(t, tt, "超 100% 音量增益开关")
+	tvClickScrolled(t, a, tt, "超 100% 音量增益开关")
 	tt.Frame()
 	if !a.volumeBoost || a.maxVolume() != 3 || !tt.HasText("音量上限选择") {
 		t.Fatalf("on: boost %v max %v; %q", a.volumeBoost, a.maxVolume(), tt.Texts())
 	}
-	click(t, tt, "500%")
+	tvClickScrolled(t, a, tt, "500%")
 	tt.Frame()
 	if a.maxVolume() != 5 {
 		t.Fatalf("500%% picked: max %v", a.maxVolume())

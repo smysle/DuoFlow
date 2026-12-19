@@ -323,7 +323,9 @@ func (cell *liveCell) applyVolume(gain float64, muted bool) {
 		return
 	}
 	effGain := gain
-	if muted {
+	// A detached window's cell keeps its own sound, but not under 全局静音
+	// (#981); the hub's cells have it from a.sound already.
+	if muted || cell.owner != nil && cell.owner.app.globalMute {
 		effGain = 0
 	}
 	if cell.pl.live != nil {
@@ -2230,7 +2232,7 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 				return true
 			}
 		}
-		if d, ok := wheelVolume(ev); ok && hasRoom {
+		if d, ok := a.wheelVolume(ev); ok && hasRoom {
 			if lw != nil {
 				lw.nudge(d)
 			} else {
@@ -2998,7 +3000,12 @@ func (a *app) liveCellLineMenu(c *ui.Context, l *liveApp, cell *liveCell, paneKe
 func (a *app) liveCellVolumeControl(c *ui.Context, l *liveApp, cell *liveCell, paneKey string) {
 	_, muted := a.liveGainForCell(cell)
 	silent := muted || cell.volume == 0
-	b := iconButton(c.Key(paneKey+"-mute"), onOff(silent, iconMuted, iconVolume), 17, white, onOff(silent, "取消静音", "静音"))
+	nudge := func(d float64) {
+		l.focusCell(cell)
+		a.liveSetVolumeForCell(cell, cell.volume+d) // as the wheel over the picture
+	}
+	b := iconButton(c.Key(paneKey+"-mute"), onOff(silent, iconMuted, iconVolume), 17, white, onOff(silent, "取消静音", "静音")).
+		HandleInput(a.volumeWheel(nudge))
 	if b.Clicked() {
 		l.focusCell(cell)
 		a.liveToggleMuteForCell(cell)
@@ -3009,7 +3016,7 @@ func (a *app) liveCellVolumeControl(c *ui.Context, l *liveApp, cell *liveCell, p
 	} else {
 		cell.volumeRect, cell.volumeHeld = ui.Rect{}, false
 	}
-	barMenuRect(c, paneKey+"-vmenu", b, &open, 48, func() {
+	a.volumeMenu(c, paneKey+"-vmenu", b, &open, nudge, func() {
 		v := onOff(silent, 0, cell.volume)
 		ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(v*100)))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
 		if volumeSlider(c.Key(paneKey+"-vslider"), &v, liveMaxVolume, 0.05, "画面音量", &cell.volumeHeld) {

@@ -445,8 +445,9 @@ internal fun DramaBar(
             )
             Box(Modifier.width(0.5.dp).height(16.dp).background(Color(0x29FFFFFF)))
         }
+        // It opens quality, speed, danmaku, sleep timer, share and download, so it is named for all of them (#1019).
         PhoneText(
-            if (session.qualities.isEmpty()) "倍速" else "画质倍速",
+            "播放设置",
             Modifier.clickable(role = Role.Button, onClick = onOptions).padding(8.dp),
             style = style, color = Color.White, maxLines = 1,
         )
@@ -512,12 +513,14 @@ internal class ShortMoreActions(
     val onSleepTimer: () -> Unit,
     /** 定时 when off, else the running timer (定时 · 播完本集 / 定时 · 12:00). */
     val sleepLabel: String = "定时",
+    /** The 弹幕 switch and its settings, where the video has danmaku (#1019). */
+    val danmaku: (@Composable () -> Unit)? = null,
 )
 
 private class SheetActionItem(val icon: ImageVector, val label: String, val onClick: () -> Unit)
 
 /**
- * Share / more: quality, speed, picture, clean screen, offline download, cover, system share, 不感兴趣.
+ * Share / more: quality, speed, danmaku, picture, clean screen, offline download, cover, system share, 不感兴趣.
  * Portrait packs the actions four to a row; a short (landscape) screen puts them all on one smaller row,
  * and the body scrolls so 画质 and 倍速 are never cut off (#882).
  */
@@ -570,6 +573,7 @@ internal fun PhoneShortMoreSheet(
             actions.autoplayNext?.let { enabled ->
                 PhoneChip("自动连播下一集", enabled, { sheet.dismiss { actions.onAutoplayNext(!enabled) } })
             }
+            actions.danmaku?.invoke()
             SheetSection("画面缩放")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 VideoScaleMode.entries.forEach { m -> PhoneChip(m.label, m == scale, { sheet.dismiss { actions.onScale(m) } }) }

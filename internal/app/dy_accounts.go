@@ -98,6 +98,9 @@ func (a *app) enterSession(session string) {
 func (a *app) resetAccount() {
 	a.acctGen++
 	a.shared = nil
+	a.cmShare = nil
+	a.shareOpen, a.shareLoading = false, false
+	a.shareQuery, a.shareMsg = "", ""
 	a.stopDMWatch()
 	a.signedIn = false
 	if !a.isTikTok() && len(a.pages) > 0 {

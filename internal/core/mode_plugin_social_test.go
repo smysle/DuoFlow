@@ -378,6 +378,7 @@ func TestPluginNoteDetailAndPlayCarrySocialState(t *testing.T) {
 	fake.setSocial(plugin.NoteSocial{
 		AuthorID: "u1", AuthorName: "小红", AuthorAvatar: "https://cdn.example/u1.jpg", Tags: []string{"穿搭", "春天"},
 		Likes: 10, Liked: true, Collects: 3, Collected: true, Comments: 7, Shares: 2, Following: true,
+		TimeText: "2026-12-01", Location: "上海", AuthorToken: "tk_u1",
 	})
 	registerSocialNotes(t, c, fake)
 	const notes = Mode("notes_test")
@@ -386,6 +387,13 @@ func TestPluginNoteDetailAndPlayCarrySocialState(t *testing.T) {
 	if st := call(t, c, "GET", "/api/v1/modes/notes_test/detail?id=n1", nil, &d); st != http.StatusOK {
 		t.Fatalf("detail status = %d", st)
 	}
+	x := d.Card.Extra
+	if x["likeCount"] != float64(10) || x["collectCount"] != float64(3) || x["commentCount"] != float64(7) || x["liked"] != true ||
+		x["pubTime"] != "2026-12-01" || x["location"] != "上海" || x["authorToken"] != "tk_u1" {
+		t.Fatalf("detail card extra = %+v", x)
+	}
+	avatar, _ := x["authorAvatar"].(string)
+	wantProxied(t, "detail author avatar", avatar, "https://cdn.example/u1.jpg", notes)
 	if d.Card.Author != "小红" || d.Card.AuthorID != "u1" || !slices.Equal(d.Tags, []string{"穿搭", "春天"}) {
 		t.Fatalf("detail card=%+v tags=%q", d.Card, d.Tags)
 	}

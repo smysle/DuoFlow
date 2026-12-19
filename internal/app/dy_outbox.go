@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -66,6 +67,38 @@ func (o *dyOutbox) drain() {
 		o.mu.Unlock()
 		job()
 	}
+}
+
+// 回执不明确时保持待确认，避免重复分享。
+func (a *app) shareTo(v dy.Video, u dy.Sharee) {
+	key := shareKey(v, u)
+	if a.sendShare == nil || a.shared[key] != "" || !a.canQueueDM() {
+		return
+	}
+	if a.shared == nil {
+		a.shared = map[string]string{}
+	}
+	a.shared[key] = "sending"
+	gen, send := a.acctGen, a.sendShare
+	a.outbox.add(func() {
+		err := send(v, u)
+		a.post(func() {
+			if gen != a.acctGen {
+				return
+			}
+			if errors.Is(err, dy.ErrShareUnconfirmed) {
+				a.shared[key] = "unconfirmed"
+				a.toast = "分享给" + u.Name + "：" + err.Error()
+				return
+			}
+			if err != nil {
+				delete(a.shared, key)
+				a.toast = "没分享给" + u.Name + "：" + err.Error()
+				return
+			}
+			a.shared[key] = "done"
+		})
+	})
 }
 
 // dmOutgoing is a text reply on its way: shown at the end of its chat as

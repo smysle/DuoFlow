@@ -29,6 +29,9 @@ type Config struct {
 	// page ("" without one). Watch asks for it only when YouTube wants a
 	// sign-in, as its bot check of a flagged proxy exit or an age check.
 	WebCookies func() string
+	// SponsorBlockURL is the SponsorBlock server SkipSegments asks, ""
+	// for DefaultSponsorBlockURL.
+	SponsorBlockURL string
 }
 
 // TopicChannel defines a built-in YouTube topic channel that works reliably
@@ -77,6 +80,10 @@ type Video struct {
 	Description    string
 	IsLive         bool
 	IsShort        bool
+	// FeedbackToken is the token of the TV card's own dismissal, sent to
+	// YouTube's feedback endpoint: 不感兴趣 on a recommendation, 从观看记录中
+	// 移除 in the history. "" where the card offers none.
+	FeedbackToken string
 }
 
 // CardKey keeps a mix distinct from its seed and different songs in the same list distinct.
@@ -207,6 +214,14 @@ type WatchSession struct {
 	Frames          *media.Frames      // the seek preview's frames (storyboards), if the player gave them
 }
 
+// PlaysHLS tells whether s plays over its HLS manifest: a broadcast without
+// a SABR stream. The web client's live HLS manifest lists segments that
+// answer 403 with or without a pot and a solved n, even in the signed-in
+// browser, whose player plays the broadcast over SABR (2026-12-18).
+func (s *WatchSession) PlaysHLS() bool {
+	return s.IsLive && s.HLSManifestURL != "" && (s.ServerABRURL == "" || len(s.UstreamerConfig) == 0)
+}
+
 // VideoDetail holds rich metadata displayed on the 16:9 watch page.
 type VideoDetail struct {
 	Video
@@ -249,6 +264,13 @@ type FeedPage struct {
 	Continuation string
 	VisitorData  string
 	HasMore      bool
+	// Channels are the subscribed channels, on the first page of Subscriptions.
+	Channels []SubChannel
+}
+
+// SubChannel is a subscribed channel as the subscriptions page lists it.
+type SubChannel struct {
+	ID, Name, Avatar string
 }
 
 // CommentPage is one paginated batch of comments or replies.
@@ -604,4 +626,30 @@ func PickFormatsWithAudio(formats []Format, wantHeight int, wantAudioTrackID str
 		audio = &cp
 	}
 	return video, audio
+}
+
+// FilterFeed is the page of fetch at cont with only the videos keep keeps.
+// A page that keeps none goes on to the next, up to three, so that a feed
+// with its Shorts hidden does not end at a page of Shorts alone.
+func FilterFeed(ctx context.Context, cont string, fetch func(context.Context, string) (FeedPage, error), keep func(Video) bool) (FeedPage, error) {
+	var out FeedPage
+	for range 3 {
+		p, err := fetch(ctx, cont)
+		if err != nil {
+			return FeedPage{}, err
+		}
+		if out.Channels == nil {
+			out.Channels = p.Channels
+		}
+		for _, v := range p.Items {
+			if keep(v) {
+				out.Items = append(out.Items, v)
+			}
+		}
+		if cont = p.Continuation; len(out.Items) > 0 || cont == "" {
+			break
+		}
+	}
+	out.Continuation, out.HasMore = cont, cont != ""
+	return out, nil
 }

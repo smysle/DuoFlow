@@ -12,7 +12,8 @@ import (
 
 // pickLayout is how 精选 lays out its first video (#906): the big card that
 // plays silent, as Douyin's does; the big card only where the window is wide;
-// or a card like the others, previewing on hover as they do.
+// or a card like the others, previewing on hover as they do. It is chosen in
+// 抖音's settings only, 精选's top keeping just its categories (#1038).
 type pickLayout string
 
 const (
@@ -84,15 +85,6 @@ func pickLayoutLabels() []string {
 		labels[i] = o.label
 	}
 	return labels
-}
-
-// pickLayoutSelect is 精选首卡布局 at the right end of 精选's categories.
-func (a *app) pickLayoutSelect(c *ui.Context) {
-	cur := pickLayoutLabel(a.pickLayout)
-	if trSelect(c.Key("pick-layout"), &cur, pickLayoutLabels()).Width(112).Margin(1, barGutter+16, 0, 0).
-		Label(tl("精选首卡布局")).Tooltip(tl("精选首卡布局")).Changed() {
-		a.setPickLayout(pickLayoutOf(cur))
-	}
 }
 
 // gridPreview is whether 精选's covers play silent previews (#913): as
@@ -189,13 +181,28 @@ func (a *app) setFeedGrid(on bool) {
 }
 
 // feedCardRatios are 推荐网格卡片比例 (#964): 推荐's covers upright, as #907
-// showed them, or wide, cropped from the middle; by the value settings.json
-// keeps.
+// showed them, or wide, cropped from the middle, or laid out as 精选's
+// (#1036); by the value settings.json keeps.
 var feedCardRatios = []struct {
 	value string
 	shape coverShape
 	label string
-}{{"", portraitCovers, "竖屏 3:4"}, {"16:9", liveCovers, "横屏 16:9"}, {"4:3", landscapeCovers, "横屏 4:3"}}
+}{
+	{"", portraitCovers, "竖屏 3:4"},
+	{"16:9", liveCovers, "横屏 16:9"},
+	{"4:3", landscapeCovers, "横屏 4:3"},
+	{feedRatioPicks, landscapeCovers, "与精选一致"},
+}
+
+// feedRatioPicks is 与精选一致: 推荐's grid with 精选's cards, columns, gaps
+// and first card, as 精选首卡布局 has it.
+const feedRatioPicks = "picks"
+
+// picksLayout reports whether p's grid is laid out as 精选's: 精选, and
+// 推荐 与精选一致.
+func (a *app) picksLayout(p *page) bool {
+	return p == a.picks || p == a.feed && a.feedRatio == feedRatioPicks
+}
 
 func feedCardShape(value string) coverShape {
 	for _, r := range feedCardRatios {
@@ -263,20 +270,12 @@ func (a *app) cardCover(p *page, v dy.Video) string {
 }
 
 // feedViewToggle is 推荐's view in the top bar, beside its refresh: the
-// grid's icon, lit while 推荐 shows covers, and their 卡片比例 then.
+// grid's icon, lit while 推荐 shows covers. 卡片比例 is in settings only (#1036).
 func (a *app) feedViewToggle(c *ui.Context) {
 	grid := a.feedGrid()
 	label := onOff(grid, "切换为单视频沉浸流", "切换为多视频网格")
 	if iconButton(c.Key("feed-view"), iconGrid, 16, onOff(grid, pal.accent, pal.muted), label).Tooltip(tl(label)).Clicked() {
 		a.setFeedGrid(!grid)
-	}
-	if !a.feedGrid() || a.feed.playing {
-		return
-	}
-	cur := feedCardRatioLabel(a.feedRatio)
-	if trSelect(c.Key("feed-ratio"), &cur, feedCardRatioLabels()).Width(104).
-		Label(tl("推荐网格卡片比例")).Tooltip(tl("推荐网格卡片比例")).Changed() {
-		a.setFeedCardRatio(feedCardRatioOf(cur))
 	}
 }
 
@@ -308,19 +307,20 @@ func (a *app) gridLayoutRows(s *settingsUI) {
 			a.setFeedGrid(v == feedGridLabel)
 		})
 	})
-	s.row("推荐网格卡片比例", "多视频网格里封面卡片的形状；横屏时封面居中裁切、不拉伸，每行卡片更少。网格顶栏也可切换", func() {
+	s.row("推荐网格卡片比例", "多视频网格里封面卡片的形状；横屏时封面居中裁切、不拉伸，每行卡片更少；与精选一致：卡片比例、列宽、间距和首卡布局都与精选页相同", func() {
 		s.seg("feedRatio", "推荐网格卡片比例选择", feedCardRatioLabel(a.feedRatio), feedCardRatioLabels(), func(v string) {
 			a.setFeedCardRatio(feedCardRatioOf(v))
 		})
 	})
 }
 
-// canDislikeCard reports whether p's card for s offers 不感兴趣: 推荐's covers'.
+// canDislikeCard reports whether p's card for s offers 不感兴趣: 推荐's
+// covers', and 精选's in every category (#1035).
 func (a *app) canDislikeCard(p *page, s *slot) bool {
-	return p == a.feed && !p.plays() && a.mode == modeDouyin && s.v.ID != "" && s.v.Live == nil && a.markNotInterested != nil
+	return (p == a.feed || p == a.picks) && !p.plays() && a.mode == modeDouyin && s.v.ID != "" && s.v.Live == nil && a.markNotInterested != nil
 }
 
-// dislikeButton is 不感兴趣 at the top right of a 推荐 card the pointer is on.
+// dislikeButton is 不感兴趣 at the top right of a 推荐 or 精选 card the pointer is on.
 func (a *app) dislikeButton(c *ui.Context, p *page, i int, hovered bool) {
 	if !hovered || i >= len(p.list) || !a.canDislikeCard(p, p.list[i]) {
 		return
@@ -337,7 +337,9 @@ func (a *app) dislikeButton(c *ui.Context, p *page, i int, hovered bool) {
 }
 
 // dislikeCard tells Douyin 不感兴趣 for s and takes its card out of p at
-// once; a toast tells what Douyin answered.
+// once; a toast tells what Douyin answered. 精选's preview starts over from
+// the cards left, and a report Douyin refuses there leaves the card hidden
+// with a plain note rather than its error.
 func (a *app) dislikeCard(p *page, s *slot) {
 	if !a.signedIn {
 		a.openActiveLogin()
@@ -352,7 +354,10 @@ func (a *app) dislikeCard(p *page, s *slot) {
 	if p.idx > i || p.idx >= len(p.list) {
 		p.idx = max(0, p.idx-1)
 	}
-	mark, id := a.markNotInterested, s.v.ID
+	if p == a.picks {
+		a.pickPrev.idx, a.pickPrev.hover = -1, -1
+	}
+	picks, mark, id := p == a.picks, a.markNotInterested, s.v.ID
 	go func() {
 		err := mark(id)
 		a.post(func() {
@@ -361,9 +366,14 @@ func (a *app) dislikeCard(p *page, s *slot) {
 				return
 			}
 			log.Printf("dy: 不感兴趣 %s: %v", id, err)
-			a.toast = "不感兴趣没成功：" + err.Error()
-			if errors.Is(err, dy.ErrNeedLogin) {
+			switch {
+			case errors.Is(err, dy.ErrNeedLogin):
+				a.toast = "不感兴趣没成功：" + err.Error()
 				a.recheckLogin("不感兴趣")
+			case picks:
+				a.toast = "已从精选隐藏，抖音未记录这次不感兴趣"
+			default:
+				a.toast = "不感兴趣没成功：" + err.Error()
 			}
 		})
 	}()

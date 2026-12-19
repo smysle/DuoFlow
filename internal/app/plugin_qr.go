@@ -172,6 +172,7 @@ func (a *app) pluginQRSignedIn(p *pluginApp, account string) {
 	if p.root == pluginRootHome && p.hasCap(plugin.CapHome) {
 		a.pluginLoadHomeFor(p, false)
 	}
+	a.pluginReopenFailedBook(p)
 }
 
 // pluginQRDialog is the sign-in dialog of a QR plugin: the code, or the

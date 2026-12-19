@@ -357,12 +357,10 @@ func TestFeedGridCardRatio(t *testing.T) {
 		label, shot string
 		ratio       float32
 	}{{"横屏 16:9", "feed-grid-16x9.png", 16.0 / 9}, {"横屏 4:3", "feed-grid-4x3.png", 4.0 / 3}} {
-		for _, label := range []string{"推荐网格卡片比例", tc.label} {
-			if err := tt.Click(label); err != nil {
-				t.Fatalf("%s: %v; %q", label, err, tt.Texts())
-			}
-			tt.Frame()
-		}
+		// 推荐网格卡片比例 is in 抖音's settings only (#1036), whose clicks
+		// TestFeedGridCardRatioSettings1036 drives.
+		a.setFeedCardRatio(feedCardRatioOf(tc.label))
+		tt.Frame()
 		tt.Advance(time.Second)
 		shot(t, tt, tc.shot)
 		r := card()
@@ -382,8 +380,8 @@ func TestFeedGridCardRatio(t *testing.T) {
 	}
 }
 
-// #964: 推荐网格卡片比例 is 竖屏 3:4 at first, set in 抖音's settings as
-// in the grid's top bar, and kept for the next launch.
+// #964: 推荐网格卡片比例 is 竖屏 3:4 at first, set in 抖音's settings, and
+// kept for the next launch.
 func TestFeedGridCardRatioPersists(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := fullDouyinDockApp(t, true)

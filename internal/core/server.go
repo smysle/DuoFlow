@@ -74,6 +74,8 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/modes/{mode}/comments", c.postComment)
 	mode("POST /api/v1/modes/{mode}/comments/like", c.likeComment)
 	mode("GET /api/v1/modes/{mode}/emotes", c.emotes)
+	mode("GET /api/v1/modes/{mode}/folders", c.collectFolders)
+	mode("POST /api/v1/modes/{mode}/folders", c.createCollectFolder)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -342,8 +344,17 @@ func (c *Core) modeProgress(r *http.Request) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// resumeSec is where a video stopped at pos of dur seconds goes on from when opened again:
+// from the start when it barely began (5s) or is played through (its last 5%, at least 5s).
+func resumeSec(pos, dur int) int {
+	if pos <= 5 || (dur > 0 && dur-pos <= max(5, dur/20)) {
+		return 0
+	}
+	return pos
+}
+
 // fillResume puts the hub's record of the item into a detail the site
-// gave no resume point for.
+// gave no resume point for, unless that record starts over (resumeSec).
 func (c *Core) fillResume(m Mode, d *Detail) {
 	if d.PostBody != nil || d.ResumePositionSec > 0 || d.Card.ID == "" || (m == ModeHongguo && d.Card.Episode > 0) {
 		return
@@ -352,7 +363,11 @@ func (c *Core) fillResume(m Mode, d *Detail) {
 	if !ok {
 		return
 	}
-	d.ResumePositionSec = int(it.Progress.Seconds())
+	pos := resumeSec(int(it.Progress.Seconds()), int(it.Duration.Seconds()))
+	if pos == 0 {
+		return
+	}
+	d.ResumePositionSec = pos
 	for _, rt := range d.Routes {
 		for _, ep := range rt.Episodes {
 			if (it.Ref != 0 && ep.Ref == it.Ref) || (it.Ref == 0 && it.Episode > 0 && ep.Index == it.Episode-1) {
@@ -458,13 +473,14 @@ func (c *Core) search(r *http.Request) (any, error) {
 		singleMode = true
 	}
 	cursor := q.Get("cursor")
+	filter, _ := url.ParseQuery(q.Get("filter"))
 	if cursor == "" {
 		c.env.hub.RecordSearch(text, c.searchSource(mode))
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
 	defer cancel()
 	if singleMode {
-		return map[string]any{"sections": c.searchModeMulti(ctx, targets[0], text, cursor)}, nil
+		return map[string]any{"sections": c.searchModeMulti(ctx, targets[0], text, cursor, filter)}, nil
 	}
 	out := make([]SearchSection, len(targets))
 	var wg sync.WaitGroup
@@ -472,7 +488,7 @@ func (c *Core) search(r *http.Request) (any, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i] = c.searchMode(ctx, m, text, cursor)
+			out[i] = c.searchMode(ctx, m, text, cursor, nil)
 		}()
 	}
 	wg.Wait()
@@ -488,7 +504,7 @@ func (c *Core) searchSource(mode string) hub.Source {
 	return ""
 }
 
-func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []SearchSection {
+func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string, filter url.Values) []SearchSection {
 	label := c.modeMetaOf(m).Label
 	c.profileMu.RLock()
 	a, err := c.modeLocked(m)
@@ -499,7 +515,7 @@ func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []
 	ms, ok := a.(multiSearcher)
 	if !ok {
 		c.profileMu.RUnlock()
-		return []SearchSection{c.searchMode(ctx, m, q, cursor)}
+		return []SearchSection{c.searchMode(ctx, m, q, cursor, filter)}
 	}
 	type answer struct {
 		sections []SearchSection
@@ -534,7 +550,14 @@ func (c *Core) searchModeMulti(ctx context.Context, m Mode, q, cursor string) []
 	}
 }
 
-func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchSection {
+// filteredSearcher is an optional adapter capability for modes whose search
+// takes filters: it offers them in SearchSection.Filters, and a search's
+// filter query parameter, encoded as the feed's, picks among them.
+type filteredSearcher interface {
+	SearchFiltered(ctx context.Context, q, cursor string, filter url.Values) (SearchSection, error)
+}
+
+func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string, filter url.Values) SearchSection {
 	sec := SearchSection{Source: m, Label: c.modeMetaOf(m).Label}
 	c.profileMu.RLock()
 	a, err := c.modeLocked(m)
@@ -550,7 +573,13 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 	got := make(chan answer, 1)
 	go func() {
 		defer c.profileMu.RUnlock() // Search can outlive the request timeout.
-		s, err := a.Search(ctx, q, cursor)
+		var s SearchSection
+		var err error
+		if fs, ok := a.(filteredSearcher); ok {
+			s, err = fs.SearchFiltered(ctx, q, cursor, filter)
+		} else {
+			s, err = a.Search(ctx, q, cursor)
+		}
 		got <- answer{s, err}
 	}()
 	select {
@@ -562,6 +591,7 @@ func (c *Core) searchMode(ctx context.Context, m Mode, q, cursor string) SearchS
 		}
 		sec.Items, sec.NextCursor = ans.s.Items, ans.s.NextCursor
 		sec.LocalType3, sec.SkippedType3 = ans.s.LocalType3, ans.s.SkippedType3
+		sec.Filters = ans.s.Filters
 	case <-ctx.Done(): // Douyin's and TikTok's searches take no context
 		sec.Error = hub.ErrTimeout
 	}

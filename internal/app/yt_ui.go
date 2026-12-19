@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -89,18 +88,7 @@ func (a *app) ytDock(c *ui.Context, y *ytApp, winH float32) {
 			on := len(y.stack) == 0 && y.root == it.root
 			if dockRow(c, "yt-dock:"+it.key, it.icon, it.label, on, pal.accent, look, "") {
 				if on {
-					switch it.root {
-					case ytRootHome:
-						a.ytLoadHome(true)
-					case ytRootExplore:
-						a.ytLoadExplore(y.exploreIdx, true)
-					case ytRootSubs:
-						a.ytLoadSubs(true)
-					case ytRootLive:
-						a.ytLoadLive(true)
-					case ytRootMine:
-						a.ytLoadMine(y.mineTab, true)
-					}
+					a.ytReloadActive()
 				} else {
 					a.ytSelectRoot(it.root)
 				}
@@ -302,11 +290,11 @@ func (a *app) ytExploreView(c *ui.Context, y *ytApp) {
 		ui.ScrollHorizontal(c.Key("yt-explore-pills")).Grow(1).Height(38).Gap(8).AlignItems(ui.Center).Children(func() {
 			for i, ch := range yt.ExploreChannels {
 				if a.biliPill(c, fmt.Sprintf("ytexp:%d", i), ch.Name, y.exploreIdx == i) {
-					y.exploreIdx = i
 					l := y.exploreFeed(i)
-					if !l.loaded && !l.loading {
+					if y.exploreIdx == i || !l.loaded && !l.loading { // pressed again, anew (#1010)
 						a.ytLoadExplore(i, true)
 					}
+					y.exploreIdx = i
 				}
 			}
 		})
@@ -338,10 +326,39 @@ func (a *app) ytSubsView(c *ui.Context, y *ytApp) {
 			a.ytLoadSubs(true)
 		})
 	})
+	a.ytSubsFilterBar(c, y, inset)
 	a.ytVideoGrid(c, y, "subs", y.subs, "暂无订阅动态", func() {
 		a.ytLoadSubs(false)
 	}, func() {
 		a.ytLoadSubs(len(y.subs.items) == 0)
+	})
+}
+
+// ytSubsFilterBar is 订阅's filters: 隐藏 Shorts, and the channels to show
+// one of. A pill picked loads 订阅 anew.
+func (a *app) ytSubsFilterBar(c *ui.Context, y *ytApp, inset float32) {
+	f := &y.subsFilter
+	ui.ScrollHorizontal(c.Key("yt-subs-filters")).Height(40).Padding(0, inset+barGutter, 6, inset).Gap(8).AlignItems(ui.Center).Children(func() {
+		if a.biliPill(c, "ytsubs:shorts", "隐藏 Shorts", y.prefs.HideShorts) {
+			p := y.prefs
+			p.HideShorts = !p.HideShorts
+			a.ytSetPrefs(p)
+			a.ytLoadSubs(true)
+		}
+		if len(f.channels) == 0 {
+			return
+		}
+		ui.Box(c).Width(1).Height(18).Background(pal.hairline).Shrink(0)
+		if a.biliPill(c, "ytsubs:ch:", "全部频道", f.channel == "") && f.channel != "" {
+			f.channel = ""
+			a.ytLoadSubs(true)
+		}
+		for _, ch := range f.channels {
+			if a.biliPill(c, "ytsubs:ch:"+ch.ID, ch.Name, f.channel == ch.ID) && f.channel != ch.ID {
+				f.channel = ch.ID
+				a.ytLoadSubs(true)
+			}
+		}
 	})
 }
 
@@ -369,19 +386,22 @@ func (a *app) ytMineView(c *ui.Context, y *ytApp) {
 	}
 	winW, _ := a.roomSize(c)
 	inset := pageMargin(winW - a.pageLeft())
-	tabs := []string{"观看历史", "稍后观看", "赞过的视频"}
 	ui.Column(c.Key("yt-mine-head-wrap")).FillWidth().Children(func() {
-		ui.Row(c.Key("yt-mine-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(22).AlignItems(ui.Center).Children(func() {
-			for i, lbl := range tabs {
-				if a.biliUnderlineTab(c, fmt.Sprintf("ytmine:%d", i), lbl, y.mineTab == i) && y.mineTab != i {
-					y.mineTab = i
-					l := y.mineFeed(i)
-					if !l.loaded && !l.loading {
-						a.ytLoadMine(i, true)
+		ui.Row(c.Key("yt-mine-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.ScrollHorizontal(c.Key("yt-mine-tabs")).Grow(1).Height(44).Gap(22).AlignItems(ui.Center).Children(func() {
+				for i, tab := range y.mineTabs() {
+					if a.biliUnderlineTab(c, "ytmine:"+tab.browseID, tab.title, y.mineTab == i) {
+						l := y.mineFeed(i)
+						if y.mineTab == i || !l.loaded && !l.loading { // pressed again, anew (#1010)
+							a.ytLoadMine(i, true)
+						}
+						y.mineTab = i
 					}
 				}
+			})
+			if y.showingHistory() && a.ytActionPill(c, "yt-mine-clear", "清空本地观看记录", false) {
+				a.ytClearLocalHistory()
 			}
-			ui.Spacer(c)
 			l := y.mineFeed(y.mineTab)
 			a.ytRefreshBtn(c, "yt-mine-refresh", l.loading && len(l.items) == 0, func() {
 				a.ytLoadMine(y.mineTab, true)
@@ -391,7 +411,7 @@ func (a *app) ytMineView(c *ui.Context, y *ytApp) {
 	})
 
 	l := y.mineFeed(y.mineTab)
-	a.ytVideoGrid(c, y, fmt.Sprintf("mine:%d", y.mineTab), l, "这里还没有视频", func() {
+	a.ytVideoGrid(c, y, "mine:"+y.mineTabAt(y.mineTab).browseID, l, "这里还没有视频", func() {
 		a.ytLoadMine(y.mineTab, false)
 	}, func() {
 		a.ytLoadMine(y.mineTab, len(l.items) == 0)
@@ -404,19 +424,39 @@ func (a *app) ytSearchView(c *ui.Context, y *ytApp, p *ytPage) {
 	ui.Row(c.Key("yt-search-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl(fmt.Sprintf("「%s」的搜索结果", p.query))).FontSize(15).FontWeight(600).TextColor(pal.strong).Grow(1).SingleLine()
 		a.ytRefreshBtn(c, "yt-search-refresh", p.results.loading && len(p.results.items) == 0, func() {
-			a.ytSearch(p.query)
+			a.ytLoadSearch(p, true)
 		})
 	})
+	if _, ok := y.svc.(ytSearchFilterer); ok {
+		a.ytSearchFilterBar(c, p, inset)
+	}
 	a.ytVideoGrid(c, y, "search:"+p.query, p.results, "没有找到相关 YouTube 视频", func() {
-		if y.svc != nil {
-			svc := y.svc
-			q := p.query
-			a.ytLoadFeed(p.results, false, func(ctx context.Context, cont string) (yt.FeedPage, error) {
-				return svc.Search(ctx, q, cont)
-			})
-		}
+		a.ytLoadSearch(p, false)
 	}, func() {
-		a.ytSearch(p.query)
+		a.ytLoadSearch(p, true)
+	})
+}
+
+// ytSearchFilterBar is YouTube's 筛选 over search page p: when it was
+// uploaded, the order, and what kind. A pill picked loads the search anew.
+func (a *app) ytSearchFilterBar(c *ui.Context, p *ytPage, inset float32) {
+	groups := []struct {
+		key  string
+		opts []yt.SearchOption
+		val  *string
+	}{{"upload", yt.SearchUploads, &p.filter.Upload}, {"sort", yt.SearchSorts, &p.filter.Sort}, {"type", yt.SearchTypes, &p.filter.Type}}
+	ui.ScrollHorizontal(c.Key("yt-search-filters")).Height(40).Padding(0, inset+barGutter, 6, inset).Gap(8).AlignItems(ui.Center).Children(func() {
+		for gi, g := range groups {
+			if gi > 0 {
+				ui.Box(c).Width(1).Height(18).Background(pal.hairline).Shrink(0)
+			}
+			for _, o := range g.opts {
+				if a.biliPill(c, "ytsf:"+g.key+":"+o.Value, o.Label, *g.val == o.Value) && *g.val != o.Value {
+					*g.val = o.Value
+					a.ytLoadSearch(p, true)
+				}
+			}
+		}
 	})
 }
 
@@ -546,7 +586,7 @@ func (a *app) ytVideoCard(c *ui.Context, y *ytApp, v yt.Video) ui.Element {
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(8)
 	wrap.Children(func() {
 		mainBtn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(8).FocusRing(false).Label(tl(v.Title))
-		a.coverMenu(mainBtn, y.img, v.Cover, "YouTube", v.Title, v.ID)
+		a.ytCardMenu(mainBtn, y, v)
 		mainBtn.Children(func() {
 			// A Short's cover is its 9:16 frame: shown whole on black, not cropped to a sliver.
 			coverBg, coverFit := pal.well, ui.Cover

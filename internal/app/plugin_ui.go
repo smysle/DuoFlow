@@ -820,7 +820,7 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 		}
 
 		if reader {
-			if sec := pluginReadingSection(p.hist.List(), p.homeSections); len(sec.Cards) > 0 {
+			if sec := pluginReadingSection(p.hist.List(), p.homeSections, p.readSync.cards); len(sec.Cards) > 0 {
 				a.pluginTiles(c, p, prefix+"-home-reading", sec, innerW)
 			}
 		} else if entries := p.hist.List(); len(entries) > 0 {

@@ -42,6 +42,7 @@ import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.UiIntent
+import dev.margbug.mydouyin.tv.ui.ApkInstall
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.InterfaceMode
@@ -303,6 +304,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.onStart()
+        // An installer screen an off-screen update could not open opens now (#1065).
+        ApkInstall.onAppForeground(this)
     }
 
     override fun onResume() {
@@ -347,6 +350,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         // Free video MediaCodec decoders on TV SoCs; pure-audio Ximalaya stays alive in PlaybackController (#463).
         vm.onStop()
+        ApkInstall.onAppBackground()
         super.onStop()
     }
 

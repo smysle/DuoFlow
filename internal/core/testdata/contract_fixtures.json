@@ -1144,6 +1144,7 @@
     "tiktokRegion": "US",
     "defaultMode": "tvbox",
     "preferredQuality": "1080P",
+    "douyinLiveQuality": "",
     "hongguoResolution": 0,
     "youtubeQuality": 1440,
     "biliAudioQuality": "flac",
