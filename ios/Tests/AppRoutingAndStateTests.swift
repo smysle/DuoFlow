@@ -225,7 +225,8 @@ fileprivate final class StubCoreClient: CoreClientProtocol, @unchecked Sendable 
     func imageProxyURL(for rawURL: String, source: CoreMode) -> URL? { nil }
     func health() async throws -> HealthStatus { throw NSError(domain: "Stub", code: 0) }
     func modes() async throws -> [ModeInfo] { [] }
-    func channels(mode: CoreMode) async throws -> [ChannelTab] { [] }
+    var channelTabs: [ChannelTab] = []
+    func channels(mode: CoreMode) async throws -> [ChannelTab] { channelTabs }
     func feed(mode: CoreMode, channel: String, cursor: String, filter: [String: String]) async throws -> FeedPage {
         let (asyncHandler, syncHandler) = stateLock.withLock { (_asyncFeedHandler, _feedHandler) }
         if let asyncHandler {
@@ -1052,18 +1053,11 @@ final class AppRoutingAndStateTests: XCTestCase {
 
     @MainActor
     func testApplySavedSettingsClearsLastModeWhenDefaultModeChangesEvenAfterBindingMutation() {
-        let defaults = UserDefaults.standard
+        let suite = "DuoFlow.LaunchMode.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let lastModeKey = "duoflow.ios.lastMode"
-        let priorLastMode = defaults.string(forKey: lastModeKey)
-        defer {
-            if let priorLastMode {
-                defaults.set(priorLastMode, forKey: lastModeKey)
-            } else {
-                defaults.removeObject(forKey: lastModeKey)
-            }
-        }
-
-        let store = AppStore()
+        let store = AppStore(userDefaults: defaults)
         store.selectMode(.bili)
         XCTAssertEqual(defaults.string(forKey: lastModeKey), CoreMode.bili.id)
 
@@ -1074,6 +1068,33 @@ final class AppRoutingAndStateTests: XCTestCase {
         store.applySavedSettings(updated)
 
         XCTAssertNil(defaults.string(forKey: lastModeKey))
+        store.selectMode(.hongguo)
+        XCTAssertEqual(AppStore(userDefaults: defaults).currentMode, .douyin)
+    }
+
+    @MainActor
+    func testLaunchChannelRespectsSessionAndUnavailableTabs() async {
+        let suite = "DuoFlow.LaunchChannel.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cache = FeedCacheStore(userDefaults: defaults)
+        let client = StubCoreClient()
+        let first = ChannelTab(id: "recommend", title: "推荐")
+        let picks = ChannelTab(id: "picks", title: "精选")
+        client.channelTabs = [first, picks]
+        cache.setLaunchChannel(picks.id, for: .douyin)
+        await cache.ensureChannels(mode: .douyin, client: client)
+        XCTAssertEqual(cache.selectedChannel(for: .douyin), picks)
+        cache.selectChannel(first, for: .douyin)
+        cache.invalidateAll()
+        await cache.ensureChannels(mode: .douyin, client: client)
+        XCTAssertEqual(cache.selectedChannel(for: .douyin), first)
+        let next = FeedCacheStore(userDefaults: defaults)
+        XCTAssertNil(next.launchChannelID(for: .bili))
+        XCTAssertEqual(next.launchChannelID(for: .douyin), picks.id)
+        client.channelTabs = [first]
+        await next.ensureChannels(mode: .douyin, client: client)
+        XCTAssertEqual(next.selectedChannel(for: .douyin), first)
     }
 
     @MainActor

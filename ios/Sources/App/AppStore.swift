@@ -106,7 +106,7 @@ public final class AppStore: ObservableObject {
 
     public let toastState = ToastHostState()
     public let postureStore = DuoPostureStore()
-    public let feedCache = FeedCacheStore()
+    public let feedCache: FeedCacheStore
     public let runtime = CoreRuntime()
     public private(set) var client: CoreClient?
     public private(set) var imageLoader: CoverImageLoader?
@@ -146,11 +146,12 @@ public final class AppStore: ObservableObject {
     }
     private let userDefaults: UserDefaults
     private var hasBootstrapped = false
-    private let hasSavedLastMode: Bool
+    private let hasLocalLaunchMode: Bool
     private var userSelectedModeSinceLaunch = false
     private var pendingDouyinDislikeIDs: Set<String> = []
 
     private static let lastModeKey = "duoflow.ios.lastMode"
+    private static let launchModeKey = "duoflow.ios.launchMode"
     private static let groupMemoryKey = "duoflow.ios.groupMemory"
     private static let preferredOrientationKey = "duoflow.ios.preferredOrientation"
     private static let hongguoCloudSyncCooldownSec: TimeInterval = 45
@@ -158,11 +159,14 @@ public final class AppStore: ObservableObject {
 
     public init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
-        if let saved = userDefaults.string(forKey: Self.lastModeKey), !saved.isEmpty {
+        feedCache = FeedCacheStore(userDefaults: userDefaults)
+        // 首次指定启动平台前，沿用旧版本记住的浏览位置。
+        let savedMode = userDefaults.string(forKey: Self.launchModeKey) ?? userDefaults.string(forKey: Self.lastModeKey)
+        if let saved = savedMode, !saved.isEmpty {
             currentMode = CoreMode(saved)
-            hasSavedLastMode = true
+            hasLocalLaunchMode = true
         } else {
-            hasSavedLastMode = false
+            hasLocalLaunchMode = false
         }
         groupMemory = ModeGroupMemory.decode(userDefaults.string(forKey: Self.groupMemoryKey))
         if let savedOrientation = userDefaults.string(forKey: Self.preferredOrientationKey),
@@ -361,7 +365,7 @@ public final class AppStore: ObservableObject {
             lastConfirmedSettings = loadedSettings
             playbackController?.applySettings(loadedSettings, autoSelectSubtitleIfNeeded: false)
             applyEffectiveWebViewProxy()
-            reconcileCurrentMode(applyDefaultOnBoot: !hasSavedLastMode && !userSelectedModeSinceLaunch)
+            reconcileCurrentMode(applyDefaultOnBoot: !hasLocalLaunchMode && !userSelectedModeSinceLaunch)
         } catch {
             failedCritical = true
             if let retried = try? await client.settings() {
@@ -369,7 +373,7 @@ public final class AppStore: ObservableObject {
                 lastConfirmedSettings = retried
                 playbackController?.applySettings(retried, autoSelectSubtitleIfNeeded: false)
                 applyEffectiveWebViewProxy()
-                reconcileCurrentMode(applyDefaultOnBoot: !hasSavedLastMode && !userSelectedModeSinceLaunch)
+                reconcileCurrentMode(applyDefaultOnBoot: !hasLocalLaunchMode && !userSelectedModeSinceLaunch)
                 failedCritical = false
             }
         }
@@ -433,6 +437,7 @@ public final class AppStore: ObservableObject {
         applyEffectiveWebViewProxy()
         reconcileCurrentMode()
         if previous.defaultMode != newSettings.defaultMode {
+            userDefaults.set(newSettings.defaultMode.id, forKey: Self.launchModeKey)
             userDefaults.removeObject(forKey: Self.lastModeKey)
         }
         if previous.proxyUrl != newSettings.proxyUrl

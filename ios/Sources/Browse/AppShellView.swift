@@ -59,6 +59,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     private let liveContent: () -> LiveContent
     private let miniAudioBar: () -> MiniBar
 
+    @AppStorage("duoflow.ios.sidebarCollapsed") private var sidebarCollapsed = false
     @State private var showModePicker: Bool = false
     @State private var pendingLoginMode: CoreMode?
     @State private var mountedTabs: Set<ShellTab>
@@ -162,7 +163,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
     }
 
     public var body: some View {
-        DuoAdaptiveNavigationContainer(metrics: metrics) {
+        DuoAdaptiveNavigationContainer(metrics: metrics, sidebarCollapsed: sidebarCollapsed) {
             unfoldedSideRail
         } content: {
             activeTabContent
@@ -178,6 +179,13 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
                         }
                     }
                 }
+        }
+        .overlay(alignment: metrics.verticalBarEdge == .trailing ? .trailing : .leading) {
+            if metrics.supportsSideBySide && sidebarCollapsed && activeTab != .discover {
+                sidebarToggle
+                    .background(.ultraThinMaterial, in: Circle())
+                    .padding(.horizontal, 4)
+            }
         }
         .tint(accent)
         .background(canvasBackground.ignoresSafeArea())
@@ -408,8 +416,21 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
 
     // MARK: - Unfolded Persistent Duo Side Rail & Top Bar
 
+    private var sidebarToggle: some View {
+        Button { sidebarCollapsed.toggle() } label: {
+            Image(systemName: metrics.verticalBarEdge == .trailing ? "sidebar.right" : "sidebar.left")
+                .font(.body.weight(.medium))
+                .foregroundStyle(DuoTheme.textSecondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏")
+    }
+
     private var unfoldedSideRail: some View {
         VStack(spacing: 6) {
+            sidebarToggle
             Button {
                 showModePicker = true
             } label: {
@@ -538,6 +559,7 @@ public struct AppShellView<SettingsContent: View, SourcesContent: View, DiskCont
 
     private var unfoldedTopBar: some View {
         HStack(spacing: 12) {
+            if sidebarCollapsed { sidebarToggle }
             modeCapsuleButton
 
             if siblingModes.count > 1 {

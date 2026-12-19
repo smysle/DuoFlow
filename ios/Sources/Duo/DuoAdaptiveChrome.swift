@@ -181,17 +181,20 @@ public struct DuoPostureBadge: View {
 public struct DuoAdaptiveNavigationContainer<Sidebar: View, Content: View>: View {
     private let metrics: DuoLayoutMetrics
     private let sidebarWidth: CGFloat
+    private let sidebarCollapsed: Bool
     private let sidebar: Sidebar
     private let content: Content
 
     public init(
         metrics: DuoLayoutMetrics,
         sidebarWidth: CGFloat = 88,
+        sidebarCollapsed: Bool = false,
         @ViewBuilder sidebar: () -> Sidebar,
         @ViewBuilder content: () -> Content
     ) {
         self.metrics = metrics
         self.sidebarWidth = sidebarWidth
+        self.sidebarCollapsed = sidebarCollapsed
         self.sidebar = sidebar()
         self.content = content()
     }
@@ -205,7 +208,7 @@ public struct DuoAdaptiveNavigationContainer<Sidebar: View, Content: View>: View
     }
 
     public var body: some View {
-        let showsSidebar = metrics.supportsSideBySide
+        let showsSidebar = metrics.supportsSideBySide && !sidebarCollapsed
         DuoAdaptiveNavigationLayout(
             showsSidebar: showsSidebar,
             sidebarOnTrailing: sidebarOnTrailing,

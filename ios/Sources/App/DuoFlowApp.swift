@@ -447,6 +447,7 @@ private struct RootContentView: View {
                             store.feedCache.invalidate(mode: mode)
                             if mode == .hongguo { store.historyRefreshToken &+= 1 }
                         },
+                        feedCache: store.feedCache,
                         onPreferredOrientationChange: { store.setPreferredOrientation($0) },
                         onToast: { store.showToast($0) }
                     )

@@ -116,6 +116,7 @@ public struct SettingsView: View {
     public let onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)?
     public let onModesChanged: (() -> Void)?
     private let onBackupImported: (CoreMode) -> Void
+    private let feedCache: FeedCacheStore?
     public let onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)?
     public let onToast: ((String) -> Void)?
 
@@ -171,6 +172,7 @@ public struct SettingsView: View {
         onCookiesImported: ((CoreMode, [WebAuthCookie]) async -> Void)? = nil,
         onModesChanged: (() -> Void)? = nil,
         onBackupImported: @escaping (CoreMode) -> Void = { _ in },
+        feedCache: FeedCacheStore? = nil,
         onPreferredOrientationChange: ((DuoOrientationPreference) -> Void)? = nil,
         onToast: ((String) -> Void)? = nil
     ) {
@@ -195,6 +197,7 @@ public struct SettingsView: View {
         self.onCookiesImported = onCookiesImported
         self.onModesChanged = onModesChanged
         self.onBackupImported = onBackupImported
+        self.feedCache = feedCache
         self.onPreferredOrientationChange = onPreferredOrientationChange
         self.onToast = onToast
     }
@@ -624,6 +627,13 @@ public struct SettingsView: View {
                 ForEach(visibleModes, id: \.self) { mode in
                     Text(label(for: mode)).tag(mode)
                 }
+            }
+
+            if let feedCache {
+                LaunchChannelPicker(
+                    client: client, cache: feedCache, modes: visibleModes,
+                    currentMode: currentMode, label: label(for:), accent: activeAccent
+                )
             }
 
             if showShortVideoSkipLive {

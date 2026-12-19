@@ -185,7 +185,19 @@ public final class FeedCacheStore: ObservableObject {
     private var activeShelfCursorByKey: [String: String] = [:]
     private var shelfRequestTokens: [String: UUID] = [:]
 
-    public init() {}
+    private let userDefaults: UserDefaults
+
+    public init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+    }
+
+    func launchChannelID(for mode: CoreMode) -> String? {
+        userDefaults.string(forKey: "duoflow.ios.launchChannel.\(mode.id)")
+    }
+
+    func setLaunchChannel(_ id: String?, for mode: CoreMode) {
+        userDefaults.set(id, forKey: "duoflow.ios.launchChannel.\(mode.id)")
+    }
 
     public func attachClient(_ client: any CoreClientProtocol) {
         lastClient = client
@@ -227,8 +239,11 @@ public final class FeedCacheStore: ObservableObject {
 
     public func selectedChannel(for mode: CoreMode) -> ChannelTab? {
         let list = channels(for: mode)
-        if let saved = selectedChannelIdByMode[mode], let found = list.first(where: { $0.id == saved }) {
-            return found
+        if let selected = selectedChannelIdByMode[mode], let tab = list.first(where: { $0.id == selected }) {
+            return tab
+        }
+        if let preferred = launchChannelID(for: mode), let tab = list.first(where: { $0.id == preferred }) {
+            return tab
         }
         return list.first
     }
@@ -364,7 +379,7 @@ public final class FeedCacheStore: ObservableObject {
         lastClient = client
         if !force, let cached = channelsByMode[mode], !cached.isEmpty {
             if selectedChannelIdByMode[mode] == nil {
-                selectedChannelIdByMode[mode] = cached.first?.id
+                selectedChannelIdByMode[mode] = selectedChannel(for: mode)?.id
             }
             return
         }
@@ -377,10 +392,7 @@ public final class FeedCacheStore: ObservableObject {
             guard channelTokens[mode] == token else { return }
             channelsByMode[mode] = loaded
             loadingChannelsModes.remove(mode)
-            if let existing = selectedChannelIdByMode[mode], loaded.contains(where: { $0.id == existing }) {
-                return
-            }
-            selectedChannelIdByMode[mode] = loaded.first?.id
+            selectedChannelIdByMode[mode] = selectedChannel(for: mode)?.id
         } catch {
             guard channelTokens[mode] == token else { return }
             loadingChannelsModes.remove(mode)
@@ -920,7 +932,6 @@ public final class FeedCacheStore: ObservableObject {
         channelsByMode.removeAll()
         loadingChannelsModes.removeAll()
         channelErrors.removeAll()
-        selectedChannelIdByMode.removeAll()
         feeds.removeAll()
         folderStacksByKey.removeAll()
         feedAccessOrder.removeAll()
