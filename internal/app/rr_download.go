@@ -334,6 +334,7 @@ func isPlaylistFile(p string) bool {
 // followed to a media one.
 const (
 	hlsMaxPlaylist = 8 << 20
+	hlsMaxSegment  = 64 << 20
 	hlsMaxDepth    = 3
 )
 
@@ -383,7 +384,7 @@ func saveHLS(ctx context.Context, client *http.Client, headers map[string]string
 	lastInit := ""
 	for i, s := range segs {
 		if s.init != "" && s.init != lastInit {
-			body, err := hlsFetch(ctx, client, headers, s.init, 0)
+			body, err := hlsFetch(ctx, client, headers, s.init, hlsMaxSegment)
 			if err != nil {
 				return fail(fmt.Errorf("初始化分片：%w", err))
 			}
@@ -392,7 +393,7 @@ func saveHLS(ctx context.Context, client *http.Client, headers map[string]string
 			}
 			lastInit = s.init
 		}
-		body, err := hlsFetch(ctx, client, headers, s.url, 0)
+		body, err := hlsFetch(ctx, client, headers, s.url, hlsMaxSegment)
 		if err != nil {
 			return fail(fmt.Errorf("第 %d/%d 个分片：%w", i+1, len(segs), err))
 		}
@@ -576,7 +577,7 @@ func hlsResolve(base *url.URL, ref string) string {
 	return base.ResolveReference(r).String()
 }
 
-// hlsFetch GETs u with headers, the body at most limit bytes when limit > 0.
+// 分片和播放列表都限制实际读取量，避免服务器误回整部视频时占满内存。
 func hlsFetch(ctx context.Context, client *http.Client, headers map[string]string, u string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -595,15 +596,14 @@ func hlsFetch(ctx context.Context, client *http.Client, headers map[string]strin
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	var body io.Reader = resp.Body
-	if limit > 0 {
-		body = io.LimitReader(resp.Body, limit+1)
+	if resp.ContentLength > limit {
+		return nil, errors.New("响应过大")
 	}
-	b, err := io.ReadAll(body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if limit > 0 && int64(len(b)) > limit {
+	if int64(len(b)) > limit {
 		return nil, errors.New("响应过大")
 	}
 	if resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength {

@@ -359,3 +359,21 @@ func TestRRDownloadNamesAndRefusals(t *testing.T) {
 		t.Fatalf("fMP4 playlist: %+v %v", segs, err)
 	}
 }
+
+func TestHLSFetchBoundsChunkedAndSizedResponses(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush()
+		}
+		_, _ = w.Write([]byte("12345"))
+	}))
+	defer server.Close()
+	for _, path := range []string{"/sized", "/chunked"} {
+		if _, err := hlsFetch(t.Context(), server.Client(), nil, server.URL+path, 4); err == nil {
+			t.Fatalf("%s 未拒绝超长响应", path)
+		}
+		if data, err := hlsFetch(t.Context(), server.Client(), nil, server.URL+path, 5); err != nil || string(data) != "12345" {
+			t.Fatalf("%s 边界读取结果 %q，错误 %v", path, data, err)
+		}
+	}
+}
