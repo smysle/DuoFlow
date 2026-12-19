@@ -343,12 +343,13 @@ func TestBrowserTabsPersistExtractAllModesAndCap(t *testing.T) {
 		a.browser.tabs = append(a.browser.tabs, &browserTab{id: uint64(i), kind: browserTabNew, mode: modeDouyin})
 	}
 	a.browser.activeID = 35
+	a.browser.tabs[34].customTitle = "正在浏览"
 	capped, _, cappedActive := a.browserExportSavedSession()
 	if len(capped) != browserMaxSavedTabs {
 		t.Fatalf("capped len = %d, want %d", len(capped), browserMaxSavedTabs)
 	}
-	if cappedActive != 0 {
-		t.Fatalf("out-of-range activeIdx = %d, want clamped 0", cappedActive)
+	if cappedActive != len(capped)-1 || capped[cappedActive].CustomTitle != "正在浏览" {
+		t.Fatalf("达到保存上限后未保留当前标签，位置 %d", cappedActive)
 	}
 }
 

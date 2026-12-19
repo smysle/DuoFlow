@@ -149,11 +149,16 @@ func (a *app) syncLiveRoom(p *page) {
 func (a *app) closeLiveRoom() {
 	if chat := a.liveChat; chat != nil {
 		a.liveChat = nil
-		if chat.cancel != nil {
-			chat.cancel()
-		}
-		chat.closeWeb()
+		chat.close()
 	}
+}
+
+func (chat *liveRoomView) close() {
+	if chat.cancel != nil {
+		chat.cancel()
+		chat.cancel = nil
+	}
+	chat.closeWeb()
 }
 
 func (a *app) readLiveRoom(ctx context.Context, chat *liveRoomView, poll func(context.Context) ([]dy.LiveMessage, time.Duration, error)) {

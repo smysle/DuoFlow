@@ -604,14 +604,6 @@ func (a *app) browserShutdownBackgroundTabs() {
 		}
 		seen[t] = true
 		a.browserCheckpointBackgroundTab(t)
-		if (t.mode == modeDouyin || t.mode == modeTikTok) && t.short != nil && t.short.liveChat != nil && t.short.liveChat != a.liveChat {
-			chat := t.short.liveChat
-			t.short.liveChat = nil
-			if chat.cancel != nil {
-				chat.cancel()
-			}
-			chat.closeWeb()
-		}
 		a.browserSuspendTabMedia(t, true)
 	}
 	for _, t := range a.browser.tabs {
@@ -637,6 +629,7 @@ func (a *app) sleepBrowserTab(id uint64) {
 		a.setPip(false)
 		a.browser.autoPipTabID = 0
 	}
+	a.browserCheckpointBackgroundTab(t)
 	a.browserSuspendTabMedia(t, true)
 	t.sleeping = true
 	a.redraw()
@@ -1170,7 +1163,7 @@ func (a *app) browserTabCanGoForward(t *browserTab) bool {
 func browserPushForward(t *browserTab, entry browserTabForwardEntry) {
 	t.forward = append(t.forward, entry)
 	if len(t.forward) > browserMaxForwardHistory {
-		t.forward = t.forward[len(t.forward)-browserMaxForwardHistory:]
+		t.forward = slices.Delete(t.forward, 0, len(t.forward)-browserMaxForwardHistory)
 	}
 }
 
@@ -1281,7 +1274,7 @@ func (a *app) browserTabGoForward() bool {
 		return false
 	}
 	entry := cur.forward[len(cur.forward)-1]
-	cur.forward = cur.forward[:len(cur.forward)-1]
+	cur.forward = slices.Delete(cur.forward, len(cur.forward)-1, len(cur.forward))
 
 	switch cur.mode {
 	case modeDouyin, modeTikTok:
@@ -1503,7 +1496,7 @@ func (a *app) browserRemoveTabWithoutSuspend(id uint64) {
 	}
 	wasActive := removing.id == a.browser.activeID
 	groupID := removing.groupID
-	a.browser.tabs = append(a.browser.tabs[:idx], a.browser.tabs[idx+1:]...)
+	a.browser.tabs = slices.Delete(a.browser.tabs, idx, idx+1)
 	if groupID != 0 {
 		a.browserPruneEmptyGroup(groupID)
 	}

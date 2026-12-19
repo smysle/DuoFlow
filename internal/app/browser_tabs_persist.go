@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"douyin/internal/bili"
 	"douyin/internal/fq"
@@ -76,91 +75,6 @@ func parseBrowserSleepMinutesLabel(label string) int {
 	}
 }
 
-type browserRestoredContext struct {
-	owner    *app
-	query    string
-	targetID string
-}
-
-var (
-	browserRestoredCtxMu sync.Mutex
-	browserRestoredCtxs  = map[*browserTab]browserRestoredContext{}
-)
-
-func browserSetRestoredContext(a *app, t *browserTab, query, targetID string) {
-	if t == nil {
-		return
-	}
-	query = strings.TrimSpace(query)
-	targetID = strings.TrimSpace(targetID)
-	browserRestoredCtxMu.Lock()
-	defer browserRestoredCtxMu.Unlock()
-	if query == "" && targetID == "" {
-		delete(browserRestoredCtxs, t)
-		return
-	}
-	browserRestoredCtxs[t] = browserRestoredContext{
-		owner:    a,
-		query:    query,
-		targetID: targetID,
-	}
-}
-
-func browserGetRestoredContext(t *browserTab) (query, targetID string, ok bool) {
-	if t == nil {
-		return "", "", false
-	}
-	browserRestoredCtxMu.Lock()
-	ctx, exists := browserRestoredCtxs[t]
-	browserRestoredCtxMu.Unlock()
-	if !exists {
-		return "", "", false
-	}
-	return ctx.query, ctx.targetID, true
-}
-
-func browserTakeRestoredContext(t *browserTab) (query, targetID string, ok bool) {
-	if t == nil {
-		return "", "", false
-	}
-	browserRestoredCtxMu.Lock()
-	ctx, exists := browserRestoredCtxs[t]
-	if exists {
-		delete(browserRestoredCtxs, t)
-	}
-	browserRestoredCtxMu.Unlock()
-	if !exists {
-		return "", "", false
-	}
-	return ctx.query, ctx.targetID, true
-}
-
-func (a *app) browserClearRestoredContexts() {
-	browserRestoredCtxMu.Lock()
-	for t, ctx := range browserRestoredCtxs {
-		if ctx.owner == a {
-			delete(browserRestoredCtxs, t)
-		}
-	}
-	browserRestoredCtxMu.Unlock()
-}
-
-func (a *app) browserPruneRestoredContexts() {
-	live := make(map[*browserTab]bool, len(a.browser.tabs))
-	for _, t := range a.browser.tabs {
-		if t != nil {
-			live[t] = true
-		}
-	}
-	browserRestoredCtxMu.Lock()
-	for t, ctx := range browserRestoredCtxs {
-		if ctx.owner == a && !live[t] {
-			delete(browserRestoredCtxs, t)
-		}
-	}
-	browserRestoredCtxMu.Unlock()
-}
-
 func (a *app) browserClearPendingRestore() {
 	a.browser.pendingRestoreTabs = nil
 	a.browser.pendingRestoreGroups = nil
@@ -184,8 +98,6 @@ func (a *app) browserExportSavedSession() ([]browserSavedTab, []browserSavedGrou
 		return tabs, groups, activeIdx
 	}
 
-	a.browserPruneRestoredContexts()
-
 	var groups []browserSavedGroup
 	for _, g := range a.browser.groups {
 		if g == nil || g.id == 0 {
@@ -205,8 +117,14 @@ func (a *app) browserExportSavedSession() ([]browserSavedTab, []browserSavedGrou
 		if t == nil {
 			continue
 		}
-		if len(tabs) >= browserMaxSavedTabs {
-			break
+		if len(tabs) == browserMaxSavedTabs {
+			// 超出保存上限时，给正在浏览的标签留一个位置。
+			if t.id == a.browser.activeID {
+				activeIdx = len(tabs) - 1
+				tabs[activeIdx] = a.browserExportSavedTab(t)
+				break
+			}
+			continue
 		}
 		if t.id == a.browser.activeID {
 			activeIdx = len(tabs)
@@ -232,9 +150,7 @@ func (a *app) browserExportSavedTab(t *browserTab) browserSavedTab {
 	if t.kind == browserTabMode {
 		query, targetID = a.browserExtractTabContext(t)
 		if query == "" && targetID == "" {
-			if pq, pt, ok := browserGetRestoredContext(t); ok {
-				query, targetID = pq, pt
-			}
+			query, targetID = t.restoreQuery, t.restoreTargetID
 		}
 	}
 	saved := browserSavedTab{
@@ -502,7 +418,6 @@ func (a *app) browserRestoreSavedSession(tabs []browserSavedTab, groups []browse
 			a.browserSuspendTabMedia(old, true)
 		}
 	}
-	a.browserClearRestoredContexts()
 	a.browserClearPendingRestore()
 
 	// Restore groups and advance nextGroupID past the max restored ID.
@@ -575,7 +490,8 @@ func (a *app) browserRestoreSavedSession(tabs []browserSavedTab, groups []browse
 			omnibox:     st.Omnibox,
 		}
 		if kind == browserTabMode {
-			browserSetRestoredContext(a, t, st.Query, st.TargetID)
+			t.restoreQuery = strings.TrimSpace(st.Query)
+			t.restoreTargetID = strings.TrimSpace(st.TargetID)
 		}
 		restored = append(restored, t)
 	}
@@ -641,7 +557,7 @@ func (a *app) browserApplyPendingActiveContext() {
 	if cur == nil || cur.kind != browserTabMode {
 		return
 	}
-	if _, _, ok := browserGetRestoredContext(cur); !ok {
+	if cur.restoreQuery == "" && cur.restoreTargetID == "" {
 		return
 	}
 	cur.sleeping = false
@@ -653,13 +569,11 @@ func (a *app) browserApplyRestoredContext(t *browserTab) {
 	if t == nil || t.kind != browserTabMode {
 		return
 	}
-	query, targetID, ok := browserTakeRestoredContext(t)
-	if !ok || (query == "" && targetID == "") {
+	query, targetID := t.restoreQuery, t.restoreTargetID
+	if t.id != a.browser.activeID || (query == "" && targetID == "") {
 		return
 	}
-	if t.id != a.browser.activeID {
-		return
-	}
+	t.restoreQuery, t.restoreTargetID = "", ""
 	canFetch := a.win != nil || a.posted != nil
 
 	if query != "" {

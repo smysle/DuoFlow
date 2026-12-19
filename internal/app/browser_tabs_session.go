@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -934,8 +935,13 @@ func (a *app) browserSuspendTabMedia(t *browserTab, backgroundOnly bool) {
 			a.setPip(false)
 			a.preload.close()
 			a.clipPreload.close()
-			a.closeLiveRoom()
+		}
+		if chat := s.liveChat; chat != nil {
 			s.liveChat = nil
+			if a.liveChat == chat {
+				a.liveChat = nil
+			}
+			chat.close()
 		}
 		releaseSlot := func(sl *slot) {
 			if sl == nil {
@@ -1628,6 +1634,7 @@ func (a *app) activateBrowserTab(id uint64) {
 
 	if next.kind == browserTabNew {
 		next.lastActiveAt = now
+		a.saveSettings()
 		a.applyModeStage(modeMemory{})
 		a.syncNowPlaying()
 		a.redraw()
@@ -1686,7 +1693,8 @@ func (a *app) closeBrowserTab(id uint64) {
 			a.browserCaptureCurrentIntoTab(closing)
 			a.browserSuspendTabMedia(closing, false)
 		}
-	} else if closing.kind == browserTabMode {
+	} else if closing.kind == browserTabMode && !closing.sleeping {
+		a.browserCheckpointBackgroundTab(closing)
 		a.browserSuspendTabMedia(closing, true)
 	}
 	closingGroupID := closing.groupID
@@ -1695,10 +1703,10 @@ func (a *app) closeBrowserTab(id uint64) {
 		closing.lastActiveAt = time.Time{}
 		a.browser.closed = append(a.browser.closed, closing)
 		if len(a.browser.closed) > browserMaxClosedTabs {
-			a.browser.closed = a.browser.closed[len(a.browser.closed)-browserMaxClosedTabs:]
+			a.browser.closed = slices.Delete(a.browser.closed, 0, len(a.browser.closed)-browserMaxClosedTabs)
 		}
 	}
-	a.browser.tabs = append(a.browser.tabs[:idx], a.browser.tabs[idx+1:]...)
+	a.browser.tabs = slices.Delete(a.browser.tabs, idx, idx+1)
 	if closingGroupID != 0 {
 		a.browserPruneEmptyGroup(closingGroupID)
 	}
@@ -1712,6 +1720,7 @@ func (a *app) closeBrowserTab(id uint64) {
 		}
 		a.browser.tabs = []*browserTab{nt}
 		a.browser.activeID = nt.id
+		a.saveSettings()
 		a.applyModeStage(modeMemory{})
 		a.syncNowPlaying()
 		a.redraw()
@@ -1722,6 +1731,7 @@ func (a *app) closeBrowserTab(id uint64) {
 		a.browser.activeID = 0
 		a.activateBrowserTab(a.browser.tabs[nextIdx].id)
 	} else {
+		a.saveSettings()
 		a.redraw()
 	}
 }
@@ -1732,7 +1742,7 @@ func (a *app) reopenClosedBrowserTab() *browserTab {
 		return nil
 	}
 	tab := a.browser.closed[n-1]
-	a.browser.closed = a.browser.closed[:n-1]
+	a.browser.closed = slices.Delete(a.browser.closed, n-1, n)
 	tab.pinned = false
 	a.insertBrowserTabAfterActive(tab)
 	a.activateBrowserTab(tab.id)
@@ -2579,7 +2589,7 @@ func (a *app) togglePinBrowserTab(id uint64) {
 		t.groupID = 0
 		a.browserPruneEmptyGroup(oldGroupID)
 	}
-	a.browser.tabs = append(a.browser.tabs[:idx], a.browser.tabs[idx+1:]...)
+	a.browser.tabs = slices.Delete(a.browser.tabs, idx, idx+1)
 	insertAt := 0
 	for insertAt < len(a.browser.tabs) && a.browser.tabs[insertAt] != nil && a.browser.tabs[insertAt].pinned {
 		insertAt++
@@ -2644,7 +2654,7 @@ func (a *app) moveBrowserTab(fromIdx, toIdx int) {
 		return
 	}
 	t := a.browser.tabs[fromIdx]
-	a.browser.tabs = append(a.browser.tabs[:fromIdx], a.browser.tabs[fromIdx+1:]...)
+	a.browser.tabs = slices.Delete(a.browser.tabs, fromIdx, fromIdx+1)
 	a.browser.tabs = append(a.browser.tabs, nil)
 	copy(a.browser.tabs[toIdx+1:], a.browser.tabs[toIdx:])
 	a.browser.tabs[toIdx] = t

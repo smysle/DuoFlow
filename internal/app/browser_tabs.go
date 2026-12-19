@@ -168,6 +168,9 @@ type browserTab struct {
 	focusOmni    bool
 	stage        modeMemory
 
+	restoreQuery    string
+	restoreTargetID string
+
 	short  *shortTabSession
 	bili   *biliApp
 	yt     *ytApp

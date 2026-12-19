@@ -934,3 +934,20 @@ func TestBrowserTabsPerTabVolumeScaleMixing(t *testing.T) {
 		t.Fatalf("expected 1.0 reset to clear stored scale: raw=%v eff=%v vol=%v", yTab.volumeScale, browserTabVolumeScale(yTab), yFP.volume)
 	}
 }
+
+func TestSleepingTabReleasesOnlyItsLiveChat(t *testing.T) {
+	a, _, _ := newTestBrowserApp()
+	a.setBrowserMode(true)
+	active := &liveRoomView{}
+	a.liveChat = active
+	cancelled := 0
+	chat := &liveRoomView{cancel: func() { cancelled++ }}
+	tab := &browserTab{id: a.nextBrowserTabID(), kind: browserTabMode, mode: modeDouyin,
+		short: &shortTabSession{liveChat: chat}}
+	a.browser.tabs = append(a.browser.tabs, tab)
+	a.sleepBrowserTab(tab.id)
+	a.closeBrowserTab(tab.id)
+	if cancelled != 1 || tab.short.liveChat != nil || a.liveChat != active {
+		t.Fatalf("后台消息未按标签释放，取消次数 %d", cancelled)
+	}
+}
