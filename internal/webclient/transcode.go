@@ -1,7 +1,6 @@
 package webclient
 
 import (
-	"bytes"
 	"log"
 	"net/http"
 	"net/url"
@@ -163,14 +162,21 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// tail keeps the end of ffmpeg's error output.
-type tail struct{ bytes.Buffer }
+// 只保留转码错误的最后 2 KiB。仅实现 Write，避免 io.Copy 通过 ReadFrom 绕过长度限制。
+type tail struct {
+	data [2048]byte
+	used int
+}
 
 func (t *tail) Write(p []byte) (int, error) {
-	const keep = 2048
-	t.Buffer.Write(p)
-	if extra := t.Len() - keep; extra > 0 {
-		t.Next(extra)
+	chunk := p[max(0, len(p)-len(t.data)):]
+	if extra := t.used + len(chunk) - len(t.data); extra > 0 {
+		t.used = copy(t.data[:], t.data[extra:t.used])
 	}
+	t.used += copy(t.data[t.used:], chunk)
 	return len(p), nil
+}
+
+func (t *tail) String() string {
+	return string(t.data[:t.used])
 }
