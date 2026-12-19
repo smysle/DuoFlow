@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"douyin/internal/hg"
@@ -40,7 +39,7 @@ func (c *Core) liveExportFollows(*http.Request) (any, error) {
 
 // liveImportFollows adds the rooms of a backup file the desktop or a phone
 // exported, skipping ones already followed.
-func (c *Core) liveImportFollows(r *http.Request) (any, error) {
+func (c *Core) liveImportFollows(_ *http.Request, data []byte) (any, error) {
 	lm, err := c.liveHub()
 	if err != nil {
 		return nil, err
@@ -48,10 +47,6 @@ func (c *Core) liveImportFollows(r *http.Request) (any, error) {
 	fs := lm.hub.Follows()
 	if fs == nil {
 		return nil, ErrUnsupported("关注存储未初始化")
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
-	if err != nil {
-		return nil, errBadRequest("请求没有传完：" + err.Error())
 	}
 	res, err := fs.ImportBackup(data)
 	if err != nil {
@@ -76,14 +71,10 @@ func (c *Core) hgExportBackup(*http.Request) (any, error) {
 
 // hgImportBackup merges a 追剧 backup from the desktop or a phone, keeping
 // the furthest progress of each series.
-func (c *Core) hgImportBackup(r *http.Request) (any, error) {
+func (c *Core) hgImportBackup(_ *http.Request, data []byte) (any, error) {
 	h, err := c.hongguo()
 	if err != nil {
 		return nil, err
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
-	if err != nil {
-		return nil, errBadRequest("请求没有传完：" + err.Error())
 	}
 	res, err := h.hist.ImportBackup(data)
 	if errors.Is(err, hg.ErrBadBackup) {

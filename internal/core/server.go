@@ -32,6 +32,13 @@ type endpoint func(*http.Request) (any, error)
 // usingModes keeps the adapters a request uses alive until it finishes.
 // The body is read first, so a slow upload does not hold up an import.
 func (c *Core) usingModes(fn endpoint) endpoint {
+	return c.usingModeBody(func(r *http.Request, body []byte) (any, error) {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		return fn(r)
+	})
+}
+
+func (c *Core) usingModeBody(fn func(*http.Request, []byte) (any, error)) endpoint {
 	return func(r *http.Request) (any, error) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		if err != nil {
@@ -40,10 +47,9 @@ func (c *Core) usingModes(fn endpoint) endpoint {
 		if len(body) > maxBody {
 			return nil, errBadRequest("请求内容超过 4 MiB")
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
 		c.profileMu.RLock()
 		defer c.profileMu.RUnlock()
-		return fn(r)
+		return fn(r, body)
 	}
 }
 
@@ -93,7 +99,7 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/live/comment", c.liveComment)
 	mode("POST /api/v1/live/follows", c.liveFollow)
 	mode("GET /api/v1/live/follows/backup", c.liveExportFollows)
-	mode("POST /api/v1/live/follows/backup", c.liveImportFollows)
+	h("POST /api/v1/live/follows/backup", c.usingModeBody(c.liveImportFollows))
 	h("GET /api/v1/downloads", c.listDownloads)
 	h("POST /api/v1/downloads", c.addDownload)
 	h("POST /api/v1/downloads/{jobId}/cancel", c.cancelDownloadJob)
@@ -122,7 +128,7 @@ func (c *Core) routes() http.Handler {
 	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
 	mode("POST /api/v1/hongguo/sync", c.hgSync)
 	mode("GET /api/v1/hongguo/backup", c.hgExportBackup)
-	mode("POST /api/v1/hongguo/backup", c.hgImportBackup)
+	h("POST /api/v1/hongguo/backup", c.usingModeBody(c.hgImportBackup))
 	mode("GET /api/v1/douyin/dms", c.dyDMInbox)
 	mode("GET /api/v1/douyin/dms/{id}", c.dyDMThread)
 	mode("GET /api/v1/auth/status", c.authStatus)

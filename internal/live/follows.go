@@ -421,19 +421,20 @@ func ParseBackup(data []byte, nowMs int64) ([]Channel, []string, error) {
 		return nil, nil, errors.New("live: empty backup json")
 	}
 
-	var rawItems []json.RawMessage
+	var rawItems json.RawMessage
 	var customGroups []string
 
 	switch trimmed[0] {
 	case '[':
-		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-			return nil, nil, err
+		if !json.Valid(trimmed) {
+			return nil, nil, errors.New("直播订阅备份格式错误")
 		}
+		rawItems = trimmed
 	case '{':
 		var env struct {
-			Channels          []json.RawMessage `json:"channels"`
-			CustomGroups      []string          `json:"customGroups"`
-			CustomGroupsSnake []string          `json:"custom_groups"`
+			Channels          json.RawMessage `json:"channels"`
+			CustomGroups      []string        `json:"customGroups"`
+			CustomGroupsSnake []string        `json:"custom_groups"`
 			Settings          struct {
 				CustomGroups []string `json:"customGroups"`
 			} `json:"settings"`
@@ -441,7 +442,7 @@ func ParseBackup(data []byte, nowMs int64) ([]Channel, []string, error) {
 		if err := json.Unmarshal(trimmed, &env); err != nil {
 			return nil, nil, err
 		}
-		if env.Channels == nil {
+		if len(env.Channels) == 0 || env.Channels[0] != '[' {
 			return nil, nil, errors.New("缺少直播间列表")
 		}
 		rawItems = env.Channels
@@ -457,9 +458,17 @@ func ParseBackup(data []byte, nowMs int64) ([]Channel, []string, error) {
 		return nil, nil, errors.New("live: invalid backup json format")
 	}
 
-	out := make([]Channel, 0, min(len(rawItems), 512))
-	for idx, rawMsg := range rawItems {
-		if len(bytes.TrimSpace(rawMsg)) == 0 || rawMsg[0] != '{' {
+	dec := json.NewDecoder(bytes.NewReader(rawItems))
+	if _, err := dec.Token(); err != nil {
+		return nil, nil, err
+	}
+	out := make([]Channel, 0)
+	var rawMsg json.RawMessage
+	for idx := 0; dec.More(); idx++ {
+		if err := dec.Decode(&rawMsg); err != nil {
+			return nil, nil, err
+		}
+		if len(rawMsg) == 0 || rawMsg[0] != '{' {
 			continue
 		}
 		var rc rawBackupChannel

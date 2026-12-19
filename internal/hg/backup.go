@@ -1,6 +1,7 @@
 package hg
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +22,11 @@ const (
 // ErrBadBackup is a file ImportBackup cannot read as a 追剧 backup.
 var ErrBadBackup = errors.New("不是红果追剧备份")
 
-type backupFile struct {
-	Kind       string       `json:"kind"`
-	Version    int          `json:"version"`
-	ExportedAt time.Time    `json:"exportedAt"`
-	Entries    []WatchEntry `json:"entries"`
+type backupFile[T any] struct {
+	Kind       string    `json:"kind"`
+	Version    int       `json:"version"`
+	ExportedAt time.Time `json:"exportedAt"`
+	Entries    T         `json:"entries"`
 }
 
 // BackupResult counts what ImportBackup did with a backup's series.
@@ -44,7 +45,7 @@ func (s *HistoryStore) ExportBackup() ([]byte, error) {
 	}
 	s.mu.RUnlock()
 	sortEntriesNewestFirst(entries)
-	file := backupFile{Kind: BackupKind, Version: backupVersion, ExportedAt: s.now(), Entries: entries}
+	file := backupFile[[]WatchEntry]{Kind: BackupKind, Version: backupVersion, ExportedAt: s.now(), Entries: entries}
 	data, err := json.Marshal(file)
 	if len(data) > MaxBackupBytes {
 		return nil, errors.New("追剧备份超过 4 MiB")
@@ -52,21 +53,41 @@ func (s *HistoryStore) ExportBackup() ([]byte, error) {
 	return data, err
 }
 
-func parseBackup(data []byte) ([]WatchEntry, error) {
+func parseBackup(data []byte) ([]WatchEntry, int, error) {
 	if len(data) > MaxBackupBytes {
-		return nil, fmt.Errorf("%w：文件太大", ErrBadBackup)
+		return nil, 0, fmt.Errorf("%w：文件太大", ErrBadBackup)
 	}
-	var f backupFile
+	var f backupFile[json.RawMessage]
 	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrBadBackup, err)
+		return nil, 0, fmt.Errorf("%w：%v", ErrBadBackup, err)
 	}
-	if f.Kind != BackupKind || f.Entries == nil {
-		return nil, ErrBadBackup
+	if f.Kind != BackupKind || len(f.Entries) == 0 || f.Entries[0] != '[' {
+		return nil, 0, ErrBadBackup
 	}
 	if f.Version > backupVersion {
-		return nil, fmt.Errorf("%w：它来自更新的版本，请先升级", ErrBadBackup)
+		return nil, 0, fmt.Errorf("%w：它来自更新的版本，请先升级", ErrBadBackup)
 	}
-	return f.Entries, nil
+
+	// 逐项读取，避免大量空占位被展开为完整的剧集记录。全部解析成功后再写入。
+	dec := json.NewDecoder(bytes.NewReader(f.Entries))
+	if _, err := dec.Token(); err != nil {
+		return nil, 0, ErrBadBackup
+	}
+	var entries []WatchEntry
+	var entry WatchEntry
+	skipped := 0
+	for dec.More() {
+		entry = WatchEntry{}
+		if err := dec.Decode(&entry); err != nil {
+			return nil, 0, fmt.Errorf("%w：%v", ErrBadBackup, err)
+		}
+		if entry.SeriesID == "" {
+			skipped++
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, skipped, nil
 }
 
 // ImportBackup merges a backup into the store. 追剧 adds up and progress only
@@ -74,18 +95,14 @@ func parseBackup(data []byte) ([]WatchEntry, error) {
 // it was rewound here after the backup's record. A series removed from
 // history here stays out unless the backup watched it since.
 func (s *HistoryStore) ImportBackup(data []byte) (BackupResult, error) {
-	entries, err := parseBackup(data)
+	entries, skipped, err := parseBackup(data)
 	if err != nil {
 		return BackupResult{}, err
 	}
-	var res BackupResult
+	res := BackupResult{Skipped: skipped}
 	s.mu.Lock()
 	for _, in := range entries {
 		id := in.SeriesID
-		if id == "" {
-			res.Skipped++
-			continue
-		}
 		if gone, hidden := s.hidden[id]; hidden && !in.UpdatedAt.After(gone) {
 			if !in.Favorited {
 				res.Skipped++

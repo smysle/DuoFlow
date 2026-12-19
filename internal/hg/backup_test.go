@@ -87,7 +87,7 @@ func TestBackupRetriesFailedSaveAndRestoresNewWatch(t *testing.T) {
 	}
 	gone, _ := store.HiddenAt("剧集")
 	backup := func(at time.Time) []byte {
-		data, err := json.Marshal(backupFile{Kind: BackupKind, Version: backupVersion, Entries: []WatchEntry{
+		data, err := json.Marshal(backupFile[[]WatchEntry]{Kind: BackupKind, Version: backupVersion, Entries: []WatchEntry{
 			{SeriesID: "剧集", EpisodeID: "第二集", EpisodeIndex: 2, UpdatedAt: at, Position: time.Minute},
 		}})
 		if err != nil {
@@ -115,5 +115,19 @@ func TestBackupRetriesFailedSaveAndRestoresNewWatch(t *testing.T) {
 	entry, _ := reopened.Get("剧集")
 	if _, hidden := reopened.HiddenAt("剧集"); hidden || !entry.Favorited || entry.EpisodeIndex != 2 {
 		t.Fatalf("重试后进度未恢复，隐藏 %t，记录 %+v", hidden, entry)
+	}
+}
+
+func TestBackupSkipsEmptyEntriesAndRejectsPartialImports(t *testing.T) {
+	store, _ := NewHistoryStore("")
+	body := func(entries string) []byte {
+		return []byte(`{"kind":"mydouyin-hongguo-history","entries":` + entries + `}`)
+	}
+	if _, err := store.ImportBackup(body(`[{"series_id":"s","favorited":true},1]`)); !errors.Is(err, ErrBadBackup) || store.IsFavorited("s") {
+		t.Fatalf("异常备份应整体拒绝，错误 %v", err)
+	}
+	res, err := store.ImportBackup(body(`[null,{},{"series_id":"s","favorited":true},null]`))
+	if err != nil || res != (BackupResult{Added: 1, Skipped: 3}) {
+		t.Fatalf("导入结果 %+v，错误 %v", res, err)
 	}
 }
