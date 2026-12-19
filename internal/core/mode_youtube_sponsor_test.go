@@ -27,7 +27,7 @@ func (f *fakeYTSponsor) SkipSegments(ctx context.Context, id string) ([]yt.Segme
 func TestYouTubePlayCarriesSkipSegments(t *testing.T) {
 	m := &ytMode{svc: &fakeYTSponsor{fakeYT: &fakeYT{}}}
 	want := []SkipSegment{{ID: "u1", Category: "sponsor", Action: "skip", StartSec: 30, EndSec: 61.5}}
-	if got := m.skipSegments("dQw4w9WgXcQ")(); !slices.Equal(got, want) {
+	if got := m.skipSegments(t.Context(), "dQw4w9WgXcQ")(); !slices.Equal(got, want) {
 		t.Fatalf("segments = %+v, want %+v", got, want)
 	}
 
@@ -35,13 +35,13 @@ func TestYouTubePlayCarriesSkipSegments(t *testing.T) {
 	swap(t, &ytSegmentsWait, 20*time.Millisecond)
 	m.svc = &fakeYTSponsor{fakeYT: &fakeYT{}, delay: time.Second}
 	start := time.Now()
-	if got := m.skipSegments("dQw4w9WgXcQ")(); got != nil || time.Since(start) > 500*time.Millisecond {
+	if got := m.skipSegments(t.Context(), "dQw4w9WgXcQ")(); got != nil || time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("a slow SponsorBlock gave %+v after %v", got, time.Since(start))
 	}
 
 	// A YouTube without SponsorBlock (the desktop's fakes) asks nothing.
 	m.svc = &fakeYT{}
-	if got := m.skipSegments("dQw4w9WgXcQ")(); got != nil {
+	if got := m.skipSegments(t.Context(), "dQw4w9WgXcQ")(); got != nil {
 		t.Fatalf("no SponsorBlock gave %+v", got)
 	}
 }

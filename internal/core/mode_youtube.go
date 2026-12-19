@@ -60,9 +60,7 @@ type ytMode struct {
 	devCodes map[string]string // QR session → device code
 	comments map[string]string // video → its comments' first token
 	replies  map[string]string // comment ID → its replies' first token
-	channels []yt.SubChannel   // the subscribed channels, 订阅's channel filter
-	tokens   map[string]string // video → its card's feedback token (yt.Video.FeedbackToken)
-	removed  map[string]bool   // videos taken out of 观看记录 here
+	feeds    *ytFeedState
 
 	frames *adaptCache[*SeekPreview] // a played video's seek preview, by ID
 }
@@ -80,7 +78,7 @@ func newYTMode(e *env) (adapter, error) {
 		e: e, svc: svc, sign: newYTSigner(e, svc), stream: (*PlayScope).Stream,
 		allowAV1: av1, preferH264: !av1,
 		devCodes: map[string]string{}, comments: map[string]string{}, replies: map[string]string{},
-		frames: newAdaptCache[*SeekPreview](8), tokens: map[string]string{}, removed: map[string]bool{},
+		frames: newAdaptCache[*SeekPreview](8),
 	}, nil
 }
 
@@ -158,6 +156,7 @@ func (m *ytMode) Channels(context.Context) ([]ChannelTab, error) { return ytChan
 func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	defer cancel()
+	state := m.feedState()
 	var fetch func(context.Context, string) (yt.FeedPage, error)
 	switch ch := q.Channel; ch {
 	case "", "home":
@@ -166,9 +165,9 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		if !m.svc.HasSession() {
 			return FeedPage{}, ErrNeedLogin("登录 YouTube 后查看订阅")
 		}
-		return m.subscriptions(ctx, q)
+		return m.subscriptions(ctx, q, state)
 	case "library":
-		return m.library(ctx, q.Cursor)
+		return m.library(ctx, q.Cursor, state)
 	default:
 		if id, ok := strings.CutPrefix(ch, "author:"); ok {
 			return m.authorFeed(ctx, strings.TrimSpace(id), q.Cursor)
@@ -183,32 +182,53 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if err != nil {
 		return FeedPage{}, m.err(err)
 	}
-	m.noteTokens(p.Items)
+	state.noteVideos(p.Items, state.recommendations)
 	return FeedPage{Items: m.cards(p.Items), NextCursor: p.Continuation, HasMore: p.Continuation != ""}, nil
 }
 
-// noteTokens keeps the feedback tokens of vs's cards: 不感兴趣 on a
-// recommendation, 从观看记录中移除 in the history.
-func (m *ytMode) noteTokens(vs []yt.Video) {
+// 推荐和观看记录里的同一视频对应不同操作。换号时替换整个状态，旧请求只能更新原账号。
+type ytFeedState struct {
+	mu              sync.Mutex
+	channels        []yt.SubChannel
+	recommendations map[string]string
+	history         map[string]string
+	removed         *adaptCache[bool]
+}
+
+func (m *ytMode) feedState() *ytFeedState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.tokens) > 2000 {
-		clear(m.tokens)
-	}
-	for _, v := range vs {
-		if v.FeedbackToken != "" {
-			m.tokens[v.ID] = v.FeedbackToken
+	if m.feeds == nil {
+		m.feeds = &ytFeedState{
+			recommendations: make(map[string]string),
+			history:         make(map[string]string),
+			removed:         newAdaptCache[bool](2000),
 		}
+	}
+	return m.feeds
+}
+
+func (s *ytFeedState) noteVideos(vs []yt.Video, tokens map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range vs {
+		if v.ID == "" || v.FeedbackToken == "" {
+			continue
+		}
+		if len(tokens) >= 2000 {
+			clear(tokens)
+		}
+		tokens[v.ID] = v.FeedbackToken
 	}
 }
 
-// historyPage is a page of 观看记录 less what was taken out of it here,
-// which YouTube can take a while to drop.
-func (m *ytMode) historyPage(p yt.FeedPage) yt.FeedPage {
-	m.noteTokens(p.Items)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p.Items = slices.DeleteFunc(p.Items, func(v yt.Video) bool { return m.removed[v.ID] })
+// 平台删除记录有延迟，短期过滤旧副本。本地时间线仍按观看时间和删除时间判断。
+func (s *ytFeedState) historyPage(p yt.FeedPage) yt.FeedPage {
+	s.noteVideos(p.Items, s.history)
+	p.Items = slices.DeleteFunc(p.Items, func(v yt.Video) bool {
+		removed, _ := s.removed.get(v.ID)
+		return removed
+	})
 	return p
 }
 
@@ -220,13 +240,12 @@ type ytHiding interface {
 	RemoveFromHistory(ctx context.Context, token string) error
 }
 
-// RemoveHistory takes id out of 观看记录 on YouTube too, by its card's
-// token, as DELETE /hub/history asks; 观看记录 leaves it out from now on.
 func (m *ytMode) RemoveHistory(id string) error {
-	m.mu.Lock()
-	m.removed[id] = true
-	token := m.tokens[id]
-	m.mu.Unlock()
+	state := m.feedState()
+	state.removed.put(id, true)
+	state.mu.Lock()
+	token := state.history[id]
+	state.mu.Unlock()
 	h, ok := m.svc.(ytHiding)
 	if !ok || token == "" || !m.svc.HasSession() {
 		return nil
@@ -239,7 +258,7 @@ func (m *ytMode) RemoveHistory(id string) error {
 // subscriptions is 订阅: the newest uploads of every channel subscribed,
 // or with the filter's channel=<ID> of that one, and with shorts=hide no
 // Shorts. Its first page offers both as filters.
-func (m *ytMode) subscriptions(ctx context.Context, q FeedQuery) (FeedPage, error) {
+func (m *ytMode) subscriptions(ctx context.Context, q FeedQuery, state *ytFeedState) (FeedPage, error) {
 	channel, hide := q.Filter.Get("channel"), q.Filter.Get("shorts") == "hide"
 	fetch := m.svc.Subscriptions
 	if channel != "" {
@@ -252,27 +271,23 @@ func (m *ytMode) subscriptions(ctx context.Context, q FeedQuery) (FeedPage, erro
 	if err != nil {
 		return FeedPage{}, m.err(err)
 	}
-	if len(p.Channels) > 0 {
-		m.mu.Lock()
-		m.channels = p.Channels
-		m.mu.Unlock()
-	}
 	out := FeedPage{Items: m.cards(p.Items), NextCursor: p.Continuation, HasMore: p.HasMore}
 	if q.Cursor == "" {
-		out.Filters = m.subsFilters()
+		state.mu.Lock()
+		if channel == "" {
+			state.channels = p.Channels
+		}
+		channels := state.channels
+		state.mu.Unlock()
+		out.Filters = ytSubsFilters(channels)
 	}
 	return out, nil
 }
 
-// subsFilters are 订阅's: Shorts shown or hidden, and the channels once the
-// subscriptions' first page has named them.
-func (m *ytMode) subsFilters() []FilterGroup {
+func ytSubsFilters(channels []yt.SubChannel) []FilterGroup {
 	out := []FilterGroup{{Key: "shorts", Label: "Shorts", Options: []FilterOption{
 		{Value: "", Label: "显示 Shorts"}, {Value: "hide", Label: "隐藏 Shorts"},
 	}}}
-	m.mu.Lock()
-	channels := m.channels
-	m.mu.Unlock()
 	if len(channels) == 0 {
 		return out
 	}
@@ -305,7 +320,7 @@ func (m *ytMode) authorFeed(ctx context.Context, channelID, cursor string) (Feed
 // library is 媒体库: its three shelves and one for each of the account's
 // own playlists, or with a shelf's cursor ("<browseID>|<continuation>")
 // the next page of that shelf.
-func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
+func (m *ytMode) library(ctx context.Context, cursor string, state *ytFeedState) (FeedPage, error) {
 	if !m.svc.HasSession() {
 		return FeedPage{}, ErrNeedLogin("登录 YouTube 后查看媒体库")
 	}
@@ -315,7 +330,7 @@ func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
 			return FeedPage{}, m.err(err)
 		}
 		if bid == yt.BrowseHistory {
-			p = m.historyPage(p)
+			p = state.historyPage(p)
 		}
 		next := ""
 		if p.Continuation != "" {
@@ -334,14 +349,23 @@ func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
 	}
 	shelves := make([]Shelf, len(library))
 	errs := make([]error, len(library))
+	// 账号可能有大量列表。按原顺序写回，最多同时读取四个首页。
+	slots := make(chan struct{}, 4)
 	var wg sync.WaitGroup
+schedule:
 	for i, l := range library {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			break schedule
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { <-slots }()
 			p, err := m.svc.LibraryFeed(ctx, l.id, "")
 			if l.id == yt.BrowseHistory {
-				p = m.historyPage(p)
+				p = state.historyPage(p)
 			}
 			errs[i] = err
 			sh := Shelf{ID: l.id, Title: l.title, Aspect: Aspect16x9, Items: m.cards(p.Items)}
@@ -354,11 +378,14 @@ func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
 	wg.Wait()
 	out := FeedPage{Items: []MediaCard{}}
 	for i, sh := range shelves {
-		if errs[i] == nil {
+		if errs[i] == nil && sh.ID != "" {
 			out.Shelves = append(out.Shelves, sh)
 		}
 	}
 	if len(out.Shelves) == 0 {
+		if err := ctx.Err(); err != nil {
+			return FeedPage{}, err
+		}
 		return FeedPage{}, m.err(errs[0])
 	}
 	return out, nil
@@ -750,7 +777,9 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	m.noteComments(id, d.CommentsToken)
 	var segments func() []SkipSegment
 	if !ws.IsLive {
-		segments = m.skipSegments(id)
+		segmentCtx, stop := context.WithTimeout(ctx, ytTimeout)
+		defer stop()
+		segments = m.skipSegments(segmentCtx, id)
 	}
 	signed := m.svc.HasSession()
 	s := PlaySession{
@@ -834,15 +863,13 @@ var ytSegmentsWait = 2 * time.Second
 
 // skipSegments asks SponsorBlock for id's segments while Play goes on, and
 // gives what came of it: none when it failed or came too late.
-func (m *ytMode) skipSegments(id string) func() []SkipSegment {
+func (m *ytMode) skipSegments(ctx context.Context, id string) func() []SkipSegment {
 	sg, ok := m.svc.(ytSegmenter)
 	if !ok {
 		return func() []SkipSegment { return nil }
 	}
 	got := make(chan []SkipSegment, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), ytTimeout)
-		defer cancel()
 		segs, _ := sg.SkipSegments(ctx, id)
 		var out []SkipSegment
 		for _, g := range segs {
@@ -856,6 +883,8 @@ func (m *ytMode) skipSegments(id string) func() []SkipSegment {
 		select {
 		case out := <-got:
 			return out
+		case <-ctx.Done():
+			return nil
 		case <-time.After(ytSegmentsWait):
 			return nil
 		}
@@ -1138,9 +1167,10 @@ func (m *ytMode) hide(ctx context.Context, in Interaction) (PlayActions, error) 
 	if in.Action == "block" {
 		err = h.BlockChannel(in.AuthorID, "", in.On)
 	} else {
-		m.mu.Lock()
-		token := m.tokens[in.ID]
-		m.mu.Unlock()
+		state := m.feedState()
+		state.mu.Lock()
+		token := state.recommendations[in.ID]
+		state.mu.Unlock()
 		err = h.NotInterested(ctx, yt.Video{ID: in.ID, FeedbackToken: token}, in.On)
 	}
 	if err != nil {
@@ -1225,10 +1255,24 @@ func (m *ytMode) changeAccount(id string, change func(ytAccounts, string) error)
 	if !ok {
 		return ErrUnsupported("YouTube 暂不支持多账号")
 	}
-	if !slices.ContainsFunc(acc.Accounts(), func(a yt.SavedAccount) bool { return a.ID == id }) {
+	accounts := acc.Accounts()
+	if !slices.ContainsFunc(accounts, func(a yt.SavedAccount) bool { return a.ID == id }) {
 		return errNotFound("没有这个已保存的 YouTube 账号")
 	}
-	return change(acc, id)
+	err := change(acc, id)
+	if activeYTAccount(accounts) != activeYTAccount(acc.Accounts()) {
+		m.resetAccountFeeds()
+	}
+	return err
+}
+
+func activeYTAccount(accounts []yt.SavedAccount) string {
+	for _, account := range accounts {
+		if account.Active {
+			return account.ID
+		}
+	}
+	return ""
 }
 
 func (m *ytMode) QRStart(ctx context.Context) (QRStart, error) {
@@ -1264,9 +1308,7 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 	}
 	switch r.Status {
 	case yt.DeviceAuthSuccess:
-		m.mu.Lock()
-		delete(m.devCodes, sid)
-		m.mu.Unlock()
+		m.resetAccountFeeds()
 		return QRPoll{Status: QRConfirmed, Account: r.Account.Name, Message: r.Message}, nil
 	case yt.DeviceAuthSlowDown:
 		return QRPoll{Status: QRWaiting, Message: r.Message, SlowDown: true}, nil
@@ -1278,16 +1320,31 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 	return QRPoll{Status: QRWaiting, Message: r.Message}, nil
 }
 
-func (m *ytMode) Logout(context.Context) error { return m.svc.Logout() }
+func (m *ytMode) Logout(context.Context) error {
+	err := m.svc.Logout()
+	m.resetAccountFeeds()
+	return err
+}
+
+func (m *ytMode) resetAccountFeeds() {
+	m.mu.Lock()
+	m.feeds = nil
+	clear(m.devCodes)
+	clear(m.comments)
+	clear(m.replies)
+	m.mu.Unlock()
+}
 
 func (m *ytMode) Recent(ctx context.Context) ([]hub.Item, error) {
 	if !m.svc.HasSession() {
 		return nil, nil
 	}
+	state := m.feedState()
 	p, err := m.svc.LibraryFeed(ctx, yt.BrowseHistory, "")
 	if err != nil {
 		return nil, err
 	}
+	p = state.historyPage(p)
 	out := make([]hub.Item, 0, len(p.Items))
 	for _, v := range p.Items {
 		if v.ID != "" {
@@ -1305,9 +1362,10 @@ func (m *ytMode) SetProxy(raw string) error { return m.svc.SetProxy(strings.Trim
 func (m *ytMode) Trim() {
 	m.mu.Lock()
 	clear(m.comments)
+	clear(m.replies)
 	m.mu.Unlock()
-	if m.sign != nil {
-		m.sign.trim()
+	m.sign.trim()
+	if m.frames != nil {
+		m.frames.clear()
 	}
-	m.frames.clear()
 }

@@ -49,6 +49,29 @@ func (f *fakeYTHiding) RemoveFromHistory(_ context.Context, token string) error 
 	return nil
 }
 
+func TestYouTubeFeedStateFollowsAccount(t *testing.T) {
+	fake := &fakeYTHiding{fakeYTAccounts: &fakeYTAccounts{fakeYT: &fakeYT{}, saved: []yt.SavedAccount{
+		{ID: "a", Active: true}, {ID: "b"},
+	}}}
+	m := &ytMode{svc: fake}
+	before := m.feedState()
+	before.historyPage(yt.FeedPage{Items: []yt.Video{{ID: "同一视频", FeedbackToken: "历史"}}})
+	before.noteVideos([]yt.Video{{ID: "同一视频", FeedbackToken: "推荐"}}, before.recommendations)
+	if err := m.RemoveHistory("同一视频"); err != nil || !slices.Equal(fake.removedTokens, []string{"历史"}) {
+		t.Fatalf("删除历史使用了其他操作的数据，%v，%v", fake.removedTokens, err)
+	}
+	if err := m.SwitchAccount(t.Context(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	page := yt.FeedPage{Items: []yt.Video{{ID: "同一视频", FeedbackToken: "迟到的历史"}}}
+	before.historyPage(page)
+	after := m.feedState()
+	removed, _ := after.removed.get("同一视频")
+	if len(after.history) != 0 || len(after.recommendations) != 0 || removed {
+		t.Fatal("切换账号后仍沿用上一账号的推荐或观看记录")
+	}
+}
+
 func TestYouTubeNotInterestedBlockAndRemoveHistory(t *testing.T) {
 	fake := &fakeYTHiding{fakeYTAccounts: &fakeYTAccounts{fakeYT: &fakeYT{ws: fakeWatch()}, saved: []yt.SavedAccount{
 		{ID: "dev-a", Account: yt.Account{Name: "Alice"}, Active: true},
