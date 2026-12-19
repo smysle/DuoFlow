@@ -75,7 +75,7 @@ func UseWebSession(inst Instance, session WebSession) bool {
 			cancel()
 			s.kvMu.Lock()
 			clear(s.kv)
-			s.cache = nil
+			s.resetCacheLocked()
 			s.kvMu.Unlock()
 		}}
 	}

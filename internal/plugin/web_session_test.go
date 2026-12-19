@@ -117,6 +117,8 @@ func TestWebSessionIsolatesScriptAndRedirects(t *testing.T) {
 		}
 	}
 	status(true, "visitor")
+	s.Trim()
+	status(true, "visitor")
 	if err := s.Reconfigure(RuntimeConfig{Direct: true}); err != nil {
 		t.Fatal(err)
 	}

@@ -207,6 +207,27 @@ func TestXHSNoteCacheEvictsLeastRecentlyUsed(t *testing.T) {
 	}
 }
 
+func TestNoteCacheBudgetAndTrim(t *testing.T) {
+	s := &scriptInstance{}
+	w := &runtimeWorker{}
+	value := strings.Repeat("a", maxPluginCacheBytes/2)
+	s.cached(w, "旧", &value)
+	s.cached(w, "新", &value)
+	if len(s.cache) != 1 || s.cached(w, "新", nil) != value {
+		t.Fatal("超出字节上限时应优先淘汰旧笔记")
+	}
+	s.Trim()
+	s.cached(w, "旧请求", &value)
+	if len(s.cache) != 0 {
+		t.Fatal("回收内存后旧请求仍能写入缓存")
+	}
+	w.cacheGen = s.cacheGen
+	s.cached(w, "新请求", &value)
+	if s.cached(w, "新请求", nil) != value {
+		t.Fatal("回收后的新请求未能命中缓存")
+	}
+}
+
 func TestXHSFailedLoadCanRetry(t *testing.T) {
 	var calls atomic.Int32
 	s := openXHSAt(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

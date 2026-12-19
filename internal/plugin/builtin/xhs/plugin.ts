@@ -721,8 +721,14 @@ function resetNotes(): void {
 function cachedNote(id: string, playback: boolean, reserve = false): any {
   const raw = host.cacheGet ? host.cacheGet(id, reserve) : kvGet("xhs_last_note");
   if (!raw) return null;
-  const hit = JSON.parse(raw);
-  if (hit.id !== id || hit.epoch !== kvGet(NOTE_EPOCH) || Date.now() - hit.at >= NOTE_CACHE_TTL_MS) return null;
+  let hit;
+  try {
+    hit = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!hit || hit.id !== id || hit.epoch !== kvGet(NOTE_EPOCH) || !Number.isFinite(hit.at)
+      || Date.now() - hit.at >= NOTE_CACHE_TTL_MS) return null;
   return hit.preview && !playback ? null : hit.nc;
 }
 

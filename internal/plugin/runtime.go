@@ -27,6 +27,7 @@ import (
 
 const (
 	pluginMemoryLimit   = 32 << 20
+	maxPluginCacheBytes = 8 << 20
 	maxDecodeBytes      = 16 << 20
 	maxDecodeNodes      = 600_000
 	maxIdleWorkers      = 8
@@ -50,6 +51,7 @@ type runtimeWorker struct {
 	rethrowFn  moejs.Value
 	callCtx    context.Context
 	finishLoad func()
+	cacheGen   uint64
 }
 
 func (w *runtimeWorker) close() {
@@ -74,10 +76,11 @@ type scriptInstance struct {
 	compiled *compiledPlugin
 	net      *pluginNetHost
 
-	kvMu  sync.RWMutex
-	kv    map[string]string
-	cache []cacheEntry // least recently used first
-	loads sync.Map     // cache key -> chan struct{}
+	kvMu     sync.RWMutex
+	kv       map[string]string
+	cache    []cacheEntry // least recently used first
+	cacheGen uint64
+	loads    sync.Map // cache key -> chan struct{}
 
 	legacyHostConfig bool
 
@@ -128,6 +131,13 @@ func (s *scriptInstance) Reconfigure(cfg RuntimeConfig) error {
 }
 
 func (s *scriptInstance) Trim() {
+	s.releaseIdle()
+	if s.net != nil && s.net.tr != nil {
+		s.net.tr.CloseIdleConnections()
+	}
+}
+
+func (s *scriptInstance) releaseIdle() {
 	s.poolMu.Lock()
 	workers := s.idle
 	s.idle = nil
@@ -136,21 +146,17 @@ func (s *scriptInstance) Trim() {
 	for _, w := range workers {
 		w.close()
 	}
-	if s.net != nil {
-		s.net.close()
-	}
+	s.kvMu.Lock()
+	s.resetCacheLocked()
+	s.kvMu.Unlock()
 }
 
 func (s *scriptInstance) Close() error {
 	s.poolMu.Lock()
 	s.closed = true
-	workers := s.idle
-	s.idle = nil
 	s.poolMu.Unlock()
 
-	for _, w := range workers {
-		w.close()
-	}
+	s.releaseIdle()
 	if s.net != nil {
 		s.net.close()
 	}
@@ -162,16 +168,23 @@ func (s *scriptInstance) Close() error {
 
 type cacheEntry struct{ key, value string }
 
-// Shared across workers, separate from session KV. Read promotes a hit,
-// write replaces it, and an empty key clears the cache on account changes.
-func (s *scriptInstance) cached(key string, write *string) string {
+func (s *scriptInstance) resetCacheLocked() {
+	s.cache = nil
+	s.cacheGen++
+}
+
+// 跨工作线程共享，读写均移到队尾。换号和内存回收前发出的请求不能回填。
+func (s *scriptInstance) cached(w *runtimeWorker, key string, write *string) string {
 	const limit = 40
 	s.kvMu.Lock()
 	defer s.kvMu.Unlock()
 	if key == "" {
 		if write != nil {
-			s.cache = nil
+			s.resetCacheLocked()
 		}
+		return ""
+	}
+	if w.cacheGen != s.cacheGen {
 		return ""
 	}
 	i := slices.IndexFunc(s.cache, func(e cacheEntry) bool { return e.key == key })
@@ -182,10 +195,20 @@ func (s *scriptInstance) cached(key string, write *string) string {
 	if i >= 0 {
 		e = s.cache[i]
 		s.cache = slices.Delete(s.cache, i, i+1)
-	} else if len(s.cache) == limit {
-		s.cache = slices.Delete(s.cache, 0, 1)
 	}
 	if write != nil {
+		// 条目数很小，从最新一项向前累计，超出字节预算时一次淘汰最旧的几项。
+		size := len(key) + len(*write)
+		if size > maxPluginCacheBytes {
+			return ""
+		}
+		for j := len(s.cache) - 1; j >= 0; j-- {
+			size += len(s.cache[j].key) + len(s.cache[j].value)
+			if size > maxPluginCacheBytes || len(s.cache)-j >= limit {
+				s.cache = slices.Delete(s.cache, 0, j+1)
+				break
+			}
+		}
 		e = cacheEntry{strings.Clone(key), strings.Clone(*write)}
 	}
 	s.cache = append(s.cache, e)
@@ -461,7 +484,7 @@ func (s *scriptInstance) hostGlobals(w *runtimeWorker) map[string]any {
 					return moejs.Undefined(), err
 				}
 			}
-			return moejs.String(s.cached(key, nil)), nil
+			return moejs.String(s.cached(w, key, nil)), nil
 		}),
 		"cacheSet": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			key, err := jsArgToString(r, args, 0)
@@ -472,7 +495,7 @@ func (s *scriptInstance) hostGlobals(w *runtimeWorker) map[string]any {
 			if err != nil {
 				return moejs.Undefined(), err
 			}
-			s.cached(key, &val)
+			s.cached(w, key, &val)
 			return moejs.Undefined(), nil
 		}),
 		"kvSet": moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -596,6 +619,9 @@ func (s *scriptInstance) callHook(
 	}
 	w.api.SetContext(callCtx)
 	w.callCtx = callCtx
+	s.kvMu.RLock()
+	w.cacheGen = s.cacheGen
+	s.kvMu.RUnlock()
 
 	interruptDone := make(chan struct{})
 	stopInterrupt := context.AfterFunc(callCtx, func() {
