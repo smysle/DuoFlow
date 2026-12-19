@@ -3117,12 +3117,12 @@ class AppViewModel internal constructor(
     }
 
     /** Refreshes a TVBox direct URL once after a transient HTTP or container failure (#1127). */
-    internal fun onVodStreamError(error: PlaybackException, positionMs: Long): Boolean {
+    private fun onVodStreamError(positionMs: Long, autoPlay: Boolean): Boolean {
         val s = playback.session ?: return false
         val r = playback.request ?: return false
-        if (s.source != Mode.TVBOX) return false
+        if (client == null || s.source != Mode.TVBOX || s.isLive) return false
         playback.prepareSwitch(playOrigin)
-        resolve(r, (positionMs.coerceAtLeast(0L) / 1000L).toInt())
+        resolve(r, (positionMs.coerceAtLeast(0L) / 1000L).toInt(), autoPlay = autoPlay)
         return true
     }
 
@@ -4507,7 +4507,10 @@ class AppViewModel internal constructor(
     fun filterHistory(mode: Mode?) {
         historyFilter = mode
         filteredHistoryJob?.cancel()
-        if (mode == null) return
+        if (mode == null) {
+            filteredHistory = Load.Loading
+            return
+        }
         filteredHistory = history.valueOrNull?.let { all -> Load.Ready(all.filter { it.source == mode }) } ?: Load.Loading
         loadFilteredHistory(mode)
     }
@@ -4518,12 +4521,21 @@ class AppViewModel internal constructor(
         filteredHistoryJob = viewModelScope.launch {
             val result = runCatching { c.history(mode = mode) }
             ensureActive()
-            filteredHistory = result.fold({ Load.Ready(it.items) }, { e -> filteredHistory.takeIf { it is Load.Ready } ?: Load.Failed(errorOf(e)) })
+            filteredHistory = result.fold(
+                { response -> Load.Ready(response.items.filter { it.source == mode }) },
+                { error -> filteredHistory.takeIf { it is Load.Ready } ?: Load.Failed(errorOf(error)) },
+            )
         }
     }
 
     /** Takes the records [gone] picks out of [history] and [filteredHistory] once the core has deleted them. */
     private fun dropHistory(gone: (MediaCard) -> Boolean) {
+        // 删除前发出的请求可能带回旧记录，只重启仍在进行的查询。
+        if (historyJob?.isActive == true) {
+            refreshHistory()
+        } else if (filteredHistoryJob?.isActive == true) {
+            historyFilter?.let(::loadFilteredHistory)
+        }
         history = history.valueOrNull?.let { list -> Load.Ready(list.filterNot(gone)) } ?: history
         filteredHistory = filteredHistory.valueOrNull?.let { list -> Load.Ready(list.filterNot(gone)) } ?: filteredHistory
     }
@@ -4697,8 +4709,9 @@ class AppViewModel internal constructor(
                     .onSuccess { deleted += card }
                     .exceptionOrNull()
             }
+            ensureActive()
             val gone = deleted.mapTo(HashSet(), ::historyPickKey)
-            dropHistory { historyPickKey(it) in gone }
+            if (gone.isNotEmpty()) dropHistory { historyPickKey(it) in gone }
             historyPicks = historyPicks?.minus(gone)
             val hongguo = deleted.filter { it.source == Mode.HONGGUO }.mapTo(HashSet()) { it.id }
             if (hongguo.isNotEmpty()) {

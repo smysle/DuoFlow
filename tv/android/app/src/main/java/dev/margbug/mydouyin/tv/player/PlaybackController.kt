@@ -116,7 +116,7 @@ class PlaybackController(
      */
     private val onVodDecodeFailure: (failedLines: Int?) -> Boolean = { false },
     /** Re-resolves a TVBox stream after its pinned direct URL expires or returns malformed media. */
-    private val onVodStreamError: (PlaybackException, Long) -> Boolean = { _, _ -> false },
+    private val onVodStreamError: (positionMs: Long, autoPlay: Boolean) -> Boolean = { _, _ -> false },
     /** YouTube 空降助手 (#758): whether playing into a sponsor, intro or outro SponsorBlock marked skips it. */
     private val youtubeSponsorBlock: () -> Boolean = { false },
     /** Whether this is a TV, whose old MediaTek decoders garble portrait 1080P without failing (#1030). */
@@ -244,10 +244,7 @@ class PlaybackController(
         override fun onPlaybackStateChanged(state: Int) {
             if (switching) return
             buffering = state == Player.STATE_BUFFERING
-            if (state == Player.STATE_READY) {
-                vodStreamReady = true
-                vodStreamRecoveryAttempts = 0
-            }
+            if (state == Player.STATE_READY) vodStreamReady = true
             if (state == Player.STATE_ENDED) fireEnded()
             checkLiveStall(state, player?.playWhenReady == true)
             syncAudioService()
@@ -424,6 +421,7 @@ class PlaybackController(
         if (!sameEpisode && !sameHongguoDrama && !landscapeLocked) manualLandscape = null
         measuredAspect = null
         this.session = session.keepingWatchedFrom(previous)
+        if (!sameEpisode || this.request != request) vodStreamRetried = false
         this.request = request
         if (origin != null && origin.source == session.source && origin.id == session.id) this.origin = origin
         else if (this.origin?.id != session.id) this.origin = null
@@ -484,8 +482,7 @@ class PlaybackController(
         boosted = false
         resetLiveRecovery()
         vodStreamReady = false
-        vodStreamRecoveryKey = null
-        vodStreamRecoveryAttempts = 0
+        vodStreamRetried = false
     }
 
     internal fun resetLiveRecovery() {
@@ -499,8 +496,8 @@ class PlaybackController(
     private var timeoutRecoveredSessionId: String? = null
     /** True once the current VOD stream became ready or painted a frame, so a later error means mid-play failure (#1127). */
     private var vodStreamReady = false
-    private var vodStreamRecoveryKey: String? = null
-    private var vodStreamRecoveryAttempts = 0
+    // 同一集的同一条线路只自动刷新一次，短暂出帧后再次报错仍沿用本次计数。
+    private var vodStreamRetried = false
 
     private fun onVodCodecOrFreezeError(
         s: PlaySession,
@@ -615,17 +612,11 @@ class PlaybackController(
 
     private fun tryVodStreamRecovery(s: PlaySession, e: PlaybackException): Boolean {
         if (s.isLive || s.source != Mode.TVBOX || !vodStreamReady || !recoverableVodStreamError(e)) return false
-        val r = request ?: return false
-        val key = listOf(r.source.id, r.id, r.routeId, r.episodeIndex, r.episodeId, r.quality, r.audioQuality).joinToString("|")
-        if (key != vodStreamRecoveryKey) {
-            vodStreamRecoveryKey = key
-            vodStreamRecoveryAttempts = 0
-        }
-        if (vodStreamRecoveryAttempts >= 1) return false
-        vodStreamRecoveryAttempts++
+        if (request == null || vodStreamRetried) return false
+        vodStreamRetried = true
         val positionMs = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         diagnostics.record("stream_recovery ${e.errorCodeName} @${positionMs}ms")
-        return onVodStreamError(e, positionMs)
+        return onVodStreamError(positionMs, player?.playWhenReady ?: true)
     }
 
     internal fun handlePlayerError(e: PlaybackException) {
@@ -869,7 +860,6 @@ class PlaybackController(
         if (measuredAspect == null) player?.videoSize?.let(::onVideoSize)
         renderedFirstFrame = true
         vodStreamReady = true
-        vodStreamRecoveryAttempts = 0
         preserveSeriesFrame = false
         firstFrameJob?.cancel()
         firstFrameJob = null
@@ -901,11 +891,8 @@ class PlaybackController(
             if (s.source == Mode.TVBOX) {
                 val positionMs = p.currentPosition.coerceAtLeast(0L)
                 diagnostics.record("manual_retry @${positionMs}ms")
-                if (onVodStreamError(
-                        p.playerError ?: PlaybackException("manual retry", null, PlaybackException.ERROR_CODE_UNSPECIFIED),
-                        positionMs,
-                    )
-                ) return
+                vodStreamRetried = false
+                if (onVodStreamError(positionMs, true)) return
             }
             if (rebuildPlayer(s, "manual_retry", play = true)) return
         }

@@ -407,7 +407,8 @@ class PlaybackStabilityAndDiagnosticsTest {
         assertEquals(request, vm.playback.request)
         assertTrue(vm.playback.diagnostics.report(RuntimeEnvironment.getApplication()).contains("stream_recovery ERROR_CODE_IO_BAD_HTTP_STATUS @42500ms"))
 
-        // If the refreshed stream also fails before starting, auto-recovery stops and surfaces the error.
+        // 刷新后只出了一帧又失败，也应停止自动重试并显示错误。
+        vm.playback.onFirstFrameRendered()
         vm.playback.handlePlayerError(
             PlaybackException("empty container", null, PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED),
         )
