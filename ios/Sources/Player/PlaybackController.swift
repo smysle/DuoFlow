@@ -2403,7 +2403,17 @@ public final class PlaybackController: ObservableObject {
         return false
     }
 
-    private func closeCoreSession(_ sessionId: String?) {
+    func livePreviewItem(for session: PlaySession) -> AVPlayerItem? {
+        guard session.isLive, session.source == .live, !session.streamUrl.isEmpty,
+              let url = URL(string: session.streamUrl), !requiresExternalPlayer(session: session, url: url) else { return nil }
+        let asset = AVURLAsset(url: url, options: buildAssetOptions(for: url, headers: session.headers))
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 2
+        item.preferredMaximumResolution = CGSize(width: 960, height: 540)
+        return item
+    }
+
+    func closeCoreSession(_ sessionId: String?) {
         guard let trimmed = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else {

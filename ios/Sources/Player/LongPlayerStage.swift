@@ -77,6 +77,9 @@ public struct LongPlayerStage: View {
     }
 
     @State private var stageOwnerID = UUID()
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(LiveGridLayout.storageKey) private var liveLayout: LiveGridLayout = .single
+    @State private var gridSuspended = false
     @State private var activeCard: MediaCard
     @State private var activeRequest: PlayRequest
     @State private var hasConsumedInitialStart: Bool = false
@@ -161,6 +164,22 @@ public struct LongPlayerStage: View {
 
     private var isLive: Bool {
         controller.session?.isLive ?? activeCard.isLive
+    }
+
+    private var otherLiveRooms: [MediaCard] {
+        guard activeCard.source == .live, isLive else { return [] }
+        return LiveGridLayout.liveRooms(in: queue, excluding: activeCard.id)
+    }
+
+    private var effectiveLiveLayout: Binding<LiveGridLayout> {
+        Binding(
+            get: { gridSuspended ? .single : liveLayout },
+            set: { layout in
+                gridSuspended = false
+                liveLayout = layout
+                scheduleHUDAutoHide()
+            }
+        )
     }
 
     private var isBiliVOD: Bool {
@@ -283,6 +302,9 @@ public struct LongPlayerStage: View {
         .onChange(of: activeCard) { _, _ in
             controller.refreshRemoteCommandStates()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if activeCard.source == .live { gridSuspended = true }
+        }
         .onChange(of: baseSplitShowsSecondary) { _, showsSecondary in
             if showsSecondary {
                 landscapeOrientation.reset()
@@ -366,6 +388,10 @@ public struct LongPlayerStage: View {
         isCompactFolded: Bool
     ) -> some View {
         let canSwipeLiveChannels = (activeCard.isLive || isLive) && queue.count > 1
+        let previews = liveLayout == .single || gridSuspended ? [] : otherLiveRooms
+        let canPreview = !previews.isEmpty && scenePhase == .active && !controller.isPiPActive
+            && controller.session?.id == activeCard.id && controller.session?.source == .live
+            && !controller.isLoading && controller.errorMessage == nil && controller.hasRenderedFirstFrame
         let hasError = controller.errorMessage != nil
         let effectiveShowHUD = hud.showHUD
             || hasError
@@ -383,73 +409,80 @@ public struct LongPlayerStage: View {
 
         return GeometryReader { geo in
             let hideCompactLockOverlay = (isCompactFolded || geo.size.height < 260) && !lockState.isLocked
+            let frames = liveLayout.frames(size: geo.size, roomCount: canPreview ? 1 + previews.count : 1)
+            let main = frames[0]
 
             ZStack {
                 Color.black
 
-                // First-frame shutter poster eliminates black flash during episode/card switches.
-                if !controller.hasRenderedFirstFrame && !displayCover.isEmpty {
-                    CoverAsyncImage(
-                        urlString: displayCover,
-                        source: activeCard.source,
-                        loader: imageLoader,
-                        contentMode: useAspectFill ? .fill : .fit
-                    )
-                    .opacity(0.68)
-                }
-
-                AVPlayerSurface(
-                    player: controller.player,
-                    videoGravity: videoGravity,
-                    allowsPictureInPicture: true,
-                    onAttachPiP: { pip in
-                        controller.attachPiPController(pip)
-                    },
-                    onDetachPiP: { pip in
-                        controller.detachPiPController(pip)
-                    },
-                    onAttachSurface: { ownerID in
-                        controller.attachSurface(ownerID: ownerID)
-                    },
-                    onDetachSurface: { ownerID in
-                        controller.detachSurface(ownerID: ownerID)
-                    },
-                    onSurfaceReadyForDisplayChanged: { ready, ownerID in
-                        controller.setSurfaceReadyForDisplay(ready, ownerID: ownerID)
+                ZStack {
+                    // First-frame shutter poster eliminates black flash during episode/card switches.
+                    if !controller.hasRenderedFirstFrame && !displayCover.isEmpty {
+                        CoverAsyncImage(
+                            urlString: displayCover,
+                            source: activeCard.source,
+                            loader: imageLoader,
+                            contentMode: useAspectFill ? .fill : .fit
+                        )
+                        .opacity(0.68)
                     }
-                )
 
-                // 60/120fps Canvas Danmaku Layer with stable topInset (never teleports on HUD toggle) & video-rect bounding.
-                DanmakuOverlay(
-                    engine: controller.danmakuEngine,
-                    isPlaying: controller.isPlaying,
-                    isBuffering: controller.isBuffering,
-                    isLive: isLive,
-                    isSupported: controller.session?.danmaku.supported ?? false,
-                    playbackRate: controller.isBoosted2x ? 2.0 : Double(controller.playbackRate),
-                    topInset: 10,
-                    videoAspectRatio: activeVideoAspect,
-                    videoGravity: videoGravity,
-                    safeAreaInsets: overlaySafeInsets,
-                    timeProvider: { controller.livePlaybackTimeSec() }
-                )
+                    AVPlayerSurface(
+                        player: controller.player,
+                        videoGravity: videoGravity,
+                        allowsPictureInPicture: true,
+                        onAttachPiP: { pip in
+                            controller.attachPiPController(pip)
+                        },
+                        onDetachPiP: { pip in
+                            controller.detachPiPController(pip)
+                        },
+                        onAttachSurface: { ownerID in
+                            controller.attachSurface(ownerID: ownerID)
+                        },
+                        onDetachSurface: { ownerID in
+                            controller.detachSurface(ownerID: ownerID)
+                        },
+                        onSurfaceReadyForDisplayChanged: { ready, ownerID in
+                            controller.setSurfaceReadyForDisplay(ready, ownerID: ownerID)
+                        }
+                    )
 
-                // 10Hz Bilingual & Overlapping Subtitle Layer.
-                SubtitleOverlay(
-                    cues: controller.subtitleCues,
-                    currentTimeSec: controller.currentTimeSec,
-                    enabled: effectiveSettings.subtitles,
-                    bilingual: effectiveSettings.subtitleBilingual,
-                    isBilingualTrack: controller.selectedSubtitleTrack?.bilingual ?? false,
-                    fontScale: effectiveSettings.subtitleSize,
-                    bottomPadding: (isHUDVisibleOverVideo && !hasError)
-                        ? (hudSubtitleBottomOffset + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0))
-                        : (16 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0)),
-                    horizontalPadding: subtitleHorizontalPad,
-                    isPlaying: controller.isActivelyAdvancing,
-                    progressState: controller.progressState,
-                    timeProvider: { controller.livePlaybackTimeSec() }
-                )
+                    // 60/120fps Canvas Danmaku Layer with stable topInset (never teleports on HUD toggle) & video-rect bounding.
+                    DanmakuOverlay(
+                        engine: controller.danmakuEngine,
+                        isPlaying: controller.isPlaying,
+                        isBuffering: controller.isBuffering,
+                        isLive: isLive,
+                        isSupported: controller.session?.danmaku.supported ?? false,
+                        playbackRate: controller.isBoosted2x ? 2.0 : Double(controller.playbackRate),
+                        topInset: 10,
+                        videoAspectRatio: activeVideoAspect,
+                        videoGravity: videoGravity,
+                        safeAreaInsets: overlaySafeInsets,
+                        timeProvider: { controller.livePlaybackTimeSec() }
+                    )
+
+                    // 10Hz Bilingual & Overlapping Subtitle Layer.
+                    SubtitleOverlay(
+                        cues: controller.subtitleCues,
+                        currentTimeSec: controller.currentTimeSec,
+                        enabled: effectiveSettings.subtitles,
+                        bilingual: effectiveSettings.subtitleBilingual,
+                        isBilingualTrack: controller.selectedSubtitleTrack?.bilingual ?? false,
+                        fontScale: effectiveSettings.subtitleSize,
+                        bottomPadding: (isHUDVisibleOverVideo && !hasError)
+                            ? (hudSubtitleBottomOffset + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0))
+                            : (16 + (isFullscreenActive ? metrics.safeAreaInsets.bottom : 0)),
+                        horizontalPadding: subtitleHorizontalPad,
+                        isPlaying: controller.isActivelyAdvancing,
+                        progressState: controller.progressState,
+                        timeProvider: { controller.livePlaybackTimeSec() }
+                    )
+                }
+                .frame(width: main.width, height: main.height)
+                .clipped()
+                .position(x: main.midX, y: main.midY)
 
                 // Full mobile gesture layer: instant single-tap HUD, double-tap ±10s/play-pause,
                 // long-press 2× boost, horizontal scrub, vertical brightness/volume, and live-only channel swipe.
@@ -458,6 +491,20 @@ public struct LongPlayerStage: View {
                         stageSize: geo.size,
                         canSwipeLiveChannels: canSwipeLiveChannels
                     )
+                }
+
+                if canPreview {
+                    let tiles = Array(zip(previews, frames.dropFirst()))
+                    ForEach(tiles, id: \.0.id) { room, frame in
+                        LiveRoomPreview(
+                            room: room, controller: controller, imageLoader: imageLoader,
+                            playing: controller.showsPauseControl, onSelect: { switchToCard(room) }
+                        )
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                    }
+                    .id(controller.session?.sessionId)
+                    .allowsHitTesting(!lockState.isLocked)
                 }
 
                 if controller.isLoading || controller.isBuffering {
@@ -758,6 +805,20 @@ public struct LongPlayerStage: View {
                         useAspectFill.toggle()
                         scheduleHUDAutoHide()
                     }
+                }
+
+                if !otherLiveRooms.isEmpty {
+                    Menu {
+                        liveLayoutPicker
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(effectiveLiveLayout.wrappedValue == .single ? .white : accent)
+                            .frame(width: 36, height: 36)
+                            .background(Circle().fill(Color.black.opacity(0.52)))
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("直播布局")
                 }
 
                 if controller.isPiPSupported {
@@ -1515,6 +1576,14 @@ public struct LongPlayerStage: View {
     }
 
     /// Inner content rendered inside `episodesAndQueueScrollView`.
+    private var liveLayoutPicker: some View {
+        Picker("直播布局", selection: effectiveLiveLayout) {
+            ForEach(LiveGridLayout.allCases, id: \.self) { layout in
+                Text(layout.title).tag(layout)
+            }
+        }
+    }
+
     private var episodesAndQueueContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let episodes = controller.session?.episodes, !episodes.isEmpty {
@@ -1538,6 +1607,9 @@ public struct LongPlayerStage: View {
 
             if !queue.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
+                    if !otherLiveRooms.isEmpty {
+                        liveLayoutPicker.pickerStyle(.segmented)
+                    }
                     Text(isLive ? "直播频道 (\(queue.count))" : "播放队列")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(DuoTheme.textSecondary)

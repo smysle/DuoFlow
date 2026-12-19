@@ -296,6 +296,38 @@ final class DuoPostureTests: XCTestCase {
         )
     }
 
+    func testLiveGridSizesAndRoomLimit() throws {
+        let live = (0..<7).map { MediaCard(source: .live, id: "r\($0)", isLive: true) }
+        let offline = MediaCard(source: .live, id: "offline", isLive: true, extra: ["state": .string("offline")])
+        let queue = [offline, live[1]] + live
+        let rooms = LiveGridLayout.liveRooms(in: queue, excluding: "r0")
+        XCTAssertEqual(rooms.map(\.id), ["r1", "r2", "r3", "r4"])
+        for size in [CGSize(width: 640, height: 360), CGSize(width: 375, height: 812)] {
+            for layout in LiveGridLayout.allCases {
+                for count in 1...5 {
+                    let frames = layout.frames(size: size, roomCount: count)
+                    let limit = layout == .single ? 1 : (layout == .split ? 3 : 4)
+                    XCTAssertEqual(frames.count, min(count, limit))
+                    let area = frames.reduce(CGFloat.zero) { $0 + $1.width * $1.height }
+                    XCTAssertEqual(area, size.width * size.height, accuracy: 0.01)
+                    for (index, frame) in frames.enumerated() {
+                        XCTAssertTrue(CGRect(origin: .zero, size: size).contains(frame))
+                        for other in frames.dropFirst(index + 1) {
+                            XCTAssertTrue(frame.intersection(other).isEmpty)
+                        }
+                    }
+                }
+            }
+        }
+        let encoder = JSONEncoder()
+        let main = PlayRequest(source: .live, id: "a")
+        let preview = PlayRequest(source: .live, id: "b", keepLive: true)
+        let primaryBody = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(main)) as? [String: Any])
+        let previewBody = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(preview)) as? [String: Any])
+        XCTAssertNil(primaryBody["keepLive"])
+        XCTAssertEqual(previewBody["keepLive"] as? Bool, true)
+    }
+
     func testReaderIllustrationsKeepOriginalParagraphNumbers() throws {
         let data = Data(#"""
         {"bookId":"b","itemId":"ch","paragraphs":["开头","","","结尾"],"images":[

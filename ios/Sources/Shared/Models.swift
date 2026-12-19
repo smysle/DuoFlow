@@ -1183,6 +1183,7 @@ public struct PlayRequest: Codable, Equatable, Sendable {
     public var episodeId: String
     public var quality: String
     public var extra: [String: AnyCodableValue]
+    public var keepLive: Bool?
 
     public init(
         source: CoreMode,
@@ -1191,10 +1192,12 @@ public struct PlayRequest: Codable, Equatable, Sendable {
         episodeIndex: Int = 0,
         episodeId: String = "",
         quality: String = "",
-        extra: [String: AnyCodableValue] = [:]
+        extra: [String: AnyCodableValue] = [:],
+        keepLive: Bool? = nil
     ) {
         self.source = source
         self.id = id
+        self.keepLive = keepLive
         self.routeId = routeId
         self.episodeIndex = episodeIndex
         self.episodeId = episodeId

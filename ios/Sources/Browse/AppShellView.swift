@@ -707,6 +707,7 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
     let diskContent: () -> DiskContent
     let liveContent: () -> LiveContent
 
+    @AppStorage(LiveGridLayout.storageKey) private var liveLayout: LiveGridLayout = .single
     @State private var showLiveFollow = false
     @State private var pendingLiveRoom: MediaCard?
 
@@ -730,6 +731,20 @@ private struct DiscoverBodyHost<SourcesContent: View, DiskContent: View, LiveCon
                             }
                             .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
                             .accessibilityLabel("添加主播或管理直播订阅")
+                            if let activeChannel,
+                               let items = feedCache.feedState(mode: .live, channelId: activeChannel.id).page?.items {
+                                let rooms = LiveGridLayout.liveRooms(in: items)
+                                if rooms.count > 1, let first = rooms.first {
+                                    Button {
+                                        liveLayout = .quad
+                                        onOpenCard(first, rooms)
+                                    } label: {
+                                        Label("同播", systemImage: "square.grid.2x2")
+                                    }
+                                    .buttonStyle(DuoPillButtonStyle(active: false, accent: accent))
+                                    .accessibilityLabel("多画面同播")
+                                }
+                            }
                         }
                         ForEach(tabs) { tab in
                             let selected = tab.id == activeChannel?.id
