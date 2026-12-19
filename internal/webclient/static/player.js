@@ -122,7 +122,7 @@ export async function openItem(root, item, signal, mode) {
     stage.classList.toggle('vertical', session.isVertical || card.isVertical)
     if (!session.isLive) trackProgress(video, session, card, episodeIndex, ep, signal)
     signal.addEventListener('abort', release, { once: true })
-    keepPrefs(video, signal)
+    keepPrefs(video, signal, undefined, session.isLive)
     const media = mountMedia(stage, video, session, resumeAt ?? session.resumePositionSec, signal)
     const sameTime = patch => play(patch, video.currentTime)
     for (const [key, name, values] of [
@@ -147,7 +147,11 @@ export async function openItem(root, item, signal, mode) {
         if (next) return play({ episodeIndex: next.index, episodeId: next.id })
         const after = session.nextCard
         if (!after?.id) return
-        if (after.id === request.id) return play({ episodeIndex: Math.max(0, (after.episode || 1) - 1), episodeId: '' })
+        if (after.id === request.id && (!after.source || after.source === source)) {
+          const index = (after.episode || 1) - 1
+          if (index > episodeIndex) return play({ episodeIndex: index, episodeId: '' })
+          return
+        }
         history.pushState({ item: after, fromApp: true }, '', '#item?' + new URLSearchParams({ mode: after.source, id: after.id }))
         dispatchEvent(new PopStateEvent('popstate', { state: history.state }))
       }, signal)

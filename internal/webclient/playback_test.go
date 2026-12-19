@@ -122,11 +122,17 @@ out.pushed = pushed
 out.popped = popped
 out.saved = JSON.parse(localStorage.getItem('player-prefs'))
 out.playRequests = plays
-const { loadPrefs } = await import('./playback.js')
+const { loadPrefs, savePrefs, keepPrefs } = await import('./playback.js')
 localStorage.setItem('player-prefs', '{broken')
 out.broken = loadPrefs()
 localStorage.setItem('player-prefs', JSON.stringify({ rate: 99, volume: -2, muted: 'yes', autoNext: 0 }))
 out.outOfRange = loadPrefs()
+Object.defineProperty(globalThis, 'localStorage', { get() { throw new Error('存储已停用') } })
+savePrefs({ rate: 1.5, volume: 0.4, autoNext: false })
+out.inMemory = loadPrefs()
+const live = new Media('video')
+keepPrefs(live, new AbortController().signal, undefined, true)
+out.liveRate = live.playbackRate
 console.log(JSON.stringify(out))
 process.exit(0)
 `
@@ -185,6 +191,8 @@ func TestPlayerAutoNextKeepsSpeedAndVolume(t *testing.T) {
 		PlayRequests []string
 		Broken       playerPrefs
 		OutOfRange   playerPrefs
+		InMemory     playerPrefs
+		LiveRate     float64
 	}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("%v\n%s", err, raw)
@@ -210,6 +218,9 @@ func TestPlayerAutoNextKeepsSpeedAndVolume(t *testing.T) {
 		t.Fatalf("saved = %+v, want %+v", got.Saved, want)
 	}
 	defaults := playerPrefs{Rate: 1, Volume: 1, AutoNext: true}
+	if got.InMemory != (playerPrefs{Rate: 1.5, Volume: 0.4}) || got.LiveRate != 1 {
+		t.Fatalf("临时播放偏好 %+v，直播倍速 %v", got.InMemory, got.LiveRate)
+	}
 	if got.Broken != defaults {
 		t.Fatalf("broken prefs = %+v, want %+v", got.Broken, defaults)
 	}
