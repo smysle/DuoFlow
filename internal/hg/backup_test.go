@@ -1,6 +1,7 @@
 package hg
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -69,5 +70,50 @@ func TestBackupKeepsFurthestProgressAndAddsUpFollows(t *testing.T) {
 	}
 	if _, err := phone.ImportBackup([]byte(`{"channels":[]}`)); !errors.Is(err, ErrBadBackup) {
 		t.Fatalf("a live follows file = %v, want ErrBadBackup", err)
+	}
+}
+
+func TestBackupRetriesFailedSaveAndRestoresNewWatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	store, err := NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetFavorite(Series{ID: "剧集"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveHistory("剧集"); err != nil {
+		t.Fatal(err)
+	}
+	gone, _ := store.HiddenAt("剧集")
+	backup := func(at time.Time) []byte {
+		data, err := json.Marshal(backupFile{Kind: BackupKind, Version: backupVersion, Entries: []WatchEntry{
+			{SeriesID: "剧集", EpisodeID: "第二集", EpisodeIndex: 2, UpdatedAt: at, Position: time.Minute},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if res, err := store.ImportBackup(backup(gone)); err != nil || res.Skipped != 1 {
+		t.Fatalf("旧记录覆盖了已删除的进度，结果 %+v，错误 %v", res, err)
+	}
+	failed := errors.New("写入失败")
+	store.writeFn = func(string, []byte) error { return failed }
+	data := backup(gone.Add(time.Minute))
+	if _, err := store.ImportBackup(data); !errors.Is(err, failed) {
+		t.Fatalf("未返回写盘错误，收到 %v", err)
+	}
+	store.writeFn = atomicWriteFile
+	if _, err := store.ImportBackup(data); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := reopened.Get("剧集")
+	if _, hidden := reopened.HiddenAt("剧集"); hidden || !entry.Favorited || entry.EpisodeIndex != 2 {
+		t.Fatalf("重试后进度未恢复，隐藏 %t，记录 %+v", hidden, entry)
 	}
 }

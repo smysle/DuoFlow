@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,22 @@ import (
 	"douyin/internal/tvbox"
 	"douyin/internal/xm"
 )
+
+func readFileBounded(path string, maxBytes int64, tooLarge error) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w，最大 %d MiB", tooLarge, maxBytes>>20)
+	}
+	return data, nil
+}
 
 // A settings backup (#189) is settings.json in an envelope that says what it
 // is, so 导入设置 and 从云端恢复 refuse any other file and a newer format.

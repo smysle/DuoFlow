@@ -32,6 +32,9 @@ func (c *Core) liveExportFollows(*http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(data) > maxBody {
+		return nil, errBadRequest("直播订阅备份超过 4 MiB")
+	}
 	return json.RawMessage(data), nil
 }
 

@@ -441,6 +441,9 @@ func ParseBackup(data []byte, nowMs int64) ([]Channel, []string, error) {
 		if err := json.Unmarshal(trimmed, &env); err != nil {
 			return nil, nil, err
 		}
+		if env.Channels == nil {
+			return nil, nil, errors.New("缺少直播间列表")
+		}
 		rawItems = env.Channels
 		switch {
 		case len(env.CustomGroups) > 0:
@@ -454,7 +457,7 @@ func ParseBackup(data []byte, nowMs int64) ([]Channel, []string, error) {
 		return nil, nil, errors.New("live: invalid backup json format")
 	}
 
-	out := make([]Channel, 0, len(rawItems))
+	out := make([]Channel, 0, min(len(rawItems), 512))
 	for idx, rawMsg := range rawItems {
 		if len(bytes.TrimSpace(rawMsg)) == 0 || rawMsg[0] != '{' {
 			continue

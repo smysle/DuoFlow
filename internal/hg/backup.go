@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"time"
 )
 
@@ -16,7 +15,7 @@ const BackupKind = "mydouyin-hongguo-history"
 
 const (
 	backupVersion  = 1
-	maxBackupBytes = 4 << 20
+	MaxBackupBytes = 4 << 20
 )
 
 // ErrBadBackup is a file ImportBackup cannot read as a 追剧 backup.
@@ -45,18 +44,23 @@ func (s *HistoryStore) ExportBackup() ([]byte, error) {
 	}
 	s.mu.RUnlock()
 	sortEntriesNewestFirst(entries)
-	return json.MarshalIndent(backupFile{Kind: BackupKind, Version: backupVersion, ExportedAt: s.now(), Entries: entries}, "", "  ")
+	file := backupFile{Kind: BackupKind, Version: backupVersion, ExportedAt: s.now(), Entries: entries}
+	data, err := json.Marshal(file)
+	if len(data) > MaxBackupBytes {
+		return nil, errors.New("追剧备份超过 4 MiB")
+	}
+	return data, err
 }
 
 func parseBackup(data []byte) ([]WatchEntry, error) {
-	if len(data) > maxBackupBytes {
+	if len(data) > MaxBackupBytes {
 		return nil, fmt.Errorf("%w：文件太大", ErrBadBackup)
 	}
 	var f backupFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("%w：%v", ErrBadBackup, err)
 	}
-	if f.Kind != BackupKind {
+	if f.Kind != BackupKind || f.Entries == nil {
 		return nil, ErrBadBackup
 	}
 	if f.Version > backupVersion {
@@ -82,14 +86,13 @@ func (s *HistoryStore) ImportBackup(data []byte) (BackupResult, error) {
 			res.Skipped++
 			continue
 		}
-		in = cloneWatchEntry(in)
 		if gone, hidden := s.hidden[id]; hidden && !in.UpdatedAt.After(gone) {
-			in = WatchEntry{SeriesID: id, AlbumID: in.AlbumID, Title: in.Title, CoverURL: in.CoverURL,
-				EpisodeCount: in.EpisodeCount, UpdatedAt: in.UpdatedAt, Favorited: in.Favorited, FavoritedAt: in.FavoritedAt}
 			if !in.Favorited {
 				res.Skipped++
 				continue
 			}
+			in = clearEntryProgress(in)
+			in.RewoundAt = time.Time{}
 		}
 		local, ok := s.entries[id]
 		if !ok {
@@ -100,13 +103,14 @@ func (s *HistoryStore) ImportBackup(data []byte) (BackupResult, error) {
 			res.Added++
 			continue
 		}
-		before := cloneWatchEntry(local)
-		merged := mergeBackupEntry(before, in)
-		if reflect.DeepEqual(merged, before) {
+		if !mergeBackupEntry(&local, in) {
 			res.Skipped++
 			continue
 		}
-		s.entries[id] = merged
+		s.entries[id] = local
+		if hasWatchHistory(local) {
+			delete(s.hidden, id)
+		}
 		res.Updated++
 	}
 	if res.Added+res.Updated > 0 {
@@ -114,75 +118,83 @@ func (s *HistoryStore) ImportBackup(data []byte) (BackupResult, error) {
 		s.dirty = true
 	}
 	s.mu.Unlock()
-	if res.Added+res.Updated == 0 {
-		return res, nil
-	}
-	return res, s.flushOnce()
+	return res, s.Flush()
 }
 
-// mergeBackupEntry is local with in's 追剧, its progress where in is further
-// ahead, and the episodes either played through.
-func mergeBackupEntry(local, in WatchEntry) WatchEntry {
-	out := cloneWatchEntry(local)
-	imp := cloneWatchEntry(in)
+// 调用方持有历史锁，导入记录由本次解码独占，直接合并可避免反复复制整季进度。
+func mergeBackupEntry(out *WatchEntry, in WatchEntry) bool {
+	changed := false
 	if in.Favorited && !out.Favorited {
 		out.Favorited, out.FavoritedAt = true, in.FavoritedAt
+		changed = true
 	}
-	if out.AlbumID == "" {
+	if out.AlbumID == "" && in.AlbumID != "" {
 		out.AlbumID = in.AlbumID
+		changed = true
 	}
-	if out.Title == "" {
+	if out.Title == "" && in.Title != "" {
 		out.Title = in.Title
+		changed = true
 	}
-	if out.CoverURL == "" {
+	if out.CoverURL == "" && in.CoverURL != "" {
 		out.CoverURL = in.CoverURL
+		changed = true
 	}
-	if out.EpisodeCount == 0 {
+	if out.EpisodeCount == 0 && in.EpisodeCount > 0 {
 		out.EpisodeCount = in.EpisodeCount
+		changed = true
 	}
-	if !hasWatchHistory(imp) {
-		return out
+	if !hasWatchHistory(in) {
+		return changed
 	}
+	hasLocal := hasWatchHistory(*out)
 	explicit := func(e WatchEntry) bool { return e.Done != nil || e.Watched != nil }
-	if hasWatchHistory(out) && explicit(out) != explicit(imp) {
-		// One lists the episodes played through and the other only implies
-		// them: spell them out on both so the marks add up.
-		out.recordLocally()
-		imp.recordLocally()
-	}
-	takeProgress := !hasWatchHistory(local) ||
-		Ahead(imp.EpisodeIndex, imp.Position, out.EpisodeIndex, out.Position) &&
-			(out.RewoundAt.IsZero() || imp.UpdatedAt.After(out.RewoundAt))
-	if takeProgress {
-		out.EpisodeID, out.EpisodeIndex = imp.EpisodeID, imp.EpisodeIndex
-		out.Duration, out.Position, out.Finished = imp.Duration, imp.Position, imp.Finished
-		if imp.UpdatedAt.After(out.UpdatedAt) {
-			out.UpdatedAt = imp.UpdatedAt
+	if hasLocal && explicit(*out) != explicit(in) {
+		if out.Done == nil {
+			out.recordLocally()
+			changed = true
 		}
-		if len(imp.Positions) > 0 {
+		in.recordLocally()
+	}
+	if !hasLocal || Ahead(in.EpisodeIndex, in.Position, out.EpisodeIndex, out.Position) &&
+		(out.RewoundAt.IsZero() || in.UpdatedAt.After(out.RewoundAt)) {
+		out.Duration, out.Finished = in.Duration, in.Finished
+		if in.UpdatedAt.After(out.UpdatedAt) {
+			out.UpdatedAt = in.UpdatedAt
+		}
+		if len(in.Positions) > 0 {
 			if out.Positions == nil {
 				out.Positions = map[string]time.Duration{}
 			}
-			maps.Copy(out.Positions, imp.Positions)
+			maps.Copy(out.Positions, in.Positions)
 		}
+		out.SetEpisodeProgress(in.EpisodeID, in.EpisodeIndex, in.Position)
+		changed = true
 	}
-	out.WatchedThrough = max(out.WatchedThrough, imp.WatchedThrough)
-	out.Done = unionMarks(out.Done, imp.Done)
-	out.Watched = unionMarks(out.Watched, imp.Watched)
-	return out
+	if in.WatchedThrough > out.WatchedThrough {
+		out.WatchedThrough = in.WatchedThrough
+		changed = true
+	}
+	if mergeMarks(&out.Done, in.Done) {
+		changed = true
+	}
+	return mergeMarks(&out.Watched, in.Watched) || changed
 }
 
-func unionMarks(a, b map[int]bool) map[int]bool {
-	if b == nil {
-		return a
+func mergeMarks(dst *map[int]bool, src map[int]bool) bool {
+	if src == nil {
+		return false
 	}
-	if a == nil {
-		return maps.Clone(b)
+	if *dst == nil {
+		*dst = src
+		return true
 	}
-	for k, v := range b {
-		if v {
-			a[k] = true
+	changed := false
+	for index, watched := range src {
+		if watched && !(*dst)[index] {
+			(*dst)[index] = true
+			changed = true
 		}
 	}
-	return a
+	return changed
 }

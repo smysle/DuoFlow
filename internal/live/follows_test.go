@@ -330,3 +330,16 @@ func TestYouTubeChannelIdentityAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected imported rooms: %+v, %v", res, err)
 	}
 }
+
+func TestLiveBackupNeedsChannels(t *testing.T) {
+	for _, body := range []string{`{}`, `{"kind":"mydouyin-hongguo-history","entries":[]}`, `{"channels":null}`} {
+		if _, _, err := ParseBackup([]byte(body), 1); err == nil {
+			t.Fatalf("误接受非直播备份 %s", body)
+		}
+	}
+	for _, body := range []string{`[]`, `{"channels":[]}`, `{"channels":[],"settings":{"customGroups":["游戏"]}}`} {
+		if _, _, err := ParseBackup([]byte(body), 1); err != nil {
+			t.Fatalf("无法读取空备份 %s，错误 %v", body, err)
+		}
+	}
+}

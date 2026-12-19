@@ -679,13 +679,13 @@ func (s *HistoryStore) flushOnce() error {
 
 	sortEntriesNewestFirst(entries)
 	data, err := json.Marshal(historyFile{Entries: entries, Hidden: hidden})
+	if err == nil {
+		if writeFn == nil {
+			writeFn = atomicWriteFile
+		}
+		err = writeFn(s.path, data)
+	}
 	if err != nil {
-		return err
-	}
-	if writeFn == nil {
-		writeFn = atomicWriteFile
-	}
-	if err := writeFn(s.path, data); err != nil {
 		s.mu.Lock()
 		s.dirty = true // still owed to disk
 		s.mu.Unlock()

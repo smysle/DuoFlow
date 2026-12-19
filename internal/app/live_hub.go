@@ -1515,36 +1515,9 @@ func (a *app) liveDeleteGroup(groupName string) {
 var liveBackupFilters = []mygo.FileFilter{{Name: "MyLive 直播订阅备份", Extensions: []string{"json"}}}
 
 func (a *app) liveExportFollowsDialog() {
-	l := a.ensureLive()
-	if l.follows == nil {
-		return
+	if store := a.ensureLive().follows; store != nil {
+		a.exportFollowsDialog(tl("导出直播订阅"), "MyLive-follows", "已导出直播订阅备份", liveBackupFilters, store.ExportBackup)
 	}
-	data, err := l.follows.ExportBackup()
-	if err != nil {
-		a.toast = "导出失败：" + err.Error()
-		return
-	}
-	win := a.win
-	now := a.clockNow()
-	go func() {
-		dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent:      win,
-			Title:       tl("导出直播订阅"),
-			DefaultPath: "MyLive-follows-" + now.Format("20060102-1504") + ".json",
-			Filters:     liveBackupFilters,
-		})
-		if err == nil && dest != "" {
-			err = os.WriteFile(dest, data, 0o644)
-		}
-		a.post(func() {
-			switch {
-			case err != nil:
-				a.toast = "导出失败：" + err.Error()
-			case dest != "":
-				a.toast = "已导出直播订阅备份"
-			}
-		})
-	}()
 }
 
 func (a *app) liveImportFollowsDialog() {
@@ -1552,34 +1525,12 @@ func (a *app) liveImportFollowsDialog() {
 	if l.follows == nil {
 		return
 	}
-	win := a.win
-	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:  win,
-			Title:   tl("导入直播订阅"),
-			Filters: liveBackupFilters,
-		})
-		var data []byte
-		if err == nil && len(paths) > 0 {
-			data, err = os.ReadFile(paths[0])
-		}
-		a.post(func() {
-			if err != nil {
-				a.toast = "导入失败：" + err.Error()
-				return
-			}
-			if len(data) == 0 {
-				return
-			}
-			res, ierr := l.follows.ImportBackup(data)
-			if ierr != nil {
-				a.toast = "导入失败：" + ierr.Error()
-				return
-			}
-			a.toast = fmt.Sprintf("已导入 %d 个直播间（跳过重复 %d 个）", res.Added, res.Skipped)
+	importFollowsDialog(a, tl("导入直播订阅"), liveBackupFilters, l.follows.ImportBackup, func(res livepkg.MergeResult) {
+		a.toast = fmt.Sprintf("已导入 %d 个直播间（跳过重复 %d 个）", res.Added, res.Skipped)
+		if a.ml == l {
 			a.liveRefreshStatuses()
-		})
-	}()
+		}
+	})
 }
 
 // --- Subscription Sidebar UI ---

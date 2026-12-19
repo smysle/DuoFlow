@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -97,5 +98,21 @@ func TestHongguoBackupMovesBetweenDesktopAndPhone(t *testing.T) {
 	var bad map[string]Error
 	if code := call(t, c, "POST", "/api/v1/hongguo/backup", json.RawMessage(`{"channels":[]}`), &bad); code != http.StatusBadRequest {
 		t.Fatalf("a live follows file: HTTP %d, want 400", code)
+	}
+}
+
+func TestModeBodyRejectsTruncatedBackup(t *testing.T) {
+	c := &Core{}
+	for _, extra := range []int{0, 1} {
+		body := "[]" + strings.Repeat(" ", maxBody-2+extra)
+		req := httptest.NewRequest("POST", "/api/v1/live/follows/backup", strings.NewReader(body))
+		called := false
+		_, err := c.usingModes(func(*http.Request) (any, error) {
+			called = true
+			return nil, nil
+		})(req)
+		if (err == nil) != (extra == 0) || called != (extra == 0) {
+			t.Fatalf("请求大小 %d，进入导入处理 %t，错误 %v", len(body), called, err)
+		}
 	}
 }

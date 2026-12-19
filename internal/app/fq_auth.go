@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/url"
 	"os"
@@ -1486,19 +1485,7 @@ func (a *app) fqTestSidecar() {
 // --- Custom book source actions ---
 
 func fqReadFileBounded(path string, maxBytes int64) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: file exceeds %d MiB", fq.ErrPayloadTooLarge, maxBytes>>20)
-	}
-	return data, nil
+	return readFileBounded(path, maxBytes, fq.ErrPayloadTooLarge)
 }
 
 const fqMinimalSourceExampleJSON = `{
