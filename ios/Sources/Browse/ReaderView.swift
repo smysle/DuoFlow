@@ -7,6 +7,7 @@ import UIKit
 public enum ReaderPageBlock: Equatable, Identifiable, Sendable {
     case chapterHeader(title: String, notice: String)
     case paragraph(paragraphIndex: Int, sliceIndex: Int, text: String, indented: Bool)
+    case image(ReadImage, height: CGFloat)
     case chapterEnd(hasNext: Bool)
 
     public var id: String {
@@ -15,6 +16,8 @@ public enum ReaderPageBlock: Equatable, Identifiable, Sendable {
             return "header::\(title)"
         case .paragraph(let pIdx, let sIdx, _, _):
             return "p::\(pIdx)::\(sIdx)"
+        case .image(let image, _):
+            return "image::\(image.index)"
         case .chapterEnd(let hasNext):
             return "end::\(hasNext)"
         }
@@ -224,6 +227,18 @@ public enum BookSpreadPaginator {
         // Paragraphs
         for (pIdx, rawParagraph) in chapter.paragraphs.enumerated() {
             if isCancelled() { return [] }
+            if let image = chapter.image(at: pIdx) {
+                let height = min(safeHeight, safeWidth * image.heightToWidth)
+                if !currentBlocks.isEmpty && currentY + paragraphSpacing + height > safeHeight {
+                    flushPage()
+                }
+                if firstParagraphInPage == nil { firstParagraphInPage = pIdx }
+                lastParagraphInPage = pIdx
+                lastParagraphCharOffset = 0
+                currentY += (currentBlocks.isEmpty ? 0 : paragraphSpacing) + height
+                currentBlocks.append(.image(image, height: height))
+                continue
+            }
             let normalized = rawParagraph
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")
@@ -921,6 +936,8 @@ public struct ReaderView: View {
     private let book: MediaCard
     private let initialItemId: String
     private let client: any CoreClientProtocol
+    private let imageLoader: any CoverImageLoaderProtocol
+    @State private var previewImage: ReadImage?
     private let cachedAuth: AuthStatus?
     @ObservedObject private var postureStore: DuoPostureStore
     private let oledBlack: Bool
@@ -993,6 +1010,7 @@ public struct ReaderView: View {
         book: MediaCard,
         initialItemId: String = "",
         client: any CoreClientProtocol,
+        imageLoader: (any CoverImageLoaderProtocol)? = nil,
         cachedAuth: AuthStatus? = nil,
         postureStore: DuoPostureStore,
         oledBlack: Bool = false,
@@ -1008,6 +1026,7 @@ public struct ReaderView: View {
         self.onNarrationActivity = onNarrationActivity
         self.initialItemId = initialItemId
         self.client = client
+        self.imageLoader = imageLoader ?? CoverImageLoader(client: client)
         self.cachedAuth = cachedAuth
         _narration = StateObject(wrappedValue: FanqieAudioPlayer(
             backend: book.source == .fanqie ? client as? any FanqieAudioBackend : nil
@@ -1189,7 +1208,14 @@ public struct ReaderView: View {
                         .transition(.opacity)
                 }
             }
-            .duoEdgeSwipeBack(enabled: allowsEdgeSwipeBack) {
+            .overlay {
+                if let previewImage {
+                    PostImageLightbox(
+                        images: [previewImage.url], source: book.source, initialIndex: 0, imageLoader: imageLoader
+                    ) { _ in self.previewImage = nil }
+                }
+            }
+            .duoEdgeSwipeBack(enabled: allowsEdgeSwipeBack && previewImage == nil) {
                 closeReader()
             }
             .onChange(of: geomSig) { oldSig, newSig in
@@ -1716,32 +1742,40 @@ public struct ReaderView: View {
                             if ch.locked && ch.paragraphs.isEmpty {
                                 lockedChapterBanner(chapter: ch)
                             } else {
-                                ForEach(Array(ch.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
-                                    let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmed.isEmpty {
-                                        Text("\u{3000}\u{3000}\(trimmed)")
-                                            .font(.system(size: preferences.fontSize))
-                                            .foregroundStyle(inkColor)
-                                            .lineSpacing(preferences.lineSpacing)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .background(spokenHighlight(item: ch.itemId, index: idx))
-                                            .background(
-                                                GeometryReader { rowGeo in
-                                                    let frame = rowGeo.frame(in: .named("readerScroll"))
-                                                    let visible = frame.maxY > 12 && frame.minY < scrollViewportHeight
-                                                    Color.clear.preference(
-                                                        key: ReaderVisibleParagraphsPreferenceKey.self,
-                                                        value: visible
-                                                            ? ReaderVisibleScrollAnchor(
-                                                                chapterOrder: chOrder,
-                                                                itemId: ch.itemId,
-                                                                paragraphIndex: idx
-                                                            )
-                                                            : nil
-                                                    )
-                                                }
-                                            )
-                                            .id("p::\(ch.itemId)::\(idx)")
+                                ForEach(ch.paragraphs.indices, id: \.self) { idx in
+                                    let trimmed = ch.paragraphs[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let picture = ch.image(at: idx)
+                                    if picture != nil || !trimmed.isEmpty {
+                                        Group {
+                                            if let picture {
+                                                let width = max(1, viewportSize.width - 2 * horizontalInset)
+                                                chapterImage(picture, height: width * picture.heightToWidth)
+                                            } else {
+                                                Text("\u{3000}\u{3000}\(trimmed)")
+                                                    .font(.system(size: preferences.fontSize))
+                                                    .foregroundStyle(inkColor)
+                                                    .lineSpacing(preferences.lineSpacing)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .background(spokenHighlight(item: ch.itemId, index: idx))
+                                            }
+                                        }
+                                        .background(
+                                            GeometryReader { rowGeo in
+                                                let frame = rowGeo.frame(in: .named("readerScroll"))
+                                                let visible = frame.maxY > 12 && frame.minY < scrollViewportHeight
+                                                Color.clear.preference(
+                                                    key: ReaderVisibleParagraphsPreferenceKey.self,
+                                                    value: visible
+                                                        ? ReaderVisibleScrollAnchor(
+                                                            chapterOrder: chOrder,
+                                                            itemId: ch.itemId,
+                                                            paragraphIndex: idx
+                                                        )
+                                                        : nil
+                                                )
+                                            }
+                                        )
+                                        .id("p::\(ch.itemId)::\(idx)")
                                     }
                                 }
                             }
@@ -1895,6 +1929,16 @@ public struct ReaderView: View {
 
     // MARK: - Shared Page Rendering Blocks
 
+    private func chapterImage(_ image: ReadImage, height: CGFloat) -> some View {
+        Button { previewImage = image } label: {
+            CoverAsyncImage(urlString: image.url, source: book.source, loader: imageLoader, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看章节插图")
+    }
+
     private func pageSliceContent(
         slice: ReaderPageSlice?,
         chapter: ReadChapter,
@@ -1920,6 +1964,9 @@ public struct ReaderView: View {
                         }
                         .padding(.top, 4)
                         .padding(.bottom, 8)
+
+                    case .image(let image, let height):
+                        chapterImage(image, height: height)
 
                     case .paragraph(let index, _, let text, let indented):
                         Text((indented ? "\u{3000}\u{3000}" : "") + text)

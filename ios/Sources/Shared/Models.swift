@@ -1963,6 +1963,17 @@ public struct LiveGroupsResponse: Codable, Sendable {
     }
 }
 
+public struct ReadImage: Codable, Equatable, Sendable {
+    public let index: Int
+    public let url: String
+    public let ratio: Double?
+
+    var heightToWidth: CGFloat {
+        guard let ratio, ratio.isFinite, ratio > 0 else { return 4.0 / 3.0 }
+        return CGFloat(min(6, max(0.1, ratio)))
+    }
+}
+
 public struct ReadChapter: Codable, Equatable, Sendable {
     public var bookId: String
     public var bookTitle: String
@@ -1973,13 +1984,20 @@ public struct ReadChapter: Codable, Equatable, Sendable {
     public var prevId: String
     public var nextId: String
     public var paragraphs: [String]
+    public private(set) var images: [ReadImage]
+    private var imageOffsets: [Int: Int] = [:]
+
+    func image(at paragraph: Int) -> ReadImage? {
+        imageOffsets[paragraph].map { images[$0] }
+    }
+
     public var paragraph: Int
     public var progressAt: Int64
     public var locked: Bool
     public var notice: String
 
     enum CodingKeys: String, CodingKey {
-        case bookId, bookTitle, itemId, title, index, total, prevId, nextId, paragraphs, paragraph, progressAt, locked, notice
+        case bookId, bookTitle, itemId, title, index, total, prevId, nextId, paragraphs, images, paragraph, progressAt, locked, notice
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1992,6 +2010,14 @@ public struct ReadChapter: Codable, Equatable, Sendable {
         prevId = try c.decodeIfPresent(String.self, forKey: .prevId) ?? ""
         nextId = try c.decodeIfPresent(String.self, forKey: .nextId) ?? ""
         paragraphs = try c.decodeIfPresent([String].self, forKey: .paragraphs) ?? []
+        images = []
+        for image in try c.decodeIfPresent([ReadImage].self, forKey: .images) ?? [] {
+            guard paragraphs.indices.contains(image.index), imageOffsets[image.index] == nil,
+                  paragraphs[image.index].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !image.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            imageOffsets[image.index] = images.count
+            images.append(image)
+        }
         paragraph = try c.decodeIfPresent(Int.self, forKey: .paragraph) ?? 0
         progressAt = try c.decodeIfPresent(Int64.self, forKey: .progressAt) ?? 0
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false

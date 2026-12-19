@@ -296,6 +296,23 @@ final class DuoPostureTests: XCTestCase {
         )
     }
 
+    func testReaderIllustrationsKeepOriginalParagraphNumbers() throws {
+        let data = Data(#"""
+        {"bookId":"b","itemId":"ch","paragraphs":["开头","","","结尾"],"images":[
+            {"index":1,"url":"a","ratio":2.0},{"index":1,"url":"重复"},
+            {"index":2,"url":"b"},{"index":3,"url":"正文"},{"index":7,"url":"越界"}]}
+        """#.utf8)
+        let chapter = try JSONDecoder().decode(ReadChapter.self, from: data)
+        XCTAssertEqual(chapter.images.map(\.index), [1, 2])
+        let pages = BookSpreadPaginator.paginate(
+            chapter: chapter, columnWidth: 300, columnHeight: 404, preferences: ReaderPreferences()
+        )
+        for image in chapter.images {
+            let page = BookSpreadPaginator.pageIndex(forParagraph: image.index, in: pages)
+            XCTAssertTrue(pages[page].blocks.contains(.image(image, height: 400)))
+        }
+    }
+
     func testBookSpreadPaginatorNoOrphanNextButtonAndEndOfBookMarker() throws {
         let sampleParagraphs = (1...24).map { idx in
             "第\(idx)段：这是一段用于校验中文分页排版密度的正文测试段落，确保每一页都能充分利用底部空间而不会产生大段空白或孤立按钮页。"

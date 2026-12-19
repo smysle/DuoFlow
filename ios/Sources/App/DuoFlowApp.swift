@@ -720,6 +720,7 @@ private struct RootContentView: View {
                 book: book,
                 initialItemId: initialItemId,
                 client: client,
+                imageLoader: imageLoader,
                 cachedAuth: store.authStatus,
                 postureStore: store.postureStore,
                 oledBlack: store.settings.oledBlack,
