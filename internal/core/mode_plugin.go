@@ -2367,6 +2367,7 @@ func (p *pluginMode) Interact(ctx context.Context, in Interaction) (PlayActions,
 	default:
 		return PlayActions{}, ErrUnsupported(p.label() + "不支持这个操作：" + in.Action)
 	}
+	cache := p.bundleCache()
 	id := strings.TrimSpace(in.ID)
 	if in.Action == plugin.InteractFollow && (id == "" || strings.HasPrefix(id, "author:") || strings.HasPrefix(id, "user:")) {
 		uid := strings.TrimSpace(in.AuthorID)
@@ -2380,6 +2381,7 @@ func (p *pluginMode) Interact(ctx context.Context, in Interaction) (PlayActions,
 		if err := ia.Interact(ctx, plugin.UserList(plugin.NoteUser{ID: uid}), in.Action, in.On); err != nil {
 			return PlayActions{}, pluginUnsupported(err, msg)
 		}
+		updateCachedPluginFollow(cache, uid, in.On)
 		return PlayActions{CanFollow: true, Followed: in.On}, nil
 	}
 	if id == "" {
@@ -2388,15 +2390,14 @@ func (p *pluginMode) Interact(ctx context.Context, in Interaction) (PlayActions,
 	if err := ia.Interact(ctx, id, in.Action, in.On); err != nil {
 		return PlayActions{}, pluginUnsupported(err, msg)
 	}
-	return p.noteActions(p.noteSocialAfter(ctx, id, in)), nil
+	return p.noteActions(p.noteSocialAfter(ctx, cache, id, in)), nil
 }
 
 // noteSocialAfter is work id's social state once in took: the plugin's fresh
 // detail (it drops its own cache on interact), else the cached one, with in
 // applied over a site that has not caught up yet. A cached bundle keeps it.
-func (p *pluginMode) noteSocialAfter(ctx context.Context, id string, in Interaction) plugin.NoteSocial {
+func (p *pluginMode) noteSocialAfter(ctx context.Context, cache *adaptCache[pluginWorkBundle], id string, in Interaction) plugin.NoteSocial {
 	var s plugin.NoteSocial
-	cache := p.bundleCache()
 	b, cached := cache.get(id)
 	if cached && b.Detail.Social != nil {
 		s = *b.Detail.Social
@@ -2412,12 +2413,32 @@ func (p *pluginMode) noteSocialAfter(ctx context.Context, id string, in Interact
 		s.Collects, s.Collected = recount(s.Collects, s.Collected, in.On), in.On
 	case plugin.InteractFollow:
 		s.Following = in.On
+		updateCachedPluginFollow(cache, s.AuthorID, in.On)
 	}
 	if cached {
 		b.Detail.Social = &s
 		cache.put(id, b)
 	}
 	return s
+}
+
+// 从作者页或任一作品关注后，同一作者的已缓存详情同时生效。复制状态，避免改写正在展示的快照。
+func updateCachedPluginFollow(cache *adaptCache[pluginWorkBundle], authorID string, followed bool) {
+	if authorID == "" {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	for key, entry := range cache.m {
+		social := entry.v.Detail.Social
+		if social == nil || social.AuthorID != authorID || social.Following == followed {
+			continue
+		}
+		updated := *social
+		updated.Following = followed
+		entry.v.Detail.Social = &updated
+		cache.m[key] = entry
+	}
 }
 
 // recount is count after its flag goes from was to on.

@@ -368,6 +368,24 @@ func TestPluginInteractLikesCollectsAndFollows(t *testing.T) {
 	}
 }
 
+func TestPluginFollowUpdatesOnlySameAuthorInCurrentCache(t *testing.T) {
+	fake := &socialNotes{}
+	fake.M = notesManifest()
+	p := &pluginMode{inst: fake}
+	cache := p.bundleCache()
+	original := &plugin.NoteSocial{AuthorID: "u1"}
+	cache.put("n1", pluginWorkBundle{Detail: plugin.WorkDetail{Social: original}})
+	cache.put("n2", pluginWorkBundle{Detail: plugin.WorkDetail{Social: &plugin.NoteSocial{AuthorID: "u2"}}})
+	if _, err := p.Interact(t.Context(), Interaction{ID: "user:u1", Action: "follow", On: true}); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := cache.get("n1")
+	second, _ := cache.get("n2")
+	if !first.Detail.Social.Following || second.Detail.Social.Following || original.Following {
+		t.Fatal("关注状态未按作者更新，或误改了旧快照")
+	}
+}
+
 func TestPluginNoteDetailAndPlayCarrySocialState(t *testing.T) {
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "v.mp4", time.Time{}, strings.NewReader("FAKE-VIDEO"))
